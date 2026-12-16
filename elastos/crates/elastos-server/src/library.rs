@@ -4891,8 +4891,6 @@ fn try_publish_records(
 ) -> anyhow::Result<Vec<LibraryPublishRecord>> {
     let context = match LibraryContext::existing(data_dir, principal_id) {
         Ok(context) => context,
-        #[cfg(unix)]
-        Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => return Err(error),
         Err(error) => {
             tracing::warn!(%error, "library: skipping unresolved publish-record principal");
             return Ok(Vec::new());
@@ -13510,6 +13508,8 @@ mod publish_tests {
             read_publish_record(dir, home.principal, &home.uri("Documents/notes.txt"))
                 .is_err_and(|error| error.is::<crate::home_key_custody::HomeLockedError>())
         );
+        assert!(try_publish_records(dir, home.principal)
+            .is_err_and(|error| error.is::<crate::home_key_custody::HomeLockedError>()));
         unlock()?;
         crate::HomeKeyVault::lock(dir);
         assert!(cid_is_published_here(dir, cid));

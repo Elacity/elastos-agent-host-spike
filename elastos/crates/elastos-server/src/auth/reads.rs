@@ -659,6 +659,7 @@ pub(super) fn scan_principal_root_with_protection(
         declared_kind,
     )?;
     if let Some(protection) = protection.filter(|_| scan.encrypted > 0) {
+        #[cfg(unix)]
         if mode == PrincipalRootScanMode::LockedReadiness {
             anyhow::ensure!(
                 protection.crypto.cipher == DEFAULT_PRINCIPAL_ROOT_CIPHER,
@@ -674,9 +675,9 @@ pub(super) fn scan_principal_root_with_protection(
                     && b64_url_decode(&archive.encrypted_recovery_kit)?.len() > 16,
                 "invalid recovery kit archive"
             );
-        } else {
-            principal_root_data_key_from_protection(data_dir, protection)?;
+            return Ok(scan);
         }
+        principal_root_data_key_from_protection(data_dir, protection)?;
     }
     Ok(scan)
 }

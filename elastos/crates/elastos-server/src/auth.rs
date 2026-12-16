@@ -9212,10 +9212,10 @@ pub(crate) enum PrincipalRootScanMode {
     /// Report: plaintext (including files over 16 MiB with no label) and
     /// damaged or unchecked files. Selects nothing.
     Readiness,
+    #[cfg(unix)]
     /// The wrapped Home key passed structural checks while the vault was locked.
     LockedReadiness,
-    /// Select whole-bytes plaintext for migration within the migration
-    /// limits, refusing by name a file over a limit.
+    /// Select whole plaintext files for migration. Refuse files over a limit by name.
     Plan,
 }
 
