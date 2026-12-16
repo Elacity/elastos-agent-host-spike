@@ -3873,9 +3873,18 @@ fn home_services_local_exit_shared(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<bool> {
-    Ok(home_services_selection_state(data_dir, context)?
+    Ok(shared_exit_settings_time(data_dir, context)?.is_some())
+}
+
+pub(super) fn shared_exit_settings_time(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Option<u64>> {
+    let selection = home_services_selection_state(data_dir, context)?;
+    Ok(selection
         .local_offer_ids
-        .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID))
+        .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID)
+        .then_some(selection.updated_at))
 }
 
 fn home_services_supported_request(kind: &str, uri: &str) -> bool {

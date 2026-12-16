@@ -5222,7 +5222,7 @@ async fn browser_exit_off_signals_all_copies_before_cleanup() {
 }
 
 #[cfg(unix)]
-async fn select_local_browser_exit(app: &Router, token: &str, selected: bool) {
+pub(super) async fn select_local_browser_exit(app: &Router, token: &str, selected: bool) {
     let (status, body) = services_contact_post(
         app,
         token,
@@ -6648,6 +6648,17 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_approved_contact_grant_serves_a_home_without_a_switch_record_until_off() {
+    shared_exit_without_local_grant(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_after_refusing_local_access_stops_an_approved_contact() {
+    shared_exit_without_local_grant(true).await;
+}
+
+#[cfg(unix)]
+async fn shared_exit_without_local_grant(refused: bool) {
     let left = tempfile::tempdir().unwrap();
     let right = tempfile::tempdir().unwrap();
     let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
@@ -6655,10 +6666,29 @@ async fn an_approved_contact_grant_serves_a_home_without_a_switch_record_until_o
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
-    // The owner never opened Browser locally: no internet decision and no
-    // switch record. An approved contact grant keeps the shared Exit working
-    // until the owner explicitly turns it Off.
+    // Refusing a local permission request does not turn off contact sharing.
     assert!(!right.path().join("browser-internet.json").exists());
+    if refused {
+        let token = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+        let (status, pending) = home_test_post_json(
+            &bob.app,
+            "/api/apps/browser/internet",
+            &token,
+            "null",
+            json!({"action":"request"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pending}");
+        let id = pending["request"]["request_id"].as_str().unwrap();
+        let (status, body) = services_contact_post(
+            &bob.app,
+            &token,
+            "/api/apps/inbox/actions",
+            json!({"action_id":format!("browser-internet-deny:{id}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     assert!(!right.path().join("browser-exit-enabled.json").exists());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
@@ -6688,9 +6718,18 @@ async fn an_approved_contact_grant_serves_a_home_without_a_switch_record_until_o
     )
     .unwrap();
     assert_eq!(grant.grant_id, grant_id);
-    crate::carrier::commit_browser_exit(right.path(), false, || Ok(()))
-        .await
-        .unwrap();
+    let (status, body) = services_contact_post(
+        &bob.app,
+        &token,
+        "/api/apps/browser/internet",
+        json!({"action":"revoke"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        std::fs::read(right.path().join("browser-exit-enabled.json")).unwrap(),
+        b"false"
+    );
     assert!(crate::api::gateway::authorize_home_service_exit(
         right.path(),
         &network,

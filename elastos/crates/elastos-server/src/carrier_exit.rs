@@ -44,11 +44,8 @@ fn browser_exit_enabled(data_dir: &std::path::Path) -> Result<bool> {
     let file = match options.open(data_dir.join(EXIT_ENABLED)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // No switch record: the owner has not turned Exit off, so an
-            // approved contact grant keeps working until an explicit Off
-            // record closes it. The local Browser internet allow does not
-            // gate a shared exit.
-            return Ok(true);
+            // Older Homes recorded Off only in the local Browser decision.
+            return Ok(crate::api::gateway::legacy_browser_exit_enabled(data_dir));
         }
         Err(error) => return Err(error.into()),
     };
@@ -469,25 +466,49 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn browser_exit_missing_flag_is_not_off_until_an_explicit_off_record() {
+    fn browser_exit_missing_flag_keeps_contact_access_without_revocation() {
         let home = tempfile::tempdir().unwrap();
         let data = home.path();
         let consent = data.join("browser-internet.json");
         // No switch record: the owner has not turned Exit off, so a fresh
         // Home admits streams without a local Browser internet decision.
+        assert!(browser_exit_enabled(data).unwrap());
         BrowserExitPermit::admit(data).unwrap();
         for record in [
             json!({"status":"requested","request_id":"req","expires_at":10,"at":1}),
             json!({"status":"refused","request_id":"req","by_principal_id":"owner","at":1}),
-            json!({"status":"revoked","token_id":"old","by_principal_id":"owner","at":1}),
-            json!({"status":"granted"}),
+            json!({"status":"granted","token_id":"old","owner":{"principal_id":"owner","proof_binding_id":"key"},"at":1}),
         ] {
             std::fs::write(&consent, record.to_string()).unwrap();
             BrowserExitPermit::admit(data).unwrap();
         }
-        // Only an explicit Off record closes admission.
         std::fs::write(data.join(EXIT_ENABLED), b"false").unwrap();
         assert!(BrowserExitPermit::admit(data).is_err());
+    }
+
+    #[test]
+    fn browser_exit_missing_flag_honors_legacy_revocation() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let revoked = json!({"status":"revoked","token_id":"old","by_principal_id":"owner","at":1});
+        std::fs::write(data.join("browser-internet.json"), revoked.to_string()).unwrap();
+        assert!(!browser_exit_enabled(data).unwrap());
+        assert!(BrowserExitPermit::admit(data).is_err());
+    }
+
+    #[test]
+    fn browser_exit_missing_flag_refuses_unreadable_consent() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let consent = data.join("browser-internet.json");
+        for invalid in ["{", r#"{"status":"granted"}"#] {
+            std::fs::write(&consent, invalid).unwrap();
+            assert!(!browser_exit_enabled(data).unwrap());
+            assert!(BrowserExitPermit::admit(data).is_err());
+        }
+        std::fs::remove_file(&consent).unwrap();
+        std::fs::create_dir(consent).unwrap();
+        assert!(!browser_exit_enabled(data).unwrap());
     }
 
     #[tokio::test]

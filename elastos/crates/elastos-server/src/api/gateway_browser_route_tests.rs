@@ -11911,6 +11911,97 @@ async fn browser_exit_auto_revocation_drains_active_permits() {
 }
 
 #[tokio::test]
+async fn browser_exit_legacy_off_survives_a_new_permission_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority(data);
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let app = gateway_router(internet_test_state(data));
+    std::fs::write(
+        data.join("browser-internet.json"),
+        json!({"status":"revoked","token_id":"old","by_principal_id":"owner","at":1}).to_string(),
+    )
+    .unwrap();
+    let (status, result) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/browser/internet",
+        Some(json!({"action":"request"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "requested");
+    assert!(crate::carrier::BrowserExitPermit::admit(data).is_err());
+}
+
+#[tokio::test]
+async fn browser_exit_inbox_can_stop_sharing_without_a_local_grant() {
+    use crate::carrier::BrowserExitPermit;
+    const URL: &str = "/api/apps/browser/internet";
+    for refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let owner = passkey_authority(data);
+        let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+        let browser = app_token_for_authority(data, BROWSER_CAPSULE_ID, &owner);
+        let app = gateway_router(internet_test_state(data));
+        let services = app_token_for_authority(data, SERVICES_CAPSULE_ID, &owner);
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+        home_system::select_local_browser_exit(&app, &services, true).await;
+        if refused {
+            std::fs::write(
+                data.join("browser-internet.json"),
+                json!({"status":"refused","request_id":"req","by_principal_id":"owner","at":1})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let (_, summary) = internet_route(&app, &inbox, "/api/apps/inbox/summary", None).await;
+        let action = &summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "browser-internet:permission")
+            .expect("the owner can stop sharing from Inbox")["action_ref"]["action_id"];
+        assert_eq!(action, "browser-internet-turn-off:shared");
+        let off = json!({"action":"revoke"});
+        let (status, _) = internet_route(&app, &browser, URL, Some(off.clone())).await;
+        assert_ne!(status, StatusCode::OK);
+        let (status, _) = internet_route(
+            &app,
+            &inbox,
+            "/api/apps/inbox/actions",
+            Some(json!({"action_id":"browser-internet-turn-off:stale"})),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        let permit = BrowserExitPermit::admit(data).unwrap();
+        tokio::select! {
+            result = internet_route(&app, &inbox, URL, Some(off.clone())) => panic!("Stop returned before drain: {result:?}"),
+            () = permit.cancelled() => {}
+        }
+        drop(permit);
+        let (status, _) =
+            internet_route(&app, &browser, URL, Some(json!({"action":"request"}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = internet_route(
+            &app,
+            &inbox,
+            "/api/apps/inbox/actions",
+            Some(json!({"action_id":action})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            std::fs::read(data.join("browser-exit-enabled.json")).unwrap(),
+            b"false"
+        );
+        assert!(BrowserExitPermit::admit(data).is_err());
+    }
+}
+
+#[tokio::test]
 async fn browser_exit_interrupted_stop_without_local_page_keeps_inbox_retry() {
     use crate::carrier::BrowserExitPermit;
     use elastos_runtime::capability::{token::TokenId, CapabilityStore};

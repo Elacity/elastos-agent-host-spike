@@ -38,7 +38,8 @@ enum Consent {
         at: u64,
     },
     Revoked {
-        token_id: String,
+        // A shared Exit can be stopped before any local grant exists.
+        token_id: Option<String>,
         by_principal_id: String,
         at: u64,
     },
@@ -242,6 +243,12 @@ fn load(data: &FsPath) -> anyhow::Result<Option<Consent>> {
     read_json(&data.join(RECORD))
 }
 
+// Contact grants work independently of local permission. An unreadable
+// decision may contain an earlier Off, so only a successful read can admit.
+pub(crate) fn legacy_browser_exit_enabled(data: &FsPath) -> bool {
+    load(data).is_ok_and(|record| !matches!(record, Some(Consent::Revoked { .. })))
+}
+
 pub(super) fn revoked(data: &FsPath) -> bool {
     matches!(load(data), Ok(Some(Consent::Revoked { .. })))
 }
@@ -401,8 +408,20 @@ pub(super) fn notification(
     context: &HomeLaunchTokenContext,
 ) -> Option<HomeNotificationEntrySummary> {
     ensure_admin_context(&state.data_dir, context).ok()?;
+    let record = load(&state.data_dir).ok()?;
+    if matches!(record, None | Some(Consent::Refused { .. })) {
+        if let Ok(Some(at)) = shared_exit_settings_time(&state.data_dir, context) {
+            if crate::carrier::BrowserExitPermit::admit(&state.data_dir).is_ok() {
+                return Some(decision(
+                    at,
+                    "Approved contacts can use this Home to open websites. Sharing settings updated.",
+                    "browser-internet-turn-off:shared".into(),
+                ));
+            }
+        }
+    }
     resolve_capsule_dir(&state.data_dir, BROWSER_CAPSULE_ID)?;
-    let record = load(&state.data_dir).ok()??;
+    let record = record?;
     let (at, body, action_id) = match &record {
         Consent::Requested { expires_at, at, .. } if *expires_at <= now_ts() => (
             *at,
@@ -447,18 +466,29 @@ pub(super) fn notification(
                 .try_lock()
                 .map_or(true, |activity| activity.stop_pending())
             {
-                format!("browser-internet-turn-off:{token_id}")
+                format!(
+                    "browser-internet-turn-off:{}",
+                    token_id.as_deref().unwrap_or("shared")
+                )
             } else {
                 "browser-internet-request".into()
             },
         ),
     };
-    Some(HomeNotificationEntrySummary {
+    Some(decision(at, body, action_id))
+}
+
+fn decision(at: u64, body: &str, action_id: String) -> HomeNotificationEntrySummary {
+    HomeNotificationEntrySummary {
         requesting_origin: None,
         id: "browser-internet:permission".into(),
         source_app: BROWSER_CAPSULE_ID.into(),
         kind: "browser_internet_decision".into(),
-        title: "Browser internet access".into(),
+        title: if action_id == "browser-internet-turn-off:shared" {
+            "Shared Browser Exit".into()
+        } else {
+            "Browser access".into()
+        },
         body: body.into(),
         severity: "info".into(),
         read: true,
@@ -468,7 +498,7 @@ pub(super) fn notification(
             action_id,
         }),
         ..Default::default()
-    })
+    }
 }
 
 pub(super) async fn effect_for_authority(
@@ -542,7 +572,13 @@ pub(super) async fn effect(
     let (manager, token) = match checked {
         Ok(valid) => valid,
         Err(error) => {
-            stop_browser(state, &mut activity, &token_id, Some(&owner.principal_id)).await?;
+            stop_browser(
+                state,
+                &mut activity,
+                Some(&token_id),
+                Some(&owner.principal_id),
+            )
+            .await?;
             return Err(error);
         }
     };
@@ -760,7 +796,16 @@ async fn action_inner(
         if !matches!(&record, Some(Consent::Granted { .. }))
             && !matches!(&record,Some(Consent::Requested {expires_at,..}) if *expires_at > now_ts())
         {
-            save(&state.data_dir, &requested())?;
+            // Preserve an older Home's only Off record before replacing it
+            // with a request. Only a completed Allow can reopen the Exit.
+            if matches!(record, Some(Consent::Revoked { .. })) {
+                crate::carrier::commit_browser_exit(&state.data_dir, false, || {
+                    save(&state.data_dir, &requested())
+                })
+                .await?;
+            } else {
+                save(&state.data_dir, &requested())?;
+            }
         }
         return Ok(public_record(load(&state.data_dir)?.as_ref()));
     }
@@ -784,36 +829,35 @@ async fn revoke(
     );
     ensure_admin_context(&state.data_dir, &launch.context)?;
     let mut activity = state.browser_internet.activity.lock().await;
-    let record =
-        load(&state.data_dir)?.ok_or_else(|| anyhow::anyhow!("Browser internet access is off"))?;
+    let record = load(&state.data_dir)?;
     let stored_id = match &record {
-        Consent::Granted { token_id, .. } | Consent::Revoked { token_id, .. } => token_id,
-        _ => anyhow::bail!("Browser internet access is off"),
+        Some(Consent::Granted { token_id, .. }) => Some(token_id.as_str()),
+        Some(Consent::Revoked { token_id, .. }) => token_id.as_deref(),
+        None | Some(Consent::Refused { .. } | Consent::Requested { .. }) => None,
     };
     anyhow::ensure!(
-        expected_id.is_none_or(|id| id == stored_id),
+        expected_id.is_none_or(|id| id == stored_id.unwrap_or("shared")),
         "Browser internet grant has changed"
     );
-    let revoker = if matches!(record, Consent::Granted { .. }) {
+    if let Some(granted @ Consent::Granted { .. }) = &record {
         consume_passkey_step_up_token(
             &state.data_dir,
             step_up_token.unwrap_or_default(),
             launch,
             180,
             REVOKE_OPERATION,
-            &revoke_request(&record)?,
+            &revoke_request(granted)?,
         )?;
-        Some(launch.context.principal_id())
-    } else {
-        None
-    };
+    }
+    let revoker =
+        (!matches!(record, Some(Consent::Revoked { .. }))).then(|| launch.context.principal_id());
     stop_browser(state, &mut activity, stored_id, revoker).await
 }
 
 async fn stop_browser(
     state: &GatewayState,
     activity: &mut BrowserActivity,
-    token_id: &str,
+    token_id: Option<&str>,
     revoker: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     activity.exit_drain = crate::carrier::commit_browser_exit(&state.data_dir, false, || {
@@ -821,7 +865,7 @@ async fn stop_browser(
             save(
                 &state.data_dir,
                 &Consent::Revoked {
-                    token_id: token_id.to_string(),
+                    token_id: token_id.map(str::to_owned),
                     by_principal_id: principal_id.to_string(),
                     at: now_ts(),
                 },
@@ -830,7 +874,7 @@ async fn stop_browser(
         anyhow::ensure!(
             matches!(
                 load(&state.data_dir)?,
-                Some(Consent::Revoked { token_id: stored, .. }) if stored == token_id
+                Some(Consent::Revoked { token_id: stored, .. }) if stored.as_deref() == token_id
             ),
             "Browser internet Stop could not be read back"
         );
@@ -842,9 +886,10 @@ async fn stop_browser(
         retire_generation(generation).await?;
         ended.extend(generation.instances.keys().cloned());
     }
-    let token_retired = crate::auth::atomic_write(&state.data_dir.join(TOKEN), b"null").is_ok();
-    let persisted = match state.browser_internet.manager.as_ref() {
-        Some(manager) => manager
+    let token_retired = token_id.is_some()
+        && crate::auth::atomic_write(&state.data_dir.join(TOKEN), b"null").is_ok();
+    let persisted = match (state.browser_internet.manager.as_ref(), token_id) {
+        (Some(manager), Some(token_id)) => manager
             .revoke(
                 elastos_runtime::capability::token::TokenId::from_hex(token_id)
                     .map_err(anyhow::Error::msg)?,
@@ -852,7 +897,7 @@ async fn stop_browser(
             )
             .await
             .is_ok(),
-        None => false,
+        _ => false,
     };
     if let Some(drain) = &activity.exit_drain {
         drain.wait().await?;

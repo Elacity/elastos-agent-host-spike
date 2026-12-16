@@ -851,8 +851,20 @@
       }, "danger"));
     }
 
-    function confirmInternetOff(service = "browser") {
+    const sharedExitOffLabel = "Turn off Browser Exit";
+
+    function confirmInternetOff(service = "browser", sharedExit = false) {
       const dialog = document.querySelector(`#${service}-internet-confirm`);
+      if (service === "browser") {
+        const question = dialog.querySelector("#browser-internet-question");
+        const confirm = dialog.querySelector('[value="off"]');
+        question.dataset.original ??= question.textContent;
+        confirm.dataset.original ??= confirm.textContent;
+        question.textContent = sharedExit
+          ? "Turn off Browser Exit? Contacts using this Home to open websites will disconnect."
+          : question.dataset.original;
+        confirm.textContent = sharedExit ? sharedExitOffLabel : confirm.dataset.original;
+      }
       return new Promise(resolve => {
         dialog.returnValue = "cancel";
         dialog.addEventListener("close", () => resolve(dialog.returnValue === "off"), {once:true});
@@ -930,19 +942,26 @@
         return;
       }
       if (entry.kind === "browser_internet_decision") {
+        const sharedExit = actionId === "browser-internet-turn-off:shared";
         if (actionId?.startsWith("browser-internet-turn-off:")) {
-          actions.appendChild(createButton("Turn off internet access", async () => {
-            if (!await confirmInternetOff()) return;
+          const confirm = document.querySelector('#browser-internet-confirm [value="off"]');
+          const label = sharedExit ? sharedExitOffLabel : confirm.dataset.original || confirm.textContent;
+          actions.appendChild(createButton(label, async () => {
+            if (!await confirmInternetOff("browser", sharedExit)) return;
             setButtonsDisabled(true);
             try {
-              const current = await api("/api/apps/browser/internet");
-              const stepUpToken = current.stop_pending ? undefined : await requestPasskeyStepUp("browser.internet.revoke", current.request);
+              let stepUpToken;
+              if (!sharedExit) {
+                const current = await api("/api/apps/browser/internet");
+                if (!current.stop_pending) stepUpToken = await requestPasskeyStepUp("browser.internet.revoke", current.request);
+              }
               await inboxAction(actionId, {step_up_token:stepUpToken});
               await loadInbox();notifyHome();
             } finally { setButtonsDisabled(false); }
           }, "danger"));
-        } else if (actionId === "browser-internet-request") {
-          actions.appendChild(createButton("Allow", () => allowInternet(), "primary"));
+        }
+        if (sharedExit || actionId === "browser-internet-request") {
+          actions.appendChild(createButton(sharedExit ? "Allow local browsing" : "Allow", () => allowInternet(), "primary"));
         }
         return;
       }
