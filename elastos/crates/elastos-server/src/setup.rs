@@ -1367,16 +1367,38 @@ fn installed_component_pin(
 }
 
 #[cfg(unix)]
+fn signed_component_pin(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<(PathBuf, String)> {
+    let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
+    let runtime = fs::canonicalize(&source.install_path)?;
+    let (_, manifest) =
+        crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
+    installed_component_pin(data_dir, name, path, &manifest)
+}
+
+/// Verify the signed release and installed bytes without making a launch copy.
+/// A later start must carry this pin through to the bridge.
+#[cfg(unix)]
+pub fn verify_signed_component_pin(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<(PathBuf, String)> {
+    let (path, checksum) = signed_component_pin(data_dir, name, path)?;
+    verified_executable::VerifiedExecutable::prepare_in_place(&path, &checksum)?;
+    Ok((path, checksum))
+}
+
+#[cfg(unix)]
 fn checked_installed_component_start(
     data_dir: &Path,
     name: &str,
     path: &Path,
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
-    let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
-    let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
-        crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
-    let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
+    let (path, checksum) = signed_component_pin(data_dir, name, path)?;
     anyhow::ensure!(
         file_matches_checksum(&path, &checksum)?,
         "installed executable differs from signed release digest"

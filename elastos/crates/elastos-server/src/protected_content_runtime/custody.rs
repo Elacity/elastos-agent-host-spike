@@ -1806,12 +1806,25 @@ pub async fn register_protected_content_decrypt_provider(
     binary_path: &Path,
     runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
 ) -> anyhow::Result<()> {
+    register_protected_content_decrypt_provider_checked(
+        registry,
+        checked_native_provider(binary_path),
+        runtime_operation_issuer,
+    )
+    .await
+}
+
+pub async fn register_protected_content_decrypt_provider_checked(
+    registry: &Arc<ProviderRegistry>,
+    helper: elastos_runtime::provider::CheckedExecutable,
+    runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
+) -> anyhow::Result<()> {
     #[cfg(windows)]
     require_isolated_provider("decrypt")?;
 
     let bridge = Arc::new(
         ProviderBridge::spawn(
-            &checked_native_provider(binary_path),
+            &helper,
             ProviderConfig {
                 extra: json!({
                     "trusted_runtime_issuer": format!(

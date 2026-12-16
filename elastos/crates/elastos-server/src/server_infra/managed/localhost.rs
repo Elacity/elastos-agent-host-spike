@@ -4,14 +4,12 @@ use crate::localhost_file_migration::{
     LOCALHOST_ENCRYPTED_ROOTS, LOCALHOST_FILES_PENDING_UPDATE,
 };
 use anyhow::{ensure, Context, Result};
-use elastos_runtime::provider::{
-    BridgeProviderConfig, CheckedExecutable, ProviderBridge, ProviderRegistry,
-};
+use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderRegistry};
 use elastos_server::managed::{
     AdmittedIdentity, CheckLocalhost, LocalhostChecking, LocalhostEvent, LocalhostProfile, Peer,
 };
 use elastos_server::{binaries, gateway_cmd, host_lock::FileLock, local_apps, provider_claims};
-use std::{path::Path, sync::Arc};
+use std::{io::Write, path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
@@ -42,7 +40,8 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let marker = prepare_managed_localhost_files(&self.root, &key)?;
+        let marker =
+            prepare_managed_localhost_files(&self.root, &key, first, || self.ensure_roots())?;
         if matches!(marker, StartupMarker::Checked(MarkerPlan::Keep)) {
             // A matching read confirms our own write but cannot grant a new one.
             if matches!(first, Some(StartupMarker::Published)) {
@@ -66,18 +65,23 @@ impl ManagedStartup {
         Ok(())
     }
 
+    fn ensure_roots(&self) -> Result<()> {
+        elastos_common::localhost::ensure_file_backed_roots(&self.root)
+            .context("Runtime cannot prepare local app folders. Check permissions and restart.")?;
+        self.require_roots()
+    }
+
     pub(super) fn verify_roots(&self, marker: StartupMarker) -> Result<LocalRoots> {
         use StartupMarker::{Checked, Deferred, Published};
         let plan = match marker {
-            Published | Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
-                elastos_common::localhost::ensure_file_backed_roots(&self.root)
-                    .context(
-                        "Runtime cannot prepare local app folders. Check permissions and restart.",
-                    )
-                    .and_then(|_| self.require_roots())
-                    .inspect_err(|err| {
-                        local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
-                    })?;
+            Published => {
+                self.require_roots()?;
+                MarkerPlan::Write
+            }
+            Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
+                self.ensure_roots().inspect_err(|err| {
+                    local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
+                })?;
                 MarkerPlan::Write
             }
             Checked(MarkerPlan::Keep) => {
@@ -141,6 +145,7 @@ pub(in crate::server_infra) struct InitialCheck {
     startup: Arc<ManagedStartup>,
     pub host: FileLock,
     pub roots: LocalRoots,
+    completed_marker: bool,
     key: Zeroizing<[u8; 32]>,
     pub helper: Option<CheckedExecutable>,
     cid: Option<String>,
@@ -174,9 +179,8 @@ impl ManagedStartup {
             LocalhostProfile::CheckedHelper => "serve",
         };
         let prepared = self.prepare_guarded(role, addr)?;
+        let (roots, completed_marker, key) = prepared.recheck()?;
         let startup = Arc::new(prepared.startup);
-        let (marker, key) = startup.checked_marker(Some(&prepared.marker))?;
-        let roots = startup.verify_roots(marker)?;
         let (helper, helper_cid) = match expected {
             LocalhostProfile::NoHelper => (None, None),
             LocalhostProfile::CheckedHelper => {
@@ -205,6 +209,7 @@ impl ManagedStartup {
             startup: startup.clone(),
             host: prepared.host,
             roots,
+            completed_marker,
             key,
             helper,
             cid: helper_cid.clone(),
@@ -225,7 +230,11 @@ impl ManagedStartup {
         elastos_identity::load_existing_device_key(&self.root)
     }
 
-    fn tick(&self, first: Option<Zeroizing<[u8; 32]>>) -> Result<Option<BridgeProviderConfig>> {
+    fn tick(
+        &self,
+        first: Option<Zeroizing<[u8; 32]>>,
+        completed_marker: bool,
+    ) -> Result<Option<BridgeProviderConfig>> {
         let key = match first {
             Some(key) => key,
             None => self.reload()?,
@@ -234,13 +243,19 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let result = migrated_localhost_config(&self.root, &key);
+        let prepare = || self.ensure_roots();
+        let prepare_roots: Option<&dyn Fn() -> Result<()>> = if completed_marker {
+            None
+        } else {
+            Some(&prepare)
+        };
+        let result = migrated_localhost_config(&self.root, &key, prepare_roots);
         drop(key);
         let (plan, config) = match result {
             Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => return Ok(None),
             other => other?,
         };
-        self.verify_roots(StartupMarker::Checked(plan))?;
+        self.verify_roots(StartupMarker::after_migration(plan))?;
         Ok(Some(config))
     }
 }
@@ -310,14 +325,16 @@ impl Endpoint {
                 }
                 _ => VERIFY_FAILED,
             };
-            local_apps::set_local_apps_refusal(root, Some(sentence.into()));
             provider_claims::replace_builtin(
                 registry,
                 "localhost",
                 Arc::new(local_apps::RefusingLocalhostProvider::new(sentence.into())),
             )
             .await?;
-            println!("{}", local_apps::local_apps_health_line(sentence));
+            local_apps::set_local_apps_refusal(root, Some(sentence.into()));
+            let mut stdout = std::io::stdout();
+            let _ = writeln!(stdout, "{}", local_apps::local_apps_health_line(sentence));
+            let _ = stdout.flush();
             match next? {
                 LocalhostEvent::Pending if !pending => pending = true,
                 LocalhostEvent::Refused => return Ok(()),
@@ -343,10 +360,11 @@ impl InitialCheck {
             let owner = startup.clone();
             let initial = first.is_some();
             let input = first.take();
-            let result = tokio::task::spawn_blocking(move || owner.tick(input))
-                .await
-                .context("localhost check stopped")
-                .and_then(|r| r);
+            let result =
+                tokio::task::spawn_blocking(move || owner.tick(input, self.completed_marker))
+                    .await
+                    .context("localhost check stopped")
+                    .and_then(|r| r);
             match result {
                 Ok(Some(config)) if self.helper.is_some() => {
                     return Ok((self.host, Some((config, events))))
@@ -359,7 +377,7 @@ impl InitialCheck {
                 }
                 Err(err) => {
                     local_apps::set_local_apps_refusal(&startup.root, Some(VERIFY_FAILED.into()));
-                    send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
+                    let _ = send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await;
                     return Err(err);
                 }
                 Ok(None) if initial => {
@@ -380,6 +398,9 @@ async fn send_event(events: &mut UnixStream, runtime: Peer, event: LocalhostEven
     events.write_u8(data.len().try_into()?).await?;
     Ok(events.write_all(&data).await?)
 }
+
+super::super::managed_tests::with_localhost_helper! {
+use elastos_runtime::provider::ProviderBridge;
 
 impl InitialCheck {
     pub(in crate::server_infra) async fn serve_localhost(
@@ -427,7 +448,7 @@ impl InitialCheck {
             Ok(bridge) => bridge,
             Err(err) => {
                 local_apps::set_local_apps_refusal(root, Some(VERIFY_FAILED.into()));
-                send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
+                let _ = send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await;
                 return Err(err);
             }
         };
@@ -473,15 +494,21 @@ async fn serve_helper(
         result = serving => result,
         Some(_) = bridge.exited() => Err(anyhow::anyhow!("localhost helper exited")),
     };
+    // Stop and reap even on channel loss. The exit watcher no longer
+    // competes with shutdown for the child's status.
     let shutdown = bridge.shutdown().await.map_err(anyhow::Error::from);
-    record_stop(root, result.and(shutdown))
+    let stopped = match result {
+        Ok(output) => super::proxy::reply_shutdown(output, runtime, shutdown).await,
+        Err(error) => Err(error),
+    };
+    record_stop(root, stopped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server_infra::managed_tests::{HOME, LIMIT, RUNTIME};
-    use tokio::io::{self, BufReader};
+    use tokio::io::{self, AsyncBufReadExt, BufReader};
 
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::SeqCst};
@@ -545,7 +572,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         crate::server_infra::managed_tests::start_install(root.path());
         let key = elastos_identity::load_existing_device_key(root.path()).unwrap();
-        let (_, config) = migrated_localhost_config(root.path(), &key).unwrap();
+        let prepare = || {
+            elastos_common::localhost::ensure_file_backed_roots(root.path())?;
+            Ok(())
+        };
+        let (_, config) = migrated_localhost_config(root.path(), &key, Some(&prepare)).unwrap();
         assert_eq!(config.encryption_key.len(), 64);
         WATCHED.store(config.encryption_key.as_ptr().cast_mut(), SeqCst);
         // The signed release passes admission. Executable preparation fails
@@ -555,7 +586,47 @@ mod tests {
         assert!(WIPED.load(SeqCst), "file key released without wiping");
     }
 
-    async fn session(conflict: bool) -> (String, String) {
+    #[derive(PartialEq)]
+    enum Session {
+        Clean,
+        Conflict,
+        FileErrors,
+        ShutdownError,
+    }
+
+    async fn check_file_errors(registry: &ProviderRegistry) {
+        use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceRequest};
+
+        let claim = registry.get("localhost").await.unwrap();
+        let read = ResourceRequest {
+            uri: "localhost://Public/missing".into(),
+            _scheme: "localhost".into(),
+            path: "Public/missing".into(),
+            _capsule_id: "fixture".into(),
+            action: ResourceAction::Read,
+            content: None,
+            recursive: false,
+        };
+        let missing = claim.handle(read.clone()).await.unwrap_err();
+        assert!(
+            matches!(missing, ProviderError::NotFound(ref s) if s == "not found"),
+            "{missing:?}"
+        );
+        let denied = claim.handle(read.clone()).await.unwrap_err();
+        assert!(
+            matches!(denied, ProviderError::PermissionDenied(ref s) if s == "Permission denied"),
+            "{denied:?}"
+        );
+        let other = claim.handle(read).await.unwrap_err();
+        assert!(
+            matches!(other, ProviderError::Provider(ref s) if s == "[read_failed] Local file operation failed."),
+            "{other:?}"
+        );
+    }
+
+    async fn session(case: Session) -> (String, String) {
+        let conflict = case == Session::Conflict;
+        let failed = conflict || case == Session::ShutdownError;
         let home = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let registry = checking_registry(home.path()).await.unwrap();
@@ -580,9 +651,27 @@ mod tests {
         }
         .events()
         .unwrap();
-        // Only the helper's final shutdown reply is needed for this session.
-        let bridge =
-            ProviderBridge::from_io(BufReader::new(&b"{\"status\":\"ok\"}\n"[..]), io::sink());
+        let (transport, mut helper) = io::duplex(1024);
+        let (reader, writer) = io::split(transport);
+        let bridge = ProviderBridge::from_io(BufReader::new(reader), writer);
+        if case == Session::FileErrors {
+            for message in [
+                "No such file or directory",
+                "Permission denied",
+                "I/O error",
+            ] {
+                let reply = serde_json::json!({
+                    "status": "error", "code": "read_failed", "message": format!("{message}: /private/root")
+                });
+                helper
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+        if case != Session::ShutdownError {
+            helper.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+        }
         let follow = channel.follow_profile(
             HOME,
             home.path(),
@@ -596,21 +685,36 @@ mod tests {
                     local_apps::await_local_apps_decision(home.path()).await,
                     None
                 );
-                registry
-                    .get("localhost")
-                    .await
-                    .unwrap()
-                    .shutdown()
-                    .await
-                    .unwrap();
+                if case == Session::FileErrors {
+                    check_file_errors(&registry).await;
+                }
+                let claim = registry.get("localhost").await.unwrap();
+                let stop = claim.shutdown();
+                tokio::pin!(stop);
+                if case == Session::ShutdownError {
+                    let mut requests = BufReader::new(&mut helper).lines();
+                    let request = tokio::select! {
+                        result = &mut stop => panic!("Home finished before the helper replied: {result:?}"),
+                        line = requests.next_line() => line.unwrap().unwrap(),
+                    };
+                    assert_eq!(request, r#"{"op":"shutdown"}"#);
+                    let reply =
+                        b"{\"status\":\"error\",\"code\":\"stop\",\"message\":\"/private/root\"}\n";
+                    helper.write_all(reply).await.unwrap();
+                    let error = stop.await.unwrap_err().to_string();
+                    assert!(error.contains("shutdown_failed"), "{error}");
+                    assert!(!error.contains("/private/root"));
+                } else {
+                    stop.await.unwrap();
+                }
             }
         };
         let (published, served, ()) =
             tokio::time::timeout(LIMIT, async { tokio::join!(follow, serve, close) })
                 .await
                 .unwrap();
-        assert_eq!(published.is_err(), conflict, "{published:?}");
-        assert_eq!(served.is_err(), conflict, "{served:?}");
+        assert_eq!(published.is_err(), failed, "{published:?}");
+        assert_eq!(served.is_err(), failed, "{served:?}");
         assert_eq!(registry.get("localhost").await.is_some(), conflict);
         (
             local_apps::local_apps_refusal(home.path()).unwrap(),
@@ -619,16 +723,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn localhost_handle_preserves_path_free_file_errors() {
+        session(Session::FileErrors).await;
+    }
+
+    #[tokio::test]
+    async fn localhost_shutdown_waits_for_helper_and_reports_failure() {
+        let (home, runtime) = session(Session::ShutdownError).await;
+        assert_eq!(home, VERIFY_FAILED);
+        assert_eq!(runtime, home);
+    }
+
+    #[tokio::test]
     async fn localhost_shutdown_records_a_clean_stop() {
-        let (home, runtime) = session(false).await;
+        let (home, runtime) = session(Session::Clean).await;
         assert_eq!(home, "The local file service stopped normally.");
         assert_eq!(runtime, home);
     }
 
     #[tokio::test]
     async fn localhost_failed_publication_keeps_the_verification_failure() {
-        let (home, runtime) = session(true).await;
+        let (home, runtime) = session(Session::Conflict).await;
         assert_eq!(home, VERIFY_FAILED);
         assert_eq!(runtime, home);
     }
+}
 }
