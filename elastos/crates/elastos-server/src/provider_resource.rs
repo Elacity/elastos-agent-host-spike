@@ -189,12 +189,6 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
             Some(Action::Admin).filter(|_| matches!(op, "start" | "stop" | "status" | "ping"))
         }
         "inspect" => inspect_op_required_action(op),
-        // Home owns load on the worker's private stdio channel. The generic
-        // provider path does not build a resource for this scheme.
-        "worker" => match op {
-            "load" => Some(Action::Write),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -1645,10 +1639,6 @@ mod tests {
             (
                 "browser-engine",
                 "../../../capsules/browser-engine-adapter/capsule.json",
-            ),
-            (
-                "worker",
-                "../../../capsules/elastos-component-worker/capsule.json",
             ),
         ];
 

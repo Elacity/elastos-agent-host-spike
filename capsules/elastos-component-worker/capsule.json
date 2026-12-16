@@ -5,10 +5,8 @@
   "description": "Holds checked component bytes for one Home load.",
   "author": "elastos",
   "role": "provider",
-  "type": "native-provider",
-  "execution": "native-provider",
-  "runtime_abi": "elastos.provider-stdio/v1",
-  "entrypoint": "elastos-component-worker",
+  "type": "microvm",
+  "entrypoint": "rootfs.ext4",
   "icon": "icons",
   "provides": "localhost://worker/*",
   "authority": {
@@ -20,8 +18,7 @@
         "operations": ["load"]
       }
     ],
-    "audit_events": ["worker.load"],
-    "rights": []
+    "audit_events": ["worker.load"]
   },
   "interfaces": [
     {

@@ -357,14 +357,16 @@ impl crate::runtime::tests::ResidentFixture<'_> {
         bytes: Vec<u8>,
         manifest: elastos_common::CapsuleManifest,
     ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
-        use elastos_compute::providers::DriverCause;
-        let child = self.pid.clone();
+        use elastos_compute::providers::{ActivationOutcome, DriverCause};
+        let child = self.expected_child.clone();
         self.provider
             .register_worker(manifest.clone(), move |ready, stop, order| async move {
                 let (_temp, pid, fork, io) = direct_worker()
                     .await
                     .map_err(|err| DriverCause::Failed(err.to_string()))?;
-                child.set(pid).expect("only one child per handle");
+                child
+                    .set((pid, ActivationOutcome::Driver(DriverCause::AbnormalExit)))
+                    .expect("only one child per handle");
                 let run = Resident {
                     manifest,
                     ready,

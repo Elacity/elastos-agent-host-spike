@@ -13082,7 +13082,8 @@ pub(crate) mod tests {
     ))]
     pub(super) struct ResidentFixture<'a> {
         pub(super) provider: &'a ComponentProvider,
-        pub(super) pid: Arc<std::sync::OnceLock<u32>>,
+        pub(super) expected_child:
+            Arc<std::sync::OnceLock<(u32, elastos_compute::providers::ActivationOutcome)>>,
     }
 
     #[cfg(all(
@@ -13105,7 +13106,6 @@ pub(crate) mod tests {
     ))]
     #[tokio::test]
     async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
-        use elastos_compute::providers::ActivationOutcome;
         let name = "runtime::tests::provider_owns_the_resident_child";
         if !crate::binaries::run_isolated(name) {
             return Ok(());
@@ -13151,32 +13151,25 @@ pub(crate) mod tests {
             };
             let fixture = ResidentFixture {
                 provider: &provider,
-                pid: Arc::default(),
+                expected_child: Arc::default(),
             };
             let handle = fixture.load_admitted(bytes, manifest).await?;
             assert!(!live_child(None));
             let mut activation = provider.start_resident(&handle).await?;
-            let owned = fixture.pid.get().copied();
-            let live = live_child(owned);
+            let owned = fixture.expected_child.get();
+            let live = live_child(owned.map(|(pid, _)| *pid));
             assert_eq!(live, owned.is_some(), "live child must match its owner");
             counts.push(usize::from(live));
             let stop = provider.stop_resident(&handle).await;
             let end = activation.ended().await;
             assert_eq!(activation.outcome(), Some(end.clone()));
             assert!(!live_child(None));
-            if let Some(pid) = owned {
-                assert!(
-                    stop.is_err()
-                        && matches!(
-                            end,
-                            ActivationOutcome::Driver(
-                                elastos_compute::providers::DriverCause::AbnormalExit
-                            )
-                        )
-                );
+            if let Some((pid, expected)) = owned {
+                assert!(stop.is_err());
+                assert_eq!(&end, expected);
                 let (words, targets) = worker_load_home::take_evidence();
                 assert_eq!(words, [libc::SIGKILL]);
-                assert!(targets.contains(&(pid as i32)));
+                assert!(targets.contains(&(*pid as i32)));
                 eprintln!("v2={v2} worker {pid} reaped with one retained failure");
             } else {
                 stop?;
