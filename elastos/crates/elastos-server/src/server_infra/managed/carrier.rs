@@ -76,7 +76,7 @@ impl ManagedStartup {
             config,
             manager,
         };
-        #[cfg(all(test, debug_assertions))]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(peer) = super::super::managed_tests::collaboration::pending_peer() {
             return collaboration.run(&mut channel, &registry, peer, None).await;
         }
@@ -199,14 +199,11 @@ impl Collaboration<'_> {
                 Some(self.manager),
             )
             .await?;
-            if let (Some(service), Some(carrier)) = (&service, carrier) {
-                service.configure_browser_exit_carrier(carrier).await;
-            }
             let delivery =
                 events::publish(channel, self.runtime, self.did, service.as_ref(), carrier).await;
             if let Some(service) = &mut service {
                 let stopped = service.shutdown().await;
-                #[cfg(all(test, debug_assertions))]
+                #[cfg(any(test, feature = "test-hooks"))]
                 let stopped = super::super::managed_tests::collaboration::shutdown_result(stopped);
                 stopped?;
             }
@@ -226,7 +223,7 @@ impl Collaboration<'_> {
             cleanup = cleanup
                 .and(provider_claims::unregister(registry, &ClaimOwner::Builtin(name), name).await);
         }
-        #[cfg(all(test, debug_assertions))]
+        #[cfg(any(test, feature = "test-hooks"))]
         let cleanup = super::super::managed_tests::collaboration::withdrawal_result(cleanup);
         if let Err(error) = cleanup {
             tracing::warn!("Collaboration route withdrawal failed: {error:#}");

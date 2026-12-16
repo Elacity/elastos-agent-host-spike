@@ -555,9 +555,9 @@ impl crate::collaboration_startup::CollaborationRuntimeService {
     }
 }
 
-// The binary test links the library without cfg(test). Keep this stimulus
-// out of release builds and use the same durable operation as System.
-#[cfg(all(unix, debug_assertions))]
+// Exercise the same durable operation as System in both test targets.
+#[cfg(unix)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn change_fixture_membership(
     service: &crate::collaboration_startup::CollaborationRuntimeService,
     joined: bool,

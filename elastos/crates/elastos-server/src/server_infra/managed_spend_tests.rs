@@ -79,7 +79,7 @@ mod managed_tests {
             .await?;
         let mut service = CarrierRuntimeService::new(node);
         carrier::observe(&service, &registry).await;
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if root
             .join(crate::collaboration_startup::COLLABORATION_STARTUP_CONFIG_FILE)
             .exists()

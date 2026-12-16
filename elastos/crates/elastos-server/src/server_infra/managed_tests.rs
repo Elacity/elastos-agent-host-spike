@@ -3461,7 +3461,7 @@ async fn legacy_carrier_home() -> anyhow::Result<()> {
     let mut service = infra.carrier_service.unwrap();
     carrier::observe(&service, &infra.provider_registry).await;
     if let Some(mut collaboration) = infra.collaboration_service {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, feature = "test-hooks"))]
         collaboration::observe_home(
             &infra.provider_registry,
             &collaboration,
@@ -3764,7 +3764,7 @@ pub(super) mod carrier {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) mod collaboration {
     use super::*;
     use elastos_runtime::provider::Provider;
@@ -3932,7 +3932,8 @@ pub(super) mod collaboration {
             return;
         };
         let endpoint = carrier.map(|c| c.endpoint().unwrap().bound_sockets()[0]);
-        if endpoint.is_some() {
+        if let Some(carrier) = carrier {
+            assert!(carrier.browser_exit_configured().await);
             check_gossip(&registry).await;
         }
         let report = exercise(service, endpoint).await;
@@ -4176,15 +4177,16 @@ pub(super) mod collaboration {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(subscription.joined);
-            assert_eq!(subscription.browser_exit, !Path::new("pending").exists());
+            let (did, joined, browser_exit) = subscription.snapshot().await.unwrap();
+            assert!(joined);
+            assert_eq!(browser_exit, !Path::new("pending").exists());
             let change = timeout(LIMIT, subscription.next()).await.unwrap().unwrap();
             assert!(timeout(Duration::from_millis(100), subscription.next())
                 .await
                 .is_err());
             fs::write(
                 "received",
-                serde_json::to_vec(&(subscription.did, vec![change])).unwrap(),
+                serde_json::to_vec(&(did, vec![change])).unwrap(),
             )
             .unwrap();
         }
@@ -4258,8 +4260,10 @@ pub(super) mod collaboration {
             };
             let receive = async {
                 let mut events = client.follow_collaboration(home).await?;
-                assert_eq!(events.did, did);
-                assert_eq!(events.joined, number == 1);
+                let (identity, joined, browser_exit) = events.snapshot().await?;
+                assert_eq!(identity, did);
+                assert_eq!(joined, number == 1);
+                assert_eq!(browser_exit, !pending);
                 assert_eq!(events.next().await.unwrap(), number == 2);
                 assert!(timeout(Duration::from_millis(100), events.next())
                     .await

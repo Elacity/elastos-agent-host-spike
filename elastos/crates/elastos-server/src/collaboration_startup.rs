@@ -435,12 +435,13 @@ impl CollaborationRuntimeService {
     pub async fn configure_browser_exit_carrier(
         &self,
         carrier: &crate::carrier::CarrierRuntimeService,
-    ) {
-        if let Some(discovery) = self.discovery_service.as_ref() {
-            carrier
-                .configure_browser_exit_network(discovery.network_profile())
-                .await;
-        }
+    ) -> bool {
+        let Some(discovery) = &self.discovery_service else {
+            return false;
+        };
+        carrier
+            .configure_browser_exit_network(discovery.network_profile())
+            .await
     }
 
     /// Return the opaque Chat product port retained by this configured service.
