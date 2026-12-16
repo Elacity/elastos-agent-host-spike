@@ -871,9 +871,13 @@ fn artifact_tree(
             return Ok(());
         }
         usage.entries += 1;
+        let entry_limit = budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES);
         anyhow::ensure!(
-            usage.entries <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES)
-                && Path::new(relative).components().count() <= budget.max_depth
+            usage.entries <= entry_limit,
+            "bundle_walk_over_budget: {relative} exceeds the artifact metadata limits ({entry_limit} entries)"
+        );
+        anyhow::ensure!(
+            Path::new(relative).components().count() <= budget.max_depth
                 && relative.len() <= budget.max_path_bytes,
             "bundle_walk_over_budget: {relative} passes the artifact metadata limits"
         );

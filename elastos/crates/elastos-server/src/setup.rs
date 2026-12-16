@@ -6694,8 +6694,8 @@ fn unsigned_source_home_records_absent(
 }
 
 /// The closure check both legacy registry unpacks use. A recorded release
-/// resolves a first-level explicit CID as that member's unpacked archive and
-/// refuses an explicit CID below that level. A release without records still
+/// checks direct capsule pins against the signed record's bundle CID and
+/// refuses deeper capsule pins. A release without records still
 /// refuses an explicit CID whose store slot is missing.
 #[cfg(unix)]
 pub(crate) fn verify_acquired_capsule_closure(
@@ -14398,7 +14398,7 @@ pub(crate) mod tests {
         fs::write(dir.join("browser/index.html"), b"<p>home</p>").unwrap();
     }
 
-    pub(super) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
+    pub(crate) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
         fn add(
