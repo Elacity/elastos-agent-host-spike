@@ -6477,9 +6477,11 @@ fn installed_bytes_differ(
             return false;
         };
         let mut session = crate::release_closure::Session::new(data, None);
-        futures_lite::future::block_on(
-            session.open_artifact(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
-        )
+        futures_lite::future::block_on(session.open_artifact(
+            &row,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            None,
+        ))
         .is_err()
     }
     #[cfg(not(unix))]
@@ -6820,6 +6822,8 @@ struct BrowserAdmissionSnapshot {
     bundle_cid: Option<String>,
     paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
     linked_inputs: Vec<(PathBuf, PathBuf)>,
+    // Anonymous, verified copies expire with the gateway that fetched them.
+    restart_archives: Vec<std::sync::Weak<fs::File>>,
     /// Content of each captured file, and the names in each captured directory.
     digests: HashMap<PathBuf, [u8; 32]>,
     /// A symlink or unreadable release input cannot be cached. Admission still runs.
@@ -6869,9 +6873,12 @@ impl BrowserAdmissionSnapshot {
     }
 
     fn metadata_current(&self) -> bool {
-        self.linked_inputs
+        self.restart_archives
             .iter()
-            .all(|(link, target)| fs::canonicalize(link).is_ok_and(|current| current == *target))
+            .all(|file| file.upgrade().is_some())
+            && self.linked_inputs.iter().all(|(link, target)| {
+                fs::canonicalize(link).is_ok_and(|current| current == *target)
+            })
             && self.paths.iter().all(|(path, state)| {
                 catalogue_release_cache::file_state(path).as_ref() == Some(state)
             })
@@ -6970,7 +6977,13 @@ impl BrowserAdmissionSnapshot {
                     .as_deref()
                     .context("missing install path")?,
             );
-            self.capture(&crate::release_closure::archive_path(data, &row)?)?;
+            let archive = crate::release_closure::archive_path(data, &row)?;
+            self.capture(&archive)?;
+            if self.paths[&archive].is_none() {
+                if let Some(copy) = crate::release_closure::restart_copy(&archive) {
+                    self.restart_archives.push(std::sync::Arc::downgrade(&copy));
+                }
+            }
             if let Ok(cid) = record.bundle_cid.parse() {
                 self.capture(&crate::bundle_admission::bundle_signature_path(data, &cid))?;
             }
@@ -7210,12 +7223,12 @@ pub(crate) async fn judge_installed_closure(
     );
     crate::bundle_admission::admit_capsule(
         crate::bundle_admission::CapsuleSource::ReleaseFolder(&folder),
-        pins,
-        row,
+        crate::bundle_admission::AdmissionPolicy::Release { pins, row },
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
         store,
     )
     .await
+    .map(|_| ())
     .map_err(anyhow::Error::new)
 }
 

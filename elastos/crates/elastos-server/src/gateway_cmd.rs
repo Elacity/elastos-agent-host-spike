@@ -108,6 +108,14 @@ where
     })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
     verify_ready_after_prepare(&data_dir)?;
+    // The host lock has admitted this process and its restart generation.
+    #[cfg(unix)]
+    let _restart_archives =
+        if on_ready.is_some() && crate::update_controller::needs_restart_archives(&data_dir)? {
+            Some(crate::release_closure::RestartArchives::prepare(&data_dir).await?)
+        } else {
+            None
+        };
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {

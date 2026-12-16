@@ -2431,6 +2431,29 @@ fn controller_lease_held(_: &Path) -> bool {
     false
 }
 
+/// A 2.0.2 controller can also own the next System update in the same
+/// session. Identify the controller by its signed receipt, not the version
+/// of the most recently installed Home.
+#[cfg(unix)]
+pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
+    let path = data.join(DIRECTORY).join(RECEIPT);
+    if !path_present(&path)? {
+        return Ok(false);
+    }
+    let receipt: Receipt = read_private_json(&path)?;
+    if receipt.trusted_source.installed_version != "2.0.2"
+        || !InstallTransaction::has_pending_recovery(&receipt.binary)
+    {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        receipt.data_dir == fs::canonicalize(data)?,
+        "Controller receipt belongs to another Home"
+    );
+    validate_retained_receipt(&receipt)?;
+    Ok(true)
+}
+
 /// The retained receipt locates the writer lock even during an interrupted sources rename.
 pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>> {
     let path = data_dir.join(DIRECTORY).join(RECEIPT);

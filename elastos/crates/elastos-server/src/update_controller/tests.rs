@@ -609,6 +609,35 @@ fn ordinary_admission_refuses_invalid_installation_authority_without_writes() {
 }
 
 #[test]
+fn restart_archives_require_the_published_controller_and_a_pending_update() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let path = fixture.directory.join(RECEIPT);
+    let current: Receipt = read_private_json(&path).unwrap();
+    let mut legacy = current.clone();
+    legacy.trusted_source.installed_version = "2.0.2".into();
+    let mut release: Value =
+        serde_json::from_slice(&BASE64.decode(&current.signed_controller_release).unwrap())
+            .unwrap();
+    release["payload"]["version"] = json!("2.0.2");
+    legacy.signed_controller_release =
+        BASE64.encode(signed(release["payload"].take(), "elastos.release.v1"));
+    write_private(&path, &legacy).unwrap();
+    assert!(!needs_restart_archives(&fixture.data).unwrap());
+
+    let writer = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    writer.commit_checked(|| Ok(())).unwrap();
+    writer.claim_start(false).unwrap();
+    assert!(needs_restart_archives(&fixture.data).unwrap());
+    write_private(&path, &current).unwrap();
+    assert!(!needs_restart_archives(&fixture.data).unwrap());
+    legacy.signed_controller_release = current.signed_controller_release;
+    write_private(&path, &legacy).unwrap();
+    assert!(needs_restart_archives(&fixture.data).is_err());
+}
+
+#[test]
 fn retained_signed_receipt_keeps_writer_ownership_when_sources_are_absent() {
     let fixture = PrivateFixture::new();
     publish_retained_receipt(&fixture);

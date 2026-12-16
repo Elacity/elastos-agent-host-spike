@@ -454,8 +454,13 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
         if expected == "bundle_missing" {
             fs::remove_dir_all(&slot).unwrap();
         }
-        let verdict =
-            admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path()).await;
+        let verdict = admit_capsule(
+            (&cid).into(),
+            crate::bundle_admission::AdmissionPolicy::Release { pins, row: &row },
+            BUNDLE_WALK_BUDGET,
+            data.path(),
+        )
+        .await;
         if expected == "accepted" {
             verdict.unwrap();
         } else {
@@ -535,16 +540,21 @@ async fn admit_capsule_refuses_a_carrier_with_no_record() {
         ),
     )
     .unwrap();
-    let error = admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path())
-        .await
-        .unwrap_err();
+    let error = admit_capsule(
+        (&cid).into(),
+        crate::bundle_admission::AdmissionPolicy::Release { pins, row: &row },
+        BUNDLE_WALK_BUDGET,
+        data.path(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "bundle_record_missing", "{error}");
 }
 
 #[tokio::test]
 async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     use crate::bundle_admission::{
-        admit_capsule, bundle_signature_path, CapsuleSource, BUNDLE_WALK_BUDGET,
+        admit_capsule, bundle_signature_path, AdmissionPolicy, CapsuleSource, BUNDLE_WALK_BUDGET,
     };
 
     let payload: &[(&str, &[u8])] = &[("payload.bin", b"fixture")];
@@ -608,8 +618,7 @@ async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     let admit = |max_entries| {
         admit_capsule(
             CapsuleSource::Folder(&folder),
-            pins,
-            &row,
+            AdmissionPolicy::Release { pins, row: &row },
             elastos_bundle_identity::Budget {
                 max_entries,
                 ..BUNDLE_WALK_BUDGET
@@ -1704,6 +1713,57 @@ async fn installed_without_archives() -> (
     assert!(archives.is_dir());
     fs::remove_dir_all(&archives).unwrap();
     (home, admission, served)
+}
+
+/// The published controller holds the writer through the first Home GET.
+/// Its candidate inherits signed folders and receipts, but no archive cache.
+#[tokio::test]
+async fn browser_admission_after_v2_cutover_preserves_installed_folders() {
+    use std::os::unix::fs::MetadataExt;
+    let (home, _, served) = installed_without_archives().await;
+    let _writer = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let root = home.data.join("capsules/root");
+    let dep = home.data.join("capsules/dep");
+    let identity = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        (meta.ino(), meta.uid(), meta.mode(), tree_snapshot(path))
+    };
+    let before = (identity(&root), identity(&dep));
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_err());
+    let archives = transport::FILES
+        .scope(served, async {
+            let archives = crate::release_closure::RestartArchives::prepare(&home.data)
+                .await
+                .unwrap();
+            let admission = admit_browser_capsule_folder(&home.data, "root")
+                .await
+                .expect("the first browser request needs the signed archives before readiness");
+            assert_eq!(
+                admission
+                    .read_asset(root.join("payload.bin"))
+                    .await
+                    .unwrap(),
+                b"root"
+            );
+            archives
+        })
+        .await;
+    assert!(!home.data.join("capsules/.archives").exists());
+    assert_eq!(before, (identity(&root), identity(&dep)));
+    fs::write(dep.join("payload.bin"), b"changed").unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_err());
+    fs::write(dep.join("payload.bin"), b"dep").unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_ok());
+    drop(archives);
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_err());
 }
 
 /// Both a pre-archive upgrade and the old crash window leave installed
@@ -4139,6 +4199,40 @@ async fn a_relative_path_and_a_symlinked_data_dir_reach_an_installed_release_cap
     let pins = installed_release_pins(&home.data).unwrap().unwrap();
     assert!(pins.member(&home.data, &relative));
     verify_installed_release_capsule(&home.data, "root", &relative).unwrap();
+
+    let storage = std::sync::Arc::new(
+        elastos_storage::providers::LocalFSProvider::new(home.data.join("storage"))
+            .await
+            .unwrap(),
+    );
+    let runtime = crate::runtime::Runtime::with_providers_and_component(storage, vec![], None);
+    runtime
+        .configure_capsule_admission(&home.data, &[], false)
+        .await
+        .unwrap();
+    let cid = pins
+        .record(&pins.resolve("root", false).unwrap())
+        .unwrap()
+        .bundle_cid
+        .parse()
+        .unwrap();
+    let admitted = runtime.admit_folder(&relative, Some(&cid)).await.unwrap();
+    assert_eq!(admitted, fs::read(dest.join("capsule.json")).unwrap());
+
+    let other = crate::stage_cmd::bundle_cid(&dest).unwrap();
+    assert_eq!(other, cid.to_string());
+    let alternate = tempfile::tempdir().unwrap();
+    fs::write(alternate.path().join("capsule.json"), &admitted).unwrap();
+    fs::write(alternate.path().join("payload.bin"), b"different").unwrap();
+    let wrong = crate::stage_cmd::bundle_cid(alternate.path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let error = runtime
+        .admit_folder(&relative, Some(&wrong))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
 
     let parent = home.data.parent().unwrap();
     let link_dir = tempfile::tempdir().unwrap();

@@ -745,7 +745,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
-            evidence: ["::run_staged", "_folder("].concat(),
+            evidence: ["::run_staged", "_folder_expected("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -761,12 +761,34 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
+            function: "run_signed_folder",
+            call: "folder start",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
+            evidence: "FolderLaunchPolicy::RequireSigned".to_owned(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/runtime.rs",
+            function: "run_admitted_wasm_folder",
+            call: "folder start",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
+            evidence: "FolderLaunchPolicy::ServeWasm".to_owned(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/runtime.rs",
             function: "run_local_admitted_mode",
             call: "folder start",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".run_s", "igner("].concat(),
             os_path: "",
         },
@@ -775,9 +797,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_local_with_signer",
             call: "folder start",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".run_s", "igner("].concat(),
             os_path: "",
         },
@@ -808,9 +830,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_signer",
             call: "provider.load",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: ["provid", "er.load"].concat(),
             os_path: "",
         },
@@ -852,9 +874,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_loaded",
             call: "provider.start",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: ["provide", "r.start"].concat(),
             os_path: "",
         },
@@ -863,9 +885,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_local_with_signer",
             call: "folder start",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".run_s", "igner("].concat(),
             os_path: "",
         },
@@ -962,9 +984,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "load_serve_microvm",
             call: "provider.load",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".load(capsule_", "dir, manifest)"].concat(),
             os_path: "",
         },
@@ -973,9 +995,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "vm_provider.start",
             class: "n/a",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            checks: "CID+DID+closure",
+            trust_root: "signed-capsule-folder",
+            verified_when: "at-every-start",
             evidence: [".start(", "&handle)"].concat(),
             os_path: "",
         },
@@ -1292,13 +1314,13 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/share_cmd.rs",
-            function: "run_open",
+            function: "materialize_share_preview",
             call: "content import",
             class: "n/a",
             checks: "CID",
             trust_root: "content-cid",
             verified_when: "at-every-start",
-            evidence: ["prepare_capsule_fro", "m_content_provider("].concat(),
+            evidence: ["materialize_capsule_for_", "preview("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1325,7 +1347,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/stage_cmd.rs",
-            function: "run_staged_folder",
+            function: "run_staged_folder_expected",
             call: "bundle start",
             class: "n/a",
             checks: "CID+DID+closure",
@@ -2370,6 +2392,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // fixed Python path are both os-tool, so that class is 9. The path-allow
     // row and the retired model row are at-every-start on both operating
     // systems, so that count is main's plus two.
+    // CLI admission adds two signed folder starts and moves seven existing
+    // rows from none/never to signed-capsule-folder/at-every-start.
     // The bridge replacement keeps its classification. The supervisor adds
     // one release-component row for carrier spawn and moves its two VM rows
     // from none/never to release-signature/at-every-start on both platforms.
@@ -2380,7 +2404,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 141);
+    assert_eq!(columns.len(), 143);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&2)
@@ -2388,7 +2412,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&2));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&68));
+    assert_eq!(classes.get("n/a"), Some(&70));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2402,18 +2426,19 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&34));
+        assert_eq!(roots.get("none"), Some(&27));
         assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("none"), Some(&37));
         assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
+    assert_eq!(roots.get("signed-capsule-folder"), Some(&9));
     assert_eq!(roots.get("staged-cid"), Some(&9));
     assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
     assert_eq!(
@@ -2422,17 +2447,18 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&79));
+    assert_eq!(times.get("at-every-start"), Some(&88));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&69));
+        assert_eq!(times.get("at-every-start"), Some(&78));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&34));
+    // Main's 34 never rows, minus the seven this slice moved to at-every-start.
+    assert_eq!(times.get("never"), Some(&27));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 16);
     #[cfg(windows)]
@@ -2443,7 +2469,7 @@ fn trust_column_counts_and_chokepoint_queue() {
 fn vm_image_rows_distinguish_admitted_supervisor_launches() {
     let vm_rows: Vec<_> = rows()
         .into_iter()
-        .filter(|row| row.kind.starts_with("VM capsule;"))
+        .filter(|row| row.kind.starts_with("VM capsule;") || row.kind == "MicroVM folder")
         .collect();
     assert_eq!(vm_rows.len(), 4);
     let columns = columns();
@@ -2455,13 +2481,16 @@ fn vm_image_rows_distinguish_admitted_supervisor_launches() {
                     == (row.file, row.function, row.call.as_str())
             })
             .unwrap();
-        if row.file == "elastos-server/src/supervisor.rs" {
-            assert_eq!(row.checks, "CID+DID+closure");
-            assert_eq!(column.trust_root, "release-signature");
-            assert_eq!(column.verified_when, "at-every-start");
-        } else {
-            assert_eq!(column.trust_root, "none");
-            assert_eq!(column.verified_when, "never");
+        assert_eq!(row.checks, "CID+DID+closure");
+        assert_eq!(column.verified_when, "at-every-start");
+        match row.file {
+            "elastos-server/src/supervisor.rs" => {
+                assert_eq!(column.trust_root, "release-signature")
+            }
+            "elastos-server/src/serve_cmd.rs" => {
+                assert_eq!(column.trust_root, "signed-capsule-folder")
+            }
+            _ => panic!("unexpected VM path in {}", row.file),
         }
     }
 }
