@@ -30,7 +30,11 @@ use elastos_server::{api, fetcher, ownership};
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
+mod did_start;
 mod object;
+#[cfg(test)]
+pub(crate) use did_start::did_provider_bridge_config;
+use did_start::start_did_provider;
 use object::object_provider_bridge_config;
 
 pub(crate) struct ServerInfrastructure {
@@ -1429,97 +1433,6 @@ async fn serve_capability_store(
         .await
         .map(Arc::new)
         .map_err(|err| anyhow::anyhow!("capability store unavailable: {err}"))
-}
-
-/// DID-provider init config.
-///
-/// The child receives the device signing seed and the existing
-/// `elastos-did-storage` key. It does not receive the raw device key.
-/// The local below is the storage-key hex. It is not the raw device key.
-/// Its name is the authority-census needle for the row
-/// `elastos-server/src/server_infra.rs` / `did_provider_bridge_config` /
-/// `encryption_key: device_key_hex` in `home_held_authority`.
-pub(crate) fn did_provider_bridge_config(
-    data_dir: &Path,
-    device_key: &[u8; 32],
-) -> provider::BridgeProviderConfig {
-    let signing_seed = elastos_identity::derive_did_seed(device_key);
-    let storage_key = elastos_identity::derive_storage_key(device_key);
-    #[cfg(all(test, unix))]
-    managed_tests::did::derived(&signing_seed, &storage_key);
-    let device_key_hex = hex::encode(storage_key);
-    provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: device_key_hex.into(),
-        extra: serde_json::json!({
-            "signing_seed": hex::encode(signing_seed),
-        }),
-    }
-}
-
-async fn start_did_provider(
-    data_dir: &Path,
-    provider_registry: &provider::ProviderRegistry,
-    device_key: &[u8; 32],
-) -> anyhow::Result<Option<Arc<provider::ProviderBridge>>> {
-    // Refuse a symlink root before admission reads the signed release through it.
-    if std::fs::symlink_metadata(data_dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let Some(admitted) = binaries::AdmittedProvider::admit(data_dir, "did-provider")? else {
-        return Ok(None);
-    };
-    let data_dir_metadata = std::fs::symlink_metadata(data_dir).with_context(|| {
-        format!(
-            "failed to inspect DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    if data_dir_metadata.file_type().is_symlink() {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let confined_data_dir = std::fs::canonicalize(data_dir).with_context(|| {
-        format!(
-            "failed to resolve DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    let did_config = did_provider_bridge_config(&confined_data_dir, device_key);
-    // The bridge re-checks the admitted signed digest at spawn and starts the
-    // bytes it checked.
-    let checked = admitted
-        .checked_executable(data_dir)
-        .map_err(anyhow::Error::msg)?;
-    let confined = provider::ProviderBridge::spawn_confined(
-        admitted.key(),
-        admitted.authority(),
-        &checked,
-        &confined_data_dir.join("did"),
-        did_config,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("Failed to spawn did-provider: {err}"))?;
-    let bridge = Arc::clone(confined.bridge());
-    let provider: Arc<dyn provider::Provider> =
-        Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
-    #[cfg(all(test, unix))]
-    managed_tests::did::launched();
-    if let Err(registration_error) = provider_registry
-        .register_sub_provider("did", provider)
-        .await
-    {
-        let shutdown_error = bridge.shutdown().await.err();
-        if let Some(shutdown_error) = shutdown_error {
-            anyhow::bail!(
-                "Failed to register elastos://did sub-provider: {registration_error}; shutdown failed: {shutdown_error}"
-            );
-        }
-        anyhow::bail!("Failed to register elastos://did sub-provider: {registration_error}");
-    }
-    tracing::info!("did-provider capsule from {}", admitted.path().display());
-    Ok(Some(bridge))
 }
 
 async fn start_did_provider_for_server(
@@ -4483,12 +4396,15 @@ fn main() {
     #[test]
     fn did_caller_has_one_confined_start_and_no_plain_spawn() {
         let source = include_str!("server_infra.rs");
-        let start = source.find("async fn start_did_provider(").unwrap();
+        let startup = include_str!("server_infra/did_start.rs");
+        let start = source
+            .find("async fn start_did_provider_for_server(")
+            .unwrap();
         let end = source[start..]
             .find("\n    if spawn_host_providers {")
             .unwrap()
             + start;
-        let block = &source[start..end];
+        let block = format!("{startup}{}", &source[start..end]);
         assert_eq!(
             block
                 .matches("AdmittedProvider::admit(data_dir, \"did-provider\")")

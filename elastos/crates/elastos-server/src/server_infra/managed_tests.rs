@@ -3204,28 +3204,12 @@ pub(super) mod did {
 
     fn helper() -> PathBuf {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let target = std::env::var_os("ELASTOS_PROVIDER_TARGET_DIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo.join("target/provider-fence-tests"));
-        assert!(Command::new(env!("CARGO"))
-            .current_dir(repo)
-            .env("CARGO_TARGET_DIR", &target)
-            .env("CARGO_BUILD_BUILD_DIR", target.join("build"))
-            .env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "--manifest-path",
-                "capsules/did-provider/Cargo.toml",
-                "--target-dir"
-            ])
-            .arg(&target)
-            .status()
-            .unwrap()
-            .success());
-        target.join("debug/did-provider")
+        let binary = repo.join("target/provider-fence-tests/debug/did-provider");
+        assert!(
+            binary.is_file(),
+            "run bash scripts/prepare-providers.sh before the DID ownership test"
+        );
+        binary
     }
 
     fn install(root: &Path, helper: &Path) -> String {

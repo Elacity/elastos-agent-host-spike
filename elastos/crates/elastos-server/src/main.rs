@@ -3244,14 +3244,8 @@ fn did_provider_config_omits_raw_device_key() {
         !serialized.contains(&hex::encode(device_key)),
         "init JSON contains the device private key: {serialized}"
     );
-    let source = include_str!("server_infra.rs");
-    let body = source
-        .split_once("\nasync fn start_did_provider(")
-        .unwrap()
-        .1
-        .split_once("\nasync fn start_did_provider_for_server(")
-        .unwrap()
-        .0;
+    let source = include_str!("server_infra/did_start.rs");
+    let body = source.split_once("async fn spawn_did_provider(").unwrap().1;
     assert!(body.contains("did_provider_bridge_config("));
     assert!(!body.contains("device_key_hex"));
     assert!(!body.contains("encryption_key"));

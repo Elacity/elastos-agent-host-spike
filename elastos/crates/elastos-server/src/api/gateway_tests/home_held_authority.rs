@@ -1577,7 +1577,7 @@ fn rows() -> Vec<HeldRow> {
         ),
     ),
     row(
-        "elastos-server/src/server_infra.rs",
+        "elastos-server/src/server_infra/did_start.rs",
         "did_provider_bridge_config",
         "encryption_key: device_key_hex",
         1,

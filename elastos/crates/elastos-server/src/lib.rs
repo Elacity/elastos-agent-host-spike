@@ -57,6 +57,8 @@ mod confine_helper_tests;
 mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
+extern crate self as elastos_server;
+#[cfg(test)]
 mod managed_tests;
 pub mod provider_install;
 mod release_closure;
@@ -169,8 +171,6 @@ fn watch_reexec_fixture() {
 
 // The spend fixture is private to the library test build. Compile the same
 // startup code here so the fixture exercises PreparedStartup::recheck.
-#[cfg(all(test, unix))]
-extern crate self as elastos_server;
 #[cfg(all(test, unix))]
 #[expect(
     dead_code,

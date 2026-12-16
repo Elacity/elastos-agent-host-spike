@@ -1,7 +1,9 @@
+use super::super::did_start::{register_did_provider, spawn_did_provider};
 use super::{proxy, ManagedStartup};
 use anyhow::{ensure, Result};
-use elastos_runtime::provider::ProviderRegistry;
+use elastos_runtime::provider::{CapsuleProvider, ProviderBridge, ProviderRegistry};
 use elastos_server::managed::{DidCall, DidOpen};
+use std::sync::Arc;
 use std::time::Duration;
 
 impl ManagedStartup {
@@ -20,24 +22,14 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let started = super::super::start_did_provider(&self.root, registry, &key).await;
+        let started = spawn_did_provider(&self.root, &key).await;
         drop(key);
-        let Some(bridge) = started? else {
+        let Some(provider) = started? else {
             return proxy::send(stream.get_mut(), (self.runtime, false)).await;
         };
-        // Check the helper's effective identity before advertising its route.
-        let publish = async {
-            let request = serde_json::to_value(DidCall::GetDid {})?;
-            let reply =
-                tokio::time::timeout(Duration::from_secs(10), bridge.send_raw(&request)).await??;
-            ensure!(
-                reply["status"] == "ok" && reply["data"]["did"] == self.did,
-                "DID helper identity mismatch"
-            );
-            proxy::relay::<DidCall>(&mut stream, home, self.runtime, registry).await
-        };
+        let bridge = register_managed_did(registry, provider, &self.did).await?;
         let result = tokio::select! {
-            result = publish => result,
+            result = proxy::relay::<DidCall>(&mut stream, home, self.runtime, registry) => result,
             Some(_) = bridge.exited() => Err(anyhow::anyhow!("DID helper exited")),
         };
         let stopped = bridge.shutdown().await;
@@ -45,6 +37,30 @@ impl ManagedStartup {
         stopped?;
         result
     }
+}
+
+async fn register_managed_did(
+    registry: &ProviderRegistry,
+    provider: CapsuleProvider,
+    expected: &str,
+) -> Result<Arc<ProviderBridge>> {
+    // Keep the route private while the helper reports its effective identity.
+    let bridge = provider.bridge();
+    let verify = async {
+        let request = serde_json::to_value(DidCall::GetDid {})?;
+        let reply =
+            tokio::time::timeout(Duration::from_secs(10), bridge.send_raw(&request)).await??;
+        ensure!(
+            reply["status"] == "ok" && reply["data"]["did"] == expected,
+            "DID helper identity mismatch"
+        );
+        Ok(())
+    };
+    if let Err(error) = verify.await {
+        bridge.shutdown().await?;
+        return Err(error);
+    }
+    register_did_provider(registry, provider).await
 }
 
 #[cfg(test)]
@@ -55,10 +71,9 @@ mod tests {
         managed_tests::{admit, HOME, LIMIT, RUNTIME},
         tests::did_fixture,
     };
-    use elastos_runtime::provider::{CapsuleProvider, ProviderBridge};
     use elastos_server::{documents::DocumentsProvider, managed::Peer};
     use serde_json::{json, Value};
-    use std::{fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path, sync::Arc};
+    use std::{fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path};
     use tokio::{
         io::{self, BufReader},
         time::timeout,
@@ -174,6 +189,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mismatched_did_helper_is_never_registered() {
+        let registry = ProviderRegistry::new();
+        let (io, probe) = io::duplex(8192);
+        let (input, output) = io::split(io);
+        let bridge = ProviderBridge::from_io(BufReader::new(input), output);
+        let provider = CapsuleProvider::with_scheme(Arc::new(bridge), "did");
+        let helper = async {
+            let mut reader = BufReader::new(probe);
+            let request: Value =
+                serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
+            assert_eq!(request, json!({"op":"get_did"}));
+            // Inspect the live route while the reply is still pending.
+            let route = registry
+                .registration_for_uri("elastos://did/identity")
+                .await;
+            proxy::send(
+                reader.get_mut(),
+                json!({"status":"ok","data":{"did":"other"}}),
+            )
+            .await
+            .unwrap();
+            let stop: Value =
+                serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
+            assert_eq!(stop["op"], "shutdown");
+            proxy::send(reader.get_mut(), json!({"status":"ok"}))
+                .await
+                .unwrap();
+            route
+        };
+        let (result, route) = timeout(LIMIT, async {
+            tokio::join!(
+                register_managed_did(&registry, provider, "expected"),
+                helper
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "DID helper identity mismatch"
+        );
+        assert!(
+            route.is_none(),
+            "Runtime exposed the helper before GetDid replied"
+        );
+        assert!(registry.sub_provider_schemes().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn did_registration_failure_reaps_only_the_new_child() {
         let heavy = crate::test_support::enter_heavy_test().await;
         let (_dir, root, _) = did_fixture(&heavy);
@@ -186,6 +250,7 @@ mod tests {
             .await
             .unwrap();
         fs::create_dir(root.join("did")).unwrap();
+        fs::write(root.join("did/reply"), &startup.did).unwrap();
         let (served, published) = timeout(LIMIT, async {
             tokio::join!(startup.serve_did(&runtime), client.follow_did(HOME, &home))
         })

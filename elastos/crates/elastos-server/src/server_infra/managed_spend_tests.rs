@@ -1,19 +1,18 @@
 //! Library tests for managed startup and per-Home spend recovery.
 use crate::sources::{default_data_dir, local_session_owner};
-use anyhow::Context as _;
-use elastos_common::localhost::file_backed_prefixes;
 use elastos_runtime::{primitives, provider, session};
-use elastos_server::binaries;
 use managed_tests::derive_protected_content_runtime_issuer;
+#[cfg(feature = "product-bundle")]
 use std::path::Path;
-use std::sync::Arc;
 
 mod chain_config;
+mod did_start;
 mod managed;
 mod object;
 use chain_config::{
     chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
 };
+use did_start::{did_provider_bridge_config, start_did_provider};
 
 // Replacement requires the real resolver and native launcher in both test targets.
 #[cfg(feature = "product-bundle")]
@@ -316,96 +315,12 @@ mod managed_tests {
     }
 }
 
-// The library test target compiles this file in place of server_infra.rs.
-// Both targets count the same private inputs and the same confined DID launch.
-pub(crate) fn did_provider_bridge_config(
-    data_dir: &Path,
-    device_key: &[u8; 32],
-) -> provider::BridgeProviderConfig {
-    let signing_seed = elastos_identity::derive_did_seed(device_key);
-    let storage_key = elastos_identity::derive_storage_key(device_key);
-    #[cfg(all(test, unix))]
-    managed_tests::did::derived(&signing_seed, &storage_key);
-    let device_key_hex = hex::encode(storage_key);
-    provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: device_key_hex.into(),
-        extra: serde_json::json!({
-            "signing_seed": hex::encode(signing_seed),
-        }),
-    }
-}
-
-async fn start_did_provider(
-    data_dir: &Path,
-    provider_registry: &provider::ProviderRegistry,
-    device_key: &[u8; 32],
-) -> anyhow::Result<Option<Arc<provider::ProviderBridge>>> {
-    // Refuse a symlink root before admission reads the signed release through it.
-    if std::fs::symlink_metadata(data_dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let Some(admitted) = binaries::AdmittedProvider::admit(data_dir, "did-provider")? else {
-        return Ok(None);
-    };
-    let data_dir_metadata = std::fs::symlink_metadata(data_dir).with_context(|| {
-        format!(
-            "failed to inspect DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    if data_dir_metadata.file_type().is_symlink() {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let confined_data_dir = std::fs::canonicalize(data_dir).with_context(|| {
-        format!(
-            "failed to resolve DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    let did_config = did_provider_bridge_config(&confined_data_dir, device_key);
-    // The bridge re-checks the admitted signed digest at spawn and starts the
-    // bytes it checked.
-    let checked = admitted
-        .checked_executable(data_dir)
-        .map_err(anyhow::Error::msg)?;
-    let confined = provider::ProviderBridge::spawn_confined(
-        admitted.key(),
-        admitted.authority(),
-        &checked,
-        &confined_data_dir.join("did"),
-        did_config,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("Failed to spawn did-provider: {err}"))?;
-    let bridge = Arc::clone(confined.bridge());
-    let provider: Arc<dyn provider::Provider> =
-        Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
-    #[cfg(all(test, unix))]
-    managed_tests::did::launched();
-    if let Err(registration_error) = provider_registry
-        .register_sub_provider("did", provider)
-        .await
-    {
-        let shutdown_error = bridge.shutdown().await.err();
-        if let Some(shutdown_error) = shutdown_error {
-            anyhow::bail!(
-                "Failed to register elastos://did sub-provider: {registration_error}; shutdown failed: {shutdown_error}"
-            );
-        }
-        anyhow::bail!("Failed to register elastos://did sub-provider: {registration_error}");
-    }
-    tracing::info!("did-provider capsule from {}", admitted.path().display());
-    Ok(Some(bridge))
-}
-
 mod tests {
     use std::fs;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::process::Command;
     use tempfile::TempDir;
 
