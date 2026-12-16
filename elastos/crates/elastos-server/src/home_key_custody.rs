@@ -13,14 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
-pub(crate) type Key = Zeroizing<[u8; 32]>;
+pub(crate) use crate::home_kek_platform::Key;
+pub use crate::home_kek_platform::{
+    probe_platform_kek, seal_or_unseal_platform_kek, PlatformKekAvailability,
+};
 const SCHEMA: &str = "elastos.home.wrapped-key/v1";
 const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
-pub enum PlatformKekAvailability {
-    Unavailable,
-}
-pub fn probe_platform_kek() -> PlatformKekAvailability {
-    PlatformKekAvailability::Unavailable
+
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
+#[test]
+fn macos_keychain_is_available() {
+    assert_eq!(probe_platform_kek(), PlatformKekAvailability::Available);
 }
 
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
