@@ -937,8 +937,8 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     // The update controller already owns restart. This process is still the Home
     // it opened, so it repairs the installed release before admission. An updater
     // from before signed archives leaves the provider folders and omits the
-    // archives those providers must match; skipping the repair refuses them and
-    // the Home cannot read the user's data.
+    // archives those providers must match. While that updater's journal remains,
+    // repair waits; once the journal is gone the same repair runs in this process.
     let opened_by_controller = std::env::var(HOST_ENV).as_deref() == Ok("1");
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
@@ -947,8 +947,20 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
         return Ok(());
     };
     let data = fs::canonicalize(data)?;
-    if !crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
-        repair_installed_support(&data, &binary, &source).await?;
+    // The updater that opened this process still holds the journal until this
+    // Home is ready. Repair cannot take the installation lock before that, and
+    // a support write would fail the updater's restart check. Schedule the
+    // repair for after the journal is gone, then return so readiness can happen.
+    if crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
+        if opened_by_controller {
+            schedule_signed_archive_repair_after_cutover(
+                data.clone(),
+                binary.clone(),
+                source.clone(),
+            );
+        }
+    } else {
+        repair_signed_archives_after_cutover(&data, &binary, &source).await?;
     }
     if opened_by_controller {
         return Ok(());
@@ -1033,6 +1045,87 @@ fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
     } else {
         error
     }
+}
+
+/// How often a controller-opened Home looks for the update journal to clear.
+const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
+
+/// After the journal is gone, the updater may still be dropping its lock.
+const SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS: u32 = 200;
+
+/// Repairs signed capsule archives once the update journal is gone.
+///
+/// The controller-opened Home calls this after `finish_restart` clears the
+/// journal. The gateway cutover calls this same function before a managed
+/// Runtime admits native components. Each archive is checked against its
+/// signed checksum before it is kept. Nothing unsigned is trusted. Admission
+/// refuses a folder that is changed after the repair.
+pub(crate) async fn repair_signed_archives_after_cutover(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<()> {
+    anyhow::ensure!(
+        !crate::install_transaction::InstallTransaction::has_pending_recovery(binary),
+        "signed archive repair waits until the update journal is clear"
+    );
+    repair_installed_support(data, binary, source).await
+}
+
+fn schedule_signed_archive_repair_after_cutover(
+    data: PathBuf,
+    binary: PathBuf,
+    source: TrustedSource,
+) {
+    tokio::spawn(async move {
+        if let Err(error) =
+            repair_signed_archives_when_journal_clears(&data, &binary, &source).await
+        {
+            eprintln!("Home could not repair signed archives after the update: {error:#}");
+        }
+    });
+}
+
+async fn repair_signed_archives_when_journal_clears(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<()> {
+    let mut lock_attempts = 0u32;
+    loop {
+        if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+            lock_attempts = 0;
+            tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            continue;
+        }
+        match repair_signed_archives_after_cutover(data, binary, source).await {
+            Ok(()) => return Ok(()),
+            Err(error) if signed_archive_repair_should_wait(&error) => {
+                if !crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+                    lock_attempts = lock_attempts.saturating_add(1);
+                    if lock_attempts > SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS {
+                        return Err(error);
+                    }
+                }
+                tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn signed_archive_repair_should_wait(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("another writer owns the installation lock")
+            || text.contains("signed archive repair waits until the update journal is clear")
+            || text.contains(
+                "An interrupted update requires its original recovery owner before installed-input migration.",
+            )
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+    })
 }
 
 /// An older updater or an interrupted Undo can leave this release's support

@@ -3858,10 +3858,45 @@ pub(crate) mod transport {
     tokio::task_local! {
         pub(crate) static FILES: HashMap<String, Vec<u8>>;
     }
+    /// Files for a repair task spawned off the test task. Task-locals do not
+    /// cross `tokio::spawn`. The map stays inside this process.
+    static PROCESS_FILES: std::sync::Mutex<Option<HashMap<String, Vec<u8>>>> =
+        std::sync::Mutex::new(None);
+
+    pub(crate) fn set_process_fixture_files(files: HashMap<String, Vec<u8>>) {
+        *PROCESS_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(files);
+    }
+
+    pub(crate) fn clear_process_fixture_files() {
+        *PROCESS_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    fn process_fixture_files() -> Option<HashMap<String, Vec<u8>>> {
+        PROCESS_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn fixture_transport_active() -> bool {
+        FILES.try_with(|_| ()).is_ok() || process_fixture_files().is_some()
+    }
+
     fn bytes(cid: &str, maximum: usize) -> anyhow::Result<Vec<u8>> {
-        FILES.with(|files| assert!(!files.contains_key("offline"), "offline fetch: {cid}"));
-        let bytes = FILES
-            .with(|files| files.get(cid).cloned())
+        let files = if FILES.try_with(|_| ()).is_ok() {
+            FILES.with(|files| files.clone())
+        } else {
+            process_fixture_files()
+                .ok_or_else(|| anyhow::anyhow!("fixture transport is not active"))?
+        };
+        anyhow::ensure!(!files.contains_key("offline"), "offline fetch: {cid}");
+        let bytes = files
+            .get(cid)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("fixture CID missing: {cid}"))?;
         anyhow::ensure!(
             bytes.len() <= maximum,
@@ -3878,7 +3913,7 @@ pub(crate) mod transport {
             source: &TrustedSource,
             timeout: u64,
         ) -> anyhow::Result<Self> {
-            if FILES.try_with(|_| ()).is_ok() {
+            if fixture_transport_active() {
                 return Ok(Self::Fixture);
             }
             Ok(Self::Real(
@@ -3909,7 +3944,7 @@ pub(crate) mod transport {
         bind: Option<SocketAddr>,
         maximum: usize,
     ) -> anyhow::Result<Vec<u8>> {
-        if FILES.try_with(|_| ()).is_ok() {
+        if fixture_transport_active() {
             return bytes(cid.unwrap_or(path), maximum);
         }
         crate::carrier::fetch_file_from_trusted_source_bound(

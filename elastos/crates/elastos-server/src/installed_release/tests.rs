@@ -442,6 +442,7 @@ const V2_PROVIDER_SCRIPT: &[u8] = b"#!/bin/sh\nprintf ran > \"$1\"\n";
 const V2_USER_DOCUMENT: &[u8] = b"upgrade-document";
 const V2_PROVIDER_REPAIR_TEST: &str =
     "installed_release::tests::a_controller_opened_home_repairs_a_v2_provider_and_keeps_user_data";
+const V2_JOURNAL_REPAIR_TEST: &str = "installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears";
 
 fn install_signed_localhost_provider(
     fixture: &mut Fixture,
@@ -625,9 +626,13 @@ fn repaired_controller_home_keeps_the_user_document() {
         })
         .unwrap();
     drop(runtime);
+    assert_repaired_v2_provider_keeps_user_data(&data);
+}
+
+fn assert_repaired_v2_provider_keeps_user_data(data: &std::path::Path) {
     let binary = data.join("bin/localhost-provider");
     assert!(
-        crate::binaries::AdmittedProvider::admit_path(&data, "localhost-provider", &binary)
+        crate::binaries::AdmittedProvider::admit_path(data, "localhost-provider", &binary)
             .unwrap()
             .is_some(),
         "repaired Home still cannot admit the v2 provider"
@@ -640,43 +645,43 @@ fn repaired_controller_home_keeps_the_user_document() {
             .is_some(),
         "repair did not keep the signed archive"
     );
-    assert_user_document(&data);
+    assert_user_document(data);
 
     let unsigned = data.join("bin/object-provider");
     fs::write(&unsigned, V2_PROVIDER_SCRIPT).unwrap();
     fs::set_permissions(&unsigned, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
-        crate::binaries::AdmittedProvider::admit_path(&data, "object-provider", &unsigned)
+        crate::binaries::AdmittedProvider::admit_path(data, "object-provider", &unsigned)
             .unwrap()
             .is_none(),
         "a provider the signed release does not name was admitted"
     );
-    assert_user_document(&data);
+    assert_user_document(data);
 
     let original = fs::read(&binary).unwrap();
     fs::write(&binary, b"changed-provider-bytes").unwrap();
     let Err(error) =
-        crate::binaries::AdmittedProvider::admit_path(&data, "localhost-provider", &binary)
+        crate::binaries::AdmittedProvider::admit_path(data, "localhost-provider", &binary)
     else {
         panic!("changed provider bytes were admitted");
     };
     assert!(format!("{error:#}").contains("checksum"), "{error:#}");
-    assert_user_document(&data);
+    assert_user_document(data);
     fs::write(&binary, &original).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
-        crate::binaries::AdmittedProvider::admit_path(&data, "localhost-provider", &binary)
+        crate::binaries::AdmittedProvider::admit_path(data, "localhost-provider", &binary)
             .unwrap()
             .is_some()
     );
-    assert_user_document(&data);
+    assert_user_document(data);
 
     let manifest = data.join("capsules/localhost-provider/capsule.json");
     let mut changed: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     changed["description"] = json!("Changed manifest");
     fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
     let Err(error) =
-        crate::binaries::AdmittedProvider::admit_path(&data, "localhost-provider", &binary)
+        crate::binaries::AdmittedProvider::admit_path(data, "localhost-provider", &binary)
     else {
         panic!("changed provider manifest was admitted");
     };
@@ -690,7 +695,231 @@ fn repaired_controller_home_keeps_the_user_document() {
         ),
         "{error:#}"
     );
+    assert_user_document(data);
+}
+
+/// A v2 controller opens this Home while `.elastos.update-journal.json` and the
+/// installation lock are still held. Repair stays idle until the journal is
+/// gone and the lock is released, then the native provider is admitted. A
+/// changed folder and an unnamed provider stay refused.
+#[test]
+fn a_controller_opened_home_admits_native_providers_after_the_update_journal_clears() {
+    if std::env::var_os("V2_JOURNAL_REPAIR_CHILD").is_some() {
+        controller_home_admits_providers_after_the_journal_clears();
+        return;
+    }
+    let mut fixture = Fixture::bound_to(&std::env::current_exe().unwrap());
+    let (binary, archive, archive_cid, binary_cid) =
+        install_signed_localhost_provider(&mut fixture);
+    fs::remove_dir_all(fixture.data.join("capsules/.archives")).unwrap();
+    let document = user_document(&fixture.data);
+    fs::create_dir_all(document.parent().unwrap()).unwrap();
+    fs::write(&document, V2_USER_DOCUMENT).unwrap();
+    let Err(error) =
+        crate::binaries::AdmittedProvider::admit_path(&fixture.data, "localhost-provider", &binary)
+    else {
+        panic!("v2 provider was admitted without its signed archive");
+    };
+    assert!(format!("{error:#}").contains("repair"), "{error:#}");
+    assert_user_document(&fixture.data);
+
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // Signed inputs refuse a second link (`nlink == 1`). A copy keeps the
+    // signed bytes, gives this process its own journal, and leaves the shared
+    // test runtime as a single link.
+    let linked = root.path().join("runtime-under-test");
+    fs::copy(&fixture.binary, &linked).unwrap();
+    let linked = fs::canonicalize(&linked).unwrap();
+    place_isolated_data_dir(root.path(), &fixture.data);
+    let data = isolated_data_dir(root.path());
+    let mut sources: Value =
+        serde_json::from_slice(&fs::read(data.join("sources.json")).unwrap()).unwrap();
+    sources["sources"][0]["install_path"] = json!(linked);
+    fs::write(
+        data.join("sources.json"),
+        serde_json::to_vec(&sources).unwrap(),
+    )
+    .unwrap();
+
+    let archive_path = root.path().join("archive.bin");
+    let binary_path = root.path().join("binary.bin");
+    fs::write(&archive_path, &archive).unwrap();
+    fs::write(&binary_path, V2_PROVIDER_SCRIPT).unwrap();
+    let journal = linked
+        .parent()
+        .unwrap()
+        .join(".elastos.update-journal.json");
+    fs::write(&journal, b"{}\n").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let guard =
+        crate::install_transaction::InstallationGuard::acquire(linked.parent().unwrap()).unwrap();
+    let mut child = std::process::Command::new(&linked)
+        .args(["--exact", V2_JOURNAL_REPAIR_TEST, "--nocapture"])
+        .env("HOME", root.path())
+        .env("XDG_DATA_HOME", root.path())
+        .env("ELASTOS_UPDATE_CONTROLLER_HOST", "1")
+        .env("V2_JOURNAL_REPAIR_CHILD", "1")
+        .env("V2_CUTOVER_DIR", root.path())
+        .env("V2_ARCHIVE_CID", &archive_cid)
+        .env("V2_ARCHIVE_PATH", &archive_path)
+        .env("V2_BINARY_CID", &binary_cid)
+        .env("V2_BINARY_PATH", &binary_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_task = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::BufReader::new(stdout), &mut buffer).unwrap();
+        buffer
+    });
+    let stderr_task = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::BufReader::new(stderr), &mut buffer).unwrap();
+        buffer
+    });
+    let ready = root.path().join("cutover-ready");
+    let journal_gone = root.path().join("journal-gone");
+    let lock_held = root.path().join("lock-still-held");
+    wait_for_cutover_marker(&ready, &mut child);
+    fs::remove_file(&journal).unwrap();
+    fs::write(&journal_gone, b"gone").unwrap();
+    wait_for_cutover_marker(&lock_held, &mut child);
+    drop(guard);
+    let status = child.wait().unwrap();
+    let reported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&stdout_task.join().unwrap()),
+        String::from_utf8_lossy(&stderr_task.join().unwrap())
+    );
+    assert!(
+        status.success()
+            && reported.contains("1 passed")
+            && reported.contains("native providers admitted after the journal cleared"),
+        "{reported}"
+    );
+    assert_user_document(&fixture.data);
+}
+
+fn isolated_data_dir(root: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        root.join("Library/Application Support/elastos")
+    } else {
+        root.join("elastos")
+    }
+}
+
+fn wait_for_cutover_marker(path: &std::path::Path, child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if path.is_file() {
+            return;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "controller Home exited ({status}) before {}",
+                path.display()
+            );
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for {}", path.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn controller_home_admits_providers_after_the_journal_clears() {
+    assert_eq!(
+        std::env::var("ELASTOS_UPDATE_CONTROLLER_HOST").unwrap(),
+        "1"
+    );
+    let data = crate::sources::default_data_dir();
+    let source = crate::sources::load_trusted_sources(&data)
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    let current = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let installed = fs::canonicalize(&source.install_path).unwrap();
+    assert_eq!(
+        current, installed,
+        "controller-opened Home is not the installed runtime"
+    );
     assert_user_document(&data);
+    let mut served = std::collections::HashMap::new();
+    served.insert(
+        std::env::var("V2_ARCHIVE_CID").unwrap(),
+        fs::read(std::env::var("V2_ARCHIVE_PATH").unwrap()).unwrap(),
+    );
+    served.insert(
+        std::env::var("V2_BINARY_CID").unwrap(),
+        fs::read(std::env::var("V2_BINARY_PATH").unwrap()).unwrap(),
+    );
+    crate::setup::release_closure_tests::transport::set_process_fixture_files(served);
+    let cutover = std::path::PathBuf::from(std::env::var("V2_CUTOVER_DIR").unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        crate::update_controller::enter_browser_home(true)
+            .await
+            .unwrap();
+        let binary = data.join("bin/localhost-provider");
+        assert!(
+            crate::binaries::AdmittedProvider::admit_path(&data, "localhost-provider", &binary)
+                .is_err(),
+            "native provider was admitted while the update journal was still present"
+        );
+        fs::write(cutover.join("cutover-ready"), b"ready").unwrap();
+        wait_for_file(cutover.join("journal-gone")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            crate::binaries::AdmittedProvider::admit_path(&data, "localhost-provider", &binary)
+                .is_err(),
+            "native provider was admitted while the updater still held the installation lock"
+        );
+        fs::write(cutover.join("lock-still-held"), b"held").unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match crate::binaries::AdmittedProvider::admit_path(
+                &data,
+                "localhost-provider",
+                &binary,
+            ) {
+                Ok(Some(_)) => break,
+                Ok(None) => panic!("signed provider resolved to nothing after the journal cleared"),
+                Err(error) if tokio::time::Instant::now() > deadline => {
+                    panic!(
+                        "native provider was not admitted after the update journal cleared: {error:#}"
+                    );
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+    });
+    drop(runtime);
+    assert_repaired_v2_provider_keeps_user_data(&data);
+    crate::setup::release_closure_tests::transport::clear_process_fixture_files();
+    println!("native providers admitted after the journal cleared");
+}
+
+async fn wait_for_file(path: std::path::PathBuf) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if path.is_file() {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for {}", path.display());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[test]
