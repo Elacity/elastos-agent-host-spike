@@ -1282,6 +1282,37 @@ async fn a_memory_exhausted_guest_leaves_the_gateway_up() {
 }
 
 #[tokio::test]
+async fn gateway_revokes_stored_agents_on_live_and_retiring_planes() {
+    for retiring in [false, true] {
+        let home = Home::open();
+        let dir = home._temp.path().join("probe");
+        let cid = sign_probe(&dir);
+        let agent = home.create_agent("Revocable", &cid);
+        let plane = home.plane().await;
+        let runtime = plane.runtime();
+        let id = home.launch(&agent, &dir).await;
+        crate::bundle_start_tests::wait_capsule_running(&runtime, &id).await;
+        if retiring {
+            crate::api::agent_plane::retire_live_plane_for_test(&home.data)
+                .await
+                .unwrap();
+        }
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let result = super::super::record_home_revocations(&home.data, &[notice]).await;
+        let row = runtime.get_capsule(&id).await.unwrap();
+        let held = runtime.agent_live_run_held(&agent);
+        plane.shutdown().await;
+        crate::api::agent_plane::release_idle_retiring(&home.data).await;
+        assert_eq!(result.unwrap(), [id], "retiring={retiring}");
+        assert!(row.ended_at.is_some());
+        assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+        assert_eq!(row.cause.as_deref(), Some("revoked"));
+        assert!(!held);
+    }
+}
+
+#[tokio::test]
 async fn a_hung_guest_leaves_the_gateway_up() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");

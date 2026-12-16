@@ -438,7 +438,39 @@ enum LaunchMode {
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
     /// The activation's stop owns these identities until the watcher ends it.
-    DetachedBundle(BundleMembers),
+    DetachedBundle(BundleMembers, Option<PathBuf>),
+}
+
+/// The shared loader preserves the refusal for callers that start by CID.
+/// Folder and agent launches expose the same refusal through their manifest error.
+#[derive(Debug)]
+enum StartFailure {
+    Runtime(ElastosError),
+    Bundle(BundleRefusal),
+}
+
+impl From<ElastosError> for StartFailure {
+    fn from(error: ElastosError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<StartFailure> for ElastosError {
+    fn from(error: StartFailure) -> Self {
+        match error {
+            StartFailure::Runtime(error) => error,
+            StartFailure::Bundle(refusal) => Self::InvalidManifest(refusal.to_string()),
+        }
+    }
+}
+
+impl From<StartFailure> for BundleRefusal {
+    fn from(error: StartFailure) -> Self {
+        match error {
+            StartFailure::Runtime(error) => Self::StartFailed(error.to_string()),
+            StartFailure::Bundle(refusal) => refusal,
+        }
+    }
 }
 
 /// One admitted agent's model identity and ceiling for one activation.
@@ -2111,7 +2143,11 @@ impl ActivationContextHeld {
         drop(self.live_run.take());
     }
 
-    async fn end_instance(mut self, status: &str, cause: &str) {
+    async fn end_instance(self, status: &str, cause: &str) {
+        self.finish_instance(status, cause, false).await;
+    }
+
+    async fn finish_instance(mut self, status: &str, cause: &str, during_launch: bool) {
         // The end of this session is decided here, under the plan lock, before
         // the entry records `ended_at`. `begin_agent_stop` does not decide it.
         plan_book(&self.plan_book).mark_stopping(&self.id.0);
@@ -2152,7 +2188,13 @@ impl ActivationContextHeld {
         self.release().await;
         #[cfg(test)]
         let ended_key = self.live_run.is_some().then(|| self.plant_key.clone());
-        let _turn = self.hold_launch_turn().await;
+        // A refusal before spawn runs inside start_agent_once. It already
+        // owns this turn and will never publish a session for this instance.
+        let _turn = if during_launch {
+            None
+        } else {
+            self.hold_launch_turn().await
+        };
         if let (Some(authority), false) = (&self.authority, self.audited) {
             let record = self
                 .agent_sessions
@@ -3394,10 +3436,6 @@ impl Runtime {
                 },
             );
         }
-        // The agent watcher needs this turn to finish a stop.
-        drop(_turn);
-        self.recheck_local_bundle(&started.0, Some(facts.data_dir))
-            .await?;
         Ok(started)
     }
 
@@ -4805,11 +4843,6 @@ impl Runtime {
                 members.insert(0, (cid.clone(), did.clone()));
             }
         }
-        let mode = if detached && !members.is_empty() {
-            LaunchMode::DetachedBundle(members.into())
-        } else {
-            mode
-        };
         if resident {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
                 .await?;
@@ -4817,7 +4850,11 @@ impl Runtime {
                 component.set_launch_document(&handle.id, uri).await?;
             }
         }
-        let recheck = matches!(mode, LaunchMode::DetachedBundle(_)) && live_run.is_none();
+        let mode = if detached && !members.is_empty() {
+            LaunchMode::DetachedBundle(members.into(), folder_data_dir)
+        } else {
+            mode
+        };
         self.start_loaded(
             provider,
             &mut handle,
@@ -4827,10 +4864,6 @@ impl Runtime {
             mode,
         )
         .await?;
-        if recheck {
-            self.recheck_local_bundle(&handle, folder_data_dir.as_deref())
-                .await?;
-        }
         Ok((handle, signer))
     }
 
@@ -5294,7 +5327,7 @@ impl Runtime {
         );
         let started = started.await;
         drop(held);
-        started.map_err(failed)?;
+        started?;
         Ok(crate::page_launch::Started {
             handle,
             accepted,
@@ -5383,52 +5416,10 @@ impl Runtime {
             Vec::new(),
             Some(principal.into_bridge_principal_string()),
             None,
-            LaunchMode::DetachedBundle(members.clone()),
+            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf())),
         );
-        started.await.map_err(failed)?;
-        // From registration on, a concurrent sweep sees the activation. This
-        // second reading covers a withdrawal that preceded registration.
-        self.recheck_registered_bundle(&handle, &members, Some(data_dir))
-            .await?;
+        started.await?;
         Ok((handle, accepted))
-    }
-
-    async fn recheck_local_bundle(
-        &self,
-        handle: &CapsuleHandle,
-        data_dir: Option<&Path>,
-    ) -> Result<()> {
-        let stop = self
-            .activation_stops
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&handle.id.0)
-            .cloned();
-        if let Some(stop) = stop.filter(|s| !s.members.is_empty()) {
-            self.recheck_registered_bundle(handle, &stop.members, data_dir)
-                .await
-                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    async fn recheck_registered_bundle(
-        &self,
-        handle: &CapsuleHandle,
-        members: &BundleMembers,
-        data_dir: Option<&Path>,
-    ) -> std::result::Result<(), BundleRefusal> {
-        let checked = self
-            .revocation_trust_dir(data_dir)
-            .and_then(|dir| load_revocations(&dir))
-            .and_then(|set| check_members(members, &set));
-        if let Err(refusal) = checked {
-            self.stop_capsule_with_reason(&handle.id.0, "revoked")
-                .await
-                .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
-            return Err(refusal);
-        }
-        Ok(())
     }
 
     /// Stop each matching instance, including any still waiting for its worker.
@@ -5877,7 +5868,7 @@ impl Runtime {
         principal_id: Option<String>,
         model_admission: Option<(AgentModelCeiling, Option<AgentLiveRun>)>,
         mode: LaunchMode,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StartFailure> {
         let (model_admission, mut live_run) = match model_admission {
             Some((ceiling, live_run)) => (Some(ceiling), live_run),
             None => (None, None),
@@ -5885,7 +5876,8 @@ impl Runtime {
         if live_run.is_some() && !handle.manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NOT_A_COMPONENT.to_string(),
-            ));
+            )
+            .into());
         }
         // A v2 component stays up. A folder start uses this detached path,
         // with the same admission, grants, and limits as a v1 start.
@@ -5914,9 +5906,9 @@ impl Runtime {
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
-        let members = match mode {
-            LaunchMode::DetachedBundle(members) => members,
-            _ => Arc::default(),
+        let (members, data_dir) = match mode {
+            LaunchMode::DetachedBundle(members, dir) => (members, dir),
+            _ => (Arc::default(), None),
         };
         let bundle_cid = members.first().map(|(cid, _)| cid.clone());
         let held = detached_component.as_ref().map(|component| {
@@ -5958,18 +5950,42 @@ impl Runtime {
                 ended_at: None,
             })
             .await;
+            let held = held.expect("detached context");
+            // A sweep now sees this row. Check the held identities for any
+            // withdrawal that landed before registration, before spawning.
+            if !held.stop.members.is_empty() {
+                let dir = held
+                    .live_run
+                    .as_ref()
+                    .map(|run| run.data_dir.as_path())
+                    .or(data_dir.as_deref());
+                let checked = self
+                    .revocation_trust_dir(dir)
+                    .and_then(|dir| load_revocations(&dir))
+                    .and_then(|set| check_members(&held.stop.members, &set));
+                if let Err(refusal) = checked {
+                    drop(register_hold);
+                    held.finish_instance(CAPSULE_STOPPED, "revoked", true).await;
+                    if !self
+                        .get_capsule(&id.0)
+                        .await
+                        .is_some_and(|row| row.ended_at.is_some() && row.status != CAPSULE_FAILED)
+                    {
+                        return Err(ElastosError::Compute(
+                            "revoked capsule did not stop cleanly".into(),
+                        )
+                        .into());
+                    }
+                    return Err(StartFailure::Bundle(refusal));
+                }
+            }
             // Bound before the guest task exists, so a guest that dispatches
             // or exits at once cannot miss the instance or reopen it later.
             if let Some(agent_id) = plan_agent {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
             drop(register_hold);
-            self.watch_activation(
-                id,
-                handle.clone(),
-                component,
-                held.expect("detached context"),
-            );
+            self.watch_activation(id, handle.clone(), component, held);
             drop(_documents_guard);
             return Ok(());
         }
@@ -5977,7 +5993,7 @@ impl Runtime {
         // Start capsule
         let start = provider.start(handle).await;
         self.release_launch_context(&handle.id).await;
-        start
+        start.map_err(StartFailure::from)
     }
 
     /// The ceiling and, for a component, the principal the bridge holds this
@@ -8513,6 +8529,7 @@ pub(crate) mod tests {
             )
             .await
             .expect_err("a non-component on the token path was started");
+        let err = ElastosError::from(err);
         assert!(
             err.to_string()
                 .contains(crate::agent_admission::NOT_A_COMPONENT),

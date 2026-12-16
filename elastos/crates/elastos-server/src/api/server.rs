@@ -678,6 +678,7 @@ pub(crate) mod tests {
         capability_store: Arc<elastos_runtime::capability::CapabilityStore>,
         pending_store: Arc<PendingRequestStore>,
         data_dir: Option<PathBuf>,
+        attach_secret: Option<String>,
     ) -> Router {
         build_test_router(TestRouterConfig {
             runtime,
@@ -687,6 +688,7 @@ pub(crate) mod tests {
             pending_store,
             local_apps_dir: data_dir.clone(),
             data_dir,
+            attach_secret,
             provider_registry: None,
         })
     }
@@ -700,6 +702,7 @@ pub(crate) mod tests {
         local_apps_dir: Option<PathBuf>,
         data_dir: Option<PathBuf>,
         provider_registry: Option<Arc<ProviderRegistry>>,
+        attach_secret: Option<String>,
     }
 
     fn build_test_router(config: TestRouterConfig) -> Router {
@@ -721,7 +724,7 @@ pub(crate) mod tests {
             tls_config: None,
             supervisor: None,
             ready_tx: None,
-            attach_secret: None,
+            attach_secret: config.attach_secret,
             host_helpers: Vec::new(),
             agents_only: false,
             listener: None,
@@ -895,6 +898,7 @@ pub(crate) mod tests {
             pending_store: pending,
             local_apps_dir: Some(home.path().to_path_buf()),
             data_dir: Some(public.path().to_path_buf()),
+            attach_secret: None,
             provider_registry: Some(Arc::new(ProviderRegistry::new())),
         });
         let response = app
@@ -944,7 +948,15 @@ pub(crate) mod tests {
             metrics,
         ));
         let pending = Arc::new(PendingRequestStore::new(audit));
-        let app = test_server(Arc::new(runtime), sessions, manager, store, pending, None);
+        let app = test_server(
+            Arc::new(runtime),
+            sessions,
+            manager,
+            store,
+            pending,
+            None,
+            None,
+        );
         let pending_route = "/api/capability/pending";
         // v2.0.2 removed the debug-build session route: in every build a request
         // falls to the fallback that the last merged group wraps in auth and

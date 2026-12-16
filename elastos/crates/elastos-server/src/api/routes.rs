@@ -10146,6 +10146,7 @@ pub(crate) mod tests {
             store,
             pending,
             Some(dir.path().to_path_buf()),
+            None,
         );
         // A shell session gets past the router's auth. An empty body then
         // reaches the stop handler only when that route is mounted. An
@@ -10187,6 +10188,86 @@ pub(crate) mod tests {
                 "a build without agents ran the stop handler: {text}"
             );
         }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn gateway_sweeps_retiring_agents_even_when_home_is_unreachable() {
+        for unavailable in [false, true] {
+            let home = ProbeLaunch::new(&["a", "b"]).await;
+            let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+            let publisher = crate::bundle_admission::tests::key(0x44);
+            let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+            let mut ids = Vec::new();
+            for agent in &home.agents {
+                let id = home.launch(agent).await.unwrap().0.id;
+                home.wait_running(&id).await;
+                ids.push(id);
+            }
+            ids.sort();
+            let dir = &home.data_dir;
+            crate::api::agent_plane::plant_retiring_runtime(dir, home.runtime.clone());
+            if unavailable {
+                std::fs::write(crate::runtime_control::home_runtime_coord_path(dir), "{}").unwrap();
+            }
+            let result = gateway::record_home_revocations(dir, &[notice]).await;
+            crate::api::agent_plane::release_idle_retiring(dir).await;
+            if unavailable {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), ids);
+            }
+            for id in ids {
+                let row = home.runtime.get_capsule(&id).await.unwrap();
+                assert!(row.ended_at.is_some());
+                assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+                assert_eq!(row.cause.as_deref(), Some("revoked"));
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn withdrawal_during_load_refuses_a_fast_agent_before_guest_entry() {
+        use futures_util::FutureExt;
+        let home = ProbeLaunch::new(&[]).await;
+        let fast = CRASH_COMPONENT.replace("unreachable", "(i32.const 0)");
+        let (dir, cid) = home.host_of("fast", &fast);
+        let agent = home.create_agent_for_host("fast", &cid);
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let pause = home.runtime.arm_live_run_await("load");
+        let watcher = home.runtime.arm_watch_pause_for_test("sees-stop");
+        watcher.release.notify_one();
+        let withdraw = async {
+            pause.entered.notified().await;
+            crate::bundle_revocation::record_revocations(&home.data_dir, &[notice]).unwrap();
+            assert!(home.runtime.list_capsules().await.is_empty());
+            pause.release.notify_one();
+        };
+        let (start, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(home.launch_from(&dir, &agent), withdraw)
+        })
+        .await
+        .expect("refusal must settle under the launch turn");
+        let Err((status, text)) = start else {
+            panic!("the fast agent started")
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&cid),
+            "{text}"
+        );
+        assert!(
+            watcher.entered.notified().now_or_never().is_none(),
+            "the guest watcher ran"
+        );
+        let rows = home.runtime.list_capsules().await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ended_at.is_some());
+        assert_eq!(rows[0].status, crate::runtime::CAPSULE_STOPPED);
+        assert_eq!(rows[0].cause.as_deref(), Some("revoked"));
+        assert!(!home.runtime.agent_live_run_held(&agent));
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]

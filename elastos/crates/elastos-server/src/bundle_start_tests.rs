@@ -1995,7 +1995,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let detached =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
                     Vec::new(),\n            Some(principal.into_bridge_principal_string()),\n            \
-                    None,\n            LaunchMode::DetachedBundle(members.clone()),\n        )";
+                    None,\n            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf())),\n        )";
     assert_eq!(resident.matches(detached).count(), 1);
     // One capsule is loaded, from the walked bytes and the judged manifest:
     // sealed when that manifest has no asks on the bounded path, unsealed on
@@ -5111,6 +5111,7 @@ impl ServerHome {
             bridge.store.clone(),
             bridge.pending.clone(),
             Some(bridge.data()),
+            None,
         );
         let open_grant = crate::api::routes::kept_launch_test_tokens::shell(&bridge.data());
         ServerHome {
@@ -9110,7 +9111,7 @@ fn write_approved_publishers_config(dir: &Path, keys: &[&SigningKey]) {
     fs::write(dir.join("config.toml"), text).unwrap();
 }
 
-async fn wait_capsule_running(runtime: &Runtime, id: &str) {
+pub(crate) async fn wait_capsule_running(runtime: &Runtime, id: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(entry) = runtime.get_capsule(id).await {
@@ -10487,6 +10488,9 @@ async fn resident_revoked_during_walk_is_stopped() -> anyhow::Result<()> {
     let home = RealBridge::trusting(&[&publisher]).await;
     let cid = stage_resident(&home, &publisher).await;
     let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    // Leave a permit so the old path can finish even if it spawns the watcher.
+    let watcher = home.runtime.arm_watch_pause_for_test("sees-stop");
+    watcher.release.notify_one();
     let start = home
         .runtime
         .start_resident_by_bundle_observed(
@@ -10504,12 +10508,16 @@ async fn resident_revoked_during_walk_is_stopped() -> anyhow::Result<()> {
             reason: "Withdrawn".into()
         })
     );
-    assert!(home
-        .runtime
-        .list_capsules()
-        .await
-        .iter()
-        .all(|row| row.ended_at.is_some()));
+    let rows = home.runtime.list_capsules().await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ended_at.is_some());
+    assert_eq!(rows[0].status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(rows[0].cause.as_deref(), Some("revoked"));
+    use futures_util::FutureExt;
+    assert!(
+        watcher.entered.notified().now_or_never().is_none(),
+        "the guest watcher ran"
+    );
     Ok(())
 }
 
@@ -10575,6 +10583,60 @@ async fn only_the_pin_signer_can_stop_dependent_residents() -> anyhow::Result<()
         assert_eq!(row.status, "stopped");
         assert_eq!(row.cause.as_deref(), Some("revoked"));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_stops_a_resident_over_managed_home_http() -> anyhow::Result<()> {
+    use crate::runtime_control::{
+        home_runtime_coord_path, write_runtime_coords, RuntimeCoords, RUNTIME_KIND_MANAGED_HOME,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let dir = home.dir.path();
+    let cid = stage_resident(&home, &publisher).await;
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &cid, Some(person))
+        .await?;
+    let id = handle.id.as_str();
+    wait_capsule_running(&home.runtime, id).await;
+
+    let coords = RuntimeCoords {
+        api_url: format!("http://{}", listener.local_addr()?),
+        attach_secret: crate::auth::random_secret_hex(),
+        pid: std::process::id(),
+        runtime_kind: RUNTIME_KIND_MANAGED_HOME.into(),
+        binary_sha256: String::new(),
+        policy_sha256: String::new(),
+        dependency_sha256: String::new(),
+        generation: String::new(),
+        process_start: String::new(),
+        home_url: String::new(),
+    };
+    let app = crate::api::server::tests::test_server(
+        home.runtime.clone(),
+        Arc::new(SessionRegistry::new(home.capabilities.audit_log().clone())),
+        home.capabilities.clone(),
+        home.store.clone(),
+        home.pending.clone(),
+        Some(home.data()),
+        Some(coords.attach_secret.clone()),
+    );
+    write_runtime_coords(&home_runtime_coord_path(dir), &coords)?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let stopped =
+        crate::api::gateway::record_home_revocations(dir, &[withdrawal(&publisher, &cid)]).await;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(stopped?, [id]);
+    let row = home.runtime.get_capsule(id).await.unwrap();
+    assert!(row.ended_at.is_some());
+    assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(row.cause.as_deref(), Some("revoked"));
     Ok(())
 }
 
