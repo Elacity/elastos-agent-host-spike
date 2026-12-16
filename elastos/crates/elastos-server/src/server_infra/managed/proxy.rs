@@ -350,7 +350,13 @@ impl Endpoint {
                 if reply.is_closed() {
                     continue;
                 }
-                let frame = encode_frame((home, call), FRAME, "provider")?;
+                let frame = match encode_frame((home, call), FRAME, "provider") {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        let _ = reply.send(Err(ProviderError::Provider(error.to_string())));
+                        continue;
+                    }
+                };
                 let guard = match fence {
                     Some(fence) => match fence.enter().await {
                         Ok(guard) => Some(guard),
@@ -475,7 +481,13 @@ impl Endpoint {
                 if reply.is_closed() {
                     continue;
                 }
-                let frame = encode_frame((home, call), FRAME, "provider")?;
+                let frame = match encode_frame((home, call), FRAME, "provider") {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        let _ = reply.send(Err(ProviderError::Provider(error.to_string())));
+                        continue;
+                    }
+                };
                 let guard = match fence {
                     Some(fence) => match fence.enter().await {
                         Ok(guard) => Some(guard),

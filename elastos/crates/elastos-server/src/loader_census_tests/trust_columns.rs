@@ -936,8 +936,8 @@ fn columns() -> Vec<TrustColumn> {
         // verify_installed_component_start and pins that signed digest.
         // A Home with no signed digest, including dev_mode, is refused.
         TrustColumn {
-            file: "elastos-server/src/server_infra.rs",
-            function: "start_did_provider",
+            file: "elastos-server/src/server_infra/did_start.rs",
+            function: "spawn_did_provider",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
             trust_root: "release-signature",
@@ -1958,8 +1958,8 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             0,
         ),
         (
-            "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "elastos-server/src/server_infra/did_start.rs",
+            "spawn_did_provider",
             ["ProviderBridge::", "spawn_confined("].concat(),
             1,
         ),

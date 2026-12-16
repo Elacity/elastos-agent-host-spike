@@ -74,6 +74,7 @@ mod tests {
         managed_tests::{admit, HOME, LIMIT, RUNTIME},
         tests::did_fixture,
     };
+    use elastos_runtime::provider::ProviderError;
     use elastos_server::{documents::DocumentsProvider, managed::Peer};
     use serde_json::{json, Value};
     use std::{fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path};
@@ -301,6 +302,59 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_did_request_keeps_provider_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (startup, client) = pair(dir.path());
+        let home = ProviderRegistry::new();
+        let mut stream = startup.endpoint.chain_stream().unwrap();
+        let close = client.stream.try_clone().unwrap();
+        let runtime = async {
+            proxy::line(&mut stream).await.unwrap();
+            proxy::send(stream.get_mut(), (RUNTIME, true))
+                .await
+                .unwrap();
+            // The first request on the wire must be the valid one.
+            let (sender, call): (Peer, Value) =
+                serde_json::from_slice(&proxy::line(&mut stream).await.unwrap()).unwrap();
+            assert_eq!(sender, HOME);
+            assert_eq!(call, json!({"op":"get_did"}));
+            proxy::send(
+                stream.get_mut(),
+                (RUNTIME, json!({"status":"ok","data":"fixture"})),
+            )
+            .await
+            .unwrap();
+        };
+        let caller = async {
+            while home.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // Each NUL takes six bytes in JSON.
+            let oversized =
+                json!({"op":"resolve","did":"\0".repeat(proxy::FRAME as usize / 6 + 1)});
+            let error = home.send_raw("did", &oversized).await.unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::Provider(reason) if reason == "oversized provider frame"),
+                "{error}"
+            );
+            assert_eq!(home.sub_provider_schemes().await, ["did"]);
+            let reply = home
+                .send_raw("did", &json!({"op":"get_did"}))
+                .await
+                .unwrap();
+            assert_eq!(reply["data"], "fixture");
+            close.shutdown(std::net::Shutdown::Both).unwrap();
+        };
+        let (followed, (), ()) = timeout(LIMIT, async {
+            tokio::join!(client.follow_did(HOME, &home), runtime, caller)
+        })
+        .await
+        .unwrap();
+        assert!(followed.is_err());
+        assert!(home.sub_provider_schemes().await.is_empty());
     }
 
     #[tokio::test]
