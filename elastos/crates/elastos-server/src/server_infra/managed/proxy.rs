@@ -12,7 +12,7 @@ use elastos_server::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::net::{unix::OwnedWriteHalf, UnixStream};
 
 pub(super) async fn publish(
     mut channel: UnixStream,
@@ -47,8 +47,10 @@ pub(super) async fn publish(
             let (sender, reply): (Peer, ProviderResponse) =
                 serde_json::from_slice(&line(&mut remote).await?)?;
             ensure!(sender == runtime, "wrong localhost reply");
+            let success = matches!(reply, ProviderResponse::Ok { .. });
             send(local.get_mut(), reply).await?;
             if closing {
+                ensure!(success, "localhost shutdown failed");
                 return Ok(());
             }
         }
@@ -91,9 +93,17 @@ async fn dispatch(bridge: &ProviderBridge, call: LocalhostCall) -> Result<Provid
     }
     let reply = bridge.send_raw(&request).await?;
     let mut response: ProviderResponse = serde_json::from_value(reply)?;
-    // A helper's OS error can name its private storage root.
+    // Preserve the classes CapsuleProvider reads from OS errors while
+    // keeping the helper's private storage root inside Runtime.
     if let ProviderResponse::Error { message, .. } = &mut response {
-        *message = "Local file operation failed.".into();
+        *message = if message.contains("not found") || message.contains("No such file") {
+            "not found"
+        } else if message.contains("Permission denied") || message.contains("escapes") {
+            "Permission denied"
+        } else {
+            "Local file operation failed."
+        }
+        .into();
     }
     Ok(response)
 }
@@ -104,7 +114,7 @@ pub(super) async fn serve(
     runtime: Peer,
     root: &Path,
     bridge: &ProviderBridge,
-) -> Result<()> {
+) -> Result<OwnedWriteHalf> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut ack = vec![0; channel.read_u8().await? as usize];
         channel.read_exact(&mut ack).await?;
@@ -116,14 +126,14 @@ pub(super) async fn serve(
     })
     .await??;
     local_apps::set_local_apps_refusal(root, None);
-    let (input, mut output) = channel.split();
+    let (input, mut output) = channel.into_split();
     let mut input = BufReader::new(input);
     loop {
         let (sender, call): (Peer, LocalhostCall) =
             serde_json::from_slice(&line(&mut input).await?)?;
         ensure!(sender == home, "wrong localhost request");
         if matches!(call, LocalhostCall::Shutdown {}) {
-            return send(&mut output, (runtime, ProviderResponse::Ok { data: None })).await;
+            return Ok(output);
         }
         let reply = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(30), dispatch(bridge, call)) => result??,
@@ -131,4 +141,20 @@ pub(super) async fn serve(
         };
         send(&mut output, (runtime, reply)).await?;
     }
+}
+
+pub(super) async fn reply_shutdown(
+    mut output: OwnedWriteHalf,
+    runtime: Peer,
+    shutdown: Result<()>,
+) -> Result<()> {
+    let reply = match &shutdown {
+        Ok(()) => ProviderResponse::Ok { data: None },
+        Err(_) => ProviderResponse::Error {
+            code: "shutdown_failed".into(),
+            message: "Local file service failed to stop.".into(),
+        },
+    };
+    send(&mut output, (runtime, reply)).await?;
+    shutdown
 }
