@@ -48,8 +48,7 @@ impl Endpoint {
         let issuer = RuntimeOperationIssuerKeyV1::new(trust.issuer)?;
         let root = default_data_dir();
         let path = root.join("bin").join(PROVIDER);
-        let (path, checksum) = setup::verify_signed_component_pin(&root, PROVIDER, &path)?;
-        ensure!(checksum == trust.helper_cid, "decrypt helper changed");
+        // Runtime owns release admission. The bridge checks these bytes at spawn.
         let helper = CheckedExecutable::pinned(&path, &trust.helper_cid)
             .map_err(anyhow::Error::msg)?
             .with_home_data_dir(&root);
@@ -140,12 +139,13 @@ mod tests {
         );
     }
 
-    // Give selection and legacy registration the same isolated default_data_dir.
-    fn home_trust() -> Option<DecryptTrust> {
+    // Give each test an isolated default_data_dir, even on a single test thread.
+    fn home_trust(test_name: &str) -> Option<DecryptTrust> {
         let Some(home) = std::env::var_os("ELASTOS_TEST_DECRYPT_HOME") else {
             let home = tempfile::tempdir().unwrap();
             let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
+                .arg("--exact")
+                .arg(format!("server_infra::managed::issuer::tests::{test_name}"))
                 .env_clear()
                 .env("HOME", home.path())
                 .env("XDG_DATA_HOME", home.path())
@@ -181,20 +181,20 @@ mod tests {
         (sender, channel)
     }
 
-    #[test]
-    fn decrypt_refuses_mismatched_helper_cid() {
-        let Some(mut trust) = home_trust() else {
+    #[tokio::test]
+    async fn decrypt_refuses_mismatched_helper_cid() {
+        let Some(mut trust) = home_trust("decrypt_refuses_mismatched_helper_cid") else {
             return;
         };
         trust.helper_cid = provider_digest(b"another release");
         let (_sender, channel) = response(trust);
-        let error = channel.decrypt_selection(HOME).err().unwrap();
-        assert_eq!(error.to_string(), "decrypt helper changed");
+        let (helper, issuer) = channel.decrypt_selection(HOME).unwrap();
+        assert_pin_refused(helper, issuer).await;
     }
 
     #[test]
     fn decrypt_refuses_invalid_issuer() {
-        let Some(mut trust) = home_trust() else {
+        let Some(mut trust) = home_trust("decrypt_refuses_invalid_issuer") else {
             return;
         };
         trust.issuer = [0; 32];
@@ -205,7 +205,9 @@ mod tests {
 
     #[tokio::test]
     async fn decrypt_refuses_signed_replacement_after_selection() {
-        let Some(trust) = home_trust() else { return };
+        let Some(trust) = home_trust("decrypt_refuses_signed_replacement_after_selection") else {
+            return;
+        };
         let (_sender, channel) = response(trust);
         let (helper, issuer) = channel.decrypt_selection(HOME).unwrap();
         // A second valid release can pass fresh admission by path.
@@ -219,11 +221,17 @@ mod tests {
         fs::rename(replacement, &path).unwrap();
         sign_probe(&root, &path);
         setup::verify_signed_component_pin(&root, PROVIDER, &path).unwrap();
+        assert_pin_refused(helper, issuer).await;
+    }
 
+    async fn assert_pin_refused(helper: CheckedExecutable, issuer: RuntimeOperationIssuerKeyV1) {
         let registry = Arc::new(ProviderRegistry::new());
         let result =
             register_protected_content_decrypt_provider_checked(&registry, helper, issuer).await;
-        assert!(!Path::new("verifier").exists(), "replacement received Init");
+        assert!(
+            !Path::new("verifier").exists(),
+            "untrusted helper received Init"
+        );
         let error = result.unwrap_err();
         assert!(
             error

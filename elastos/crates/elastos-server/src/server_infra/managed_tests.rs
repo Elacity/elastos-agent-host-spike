@@ -2135,11 +2135,16 @@ pub(super) fn derive_protected_content_runtime_issuer(
     elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer(key)
 }
 
+const DECRYPT_HELPER: &str = "protected-content-decrypt-provider";
+
 pub(super) fn install_decrypt_probe(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let name = "protected-content-decrypt-provider";
+    install_decrypt_helper(root);
+    sign_decrypt_probe(root);
+}
+
+fn sign_decrypt_probe(root: &Path) {
+    let name = DECRYPT_HELPER;
     let binary = root.join("bin").join(name);
-    fs::create_dir_all(binary.parent().unwrap()).unwrap();
     let manifest = serde_json::json!({
         "external": {(name): {
             "version": "test", "install_path": format!("bin/{name}"),
@@ -2151,6 +2156,13 @@ pub(super) fn install_decrypt_probe(root: &Path) {
     });
     fs::write(root.join("components.json"), manifest.to_string()).unwrap();
     fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
+    sign_probe(root, &binary);
+}
+
+fn install_decrypt_helper(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = root.join("bin").join(DECRYPT_HELPER);
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
     // Record only the public verifier received at Init. The real bridge
     // validates the status and registers the Runtime-only target.
     fs::write(&binary, r#"#!/bin/sh
@@ -2169,7 +2181,6 @@ while IFS= read -r line; do
 done
 "#).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    sign_probe(root, &binary);
 }
 
 // On S08 the same probe resolves to these methods. Keep that path as
@@ -2191,6 +2202,8 @@ trait LegacyRegistration {
 impl LegacyRegistration for Endpoint {
     async fn register_decrypt(self, home: Peer) -> anyhow::Result<Arc<ProviderRegistry>> {
         self.request_identity(home)?;
+        // Only the legacy control needs its own signed release in Home.
+        sign_decrypt_probe(&super::default_data_dir());
         // Exercise both S08:1717 and the verified registration at :2410.
         let infra = super::setup_control_plane_infrastructure().await?;
         if let Some(mut service) = infra.collaboration_service {
@@ -2210,7 +2223,7 @@ async fn home_decrypt_probe() {
     }
     let root = super::default_data_dir();
     assert!(root.starts_with(std::env::var_os("HOME").unwrap()));
-    install_decrypt_probe(&root);
+    install_decrypt_helper(&root);
     let (_, local) = elastos_identity::load_or_create_did(&root).unwrap();
     let local = format!(
         "0x{}",
@@ -2297,4 +2310,100 @@ fn decrypt_trust_uses_runtime_issuer() {
     assert_eq!(readable.1.as_ref(), Some(&expected));
     assert_eq!(denied, (0, Some(expected)));
     assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
+
+// Model the controller's committed journal for the signed publisher layout
+// installed by sign_probe. Only Runtime owns this generation's host PID.
+fn claim_decrypt_restart(root: &Path, generation: &str) {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let files = [
+        ("runtime_binary", root.join("runtime")),
+        ("components", root.join("components.json")),
+        ("sources", root.join("sources.json")),
+        ("release_head", publisher_release_head_path(root)),
+        ("release_manifest", publisher_release_manifest_path(root)),
+    ];
+    let entries = files.map(|(id, path)| {
+        let digest = provider_digest(&fs::read(&path).unwrap());
+        json!({
+            "id": id, "original_sha256": "a".repeat(64), "original_mode": 0o600,
+            "staged_sha256": digest.strip_prefix("sha256:").unwrap(),
+            "staged_mode": fs::metadata(path).unwrap().mode() & 0o777,
+        })
+    });
+    let journal = json!({
+        "schema": "elastos.install-transaction/v2", "transaction_id": "b".repeat(32),
+        "data_dir": root.canonicalize().unwrap(), "binary_basename": "runtime",
+        "phase": "committed", "entries": entries,
+        "restart": {
+            "phase": "candidate_running", "generation": generation,
+            "pid": std::process::id(), "process_start": "fixture",
+            "plan": {
+                "request_id": "c".repeat(32), "controller_sha256": "d".repeat(64),
+                "launch_plan_sha256": "e".repeat(64), "support_sha256": "f".repeat(64),
+                "previous_version": "0.6.0", "candidate_version": "0.7.0",
+                "previous_binary_sha256": "a".repeat(64),
+            }
+        }
+    });
+    let path = root.join(".elastos.update-journal.json");
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test]
+async fn decrypt_starts_on_controller_claimed_restart() {
+    use std::os::fd::AsFd;
+    const TEST: &str = "server_infra::managed_tests::decrypt_starts_on_controller_claimed_restart";
+    const ROLE: &str = "ELASTOS_TEST_DECRYPT_ROLE";
+    let Ok(role) = std::env::var(ROLE) else {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, home) = UnixStream::pair().unwrap();
+        let spawn = |socket: UnixStream, role| {
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            home_command(dir.path(), socket, TEST)
+                .env(ROLE, role)
+                .env("ELASTOS_UPDATE_GENERATION", "1".repeat(32))
+                .spawn()
+                .unwrap()
+        };
+        let runtime = spawn(runtime, "runtime");
+        let home = spawn(home, "home");
+        assert_ne!(runtime.id(), home.id());
+        wait_child(runtime);
+        wait_child(home);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("verifier"))
+                .unwrap()
+                .trim(),
+            fs::read_to_string(dir.path().join("expected")).unwrap()
+        );
+        return;
+    };
+    let root = super::default_data_dir();
+    assert!(root.starts_with(std::env::var_os("HOME").unwrap()));
+    let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    if role == "runtime" {
+        assert!(!root.exists());
+        install_decrypt_probe(&root);
+        let (_, did) = elastos_identity::load_or_create_did(&root).unwrap();
+        let issuer = elastos_identity::decode_did_key(&did).unwrap();
+        fs::write("expected", format!("0x{}", hex::encode(issuer.as_bytes()))).unwrap();
+        claim_decrypt_restart(&root, &std::env::var("ELASTOS_UPDATE_GENERATION").unwrap());
+        admit(&root, &did, stream).unwrap().serve_decrypt().unwrap();
+    } else {
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let registry = channel.register_decrypt(HOME).await.unwrap();
+        assert!(registry.has_ready_runtime_provider_target(DECRYPT).await);
+        registry
+            .unregister_runtime_provider_target(DECRYPT)
+            .await
+            .unwrap();
+    }
 }

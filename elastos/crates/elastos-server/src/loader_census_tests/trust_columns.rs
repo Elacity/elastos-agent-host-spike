@@ -1904,18 +1904,18 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             .concat(),
             1,
         ),
-        // Managed registration carries Runtime's pin through to the bridge.
+        // Runtime verifies the signed release. Home carries its pin to the bridge.
         (
             "elastos-server/src/server_infra/managed/issuer.rs",
-            "decrypt_selection",
-            "setup::verify_signed_component_pin(&root, PROVIDER, &path)?".to_string(),
+            "serve_decrypt",
+            "setup::verify_signed_component_pin(&self.root, PROVIDER, &path)?".to_string(),
             1,
         ),
         (
             "elastos-server/src/server_infra/managed/issuer.rs",
             "decrypt_selection",
-            "checksum == trust.helper_cid".to_string(),
-            1,
+            "verify_signed_component_pin".to_string(),
+            0,
         ),
         (
             "elastos-server/src/server_infra/managed/issuer.rs",
