@@ -259,6 +259,8 @@ pub struct RunningCapsuleInfo {
     /// Why the activation ended, once it has: `completed` for a natural
     /// return, or the trap's message.
     pub cause: Option<String>,
+    /// True only when this end settled the instance's grants, even if the guest trapped.
+    pub authority_settled: bool,
     /// When the activation ended; `None` while it is starting or running.
     pub ended_at: Option<std::time::Instant>,
 }
@@ -433,12 +435,18 @@ pub(crate) enum Signer {
 /// Whether a start waits for the activation to end.
 enum LaunchMode {
     /// Wait for the guest's `run` to end: a CLI run, a bundle start, a test.
-    Bounded,
+    Bounded(BundleMembers, Option<PathBuf>),
     /// A component returns once its guest entered `run`, and stays in the
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
     /// The activation's stop owns these identities until the watcher ends it.
     DetachedBundle(BundleMembers, Option<PathBuf>),
+}
+
+impl LaunchMode {
+    fn bounded() -> Self {
+        Self::Bounded(Arc::default(), None)
+    }
 }
 
 /// The shared loader preserves the refusal for callers that start by CID.
@@ -1962,9 +1970,8 @@ struct ActivationContextHeld {
     #[cfg(test)]
     plant_key: String,
     owed: OwedEnd,
-    /// The status and cause the session was settled with, so an end run
-    /// again after a lost task records and audits the same ones.
-    settled: Option<(String, String)>,
+    /// Preserve the guest outcome and the authority result across a lost task.
+    settled: Option<(String, String, bool)>,
     audited: bool,
 }
 
@@ -2155,7 +2162,7 @@ impl ActivationContextHeld {
         // cannot see this mark, so a row reads the refusal in between.
         #[cfg(all(test, unix))]
         pause_after_plan_end_mark(&self.id.0).await;
-        let (status, cause) = match self.settled.clone() {
+        let (status, cause, authority_settled) = match self.settled.clone() {
             Some(settled) => settled,
             None => {
                 // The instance has ended. Raise the stop flag before any
@@ -2175,10 +2182,11 @@ impl ActivationContextHeld {
                 )
                 .await;
                 let ended = match settled {
-                    Ok(()) => (status.to_string(), cause.to_string()),
+                    Ok(()) => (status.to_string(), cause.to_string(), true),
                     Err(error) => (
                         CAPSULE_FAILED.to_string(),
                         format!("{cause}; revocation not saved: {error}"),
+                        false,
                     ),
                 };
                 self.settled = Some(ended.clone());
@@ -2226,6 +2234,7 @@ impl ActivationContextHeld {
             if info.ended_at.is_none() {
                 info.status = status.to_string();
                 info.cause = Some(cause.to_string());
+                info.authority_settled = authority_settled;
                 info.ended_at = Some(ended_at);
                 true
             } else {
@@ -3168,7 +3177,7 @@ impl Runtime {
             args,
             (principal_id, None, None),
             None,
-            LaunchMode::Bounded,
+            LaunchMode::bounded(),
             (|_| {}, |_| {}),
         )
         .await
@@ -3192,7 +3201,7 @@ impl Runtime {
             args,
             (None, None, None),
             None,
-            LaunchMode::Bounded,
+            LaunchMode::bounded(),
             (before_folder_walk, after_folder_walk),
         )
         .await
@@ -3236,7 +3245,7 @@ impl Runtime {
         args: Vec<String>,
         admission: crate::agent_admission::AdmissionContext,
     ) -> Result<(CapsuleHandle, Signer)> {
-        self.run_local_admitted_mode(path, args, admission, LaunchMode::Bounded, None)
+        self.run_local_admitted_mode(path, args, admission, LaunchMode::bounded(), None)
             .await
     }
 
@@ -4341,6 +4350,7 @@ impl Runtime {
             session_id: session_id.to_string(),
             principal: Some(agent_id.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -4834,7 +4844,7 @@ impl Runtime {
         let resident = handle.manifest.bus_contract.as_deref()
             == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
         let detached = handle.manifest.is_component_capsule()
-            && (resident || !matches!(mode, LaunchMode::Bounded));
+            && (resident || !matches!(mode, LaunchMode::Bounded(..)));
         if let (Signer::Key { did }, Some(cid)) = (&signer, &bundle_cid) {
             if !members
                 .iter()
@@ -4850,10 +4860,12 @@ impl Runtime {
                 component.set_launch_document(&handle.id, uri).await?;
             }
         }
-        let mode = if detached && !members.is_empty() {
+        let mode = if members.is_empty() || !handle.manifest.is_component_capsule() {
+            mode
+        } else if detached {
             LaunchMode::DetachedBundle(members.into(), folder_data_dir)
         } else {
-            mode
+            LaunchMode::Bounded(members.into(), folder_data_dir)
         };
         self.start_loaded(
             provider,
@@ -5274,7 +5286,7 @@ impl Runtime {
             launch,
             page: kept_page,
             content_name,
-            ..
+            members,
         } = self
             .admit_bundle_closure(data_dir, cid, budget, true, after_walk)
             .await?;
@@ -5323,7 +5335,7 @@ impl Runtime {
             args,
             principal_id,
             None,
-            LaunchMode::Bounded,
+            LaunchMode::Bounded(members, Some(data_dir.to_path_buf())),
         );
         let started = started.await;
         drop(held);
@@ -5454,7 +5466,7 @@ impl Runtime {
         for result in futures_util::future::join_all(stops).await {
             if let Some(row) = result? {
                 anyhow::ensure!(
-                    row.ended_at.is_some() && row.status != CAPSULE_FAILED,
+                    row.ended_at.is_some() && row.authority_settled,
                     "revoked capsule did not stop cleanly"
                 );
             }
@@ -5883,7 +5895,7 @@ impl Runtime {
         // with the same admission, grants, and limits as a v1 start.
         let v2_resident = handle.manifest.bus_contract.as_deref()
             == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-        let detached_component = if (!matches!(mode, LaunchMode::Bounded) || v2_resident)
+        let detached_component = if (!matches!(mode, LaunchMode::Bounded(..)) || v2_resident)
             && handle.manifest.is_component_capsule()
         {
             Some(self.component_provider.clone().ok_or_else(|| {
@@ -5907,12 +5919,20 @@ impl Runtime {
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
         let (members, data_dir) = match mode {
-            LaunchMode::DetachedBundle(members, dir) => (members, dir),
-            _ => (Arc::default(), None),
+            LaunchMode::DetachedBundle(members, dir) | LaunchMode::Bounded(members, dir) => {
+                (members, dir)
+            }
+            LaunchMode::Detached => (Arc::default(), None),
         };
         let bundle_cid = members.first().map(|(cid, _)| cid.clone());
         let held = detached_component.as_ref().map(|component| {
-            ActivationContextHeld::new(self, handle, component.clone(), carried.take(), members)
+            ActivationContextHeld::new(
+                self,
+                handle,
+                component.clone(),
+                carried.take(),
+                Arc::clone(&members),
+            )
         });
         drop(live_run);
         drop(carried);
@@ -5947,6 +5967,7 @@ impl Runtime {
                 session_id: id.0.clone(),
                 principal: principal_id,
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -5959,17 +5980,13 @@ impl Runtime {
                     .as_ref()
                     .map(|run| run.data_dir.as_path())
                     .or(data_dir.as_deref());
-                let checked = self
-                    .revocation_trust_dir(dir)
-                    .and_then(|dir| load_revocations(&dir))
-                    .and_then(|set| check_members(&held.stop.members, &set));
-                if let Err(refusal) = checked {
+                if let Err(refusal) = self.recheck_launch_members(&held.stop.members, dir) {
                     drop(register_hold);
                     held.finish_instance(CAPSULE_STOPPED, "revoked", true).await;
                     if !self
                         .get_capsule(&id.0)
                         .await
-                        .is_some_and(|row| row.ended_at.is_some() && row.status != CAPSULE_FAILED)
+                        .is_some_and(|row| row.ended_at.is_some() && row.authority_settled)
                     {
                         return Err(ElastosError::Compute(
                             "revoked capsule did not stop cleanly".into(),
@@ -5990,10 +6007,28 @@ impl Runtime {
             return Ok(());
         }
 
-        // Start capsule
+        // Bounded components have no registry row for a sweep to stop.
+        // Close the admission window after compilation and context binding.
+        if !members.is_empty() {
+            if let Err(refusal) = self.recheck_launch_members(&members, data_dir.as_deref()) {
+                let stopped = provider.stop(handle).await;
+                self.release_launch_context(&handle.id).await;
+                stopped?;
+                return Err(StartFailure::Bundle(refusal));
+            }
+        }
         let start = provider.start(handle).await;
         self.release_launch_context(&handle.id).await;
         start.map_err(StartFailure::from)
+    }
+
+    fn recheck_launch_members(
+        &self,
+        members: &BundleMembers,
+        data_dir: Option<&Path>,
+    ) -> std::result::Result<(), BundleRefusal> {
+        let dir = self.revocation_trust_dir(data_dir)?;
+        check_members(members, &load_revocations(&dir)?)
     }
 
     /// The ceiling and, for a component, the principal the bridge holds this
@@ -7280,7 +7315,7 @@ pub(crate) mod tests {
                 home.path(),
                 Vec::new(),
                 admission,
-                LaunchMode::Bounded,
+                LaunchMode::bounded(),
                 None,
             ),
         )
@@ -8193,6 +8228,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: None,
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -11371,7 +11407,7 @@ pub(crate) mod tests {
         )));
     }
 
-    fn v2_home_bytes(kind: &str) -> Vec<u8> {
+    pub(crate) fn v2_home_bytes(kind: &str) -> Vec<u8> {
         let source = include_str!("../../../tests/fixtures/components/v2-resident.wat");
         let source = match kind {
             "trap" => source.replacen(
@@ -12396,6 +12432,7 @@ pub(crate) mod tests {
                 session_id: id,
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -12666,6 +12703,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -12797,6 +12835,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -12937,6 +12976,7 @@ pub(crate) mod tests {
                         session_id: ID.to_string(),
                         principal: None,
                         cause: None,
+                        authority_settled: false,
                         ended_at: None,
                     })
                     .await;
@@ -13251,7 +13291,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    async fn component_entry_is_loaded(runtime: &Runtime, id: &str) -> bool {
+    pub(crate) async fn component_entry_is_loaded(runtime: &Runtime, id: &str) -> bool {
         let provider = runtime
             .component_provider
             .as_ref()

@@ -2835,6 +2835,7 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
             session_id: session.to_string(),
             principal: Some("agent-shadow".to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -3036,6 +3037,7 @@ async fn a_pending_plan_stays_when_its_capsule_is_still_running() {
             session_id: "session:still".to_string(),
             principal: Some(home.owner.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -5690,6 +5692,7 @@ fn planted_capsule(id: &str, agent: &str, ended: bool) -> crate::runtime::Runnin
         session_id: id.to_string(),
         principal: Some(agent.to_string()),
         cause: None,
+        authority_settled: ended,
         ended_at: ended.then(std::time::Instant::now),
     }
 }
@@ -6067,6 +6070,7 @@ async fn a_409_stop_answer_is_signed_failed_and_owed() {
             session_id: "session-no-start".to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -6227,6 +6231,7 @@ async fn register_live(home: &Home, session: &str, agent: &str) {
             session_id: session.to_string(),
             principal: Some(agent.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -6389,6 +6394,7 @@ async fn a_stop_for_one_session_leaves_another_sessions_ask_waiting() {
             session_id: "session-kept".to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;

@@ -1752,6 +1752,7 @@ async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str
             session_id: id.to_string(),
             principal: Some(principal.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         },
     );

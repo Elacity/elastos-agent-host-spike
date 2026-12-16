@@ -212,6 +212,7 @@ pub async fn run_serve(
                         session_id: handle.id.0.clone(),
                         principal: None,
                         cause: None,
+                        authority_settled: false,
                         ended_at: None,
                     };
                     runtime_arc.register_capsule(capsule_info).await;

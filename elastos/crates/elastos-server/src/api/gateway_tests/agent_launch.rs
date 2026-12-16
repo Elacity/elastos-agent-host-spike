@@ -403,6 +403,7 @@ fn plain_host_row(principal: &str) -> crate::runtime::RunningCapsuleInfo {
         session_id: "plain-host-session".to_string(),
         principal: Some(principal.to_string()),
         cause: None,
+        authority_settled: false,
         ended_at: None,
     }
 }
@@ -978,6 +979,7 @@ fn named_row(id: &str, principal: &str) -> crate::runtime::RunningCapsuleInfo {
         session_id: id.to_string(),
         principal: Some(principal.to_string()),
         cause: None,
+        authority_settled: false,
         ended_at: None,
     }
 }

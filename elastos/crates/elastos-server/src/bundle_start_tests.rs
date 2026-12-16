@@ -1990,7 +1990,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let bounded =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
                    args,\n            principal_id,\n            None,\n            \
-                   LaunchMode::Bounded,\n        )";
+                   LaunchMode::Bounded(members, Some(data_dir.to_path_buf())),\n        )";
     assert_eq!(start.matches(bounded).count(), 1);
     let detached =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
@@ -10478,6 +10478,124 @@ async fn shell_enforces_resident_revocation() -> anyhow::Result<()> {
     assert_eq!(listed["capsules"][0]["bundle_cid"], cid);
     assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
     assert_eq!(row.cause.as_deref(), Some("revoked"));
+    Ok(())
+}
+
+// Pause after compilation, when the bridge already holds the launch ceiling.
+#[cfg(unix)]
+async fn withdraw_before_entry<T>(
+    home: &Home,
+    publisher: &SigningKey,
+    cid: &str,
+    start: impl std::future::Future<Output = T>,
+) -> T {
+    let runtime = &home.runtime;
+    let pause = runtime.arm_live_run_await("principal");
+    let withdraw = async {
+        pause.entered.notified().await;
+        let ceilings = runtime.manifest_ceilings_for_test();
+        let id = ceilings.read().unwrap().keys().next().unwrap().clone();
+        record_revocations(home.dir.path(), &[withdrawal(publisher, cid)]).unwrap();
+        pause.release.notify_one();
+        id
+    };
+    let (result, id) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(start, withdraw)
+    })
+    .await
+    .expect("bounded launch reached principal binding");
+    assert!(runtime.context_left_for_test(&id).await.is_empty());
+    assert!(!crate::runtime::tests::component_entry_is_loaded(runtime, &id).await);
+    result
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_cid_refuses_a_pin_withdrawn_after_load() {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = quiet_component();
+    let pin = home
+        .staged("helper", &manifest("helper"), &bytes, &publisher)
+        .await;
+    let root = manifest_pinning("root", &[("helper", &pin)]);
+    let cid = home.staged("root", &root, &bytes, &publisher).await;
+    let start = home.run(&cid, Some(PERSON));
+    let result = withdraw_before_entry(&home, &publisher, &pin, start).await;
+    assert_eq!(
+        result.unwrap_err(),
+        BundleRefusal::Revoked {
+            cid: pin,
+            reason: "Withdrawn".into()
+        }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_folder_refuses_a_root_withdrawn_after_load() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = quiet_component();
+    let mut app = serde_json::from_str(&manifest("bounded"))?;
+    elastos_runtime::signature::sign_capsule(
+        &publisher,
+        &mut app,
+        &elastos_runtime::signature::hash_content(&bytes),
+    )?;
+    let folder = home.bundle("bounded", &serde_json::to_string(&app)?, &bytes);
+    crate::setup::write_install_cid(home.dir.path(), &folder, &folder)?;
+    let cid = bundle_cid(&folder)?;
+    let start = home.runtime.run_local(&folder, vec![]);
+    let result = withdraw_before_entry(&home, &publisher, &cid, start).await;
+    let refused = BundleRefusal::Revoked {
+        cid,
+        reason: "Withdrawn".into(),
+    };
+    assert!(
+        matches!(result, Err(elastos_common::ElastosError::InvalidManifest(ref text)) if text == &refused.to_string()),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_concurrent_trap_does_not_fail_the_revocation_sweep() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let runtime = &home.runtime;
+    let bytes = crate::runtime::tests::v2_home_bytes("trap");
+    let manifest = v2_manifest("traps", serde_json::json!([]));
+    let cid = home
+        .staged_bytes("traps", &manifest, &bytes, &publisher)
+        .await;
+    let outcome = runtime.arm_watch_pause_for_test("outcome-ready");
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = runtime
+        .start_resident_by_bundle(&home.data(), &cid, Some(person))
+        .await?;
+    let id = handle.id.as_str();
+    tokio::time::timeout(Duration::from_secs(20), outcome.entered.notified()).await?;
+    let dir = home.dir.path();
+    record_revocations(dir, &[withdrawal(&publisher, &cid)])?;
+    // Release the trapped worker's outcome after the sweep selects the live row.
+    let stop = runtime.arm_provider_stop_hold(id);
+    let finish = async {
+        stop.entered().await;
+        outcome.release.notify_one();
+        stop.release_one();
+    };
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(runtime.stop_revoked_bundles(dir), finish)
+    })
+    .await?;
+    let row = runtime.get_capsule(id).await.unwrap();
+    assert_eq!(row.status, crate::runtime::CAPSULE_FAILED, "{row:?}");
+    assert!(row.authority_settled);
+    assert!(row.ended_at.is_some());
+    assert!(runtime.context_left_for_test(id).await.is_empty());
+    assert_eq!(stopped?, [id]);
     Ok(())
 }
 

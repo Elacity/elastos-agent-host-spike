@@ -1453,6 +1453,7 @@ pub(crate) mod tests {
             session_id: id.into(),
             principal: Some(principal.into()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         };
         runtime
@@ -4732,6 +4733,7 @@ pub(crate) mod tests {
 
         for (end, outcome) in [(&end_a, peer.as_str()), (&end_b, "completed")] {
             assert_eq!(end.status, "failed", "{end:?}");
+            assert!(!end.authority_settled);
             let cause = end.cause.clone().expect("an end records its cause");
             assert!(cause.contains(outcome), "{cause}");
             assert!(
@@ -9202,6 +9204,7 @@ pub(crate) mod tests {
                 session_id: planted.to_string(),
                 principal: Some(agent.clone()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -10188,6 +10191,40 @@ pub(crate) mod tests {
                 "a build without agents ran the stop handler: {text}"
             );
         }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn gateway_sweeps_a_starting_plane_as_soon_as_coordinates_exist() {
+        use crate::api::agent_plane::{coords_path, publish_coords, watched_runtimes};
+        let home = ProbeLaunch::new(&["a"]).await;
+        let dir = &home.data_dir;
+        let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let publish = || publish_coords(dir, &home.runtime, "http://127.0.0.1:1", "fixture");
+        // A failed atomic rename must leave the Home ready to try again.
+        std::fs::create_dir(coords_path(dir)).unwrap();
+        assert!(publish().is_err());
+        assert!(watched_runtimes(dir).is_empty());
+        std::fs::remove_dir(coords_path(dir)).unwrap();
+
+        // The coordinates are readable, but keep_plane has not yet taken ownership.
+        let starting = publish().unwrap();
+        assert!(coords_path(dir).is_file());
+        let id = home.launch(&home.agents[0]).await.unwrap().0.id;
+        home.wait_running(&id).await;
+        let stopped = gateway::record_home_revocations(dir, &[notice])
+            .await
+            .unwrap();
+        drop(starting);
+        assert!(watched_runtimes(dir).is_empty());
+        if stopped.is_empty() {
+            home.runtime.stop_capsule_by_id(&id).await.unwrap();
+        }
+        assert_eq!(stopped, [id.as_str()]);
+        let row = home.wait_ended(&id).await;
+        assert_eq!(row.cause.as_deref(), Some("revoked"));
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
@@ -11731,6 +11768,7 @@ pub(crate) mod tests {
                 session_id: planted.clone(),
                 principal: Some(agent.clone()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
