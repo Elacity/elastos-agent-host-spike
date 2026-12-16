@@ -136,20 +136,21 @@ impl ManagedStartup {
 }
 
 impl PreparedStartup {
-    fn recheck(&self) -> Result<(LocalRoots, zeroize::Zeroizing<[u8; 32]>)> {
+    fn recheck(&self) -> Result<(LocalRoots, bool, zeroize::Zeroizing<[u8; 32]>)> {
         let (marker, key) = self.startup.checked_marker(Some(&self.marker))?;
+        let completed_marker = marker.completed();
         let roots = self.startup.verify_roots(marker)?;
         // Spend recovery opens the Auth audit lock and can create its parent.
         if matches!(roots, LocalRoots::Ready(_)) {
             self.host.recover_agent_spend();
         }
-        Ok((roots, key))
+        Ok((roots, completed_marker, key))
     }
 
     /// Repeat the infrastructure check under the original guard. Only the
     /// public DID crosses the channel. The host keeps the guard for its lifetime.
     pub(super) fn serve_identity(self) -> Result<(FileLock, LocalRoots)> {
-        let (roots, _) = self.recheck()?;
+        let (roots, ..) = self.recheck()?;
         self.startup.reply()?;
         Ok((self.host, roots))
     }

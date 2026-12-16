@@ -9,7 +9,7 @@ use elastos_server::managed::{
     AdmittedIdentity, CheckLocalhost, LocalhostChecking, LocalhostEvent, LocalhostProfile, Peer,
 };
 use elastos_server::{binaries, gateway_cmd, host_lock::FileLock, local_apps, provider_claims};
-use std::{path::Path, sync::Arc};
+use std::{io::Write, path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use zeroize::{Zeroize, Zeroizing};
@@ -145,6 +145,7 @@ pub(in crate::server_infra) struct InitialCheck {
     startup: Arc<ManagedStartup>,
     pub host: FileLock,
     pub roots: LocalRoots,
+    completed_marker: bool,
     key: Zeroizing<[u8; 32]>,
     pub helper: Option<CheckedExecutable>,
 }
@@ -177,7 +178,7 @@ impl ManagedStartup {
             LocalhostProfile::CheckedHelper => "serve",
         };
         let prepared = self.prepare_guarded(role, addr)?;
-        let (roots, key) = prepared.recheck()?;
+        let (roots, completed_marker, key) = prepared.recheck()?;
         let startup = Arc::new(prepared.startup);
         let (helper, helper_cid) = match expected {
             LocalhostProfile::NoHelper => (None, None),
@@ -207,6 +208,7 @@ impl ManagedStartup {
             startup: startup.clone(),
             host: prepared.host,
             roots,
+            completed_marker,
             key,
             helper,
         };
@@ -226,7 +228,11 @@ impl ManagedStartup {
         elastos_identity::load_existing_device_key(&self.root)
     }
 
-    fn tick(&self, first: Option<Zeroizing<[u8; 32]>>) -> Result<Option<BridgeProviderConfig>> {
+    fn tick(
+        &self,
+        first: Option<Zeroizing<[u8; 32]>>,
+        completed_marker: bool,
+    ) -> Result<Option<BridgeProviderConfig>> {
         let key = match first {
             Some(key) => key,
             None => self.reload()?,
@@ -235,7 +241,13 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let result = migrated_localhost_config(&self.root, &key, Some(&|| self.ensure_roots()));
+        let prepare = || self.ensure_roots();
+        let prepare_roots: Option<&dyn Fn() -> Result<()>> = if completed_marker {
+            None
+        } else {
+            Some(&prepare)
+        };
+        let result = migrated_localhost_config(&self.root, &key, prepare_roots);
         drop(key);
         let (plan, mut config) = match result {
             Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => return Ok(None),
@@ -292,8 +304,9 @@ impl Endpoint {
             )
             .await?;
             local_apps::set_local_apps_refusal(root, Some(sentence.into()));
-            println!("{}", local_apps::local_apps_health_line(sentence));
-            std::io::Write::flush(&mut std::io::stdout())?;
+            let mut stdout = std::io::stdout();
+            let _ = writeln!(stdout, "{}", local_apps::local_apps_health_line(sentence));
+            let _ = stdout.flush();
             match next? {
                 LocalhostEvent::Pending if !pending => pending = true,
                 LocalhostEvent::Refused => return Ok(()),
@@ -319,10 +332,11 @@ impl InitialCheck {
             let owner = startup.clone();
             let initial = first.is_some();
             let input = first.take();
-            let result = tokio::task::spawn_blocking(move || owner.tick(input))
-                .await
-                .context("localhost check stopped")
-                .and_then(|r| r);
+            let result =
+                tokio::task::spawn_blocking(move || owner.tick(input, self.completed_marker))
+                    .await
+                    .context("localhost check stopped")
+                    .and_then(|r| r);
             match result {
                 Ok(Some(config)) if self.helper.is_some() => {
                     return Ok((self.host, Some((config, events))))

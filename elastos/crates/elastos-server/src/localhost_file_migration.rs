@@ -1938,7 +1938,10 @@ pub(crate) fn localhost_provider_bridge_config(
     device_key: &[u8; 32],
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
     #[cfg(unix)]
-    let (_, config) = migrated_localhost_config(data_dir, device_key, None)?;
+    let config = {
+        migrate_localhost_files_to_file_key(data_dir, device_key, None)?;
+        file_key_config(data_dir, device_key)?
+    };
     #[cfg(not(unix))]
     let config = LocalhostBringup::localhost_provider_bridge_config(
         data_dir,
@@ -1948,19 +1951,31 @@ pub(crate) fn localhost_provider_bridge_config(
     Ok(config)
 }
 
-/// Managed startup prepares roots under the migration and file-move locks
-/// before publication. A matching marker only permits validation.
 #[cfg(unix)]
+fn file_key_config(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+) -> anyhow::Result<provider::BridgeProviderConfig> {
+    let key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+    let file_key = hex::encode(&key[..]);
+    Ok(LocalhostBringup::localhost_provider_bridge_config(
+        data_dir, file_key, true,
+    ))
+}
+
+/// A managed tick without permission to prepare roots can only confirm
+/// the existing marker. Decide under the lock before starting any walk.
+#[cfg(all(test, unix))]
 pub(crate) fn migrated_localhost_config(
     data_dir: &Path,
     device_key: &[u8; 32],
     prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<(MarkerPlan, provider::BridgeProviderConfig)> {
-    let plan = migrate_localhost_files_to_file_key(data_dir, device_key, prepare_roots)?;
-    let key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
-    let file_key = hex::encode(&key[..]);
-    let config = LocalhostBringup::localhost_provider_bridge_config(data_dir, file_key, true);
-    Ok((plan, config))
+    let plan = match prepare_roots {
+        None => confirm_completed_marker(data_dir, device_key)?,
+        Some(_) => migrate_localhost_files_to_file_key(data_dir, device_key, prepare_roots)?,
+    };
+    Ok((plan, file_key_config(data_dir, device_key)?))
 }
 
 impl LocalhostBringup {
@@ -2025,6 +2040,10 @@ pub(crate) enum StartupMarker {
 
 #[cfg(all(test, unix))]
 impl StartupMarker {
+    pub(crate) fn completed(&self) -> bool {
+        matches!(self, Self::Published | Self::Checked(MarkerPlan::Keep))
+    }
+
     pub(crate) fn after_migration(plan: MarkerPlan) -> Self {
         match plan {
             MarkerPlan::Write => Self::Published,
@@ -2040,6 +2059,18 @@ fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<Mark
     plan_for_this_home(data_dir, &marker, &file_key)
 }
 
+#[cfg(all(test, unix))]
+fn confirm_completed_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
+    set_migration_root(data_dir);
+    let _lock = acquire_migration_lock(data_dir)?;
+    let plan = startup_marker(data_dir, device_key)?;
+    anyhow::ensure!(
+        matches!(plan, MarkerPlan::Keep),
+        "Local app files changed during startup. Restart Home."
+    );
+    Ok(plan)
+}
+
 /// Runtime already verified the installed identity. Run only the migration,
 /// without building a provider configuration or exporting the file key.
 #[cfg(all(test, unix))]
@@ -2049,22 +2080,11 @@ pub(crate) fn prepare_managed_localhost_files(
     first: Option<&StartupMarker>,
     prepare_roots: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<StartupMarker> {
-    set_migration_root(data_dir);
-    // Once this startup has seen a completed marker, the second check can
-    // only confirm it. A lost marker must not start a new migration.
-    if matches!(
-        first,
-        Some(StartupMarker::Published | StartupMarker::Checked(MarkerPlan::Keep))
-    ) {
-        let _lock = acquire_migration_lock(data_dir)?;
-        let plan = startup_marker(data_dir, device_key)?;
-        anyhow::ensure!(
-            matches!(plan, MarkerPlan::Keep),
-            "Local app files changed during startup. Restart Home."
-        );
-        return Ok(StartupMarker::Checked(plan));
+    if first.is_some_and(StartupMarker::completed) {
+        return confirm_completed_marker(data_dir, device_key).map(StartupMarker::Checked);
     }
 
+    set_migration_root(data_dir);
     // Existing roots leave the walk to bringup. A deferred walk publishes
     // only the pending refusal. Neither case reports a completed marker.
     let result = match encrypted_roots_absent(data_dir) {
