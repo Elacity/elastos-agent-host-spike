@@ -89,8 +89,13 @@ returns before the storage constructor; AC-006-STORAGE remains open. The
 ready-operator rows below prove the operator fixture;
 the grant and effect rows below extend it. Runtime bundle-CID launch stays separate.
 
-`tests/common::write_operator_home` owns the operator fixture for this test and
-the ready-operator tests. It uses `write_component_home`, the shared entry-copy
+`tests/common::write_operator_home` prepares each operator fixture. Cargo can
+give its Linux executable two hard links. The fixture copies the checkout
+Runtime into the fresh root, checks its SHA-256 against the build, then signs
+and starts that single-link copy. When `AGENT_CONFORMANCE_RUNTIME_BINARY`
+names a Runtime, the fixture signs and starts it at its original path.
+
+The fixture uses `write_component_home`, the shared entry-copy
 and stamping helper, which also prepares the CID refusal fixture. The helper
 checks the Home guard and installs executable bytes. For the operator fixture,
 it writes a manifest containing only the repository's `external.localhost-provider`

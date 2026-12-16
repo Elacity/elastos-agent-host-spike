@@ -232,7 +232,7 @@ fn signed_closure_with_paths(
 }
 
 /// Match the folder and deterministic receipts setup installs. A folder past
-/// the walk's total-byte budget is named by its archive CID for release-closure
+/// the walk's byte or leaf limit is named by its archive CID for release-closure
 /// checks and verified component launches. Deliberately invalid archives get
 /// a syntactically valid pin so acquisition, rather than fixture signing,
 /// remains the check under test.
@@ -314,6 +314,9 @@ fn fixture_bundle_cid(
             limit: "total bytes",
             ..
         }) => info["cid"].as_str().unwrap().to_owned(),
+        Err(elastos_bundle_identity::Refusal::FileOverLeafLimit { .. }) => {
+            info["cid"].as_str().unwrap().to_owned()
+        }
         Err(_) => crate::bundle_admission::tests::CID_A.to_owned(),
     }
 }
@@ -3867,6 +3870,7 @@ pub(crate) mod transport {
         pub(crate) static FILES: HashMap<String, Vec<u8>>;
     }
     fn bytes(cid: &str, maximum: usize) -> anyhow::Result<Vec<u8>> {
+        FILES.with(|files| assert!(!files.contains_key("offline"), "offline fetch: {cid}"));
         let bytes = FILES
             .with(|files| files.get(cid).cloned())
             .ok_or_else(|| anyhow::anyhow!("fixture CID missing: {cid}"))?;
