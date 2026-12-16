@@ -374,10 +374,10 @@ pub(super) async fn wallet_app_approval_review(
 ) -> Result<Response, StatusCode> {
     let wallet = require_wallet_app_launch_authority(&state.data_dir, &headers)
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let (view, _) = checked_tx_review(&state, &wallet, &id, None)
+    let review = checked_tx_review(&state, &wallet, &id)
         .await
         .map_err(|_| StatusCode::CONFLICT)?;
-    Ok(private_review(view))
+    Ok(private_review(review.view))
 }
 
 #[derive(Deserialize)]
@@ -397,7 +397,7 @@ pub(super) async fn home_tx_review<const CONFIRM: bool>(
     let auth =
         require_paired_wallet_authority(&state, &headers, WALLET_CAPSULE_ID, &input.wallet_token)
             .map_err(|_| StatusCode::FORBIDDEN)?;
-    let (view, binding) = checked_tx_review(&state, &auth.wallet, &id, None)
+    let CheckedTxReview { view, binding, .. } = checked_tx_review(&state, &auth.wallet, &id)
         .await
         .map_err(|_| StatusCode::CONFLICT)?;
     let key = consent_key(&state.data_dir, &auth.wallet, &id);

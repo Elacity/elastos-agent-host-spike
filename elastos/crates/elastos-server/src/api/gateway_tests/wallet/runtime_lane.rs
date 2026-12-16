@@ -277,6 +277,7 @@ async fn n3_direct_external_approve_refused_existing_routes() {
 struct HandoffProvider {
     recorder: RecordingWalletProvider,
     reply: TokioMutex<Option<Value>>,
+    purchase_poll: Option<tokio::sync::Barrier>,
 }
 
 #[async_trait::async_trait]
@@ -311,8 +312,112 @@ impl Provider for HandoffProvider {
                 }
             }
         }
-        self.recorder.provider.send_raw(request).await
+        let response = self.recorder.provider.send_raw(request).await?;
+        if let Some(poll) = &self.purchase_poll {
+            if response["data"]["result"]["data"]["handoff"].is_object() {
+                poll.wait().await;
+                poll.wait().await;
+            }
+        }
+        Ok(response)
     }
+}
+
+#[tokio::test]
+async fn marketplace_poll_after_approval_preserves_metamask_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let launch = |app| projection_launch_token_for_authority_context(dir.path(), app, &owner);
+    let actor = WALLET_METAMASK_CAPSULE_ID;
+    let market = runtime_wallet_authority_for_app_token(
+        dir.path(),
+        MARKETPLACE_CAPSULE_ID,
+        &launch(MARKETPLACE_CAPSULE_ID),
+    );
+    let bus = Arc::new(HandoffProvider {
+        purchase_poll: Some(tokio::sync::Barrier::new(2)),
+        ..Default::default()
+    });
+    let address = "0x1111111111111111111111111111111111111111";
+    let account_id = format!("wallet:eip155:20:{address}");
+    bus.recorder.provider.accounts.lock().await.push(json!({
+        "account_id":account_id, "principal_id":owner.principal_id, "proof_binding_id":"proof:purchase",
+        "chain_namespace":"eip155:20", "address":address, "proof_type":"siwe", "connector_id":actor,
+        "linked_at":now_ts()
+    }));
+    let state = wallet_chain_test_state_with_shared_wallet_provider(dir.path(), bus.clone()).await;
+    let mut request = RuntimeTransactionRequest {
+        source: NATIVE_TRANSACTION_SOURCE,
+        effect_id: String::new(),
+        request_sha256: "a".repeat(64),
+        account_id,
+        address: address.into(),
+        chain_namespace: "eip155:20".into(),
+        network: "esc-mainnet".into(),
+        to: "0x2222222222222222222222222222222222222222".into(),
+        value: "0x1".into(),
+        data: "0x".into(),
+        approval_reason: "Buy protected content access".into(),
+        metadata: json!({"product_operation":"protected_content_purchase_buy"}),
+    };
+    request.effect_id = exact_runtime_transaction_effect_id(
+        request.source,
+        &owner.principal_id,
+        &request.request_sha256,
+        &transaction_request_binding(&request),
+    )
+    .unwrap();
+    let poll = async || {
+        ensure_exact_runtime_transaction_approval(&state, &market, request.clone())
+            .await
+            .unwrap()
+            .approval_request
+    };
+    let pending = poll().await;
+    let id = pending["request_id"].as_str().unwrap();
+    let app = gateway_router(state.clone());
+    let post = async |action: &str, body: Value| {
+        let req = test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri(format!(
+                "/api/apps/home/wallet-connector/approvals/{id}/{action}"
+            ))
+            .header("x-elastos-home-token", &owner.home_token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{action}: {bytes:?}");
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let mut input =
+        json!({"wallet_token":launch(WALLET_CAPSULE_ID),"payload_hash":pending["payload_hash"]});
+    input["review_id"] = post("review", input.clone()).await["review_id"].clone();
+    post("confirm", input).await;
+    let handoff = post(
+        "handoff",
+        json!({"schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":actor,"connector_token":launch(actor)}),
+    );
+    // Wallet has persisted approval. Let the real purchase poll refresh the effect
+    // before the gateway receives the handoff reply.
+    let refresh = async {
+        let barrier = bus.purchase_poll.as_ref().unwrap();
+        barrier.wait().await;
+        assert_eq!(poll().await["status"], "approved");
+        barrier.wait().await;
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(handoff, refresh)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["handoff"]["payload_hash"], pending["payload_hash"]);
+    assert_eq!(result["handoff"]["transaction"]["value"], request.value);
 }
 
 #[tokio::test]
@@ -504,6 +609,16 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         assert!(handoff().await.is_err());
         let refuse_launches = async |app, field: &str, mut attempt: Value, steps: [&str; 2]| {
             let launch = |who| projection_launch_token_for_authority_context(dir.path(), app, who);
+            // A matching pair passes the launch check but belongs to another session.
+            attempt[field] = json!(launch(&stale));
+            for step in steps {
+                let result = call(&stale.home_token, step, attempt.clone()).await;
+                if step == "handoff" {
+                    assert!(result.is_err(), "{step}");
+                } else {
+                    assert_eq!(result, Err(StatusCode::CONFLICT), "{step}");
+                }
+            }
             for bad in [inbox.clone(), launch(&stale), launch(&other)] {
                 if app == "wallet" {
                     denied(&bad).await;
@@ -522,6 +637,56 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             ["review", "confirm"],
         )
         .await;
+        // Vary one binding at a time. Wallet still lists the request for this session.
+        let grant =
+            crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now_ts())
+                .unwrap();
+        add_second_active_passkey(
+            dir.path(),
+            &authority.principal_id,
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let second = crate::auth::active_passkey_principals(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|p| {
+                p.principal_id == grant.principal_id && p.proof_binding_id != grant.proof_binding_id
+            })
+            .unwrap();
+        let mut new_grant = grant.clone();
+        new_grant.grant_id = format!("grant:{}", uuid_like_token());
+        let mut new_proof = grant.clone();
+        new_proof.proof_binding_id = second.proof_binding_id;
+        for replacement in [new_grant, new_proof] {
+            crate::auth::store_session_grant(dir.path(), replacement.clone()).unwrap();
+            let home =
+                issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &replacement)
+                    .unwrap();
+            let context = home_launch_token_context_from_parts(
+                dir.path(),
+                &replacement.principal_id,
+                &replacement.session_id,
+                Some(&replacement.proof_binding_id),
+                &replacement.grant_id,
+            )
+            .unwrap();
+            let mut attempt = body.clone();
+            attempt["wallet_token"] = json!(issue_home_projection_launch_token_with_context(
+                dir.path(),
+                WALLET_CAPSULE_ID,
+                WALLET_CAPSULE_ID,
+                &context
+            )
+            .unwrap());
+            for step in ["review", "confirm"] {
+                assert_eq!(
+                    call(&home, step, attempt.clone()).await,
+                    Err(StatusCode::CONFLICT),
+                    "{step} with changed authority"
+                );
+            }
+        }
+        crate::auth::store_session_grant(dir.path(), grant).unwrap();
         assert_eq!(post("confirm", body).await.unwrap()["review"], view);
         refuse_launches(actor, "connector_token", args.clone(), ["check", "handoff"]).await;
         // Restore the pending row before either retry so a list mismatch cannot clear consent.
@@ -584,7 +749,9 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             let result = request_handoff().await;
             assert_eq!(handoff_count().await, 0, "approval without consent");
             assert!(bus.reply.lock().await.is_some());
-            assert_eq!(result.unwrap_err().1, "Confirm in Home first");
+            let (status, message) = result.unwrap_err();
+            assert_eq!(message, "Confirm in Home first");
+            assert_eq!(status, StatusCode::CONFLICT);
         };
         // Checking a changed reply requires exactly one approval call.
         let reject_changed_reply = async |error: &str| {

@@ -2495,14 +2495,19 @@ fn validate_extended_transaction_intent_authority(
     Ok(())
 }
 
-// The second result commits to the full snapshot, including the original launch and account proof.
+pub(super) struct CheckedTxReview {
+    pub(super) view: Value,
+    // Commits to the full pending snapshot, including the launch and account proof.
+    pub(super) binding: String,
+    effect: RuntimeTransactionEffect,
+}
+
 pub(super) async fn checked_tx_review(
     state: &GatewayState,
     auth: &RuntimeWalletAuthority,
     id: &str,
-    result: Option<&Value>,
-) -> anyhow::Result<(Value, String)> {
-    use WalletProviderOperationV2::{ListAccounts, ListApprovals};
+) -> anyhow::Result<CheckedTxReview> {
+    use WalletProviderOperationV2::ListApprovals;
     let c = auth.verified_context();
     let error = |(_, e): (_, String)| anyhow::anyhow!(e);
     let store = load_transaction_effect_store(state, c.principal_id()).map_err(error)?;
@@ -2537,33 +2542,67 @@ pub(super) async fn checked_tx_review(
         "Transaction changed"
     );
     let binding = hex::encode(Sha256::digest(serde_json::to_vec(r)?));
-    if let Some(reply) = result {
+    let pending = ListApprovals {
+        include_resolved: false,
+    };
+    let list = runtime_wallet_data(state, auth, pending).await?;
+    let rows = list["approval_requests"].as_array().context("No list")?;
+    let matches = rows.iter().filter(|v| v["request_id"] == id);
+    if !matches.eq([r]) {
+        // Only the connector can retire a verified consent when Wallet changes the record.
+        if c.actor() == WALLET_METAMASK_CAPSULE_ID {
+            take_tx_consent(consent_key(&state.data_dir, auth, id), &binding);
+        }
+        anyhow::bail!("Approval changed");
+    }
+
+    check_tx_account(state, auth, &e, r).await?;
+    let tx = checked_tx_fields(p, chain, None)?;
+    let view = json!({"request_id":id,"payload_hash":hash,"expires_at":e.approval_expires_at,
+        "requesting_app":original.actor,"transaction":tx});
+    Ok(CheckedTxReview {
+        view,
+        binding,
+        effect: e,
+    })
+}
+
+impl CheckedTxReview {
+    pub(super) async fn verify_handoff(
+        self,
+        state: &GatewayState,
+        auth: &RuntimeWalletAuthority,
+        reply: &Value,
+    ) -> anyhow::Result<()> {
+        // A purchase poll may already have saved the approved row. Compare the
+        // reply to the pending snapshot that authorized this specific handoff.
+        let e = &self.effect;
         let approved = &reply["approval_request"];
-        validate_approval_snapshot(&e, auth, approved).map_err(error)?;
+        validate_approval_snapshot(e, auth, approved)
+            .map_err(|(_, error)| anyhow::anyhow!(error))?;
         let h = &reply["handoff"];
+        let chain = e.intent["chain_id"].as_u64().context("Missing chain")?;
         ensure!(
             approved["status"] == "approved"
                 && h["intent"] == "transaction_intent"
-                && h["signer"] == r["address"]
-                && h["payload_hash"] == hash
+                && h["signer"] == approved["address"]
+                && h["payload_hash"] == self.view["payload_hash"]
                 && h["transaction"]["chainId"] == format!("0x{chain:x}"),
             "Handoff changed"
         );
-    } else {
-        let pending = ListApprovals {
-            include_resolved: false,
-        };
-        let list = runtime_wallet_data(state, auth, pending).await?;
-        let rows = list["approval_requests"].as_array().context("No list")?;
-        let matches = rows.iter().filter(|v| v["request_id"] == id);
-        if !matches.eq([r]) {
-            // Only the connector can retire a verified consent when Wallet changes the record.
-            if c.actor() == WALLET_METAMASK_CAPSULE_ID {
-                take_tx_consent(consent_key(&state.data_dir, auth, id), &binding);
-            }
-            anyhow::bail!("Approval changed");
-        }
+        check_tx_account(state, auth, e, approved).await?;
+        checked_tx_fields(&e.intent, chain, Some(&h["transaction"]))?;
+        Ok(())
     }
+}
+
+async fn check_tx_account(
+    state: &GatewayState,
+    auth: &RuntimeWalletAuthority,
+    e: &RuntimeTransactionEffect,
+    r: &Value,
+) -> anyhow::Result<()> {
+    use WalletProviderOperationV2::ListAccounts;
     let live = ListAccounts {
         include_revoked: false,
     };
@@ -2582,6 +2621,10 @@ pub(super) async fn checked_tx_review(
             && e.approval_expires_at > now_ts(),
         "Account or approval changed"
     );
+    Ok(())
+}
+
+fn checked_tx_fields(p: &Value, chain: u64, handoff: Option<&Value>) -> anyhow::Result<Value> {
     let mut tx = json!({"chain_id":chain});
     let gas = [("gas", "gas_limit"), ("gasPrice", "gas_price")];
     let direct = ["from", "to", "data", "nonce", "value"];
@@ -2594,15 +2637,13 @@ pub(super) async fn checked_tx_review(
         if matches!(key, "from" | "to") {
             ensure!(bytes.len() == 20, "Invalid address");
         }
-        if let Some(reply) = result {
-            let sent = decode(&reply["handoff"]["transaction"], key)?;
+        if let Some(transaction) = handoff {
+            let sent = decode(transaction, key)?;
             ensure!(bytes == sent, "Changed {key}");
         }
         tx[field] = p[field].clone();
     }
-    let view = json!({"request_id":id,"payload_hash":hash,"expires_at":e.approval_expires_at,
-        "requesting_app":original.actor,"transaction":tx});
-    Ok((view, binding))
+    Ok(tx)
 }
 
 fn validate_signed_evm_transaction_authority(

@@ -2099,6 +2099,7 @@ fn system_error_response(err: anyhow::Error) -> Response {
     } else if text.contains("model retirement pending")
         || text.contains("model activation pending")
         || text.contains("selection_unavailable")
+        || text == CONFIRM_IN_HOME_FIRST
     {
         StatusCode::CONFLICT
     } else if text.contains("nickname must")

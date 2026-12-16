@@ -262,6 +262,8 @@ pub(in crate::api::gateway) async fn approve_pending_managed_wallet_request(
     })
 }
 
+pub(in crate::api::gateway) const CONFIRM_IN_HOME_FIRST: &str = "Confirm in Home first";
+
 pub(in crate::api::gateway) async fn approve_external_wallet_request(
     state: &GatewayState,
     data_dir: &FsPath,
@@ -285,11 +287,11 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
     if request.connector_id.as_deref() != Some(capsule_id) {
         anyhow::bail!("wallet approval belongs to a different connector");
     }
-    let consent = if metamask && request.intent == "transaction_intent" {
-        let (_, binding) = checked_tx_review(state, authority, request_id, None).await?;
+    let review = if metamask && request.intent == "transaction_intent" {
+        let review = checked_tx_review(state, authority, request_id).await?;
         let key = consent_key(data_dir, authority, request_id);
-        anyhow::ensure!(take_tx_consent(key, &binding), "Confirm in Home first");
-        Some(binding)
+        anyhow::ensure!(take_tx_consent(key, &review.binding), CONFIRM_IN_HOME_FIRST);
+        Some(review)
     } else {
         None
     };
@@ -302,9 +304,8 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
         },
     )
     .await?;
-    if let Some(consent) = consent {
-        let (_, binding) = checked_tx_review(state, authority, request_id, Some(&data)).await?;
-        anyhow::ensure!(binding == consent, "Approval changed");
+    if let Some(review) = review {
+        review.verify_handoff(state, authority, &data).await?;
     } else if metamask && data["handoff"]["intent"] == "transaction_intent" {
         anyhow::bail!("Unreviewed transaction");
     }
