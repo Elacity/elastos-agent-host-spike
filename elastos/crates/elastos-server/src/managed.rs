@@ -184,3 +184,18 @@ pub enum LocalhostCall {
     },
     Shutdown {},
 }
+
+/// The installed Runtime selects both the decrypt helper and its public verifier.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DecryptRequest {
+    Trust { home: Peer },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecryptTrust {
+    pub runtime: Peer,
+    pub issuer: [u8; 32],
+    pub helper_cid: String,
+}

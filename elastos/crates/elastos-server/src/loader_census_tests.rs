@@ -517,7 +517,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
-            "register_protected_content_decrypt_provider",
+            "register_protected_content_decrypt_provider_checked",
             "ProviderBridge::spawn",
             "native provider",
             "checksum",

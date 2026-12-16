@@ -118,7 +118,10 @@ fn model_provider_journal_dir(data_dir: &Path) -> PathBuf {
     model_provider_root_dir(data_dir).join("journal")
 }
 
+#[cfg(not(all(test, unix)))]
 use elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer;
+#[cfg(all(test, unix))]
+use managed_tests::derive_protected_content_runtime_issuer;
 
 fn chain_provider_bridge_config_without_protected_network(
     runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
