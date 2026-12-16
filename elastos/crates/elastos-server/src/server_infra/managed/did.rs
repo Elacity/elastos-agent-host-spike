@@ -54,10 +54,13 @@ async fn register_managed_did(
             reply["status"] == "ok" && reply["data"]["did"] == expected,
             "DID helper identity mismatch"
         );
-        Ok(())
+        Ok::<_, anyhow::Error>(())
     };
     if let Err(error) = verify.await {
-        bridge.shutdown().await?;
+        if let Err(stop) = bridge.shutdown().await {
+            let message = format!("{error}; shutdown failed: {stop}");
+            return Err(error.context(message));
+        }
         return Err(error);
     }
     register_did_provider(registry, provider).await
@@ -71,6 +74,7 @@ mod tests {
         managed_tests::{admit, HOME, LIMIT, RUNTIME},
         tests::did_fixture,
     };
+    use elastos_runtime::provider::ProviderError;
     use elastos_server::{documents::DocumentsProvider, managed::Peer};
     use serde_json::{json, Value};
     use std::{fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path};
@@ -190,6 +194,32 @@ mod tests {
 
     #[tokio::test]
     async fn mismatched_did_helper_is_never_registered() {
+        let error = mismatched_helper(json!({"status":"ok"})).await;
+        assert_eq!(error.to_string(), "DID helper identity mismatch");
+    }
+
+    #[tokio::test]
+    async fn did_verification_error_survives_shutdown_failure() {
+        let error = mismatched_helper(json!({
+            "status":"error", "code":"busy", "message":"stop refused"
+        }))
+        .await;
+        let message = error.to_string();
+        assert!(
+            message.starts_with("DID helper identity mismatch"),
+            "{message}"
+        );
+        assert!(
+            message.contains("shutdown failed") && message.contains("stop refused"),
+            "{message}"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "DID helper identity mismatch"
+        );
+    }
+
+    async fn mismatched_helper(shutdown_reply: Value) -> anyhow::Error {
         let registry = ProviderRegistry::new();
         let (io, probe) = io::duplex(8192);
         let (input, output) = io::split(io);
@@ -213,9 +243,7 @@ mod tests {
             let stop: Value =
                 serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
             assert_eq!(stop["op"], "shutdown");
-            proxy::send(reader.get_mut(), json!({"status":"ok"}))
-                .await
-                .unwrap();
+            proxy::send(reader.get_mut(), shutdown_reply).await.unwrap();
             route
         };
         let (result, route) = timeout(LIMIT, async {
@@ -226,15 +254,12 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "DID helper identity mismatch"
-        );
         assert!(
             route.is_none(),
             "Runtime exposed the helper before GetDid replied"
         );
         assert!(registry.sub_provider_schemes().await.is_empty());
+        result.err().unwrap()
     }
 
     #[tokio::test]
@@ -277,6 +302,59 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_did_request_keeps_provider_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (startup, client) = pair(dir.path());
+        let home = ProviderRegistry::new();
+        let mut stream = startup.endpoint.chain_stream().unwrap();
+        let close = client.stream.try_clone().unwrap();
+        let runtime = async {
+            proxy::line(&mut stream).await.unwrap();
+            proxy::send(stream.get_mut(), (RUNTIME, true))
+                .await
+                .unwrap();
+            // The first request on the wire must be the valid one.
+            let (sender, call): (Peer, Value) =
+                serde_json::from_slice(&proxy::line(&mut stream).await.unwrap()).unwrap();
+            assert_eq!(sender, HOME);
+            assert_eq!(call, json!({"op":"get_did"}));
+            proxy::send(
+                stream.get_mut(),
+                (RUNTIME, json!({"status":"ok","data":"fixture"})),
+            )
+            .await
+            .unwrap();
+        };
+        let caller = async {
+            while home.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // Each NUL takes six bytes in JSON.
+            let oversized =
+                json!({"op":"resolve","did":"\0".repeat(proxy::FRAME as usize / 6 + 1)});
+            let error = home.send_raw("did", &oversized).await.unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::Provider(reason) if reason == "oversized provider frame"),
+                "{error}"
+            );
+            assert_eq!(home.sub_provider_schemes().await, ["did"]);
+            let reply = home
+                .send_raw("did", &json!({"op":"get_did"}))
+                .await
+                .unwrap();
+            assert_eq!(reply["data"], "fixture");
+            close.shutdown(std::net::Shutdown::Both).unwrap();
+        };
+        let (followed, (), ()) = timeout(LIMIT, async {
+            tokio::join!(client.follow_did(HOME, &home), runtime, caller)
+        })
+        .await
+        .unwrap();
+        assert!(followed.is_err());
+        assert!(home.sub_provider_schemes().await.is_empty());
     }
 
     #[tokio::test]
