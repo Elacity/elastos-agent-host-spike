@@ -1452,6 +1452,15 @@ async fn pending_tick_migrates_a_sealed_user_file_after_rollback() {
 
 #[tokio::test]
 async fn pending_root_failure_leaves_the_next_start_free_to_finish() {
+    check_pending_root_failure(false).await;
+}
+
+#[tokio::test]
+async fn closed_home_socket_preserves_the_root_failure() {
+    check_pending_root_failure(true).await;
+}
+
+async fn check_pending_root_failure(close_home: bool) {
     use crate::localhost_file_migration as migration;
 
     let runtime = tempfile::tempdir().unwrap();
@@ -1483,15 +1492,18 @@ async fn pending_root_failure_leaves_the_next_start_free_to_finish() {
     // Public comes after Local and before Users in ensure_file_backed_roots.
     fs::write(root.join("Public"), b"kept").unwrap();
     drop(lease);
-    let (stream, _peer) = UnixStream::pair().unwrap();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    if close_home {
+        drop(peer);
+    }
     let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
         .await
         .unwrap();
-    assert!(result
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("cannot prepare local app folders"));
+    let err = result.err().unwrap();
+    assert!(
+        err.to_string().contains("cannot prepare local app folders"),
+        "{err}"
+    );
     assert!(root.join("Local").is_dir());
     assert!(!root.join("Users").try_exists().unwrap());
     assert!(!marker.try_exists().unwrap());

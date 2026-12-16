@@ -349,7 +349,7 @@ impl InitialCheck {
                 }
                 Err(err) => {
                     local_apps::set_local_apps_refusal(&startup.root, Some(STOPPED.into()));
-                    send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
+                    let _ = send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await;
                     return Err(err);
                 }
                 Ok(None) if initial => {
