@@ -297,6 +297,27 @@ pub(crate) fn shared_home_bundle_and_trust_dir(data_dir: &Path) -> PathBuf {
     crate::api::gateway::home_launch_auth_data_dir(data_dir)
 }
 
+fn reserved_resident_name(name: &str) -> bool {
+    name.starts_with("home")
+        || name.starts_with("wallet")
+        || matches!(
+            name,
+            "system"
+                | "inbox"
+                | "shell"
+                | "people"
+                | "library"
+                | "documents"
+                | "browser"
+                | "marketplace"
+                | "services"
+                | "chat-room"
+                | "assistant"
+                | "archive-manager"
+                | "gba-emulator"
+        )
+}
+
 fn read_trusted_publishers_bounded(
     trust_dir: &Path,
 ) -> Vec<elastos_runtime::bootstrap::TrustedPublisher> {
@@ -5212,7 +5233,8 @@ impl Runtime {
     ///
     /// Admits only a signed `BundleKind::Program` declaring
     /// `elastos:bus@2.0.0`, checks its full pinned closure under one reading of
-    /// trust and the shared walk budget, loads it unsealed so `ui::present`
+    /// trust and the shared walk budget, refuses names reserved by the Home's
+    /// first-party and installed components, and loads it unsealed so `ui::present`
     /// works while `hold_launch_context` enforces `manifest.asks`, and runs it
     /// detached.
     pub async fn start_resident_by_bundle(
@@ -5256,6 +5278,18 @@ impl Runtime {
         } = self
             .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
             .await?;
+        // Judge the same admitted manifest that will be loaded, after the
+        // closure has spent its one shared walk budget and passed trust.
+        let shared_dir = shared_home_bundle_and_trust_dir(data_dir);
+        let installed =
+            crate::api::capsule_inventory::installed_external_component_names(&shared_dir)
+                .ok_or_else(|| {
+                    BundleRefusal::StartFailed("installed component inventory unavailable".into())
+                })?;
+        let name = &starts.manifest().name;
+        if reserved_resident_name(name) || installed.contains(name) {
+            return Err(BundleRefusal::ResidentNameReserved);
+        }
         let bus_contract = starts.bus_contract();
         if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
             return Err(BundleRefusal::NotAComponent(format!(
@@ -11477,6 +11511,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// Compile the shipped guest once per test process. Each caller reads its
+    /// own manifest and admits a private copy of the bytes into its Runtime.
+    #[cfg(unix)]
+    fn documents_fixture() -> (CapsuleManifest, Vec<u8>) {
+        static WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        let source_wasm = source.join("documents.component.wasm");
+        let before = std::fs::read(&source_wasm).ok();
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let bytes = WASM.get_or_init(|| {
+            let built = tempfile::tempdir().unwrap();
+            build_documents_component(&source, built.path());
+            std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
+        });
+        assert_eq!(
+            std::fs::read(&source_wasm).ok(),
+            before,
+            "cargo test rewrote the source component"
+        );
+        (manifest, bytes.clone())
+    }
+
     /// Exercise the shipped guest against the real bridge and protected object
     /// storage, with the same per-document launch binding as Home.
     #[cfg(unix)]
@@ -11538,24 +11595,8 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        // The component is generated, so a clean checkout has only its source.
-        // Build the real guest into this test's directory. The source tree stays
-        // as it was, including when the wasm file is absent.
-        let source_wasm = source.join("documents.component.wasm");
-        let before = std::fs::read(&source_wasm).ok();
-        let built = temp.path().join("component-build");
-        std::fs::create_dir_all(&built).unwrap();
-        build_documents_component(&source, &built);
-        assert_eq!(
-            std::fs::read(&source_wasm).ok(),
-            before,
-            "cargo test rewrote the source component"
-        );
-        let manifest: CapsuleManifest =
-            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let (manifest, bytes) = documents_fixture();
         assert!(manifest.resource_authority_bounds().is_empty());
-        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
         let probe = component
             .load_admitted(bytes.clone(), manifest.clone())
             .await
@@ -11988,20 +12029,7 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        let source_wasm = source.join("documents.component.wasm");
-        let before = std::fs::read(&source_wasm).ok();
-        let built = temp.path().join("component-build");
-        std::fs::create_dir_all(&built).unwrap();
-        build_documents_component(&source, &built);
-        assert_eq!(
-            std::fs::read(&source_wasm).ok(),
-            before,
-            "cargo test rewrote the source component"
-        );
-        let manifest: CapsuleManifest =
-            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
-        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
+        let (manifest, bytes) = documents_fixture();
         let write_doc = |name: &str, body: &str| {
             let object = format!("{root}/Documents/{name}");
             let path = elastos_common::localhost::rooted_localhost_fs_path(
