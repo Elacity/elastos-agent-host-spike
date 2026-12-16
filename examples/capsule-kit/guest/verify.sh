@@ -27,7 +27,8 @@ python3 -I "${KIT_DIR}/../repro/build_entry_test.py"
 python3 -I -B "${KIT_DIR}/../scripts/build_input_test.py"
 python3 -I -B "${KIT_DIR}/../scripts/build_run_test.py"
 cargo build --locked --manifest-path "${KIT_DIR}/../../photo-viewer/bundle/Cargo.toml" --bin capsule-bundle
-python3 -I -B "${KIT_DIR}/../scripts/release_test.py"
+# Name the real release test and its skip reason when host isolation is unavailable.
+python3 -I -B "${KIT_DIR}/../scripts/release_test.py" -v
 python3 -I -B "${KIT_DIR}/../scripts/parity_test.py"
 # The runner's own rules, each broken in a temporary copy: its test must fail.
 python3 -I "${KIT_DIR}/../falsify/plant_falsify_kit.py"
