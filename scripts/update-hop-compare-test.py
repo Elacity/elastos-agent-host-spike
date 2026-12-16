@@ -373,10 +373,13 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(self.evidence()["attempted"])
 
     def test_cache_stage_requires_complete_updater_line(self):
-        for line in ["  Capsule cache unchanged\n", "  Cleared 2 changed cached capsule(s): chat, app-one\n"]:
+        for line in ["  Capsule cache unchanged\n", "  Cleared 2 changed cached capsule(s): chat, app-one\n",
+                     "  Updated 1 cached capsule(s): chat\n", "  Removed 1 cached capsule(s): chat\n"]:
             self.assertTrue(self.evidence(host=line)["cache_stage_observed"])
         for line in ["prefix Capsule cache unchanged", "Capsule cache unchanged later",
-                     "Cleared 1 changed cached capsule", "Cleared 0 changed cached capsule(s): chat"]:
+                     "Cleared 1 changed cached capsule", "Cleared 0 changed cached capsule(s): chat",
+                     "Updated 0 cached capsule(s): chat", "Updated 1 cached capsule(s): ",
+                     "Removed 0 cached capsule(s): chat", "Removed 1 cached capsule(s): "]:
             self.assertFalse(self.evidence(host=line)["cache_stage_observed"])
 
     def test_response_loss_requires_observed_supersession_exit(self):
@@ -1477,7 +1480,8 @@ class CliFixtureTests(unittest.TestCase):
                 "entrypoint_size": document.stat().st_size, "platforms": ["darwin-arm64"],
                 "browser_assets": [{"path": path.relative_to(capsule).as_posix(), "sha256": "sha256:" + observer.digest(path),
                                     "size": path.stat().st_size} for path in sorted((capsule / "browser").rglob("*")) if path.is_file()]}
-        for name, provides in (("ipfs-provider", "elastos://ipfs/*"), ("localhost-provider", "localhost://*")):
+        for name, provides in (("ipfs-provider", "elastos://ipfs/*"), ("localhost-provider", "localhost://*"),
+                               ("object-provider", "elastos://object/*"), ("wallet-provider", "elastos://wallet/meta/status")):
             registry["external"][name]["provider_runtime"] = {"role": "provider", "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider", "provides": provides}
         if observer.CLI_DID_SETUP:
@@ -2038,6 +2042,29 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+            approved = dict(status, id="approved", new_version=self.manifest["new"]["version"])
+            stage = directory / ".tmpfixture"
+            for phase in ("downloading", "verifying"):
+                def updates():
+                    yield from (status, dict(approved, phase="staging"), dict(approved, phase=phase))
+                    (stage / "bin").mkdir(parents=True)
+                    (stage / "bin/ipfs-provider").write_bytes(b"incomplete")
+                    yield dict(approved, phase=phase)
+                    shutil.copyfile(directory / "bin/ipfs-provider", stage / "bin/ipfs-provider")
+                    yield from [dict(approved, phase=phase)] * 2
+                with patch.object(observer, "cli_private_json", side_effect=updates()), patch.object(observer.time, "sleep"):
+                    stop = unittest.mock.Mock(return_value=0)
+                    result = observer.cli_interrupt_update(process, directory, self.manifest, stop)
+                    stop.assert_called_once_with()
+                    self.assertTrue((stage / "bin/ipfs-provider").is_file(), "stopped before support staging")
+                    self.assertEqual(result, ("approved", stage, phase, "bin/ipfs-provider"))
+                shutil.rmtree(stage)
+            with patch.object(observer, "cli_private_json", return_value=dict(approved, phase="restarting")), self.assertRaises(ValueError):
+                observer.cli_interrupt_update(process, directory, self.manifest, lambda: 0)
+            restored = dict(approved, phase="restored")
+            with self.assertRaises(ValueError):
+                observer.cli_observe_initial_home(manager, self.manifest, home, process, restored)
+            observer.cli_observe_initial_home(manager, self.manifest, home, process, restored, recovery_id=approved["id"])
         self.assertTrue(proof["authenticated_health"])
         self.assertEqual(proof["home_url"], "http://[::1]:8090/home/")
         self.assertEqual(proof["host"], identities[45002])
@@ -3107,14 +3134,25 @@ class CliFixtureTests(unittest.TestCase):
         installer_status = (f"ElastOS {following} needs the install command once; this Home cannot apply it itself. "
                             "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
         refusals = {case: {"status": "passed"} for case in observer.CLI_REFUSALS}
+        data = {name: {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True,
+                       "root_encrypted": True, "sentinels_match": True, "localhost_file_sha256": hashlib.sha256(
+                           b"My Home upgrade document.\n").hexdigest(), "theme": "auto", "revision": 1}
+                for name in ("before", "rollback", "cutover", "next", "undo")}
+        data["undo"].update(theme="light", revision=2)
+        data["localhost_file_sha256_matches"] = True
         return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
                 "old": {"version": pinned}, "new": {"version": new},
+                "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
                 "previous_release": {"version": pinned},
                 "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
+                    "user_data_zero_loss": data,
+                    "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
                     "system": {"did_provider_started": True, "provider_warnings": {"new": []},
                                "published_system": {"phase": "updated", "from": pinned, "to": new},
                                "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True},
                                "stages": {"refused": {"current_version": new},
+                                          "retry-offer": {"current_version": pinned, "new_version": new},
+                                          "post-update-item": {"theme": "light", "revision": 2},
                                           "installer-offer": {"current_version": new, "changes": "Fixture unknown-kind"},
                                           "installer-required": {"current_version": new, "status": installer_status},
                                           "next-updated": {"current_version": following}}},
@@ -3144,6 +3182,178 @@ class CliFixtureTests(unittest.TestCase):
                 undo["refused_unsigned_rollback"].update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 observer.cli_check_result(changed, "x86_64-linux")
+
+    def test_user_data_sentinels_match_the_original_fixture(self):
+        root, manifest = self.assert_generated_signed_fixture()
+        directory = root / "copied-consumer" / observer.CLI_DATA
+        observer.cli_check_sentinels(manifest, directory)
+        for name in ("config/fixture.json", "state/sentinel", "capsules/sentinel/data"):
+            path = directory / name
+            original = path.read_bytes()
+            path.write_bytes(b"changed")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                observer.cli_check_sentinels(manifest, directory)
+            path.write_bytes(original)
+
+    def test_check_result_requires_user_data_zero_loss(self):
+        result = dict(self.hop_result(self.v3_start(), "3.0.0", "3.0.1"), target_version="3.0.0")
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        stages = home["system"]["stages"]
+        proof = home.pop("user_data_zero_loss", {})
+        def refused(case):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                observer.cli_check_result(result, "x86_64-linux")
+        refused("missing")
+        home["user_data_zero_loss"] = dict(proof, localhost_file_sha256_matches=False)
+        refused("file changed")
+        home["user_data_zero_loss"] = proof
+        for obj, key in [(stages, "retry-offer"), (home, "interruption"), *((proof, k) for k in proof)]:
+            with patch.dict(obj):
+                del obj[key]
+                refused(key)
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+        for stage in ("before", "rollback", "cutover", "next", "undo"):
+            for field in proof[stage]:
+                value = {"theme": "dark", "revision": 3, "localhost_file_sha256": "b" * 64}.get(field, False)
+                with patch.dict(proof[stage], {field: value}):
+                    refused((stage, field))
+
+    def test_check_result_rejects_a_staged_prefix_that_is_not_an_inventory_file(self):
+        result = self.hop_result()
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        for staged in ("bin/wallet-provider-missing", "capsules/library/", "capsules/library/.",
+                       "capsules/library/browser", "capsules/library/nonexistent", "capsules/library/browser/./index.html"):
+            with self.subTest(staged=staged):
+                home["interruption"]["staged"] = staged
+                with self.assertRaisesRegex(ValueError, "support staging"):
+                    observer.cli_check_result(result, "x86_64-linux")
+        for staged in ("bin/wallet-provider", "capsules/library/browser/index.html"):
+            home["interruption"]["staged"] = staged
+            self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+            with patch.dict(result, candidate_support=[name for name in result["candidate_support"] if name != staged]), \
+                    self.assertRaisesRegex(ValueError, "support staging"):
+                observer.cli_check_result(result, "x86_64-linux")
+
+    def test_v202_controller_can_stage_candidate_provider_metadata(self):
+        root, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
+        for release in ("old", "new"):
+            registry = observer.cli_json(root / manifest["publications"][release]["components"])
+            self.assertLessEqual({"library", "object-provider", "wallet-provider"},
+                                 set(registry["profiles"]["home"]["components"]) & registry["external"].keys())
+        for name in ("object-provider", "wallet-provider"):
+            self.assertIn("capsule_metadata", registry["external"][name])
+            info = registry["external"][name]["capsule_metadata"]["platforms"]["darwin-arm64"]
+            with observer.tarfile.open(root / manifest["setup"]["artifacts"][info["release_path"]]) as archive:
+                raw = archive.extractfile(name + "/capsule.json").read()
+                self.assertEqual(raw, (Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_bytes())
+                # v2.0.2 setup.rs:2017,4183 parses ProviderAuthority (manifest.rs:955) before transaction.prepare.
+                self.assertEqual(set(json.loads(raw)["authority"]), {"reason", "capabilities", "audit_events"},
+                                 f"v2.0.2 rejects {name} authority before cutover")
+
+    def test_system_reads_the_original_document_after_each_restart(self):
+        source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
+        functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
+        script = r"""
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
+const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
+const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
+const currentPasskey = () => reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
+const refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
+const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
+const page = { screenshot: async () => {}, reload: async () => {} };
+const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
+  ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
+const updated = installed_version => ({ shown: true, installed_version, status: `Updated to ${installed_version}. Reload Home to finish.` });
+const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
+let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports;
+const readSystemUpdateState = () => states.shift();
+const capsuleFrameForTarget = () => ({locator: () => ({evaluate: async () => {}}),
+  evaluate: fn => fn === readSystemUpdateState ? fn() : null});
+const openDesktopAppWindow = async () => ({evaluate: (fn, args) => fn(args)});
+const files = {}, writeFileSync = (name, text) => { files[name] = text; };
+const renameSync = (tmp, name) => { if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]); };
+function browserApi(_, token, path, opts) {
+  if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
+  // The export restores Profile coverage, as the Recovery Kit hand-off does.
+  // A status read after that export no longer shows the planted loss.
+  const lostProfile = corrupt === "profile_coverage" && rows.before && recoveryExports < 2;
+  const actions = lostProfile ? ["download_recovery_kit_with_profile"] : [];
+  return {ok: true, body: opts ? appearance : {appearance, principal_id: "owner", localhost_root: root,
+    protection_configured: true, root_encrypted: !(corrupt === "encryption" && rows.before),
+    recovery_configured: true, recovery_download_available: true, required_actions: actions}};
+}
+async function checkSystemRecoveryExport(_, frame, user, bind) {
+  recoveryExports += 1;
+  const expected = {principal_id: user.principal_id, localhost_root: root};
+  let recoveryPhrase = "phrase-kept-in-memory";
+  if (rows.before && corrupt === "phrase") recoveryPhrase = undefined;
+  if (rows.before && corrupt === "phrase_changed") recoveryPhrase = "phrase-removed";
+  const bundle = {...expected, schema: "elastos.full-recovery-bundle/v1", included: {data_kit: true, people_identity: true},
+    data_kit: {...expected, schema: "elastos.recovery-kit/v1", data_key_id: "key",
+      protector_id: "protector:recovery:owner", recovery_phrase: recoveryPhrase,
+      salt: "s".repeat(43), nonce: "n".repeat(16),
+      encrypted_root_descriptor: "aes-256-gcm:v1:" + "d".repeat(16) + ":" + "c".repeat(64),
+      wrapped_data_key: "wrapped-key-kept-in-memory"},
+    people_identity: {schema: "elastos.people.recovery-identity/v1", profile_authority_bundle: {
+      schema: "elastos.profile-authority-bundle/v1", profile_signing_seed_hex: "a".repeat(64),
+      signed_profile: {signature: "b".repeat(128),
+        payload: {profile_did: corrupt === "profile" && reads === 2 ? "did:key:zother" : "did:key:zowner"}}}}};
+  if (rows.rollback && !rows.cutover) {
+    for (const field of ["salt", "nonce", "encrypted_root_descriptor", "signature"]) {
+      const owner = field === "signature" ? bundle.people_identity.profile_authority_bundle.signed_profile : bundle.data_kit;
+      if (corrupt === field) delete owner[field];
+      if (corrupt === field + "_changed") owner[field] = owner[field].slice(0, -1) + "0";
+    }
+  }
+  await readRecoveryExportDownload({createReadStream: () => [Buffer.from(JSON.stringify(bundle))]}, expected, bind);
+  return {download_deleted: true, virtual_step_up_checked: true};
+}
+async function fetch(path, options) {
+  assert.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
+  if (options.method === "PUT") {
+    [doc, writes] = [options.body, writes + 1];
+    return Response.json({status: "ok"});
+  }
+  assert(path.startsWith("/api/provider/object/download/raw?"));
+  return new Response(++reads === corrupt ? "changed" : doc);
+}
+const failures = {profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
+  encryption: /lost protected storage/, profile_coverage: /Profile coverage/, phrase: /recovery phrase/,
+  phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
+  signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
+  encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
+for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
+  const retry = corrupt !== null;
+  process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
+  [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
+  const first = offer("new", "2.0.2", "3.0.0");
+  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
+    offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
+    offer("next"), updated("3.0.1")];
+  if (!retry) states.splice(2, 1);
+  const run = checkSystemUpdate(page, passkey);
+  if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
+  else {
+    await run;
+    assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
+    if (retry) console.log(JSON.stringify(rows));
+  }
+}
+"""
+        raw = subprocess.check_output(
+            ["node", "--input-type=module"], input=functions + script, text=True, timeout=10)
+        self.assertNotIn("phrase-kept-in-memory", raw)
+        self.assertNotIn("phrase-removed", raw)
+        self.assertNotIn("wrapped-key-kept-in-memory", raw)
+        self.assertNotIn("protector:recovery:owner", raw)
+        rows = json.loads(raw)
+        self.assertIn("rollback", rows)
+        home = self.hop_result()["paths"]["m1-install"]["checks"]["initial-home"]
+        proof = {k: dict(v, sentinels_match=True) for k, v in rows.items()} | {"localhost_file_sha256_matches": True}
+        self.assertEqual(proof, home["user_data_zero_loss"])
+        observer.cli_check_user_data(proof, home["system"]["stages"])
 
     def test_v3_target_selects_the_first_hop_and_checks_both_versions(self):
         with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
@@ -3832,7 +4042,8 @@ class CliFixtureTests(unittest.TestCase):
         self.manifest["initial_home"] = {"files": []}
         self.freeze()
         owned_roots = {}
-        def initial_home(manager, manifest, home, evidence, publish_next, root):
+        def initial_home(manager, manifest, home, evidence, publish_next, root, recover=None):
+            self.assertTrue(callable(recover))
             for name in ("ipfs-provider", "kubo"):
                 target = "bin/" + name
                 path = str(home / observer.CLI_DATA / target)
@@ -4389,7 +4600,7 @@ class PreviousReleaseInstallTests(unittest.TestCase):
                 external[name] = {"install_path": "capsules/" + name, "platforms": {"*": signed}}
             else:
                 metadata = {"install_path": "capsules/" + name, "platforms": {"*": signed}}
-        for name in ("ipfs-provider", "localhost-provider", *observer.CLI_PROTECTED_PROVIDERS, "custody-provider"):
+        for name in ("ipfs-provider", "localhost-provider", "object-provider", "wallet-provider", *observer.CLI_PROTECTED_PROVIDERS, "custody-provider"):
             natives[name] = b"native " + name.encode()
             put((installed if name in home_components else optional) / "bin" / name, natives[name], 0o755)
             external[name] = {"install_path": "bin/" + name, "platforms": {self.PLATFORM: entry(
