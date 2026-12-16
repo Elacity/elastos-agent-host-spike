@@ -113,10 +113,14 @@ test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", asyn
     const r = await runtimeView(t, app, { approvals: [request], entries: [entry] });
     if(app==="inbox")await r.frame.getByText("Site in Browser", { exact: true }).waitFor();
     const origin = r.frame.getByText(app==="wallet"?new URL(request.requesting_origin).host:request.requesting_origin, { exact: true });
-    assert.equal(await origin.count(), 1);
-    assert.equal(await origin.evaluate(el => el.tagName), "SPAN");
-    assert.equal(await origin.evaluate(el => el.dir), "auto");
-    assert.equal(await origin.evaluate(el => getComputedStyle(el).unicodeBidi), "isolate");
+    // Wallet replaces the request cards when market data arrives. Resolve the
+    // current origin on each poll and check all properties on the same span.
+    await t.waitFor(async () => {
+      const sites = await origin.evaluateAll(nodes => nodes.map(el => ({
+        tagName: el.tagName, dir: el.dir, unicodeBidi: getComputedStyle(el).unicodeBidi,
+      })));
+      assert.deepEqual(sites, [{ tagName: "SPAN", dir: "auto", unicodeBidi: "isolate" }]);
+    }, { timeout: 5000 });
     const state = intent === "transaction_intent" ? "transaction" : intent === "browser_typed_data_sign" ? "typed-data" : "request";
     await r.capture(`${app}-${state}-external-light-window.png`);
     const canonical = "https://shop_sub.example:8443";
