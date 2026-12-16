@@ -880,6 +880,16 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed_spend_tests.rs",
+      "name": "decrypt-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed_spend_tests.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/server_infra/managed_tests.rs",
       "name": "decrypt-provider",
       "slice": 3

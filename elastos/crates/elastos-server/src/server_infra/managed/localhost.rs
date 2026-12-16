@@ -399,7 +399,6 @@ async fn send_event(events: &mut UnixStream, runtime: Peer, event: LocalhostEven
     Ok(events.write_all(&data).await?)
 }
 
-super::super::managed_tests::with_localhost_helper! {
 use super::proxy::FRAME;
 use elastos_runtime::provider::ProviderBridge;
 
@@ -476,9 +475,7 @@ async fn spawn_localhost(
             && config.encryption_key.bytes().all(|b| b.is_ascii_hexdigit()),
         "localhost file encryption key must contain exactly 64 hexadecimal characters"
     );
-    super::super::spawn_allow_listed_provider("localhost-provider", helper, root, config)
-        .await
-        .map_err(anyhow::Error::from)
+    super::super::managed_tests::launch_probe(helper, root, config).await
 }
 
 async fn serve_helper(
@@ -944,5 +941,4 @@ mod tests {
         assert_eq!(home, VERIFY_FAILED);
         assert_eq!(runtime, home);
     }
-}
 }
