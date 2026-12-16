@@ -294,7 +294,8 @@ impl Provider for HandoffProvider {
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-        // Supply one reply at the bus boundary. Any second approval reaches the recorder.
+        // Record once at entry, including approvals answered by the scripted reply.
+        self.recorder.requests.lock().await.push(request.clone());
         if request["op"] == WALLET_BUS_OPERATION {
             let mut reply = self.reply.lock().await;
             if reply.is_some() {
@@ -310,7 +311,7 @@ impl Provider for HandoffProvider {
                 }
             }
         }
-        self.recorder.send_raw(request).await
+        self.recorder.provider.send_raw(request).await
     }
 }
 
@@ -523,11 +524,15 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         .await;
         assert_eq!(post("confirm", body).await.unwrap()["review"], view);
         refuse_launches(actor, "connector_token", args.clone(), ["check", "handoff"]).await;
+        // Restore the pending row before either retry so a list mismatch cannot clear consent.
+        confirm().await;
         call(&wallet, "reject", json!({})).await.unwrap();
         assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
-        assert!(handoff().await.is_err());
         provider.approvals.lock().await[0] = original.clone();
-        assert!(handoff().await.is_err(), "reject must clear consent");
+        assert!(
+            handoff().await.is_err(),
+            "Wallet rejection must clear consent"
+        );
         confirm().await;
         call(
             &inbox,
@@ -537,7 +542,6 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         .await
         .unwrap();
         assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
-        // Restore the exact pending row before the first retry to isolate consent removal.
         provider.approvals.lock().await[0] = original.clone();
         assert!(
             handoff().await.is_err(),
@@ -574,27 +578,37 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         assert!(post("confirm", old).await.is_err());
         assert!(handoff().await.is_err());
 
-        // Reuse the accepted reply, varying only the returned value or the pending intent.
-        let refuse_reply = async |reply: Value, error: &str| {
+        // Without fresh consent, even a scripted approval must stay queued.
+        let refuse_without_consent = async |reply: Value| {
             *bus.reply.lock().await = Some(reply);
+            let result = request_handoff().await;
+            assert_eq!(handoff_count().await, 0, "approval without consent");
+            assert!(bus.reply.lock().await.is_some());
+            assert_eq!(result.unwrap_err().1, "Confirm in Home first");
+        };
+        // Checking a changed reply requires exactly one approval call.
+        let reject_changed_reply = async |error: &str| {
             let (_, message) = request_handoff().await.unwrap_err();
             assert!(bus.reply.lock().await.is_none(), "{error}");
-            assert_eq!(handoff_count().await, 0, "{error}");
+            assert_eq!(handoff_count().await, 1, "{error}");
             assert_eq!(message, error);
+            bus.recorder.clear_requests().await;
         };
         provider.approvals.lock().await[0] = original.clone();
-        confirm().await;
         let reply = json!({"approval_request":approved, "handoff":success["handoff"]});
         let mut changed = reply.clone();
         changed["handoff"]["transaction"]["value"] = json!("0x2");
-        refuse_reply(changed, "Changed value").await;
+        refuse_without_consent(changed).await;
+        confirm().await;
+        reject_changed_reply("Changed value").await;
 
+        refuse_without_consent(reply).await;
         assert_eq!(
             post("check", args.clone()).await.unwrap()["intent"],
             "transaction_intent"
         );
         provider.approvals.lock().await[0]["intent"] = json!("browser_personal_sign");
-        refuse_reply(reply, "Unreviewed transaction").await;
+        reject_changed_reply("Unreviewed transaction").await;
     }
 }
 
