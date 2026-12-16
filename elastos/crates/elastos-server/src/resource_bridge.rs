@@ -7555,14 +7555,16 @@ pub(crate) mod tests {
             expected_counts(&[("elastos-server/src/runtime.rs", 1)]),
             "BridgePrincipal::from_admission callers"
         );
-        // The accessors: routes read the typed launcher for admission and
-        // audit; Runtime and supervisor each read it at their own boundary.
-        // Definitions are excluded.
+        // The accessors: routes read the typed launcher for agent admission
+        // and audit, plus `resident_launch`'s audit-owner read; Runtime reads
+        // and unwraps it once at each typed-principal boundary (`run_signer`
+        // and `start_resident_by_bundle_observed`); supervisor reads it at its
+        // own boundary. Definitions are excluded.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
-                ("elastos-server/src/api/routes.rs", 2),
-                ("elastos-server/src/runtime.rs", 1),
+                ("elastos-server/src/api/routes.rs", 3),
+                ("elastos-server/src/runtime.rs", 2),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "principal_str uses"
@@ -7570,7 +7572,7 @@ pub(crate) mod tests {
         assert_eq!(
             production_counts("into_bridge_principal_string"),
             expected_counts(&[
-                ("elastos-server/src/runtime.rs", 1),
+                ("elastos-server/src/runtime.rs", 2),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "into_bridge_principal_string uses"
@@ -7678,7 +7680,9 @@ pub(crate) mod tests {
                     ("elastos-server/src/run_cmd.rs", 1),
                 ][..],
             ),
-            ("start_loaded", &[("elastos-server/src/runtime.rs", 2)][..]),
+            // `run_signer`, `start_by_bundle`, and `start_resident_by_bundle`
+            // (detached Bus v2 resident start by CID).
+            ("start_loaded", &[("elastos-server/src/runtime.rs", 3)][..]),
             (
                 "start_local_admitted",
                 &[("elastos-server/src/runtime.rs", 1)][..],
@@ -14025,9 +14029,9 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // Home frame read, Documents press, and typed-button press
-                // each take the Home token context. Resident frame routes
-                // admit an attach shell.
+                // Home frame read, Documents press, the shared frame press
+                // and submit helper, active-shell token and background image.
+                // Resident frame routes admit an attach shell.
                 ("elastos-server/src/api/gateway_home_system.rs", 5),
                 ("elastos-server/src/api/gateway_home_token.rs", 3),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),

@@ -5,8 +5,10 @@
 
 // What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
+const unavailableFrame = { nodes: [] };
+let nextWidgetId = 0;
 
-export function paintFrame(root, frame, readImage, press, authorized) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, change) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -15,24 +17,45 @@ export function paintFrame(root, frame, readImage, press, authorized) {
       ? frame.revision
       : 0;
   // The same document from the same app is not painted again, so focus and
-  // a screen reader's place stay where they were. Keep revision and press
-  // current so a button press never sends a stale revision. A lost sign-in
-  // paints again, and the buttons of that paint refuse the press.
-  const seen = app + "\n" + JSON.stringify(nodes);
+  // a screen reader's place stay where they were. All controls use the
+  // current revision. Only the same app and sign-in can reuse a draft.
+  const unavailable = frame === unavailableFrame;
+  const seen = JSON.stringify([app, nodes, unavailable]);
   const last = painted.get(root);
   const signedIn = typeof authorized !== "function" || authorized();
-  if (last && last.seen === seen && signedIn) {
+  const sameSession = last && last.app === app && signedIn &&
+    (typeof last.authorized !== "function" || last.authorized());
+  if (sameSession && last.seen === seen) {
     const revisionChanged = last.revision !== revision;
+    const submitChanged = last.submit !== submit;
+    const changeChanged = last.change !== change;
     last.revision = revision;
     last.press = press;
+    last.submit = submit;
+    last.change = change;
     last.authorized = authorized;
-    if (revisionChanged) reenableConfirmedButtons(last);
+    if (revisionChanged) {
+      reenableConfirmedButtons(last);
+      rearmControls(last);
+      // A new revision retires an open confirmation so it cannot send the previous one.
+      dismissModals(last);
+    }
+    if (revisionChanged || changeChanged) refreshChoices(last.items);
+    if (revisionChanged || submitChanged) {
+      for (const draft of last.drafts.values()) draft.refresh();
+    }
     if (nodes.length === 0) root.setAttribute("hidden", "");
     else root.removeAttribute("hidden");
     return;
   }
+  // A repaint retires an open confirmation. Focus moves to the opener that
+  // replaces it, after the old opener is gone.
+  const dismissedAction = last ? dismissModals(last, false) : null;
   if ((last && last.app !== app) || app === "") clearStatus(root, doc);
   const activeEl = doc && doc.activeElement ? doc.activeElement : null;
+  const drafts = sameSession ? last.drafts : new Map();
+  const focusedDraft = activeEl && Array.from(drafts.values()).find(draft => draft.editor === activeEl);
+  const selection = focusedDraft && [activeEl.selectionStart, activeEl.selectionEnd];
   const activeClose = Boolean(
     activeEl &&
       activeEl.dataset &&
@@ -52,8 +75,7 @@ export function paintFrame(root, frame, readImage, press, authorized) {
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
   const canReuse = Boolean(
-    last &&
-      last.app === app &&
+    sameSession &&
       last.target === target &&
       last.readImage === readImage &&
       Array.isArray(last.items),
@@ -61,8 +83,27 @@ export function paintFrame(root, frame, readImage, press, authorized) {
   const reused = new Set();
   const nextItems = [];
   const urls = [];
+  const modals = [];
+  const tabGroups = [];
+  const controls = [];
+  const previousTabs = sameSession && Array.isArray(last.tabGroups) ? last.tabGroups : [];
   // Inside a named region the app's headings start below Home's own h2.
   const shift = app === "" ? 0 : 2;
+  const read = {
+    readImage,
+    app,
+    urls: [],
+    shift,
+    root,
+    drafts,
+    press: typeof press === "function" ? press : null,
+    previousTabs,
+    activeElement: activeEl,
+    restoreTabFocus: null,
+    modals,
+    tabGroups,
+    controls,
+  };
   for (let i = 0; i < nodes.length; i += 1) {
     const block = nodes[i];
     const key = JSON.stringify(block);
@@ -71,11 +112,28 @@ export function paintFrame(root, frame, readImage, press, authorized) {
       reused.add(oldItem);
       nextItems.push(oldItem);
       for (const url of oldItem.urls) urls.push(url);
+      if (Array.isArray(oldItem.tabGroups)) {
+        for (const group of oldItem.tabGroups) tabGroups.push(group);
+      }
+      if (Array.isArray(oldItem.modals)) {
+        for (const modal of oldItem.modals) modals.push(modal);
+      }
+      if (Array.isArray(oldItem.controls)) {
+        for (const control of oldItem.controls) controls.push(control);
+      }
     } else {
       const blockUrls = [];
-      const read = { readImage, app, urls: blockUrls, shift, root };
+      read.urls = blockUrls;
+      read.choices = [];
+      const groupsBefore = tabGroups.length;
+      const modalsBefore = modals.length;
+      const controlsBefore = controls.length;
       const el = paintBlock(doc, block, read);
-      nextItems.push({ key, el, urls: blockUrls });
+      const item = { key, el, urls: blockUrls, choices: read.choices };
+      if (tabGroups.length > groupsBefore) item.tabGroups = tabGroups.slice(groupsBefore);
+      if (modals.length > modalsBefore) item.modals = modals.slice(modalsBefore);
+      if (controls.length > controlsBefore) item.controls = controls.slice(controlsBefore);
+      nextItems.push(item);
       for (const url of blockUrls) urls.push(url);
     }
   }
@@ -90,17 +148,24 @@ export function paintFrame(root, frame, readImage, press, authorized) {
       for (const url of last.urls) forgetUrl(url);
     }
   }
-  painted.set(root, {
+  const paint = {
     seen,
     app,
     revision,
     press,
+    submit,
+    change,
+    drafts,
     authorized,
     readImage,
     target,
     items: nextItems,
     urls,
-  });
+    modals,
+    tabGroups,
+    controls,
+  };
+  painted.set(root, paint);
   box(target);
   if (target !== root) box(root);
   // Home's Close control is not part of the document. A paint keeps it.
@@ -131,6 +196,22 @@ export function paintFrame(root, frame, readImage, press, authorized) {
     }
   }
   restoreFrameClose(target, chrome);
+  refreshChoices(nextItems);
+  for (const [action, draft] of drafts) {
+    if (unavailable) {
+      // A failed read hides the panel but does not replace the app's document.
+      draft.editor = null;
+      draft.refresh = () => {};
+    } else if (!containsNode(target, draft.editor)) {
+      drafts.delete(action);
+    } else {
+      draft.refresh();
+      if (draft === focusedDraft && draft.editor !== activeEl && !draft.editor.disabled) {
+        draft.editor.focus({ preventScroll: true });
+        draft.editor.setSelectionRange(...selection);
+      }
+    }
+  }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
   if (activeAction !== null) {
@@ -164,6 +245,16 @@ export function paintFrame(root, frame, readImage, press, authorized) {
       }
     }
   }
+  if (read.restoreTabFocus && typeof read.restoreTabFocus.focus === "function") {
+    read.restoreTabFocus.focus({ preventScroll: true });
+  }
+  // A rebuilt document gets fresh presses. Reused tabs and confirmations
+  // keep their elements, so rearm them the way a new control starts.
+  rearmControls(paint);
+  if (sameSession && dismissedAction !== null) {
+    const opener = modals.find((modal) => modal.action === dismissedAction)?.opener;
+    if (opener && !opener.disabled) opener.focus({ preventScroll: true });
+  }
 }
 
 function buttonStillShown(state, button) {
@@ -179,6 +270,19 @@ function reenableConfirmedButtons(state) {
     if (tag !== "button") continue;
     el.disabled = false;
   }
+}
+
+function rearmControls(state) {
+  if (!state || !Array.isArray(state.controls)) return;
+  for (const control of state.controls) control.rearm();
+}
+
+function dismissModals(state, restoreFocus = true) {
+  let action = null;
+  for (const modal of state.modals) {
+    if (modal.close(restoreFocus)) action = modal.action;
+  }
+  return action;
 }
 
 function ensureButtonStatus(button, doc) {
@@ -331,6 +435,10 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "status_badge") return paintStatusBadge(doc, block);
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "toggle" || kind === "select") return paintChoice(doc, block, read);
+  if (kind === "tabs") return paintTabs(doc, block, read);
+  if (kind === "modal-confirm") return paintConfirm(doc, block, read);
+  if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
     button.type = "button";
@@ -382,6 +490,373 @@ function paintBlock(doc, block, read, depth = 1) {
     return button;
   }
   return spans(doc.createElement("p"), [], doc);
+}
+
+function refreshChoices(items) {
+  for (const item of items) {
+    for (const refresh of item.choices) refresh();
+  }
+}
+
+function paintChoice(doc, block, { root, choices }) {
+  const toggle = block.kind === "toggle";
+  const wrapper = box(doc.createElement("div"));
+  const label = spans(doc.createElement("label"), block.spans, doc);
+  const control = box(doc.createElement(toggle ? "input" : "select"));
+  if (toggle) {
+    control.type = "checkbox";
+  } else {
+    for (const id of block.options) {
+      const option = doc.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      control.appendChild(option);
+    }
+  }
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  label.appendChild(control);
+  wrapper.appendChild(label);
+  wrapper.appendChild(status);
+  const current = () => {
+    const state = painted.get(root);
+    return state && state.app && root.dataset.app === state.app &&
+      containsNode(state.target, control) && (!state.authorized || state.authorized())
+      ? state : null;
+  };
+  const restore = () => {
+    if (toggle) control.checked = block.checked;
+    else control.value = block.selected;
+  };
+  let shownRevision;
+  let sent = false;
+  choices.push(() => {
+    const state = current();
+    if (state && shownRevision !== state.revision) {
+      shownRevision = state.revision;
+      sent = false;
+      restore();
+      status.textContent = "";
+    }
+    control.disabled = sent || block.disabled !== false || typeof block.action !== "string" ||
+      !state || !state.revision || typeof state.change !== "function";
+  });
+  // Native controls emit one change for keyboard and pointer. The Runtime
+  // accepts one event per action and revision, even if a reply is lost.
+  control.onchange = async () => {
+    const state = current();
+    if (control.disabled || !state) return;
+    const value = toggle ? control.checked : control.value;
+    if (toggle ? typeof value !== "boolean" : !block.options.includes(value)) {
+      restore();
+      return;
+    }
+    const { app, revision, change } = state;
+    sent = true;
+    control.disabled = true;
+    status.textContent = "";
+    try {
+      await change({ app, revision, action: block.action, value });
+    } catch (error) {
+      const latest = current();
+      if (latest?.revision !== revision) return;
+      restore();
+      const retry = !error?.status || error.status === 503;
+      sent = !retry;
+      control.disabled = sent || typeof latest.change !== "function";
+      status.textContent = retry
+        ? "Home could not confirm this change. Try again."
+        : "This control is no longer available.";
+    }
+  };
+  return wrapper;
+}
+
+// The same revision and action gate applies to each declared press control.
+function pressControl(control, read, status) {
+  let attempt = 0;
+  let retryable = false;
+  let locked = control.disabled !== false || !read.press || typeof control.action !== "string";
+  const api = {
+    get locked() {
+      return locked;
+    },
+    get retryable() {
+      return retryable;
+    },
+    rearm() {
+      attempt += 1;
+      locked = control.disabled !== false || !read.press || typeof control.action !== "string";
+      retryable = false;
+      status.textContent = "";
+      if (typeof api.afterRearm === "function") api.afterRearm();
+    },
+    shown() {
+      const state = painted.get(read.root);
+      const currentApp =
+        read.root && read.root.dataset && read.root.dataset.app
+          ? String(read.root.dataset.app)
+          : "";
+      if (!state || state.app !== currentApp || state.app === "") return false;
+      if (typeof state.authorized === "function" && !state.authorized()) return false;
+      return Array.isArray(state.controls) && state.controls.includes(api);
+    },
+    async send() {
+      if (locked || !api.shown()) return;
+      const { app, revision, press } = painted.get(read.root);
+      if (typeof press !== "function" || revision <= 0) return;
+      // A repaint can rearm this same element while its reply is in flight.
+      const sent = ++attempt;
+      const current = () => sent === attempt && api.shown() && painted.get(read.root).revision === revision;
+      locked = true;
+      retryable = false;
+      status.textContent = "";
+      try {
+        const result = await press({ app, revision, action: control.action }, current);
+        if (!result?.retry) return;
+      } catch {
+        // A rejected press and an explicit retry have the same recovery.
+      }
+      if (!current()) return;
+      locked = false;
+      retryable = true;
+      status.textContent = "Home could not confirm this action. Try again.";
+    },
+  };
+  if (Array.isArray(read.controls)) read.controls.push(api);
+  return api;
+}
+
+function statusLine(doc) {
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  return status;
+}
+
+function paintTabs(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const list = box(doc.createElement("div"));
+  list.setAttribute("role", "tablist");
+  list.setAttribute("aria-label", "Tabs");
+  list.style.display = "flex";
+  list.style.flexWrap = "wrap";
+  list.style.gap = "0.25rem";
+  wrap.appendChild(list);
+  const id = "home-frame-tabs-" + ++nextWidgetId;
+  const status = statusLine(doc);
+  const items = Array.isArray(block.tabs) ? block.tabs : [];
+  const key = JSON.stringify(items.map(({ spans, action }) => [spans, action]));
+  const prior = read.previousTabs?.[read.tabGroups.length];
+  const previous = prior?.key === key ? prior : null;
+  const group = { key, selected: previous?.selected ?? 0, tabs: [] };
+  read.tabGroups.push(group);
+  const tabs = (group.tabs = items.map((item, index) => {
+    const tab = spans(doc.createElement("button"), item.spans, doc);
+    const panel = spans(doc.createElement("div"), item.content, doc);
+    const control = pressControl(item, read, status);
+    tab.type = "button";
+    tab.id = id + "-tab-" + index;
+    panel.id = id + "-panel-" + index;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", panel.id);
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", tab.id);
+    panel.tabIndex = 0;
+    const select = () => {
+      const selected = group.selected === index;
+      tab.tabIndex = selected ? 0 : -1;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.style.textDecoration = selected ? "underline" : "";
+      panel.hidden = !selected;
+    };
+    tab.onclick = () => activate(index, true);
+    tab.onkeydown = (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const direction = doc.defaultView?.getComputedStyle(list).direction === "rtl" ? -1 : 1;
+      const step = event.key === "ArrowRight" ? direction : event.key === "ArrowLeft" ? -direction : 0;
+      const next =
+        event.key === "Home"
+          ? 0
+          : event.key === "End"
+            ? tabs.length - 1
+            : step
+              ? (index + step + tabs.length) % tabs.length
+              : -1;
+      if (next < 0) return;
+      event.preventDefault();
+      return activate(next);
+    };
+    select();
+    list.appendChild(tab);
+    wrap.appendChild(panel);
+    if (read.activeElement && previous?.tabs[index]?.tab === read.activeElement) {
+      read.restoreTabFocus = tab;
+    }
+    if (read.activeElement && previous?.tabs[index]?.panel === read.activeElement) {
+      read.restoreTabFocus = panel;
+    }
+    return { tab, panel, select, control };
+  }));
+  wrap.appendChild(status);
+  function activate(index, retry = false) {
+    if (!tabs[index].control.shown()) return;
+    tabs[index].tab.focus();
+    if (index === group.selected) {
+      return retry && tabs[index].control.retryable ? tabs[index].control.send() : undefined;
+    }
+    group.selected = index;
+    for (const entry of tabs) entry.select();
+    return tabs[index].control.send();
+  }
+  return wrap;
+}
+
+function paintConfirm(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const opener = spans(doc.createElement("button"), block.spans, doc);
+  const dialog = box(doc.createElement("dialog"));
+  const content = box(doc.createElement("div"));
+  const prompt = spans(doc.createElement("p"), block.prompt, doc);
+  const status = statusLine(doc);
+  const control = pressControl(block, read, status);
+  prompt.id = "home-frame-confirm-" + ++nextWidgetId;
+  dialog.setAttribute("aria-labelledby", prompt.id);
+  dialog.style.padding = "0";
+  content.style.padding = "1rem";
+  opener.type = "button";
+  opener.disabled = control.locked;
+  opener.setAttribute("aria-haspopup", "dialog");
+  control.afterRearm = () => {
+    opener.disabled = control.locked;
+    opener.setAttribute("aria-disabled", String(control.locked));
+  };
+  const cancel = box(doc.createElement("button"));
+  const confirm = box(doc.createElement("button"));
+  cancel.type = "button";
+  confirm.type = "button";
+  cancel.textContent = "Cancel";
+  confirm.textContent = "Confirm";
+  content.appendChild(prompt);
+  content.appendChild(cancel);
+  content.appendChild(confirm);
+  dialog.appendChild(content);
+  wrap.appendChild(opener);
+  wrap.appendChild(dialog);
+  wrap.appendChild(status);
+  const close = (restoreFocus = true) => {
+    if (!dialog.open) return false;
+    dialog.close();
+    if (restoreFocus !== false && control.shown()) opener.focus();
+    return true;
+  };
+  read.modals.push({ action: block.action, opener, close });
+  let outside = false;
+  opener.onclick = () => {
+    if (!control.shown() || control.locked || dialog.open) return;
+    outside = false;
+    dialog.showModal();
+    cancel.focus();
+  };
+  cancel.onclick = close;
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    close();
+  };
+  dialog.onpointerdown = (event) => {
+    outside = event.target === dialog;
+  };
+  dialog.onclick = (event) => {
+    if (outside && event.target === dialog) close();
+    outside = false;
+  };
+  confirm.onclick = async () => {
+    if (!dialog.open) return;
+    close();
+    const pending = control.send();
+    opener.setAttribute("aria-disabled", "true");
+    await pending;
+    opener.setAttribute("aria-disabled", String(control.locked));
+  };
+  return wrap;
+}
+
+const maxSubmitBytes = 1000;
+
+function paintComposer(doc, block, { root, drafts }) {
+  const action = block.action;
+  const draft = drafts.get(action) ?? { text: "", pending: false };
+  drafts.set(action, draft);
+  const form = box(doc.createElement("form"));
+  const label = spans(doc.createElement("label"), block.spans, doc);
+  const editor = box(doc.createElement("textarea"));
+  editor.maxLength = maxSubmitBytes;
+  editor.value = draft.text;
+  label.appendChild(editor);
+  form.appendChild(label);
+  const button = box(doc.createElement("button"));
+  button.type = "submit";
+  button.textContent = "Send";
+  form.appendChild(button);
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  form.appendChild(status);
+  const current = () => {
+    const state = painted.get(root);
+    return state && state.drafts.get(action) === draft && draft.editor === editor &&
+      state.app && root.dataset.app === state.app && (!state.authorized || state.authorized())
+      ? state : null;
+  };
+  const refresh = () => {
+    const state = current();
+    const available = block.disabled === false && typeof action === "string" &&
+      state && state.revision > 0 && typeof state.submit === "function";
+    editor.disabled = !available;
+    editor.readOnly = draft.pending;
+    button.disabled = !available || draft.pending || draft.sent === state.revision;
+    if (editor.value !== draft.text) editor.value = draft.text;
+    status.textContent = draft.message || "";
+  };
+  draft.refresh = refresh;
+  draft.editor = editor;
+  editor.oninput = () => {
+    if (current() && !draft.pending) {
+      draft.text = editor.value;
+      draft.message = "";
+      status.textContent = "";
+    }
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const state = current();
+    if (button.disabled || !state) return;
+    const { app, revision, submit } = state;
+    const text = editor.value;
+    if (new TextEncoder().encode(text).length > maxSubmitBytes) {
+      draft.message = "Use at most 1,000 UTF-8 bytes.";
+      refresh();
+      return;
+    }
+    draft.text = text;
+    draft.pending = true;
+    draft.message = "";
+    refresh();
+    try {
+      await submit({ app, revision, action, text });
+      draft.sent = revision;
+      draft.text = "";
+    } catch {
+      draft.message = "Home could not confirm the send. Your draft is still here.";
+    } finally {
+      draft.pending = false;
+      draft.refresh();
+    }
+  };
+  editor.onkeydown = (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (event.repeat) event.preventDefault();
+    else return form.onsubmit(event);
+  };
+  return form;
 }
 
 function displayLimits() {
@@ -573,7 +1048,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
   };
-  const setStatus = (message) => {
+  let retryCurrent;
+  const setStatus = (message, canRetry) => {
+    retryCurrent = canRetry;
     const el = statusNode(root, root && root.ownerDocument, options.status);
     if (el) el.textContent = message;
   };
@@ -587,14 +1064,16 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   };
   const handlePress =
     typeof options.press === "function"
-      ? async (payload) => {
+      ? async (payload, isCurrent) => {
           const currentApp = () =>
             root.dataset && root.dataset.app ? String(root.dataset.app) : "";
           const handled = { handled: true };
-          if (!payload || !payload.app || currentApp() !== payload.app) return handled;
+          const retry = { handled: true, retry: true };
+          if (!payload || !payload.app || currentApp() !== payload.app) return retry;
+          const current = () => currentApp() === payload.app && (!isCurrent || isCurrent());
           try {
             const answer = await Promise.resolve(options.press(payload));
-            if (currentApp() !== payload.app) return handled;
+            if (!current()) return handled;
             const status =
               answer && typeof answer.status === "number"
                 ? answer.status
@@ -607,6 +1086,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
                 : answer && typeof answer.text === "string"
                   ? answer.text
                   : "";
+            if (!current()) return handled;
             const text = rawText.trim();
             if (status === 204 || (answer && answer.ok)) {
               setStatus("");
@@ -625,12 +1105,13 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
                 return handled;
               }
             }
-            setStatus(text || "Could not complete that action. Try again.");
+            setStatus(text || "Could not complete that action. Try again.", isCurrent);
+            return retry;
           } catch {
-            if (currentApp() !== payload.app) return handled;
-            setStatus("Could not reach Home. Try again.");
+            if (!current()) return handled;
+            setStatus("Could not reach Home. Try again.", isCurrent);
+            return retry;
           }
-          return handled;
         }
       : undefined;
   const tick = async () => {
@@ -661,11 +1142,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
+      if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       failures += 1;
       if (failures >= 2) {
-        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized);
+        paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
       }
     } finally {
       clearDeadline(timer);

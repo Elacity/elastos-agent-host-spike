@@ -123,6 +123,8 @@ pub enum BundleRefusal {
     /// The admitted component could not be compiled or started, or it ended
     /// in an error. Everything before this passed.
     StartFailed(String),
+    /// The admitted resident name belongs to a first-party or installed component.
+    ResidentNameReserved,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -189,6 +191,7 @@ impl BundleRefusal {
             BundleRefusal::ManifestInvalid(_) => "bundle_manifest_invalid",
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
+            BundleRefusal::ResidentNameReserved => "resident_name_reserved",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
@@ -248,6 +251,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::ManifestInvalid(why) => write!(f, "{code}: {why}"),
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
+            BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {
@@ -588,6 +592,7 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
         Refusal::InvalidRootPath { .. } => "bundle_walk_invalid_root_path",
         Refusal::OverBudget { .. } => "bundle_walk_over_budget",
         Refusal::PinRefused { .. } => "bundle_walk_pin_refused",
+        Refusal::ManifestReplaced => "bundle_walk_manifest_replaced",
         Refusal::NotALabCid { .. } => "bundle_walk_not_a_cid",
         Refusal::NameMismatch { .. } => "bundle_walk_name_mismatch",
     };
@@ -603,22 +608,45 @@ pub(crate) struct WalkedBundle {
     pub report: WalkReport,
 }
 
+impl WalkedBundle {
+    pub(crate) fn admitted_cid(&mut self, expected: &str) -> Result<LabCid, BundleRefusal> {
+        let asked = expected
+            .parse()
+            .map_err(|error: Refusal| BundleRefusal::CidFormInvalid(error.to_string()))?;
+        crate::stage_cmd::identity_for_asked(
+            &self.bundle,
+            &mut self.report,
+            &asked,
+            BUNDLE_WALK_BUDGET,
+        )
+    }
+}
+
 /// Copy a bounded folder walk only when it still has its admitted identity.
 pub fn snapshot_admitted_folder(
     source: &Path,
     expected: &str,
     destination: &Path,
 ) -> anyhow::Result<()> {
-    let bundle = walk_folder(source, BUNDLE_WALK_BUDGET)?.bundle;
-    let cid = bundle.cid().to_string();
-    if cid != expected {
+    let mut walked = walk_folder(
+        source,
+        crate::stage_cmd::folder_walk_budget(BUNDLE_WALK_BUDGET, true),
+    )?;
+    let cid = walked.admitted_cid(expected)?;
+    if cid.to_string() != expected {
         return Err(BundleRefusal::CidMismatch {
             asked: expected.to_owned(),
-            computed: cid,
+            computed: cid.to_string(),
         }
         .into());
     }
-    for entry in bundle.entries() {
+    // The admitted identity omitted the transport manifest. The snapshot is
+    // those signed bytes, not the publication file beside them.
+    let omit_transport = cid != walked.bundle.cid();
+    for entry in walked.bundle.entries() {
+        if omit_transport && entry.path == crate::content::CONTENT_OBJECT_MANIFEST_PATH {
+            continue;
+        }
         let path = destination.join(&entry.path);
         std::fs::create_dir_all(path.parent().expect("bundle entry has a parent"))?;
         std::fs::write(path, &entry.content)?;
@@ -981,18 +1009,20 @@ pub(crate) async fn admit_capsule(
             trust,
             expected_cid,
         } => {
-            let CapsuleSource::HeldWalk(_, walked) = source else {
+            let CapsuleSource::HeldWalk(_, mut walked) = source else {
                 return Err(BundleRefusal::ManifestInvalid(
                     "standalone admission requires a folder".into(),
                 ));
             };
-            let cid = walked.bundle.cid();
-            if let Some(asked) = expected_cid.filter(|asked| **asked != cid) {
-                return Err(BundleRefusal::CidMismatch {
-                    asked: asked.to_string(),
-                    computed: cid.to_string(),
-                });
-            }
+            let cid = match expected_cid {
+                Some(asked) => crate::stage_cmd::identity_for_asked(
+                    &walked.bundle,
+                    &mut walked.report,
+                    asked,
+                    budget,
+                )?,
+                None => walked.bundle.cid(),
+            };
             let signature =
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
             admit_module_record(&walked.bundle, &signature.signer_did)?;

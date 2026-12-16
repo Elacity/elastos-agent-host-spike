@@ -1,4 +1,4 @@
-//! `elastos build-capsule`: build a Bus v2 capsule without a Runtime checkout.
+//! `elastos capsule build` and `elastos build-capsule` build a Bus v2 capsule in place.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,8 +14,28 @@ const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
 
+pub struct BuildOptions {
+    pub dir: PathBuf,
+    pub out: Option<PathBuf>,
+    pub json: bool,
+}
+
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
-    let dir = dir.canonicalize()?;
+    run_with_options(BuildOptions {
+        dir,
+        out: None,
+        json: false,
+    })
+}
+
+pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
+    match (options.out.is_some(), options.json) {
+        (true, true) => anyhow::bail!("capsule build does not support --out and --json yet"),
+        (true, false) => anyhow::bail!("capsule build does not support --out yet"),
+        (false, true) => anyhow::bail!("capsule build does not support --json yet"),
+        (false, false) => {}
+    }
+    let dir = options.dir.canonicalize()?;
     let entry = checked_entry(&dir)?;
     contained_output(&dir, &entry)?;
     // One byte past the embedded contract is enough to tell a longer file
