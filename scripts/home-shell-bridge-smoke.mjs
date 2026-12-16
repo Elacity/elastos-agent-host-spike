@@ -386,7 +386,7 @@ globalThis.window = {
       return bytes;
     },
   },
-  location: { href: "http://localhost:61180/apps/home/", origin: "http://localhost:61180" },
+  location: { href: "http://localhost:61180/apps/home/", origin: "http://localhost:61180", host: "localhost:61180" },
   localStorage: {
     getItem: (key) => localStorageValues.get(key) || null,
     removeItem: (key) => localStorageValues.delete(key),
@@ -767,7 +767,7 @@ globalThis.fetch = async (url, init = {}) => {
         if (heldTransaction) throw Error("Finish the current wallet transaction first.");
         heldTransaction = handoff.transaction;
         handoff = {...common, intent:handoff.intent, status:handoff.status, chain_id:heldTransaction.chainId,
-          generation: ["Add","Direct"].includes(bridgeChoice) ? null : generation};
+          ...(["Add","Direct"].includes(bridgeChoice) ? {generation:null} : {generation, bridge_host:"127.0.0.1:61180"})};
       }
     } else {
       handoff = {
@@ -2039,11 +2039,18 @@ for (const [label, mode] of [["Use the Home bridge", "bridge"], ["Use my walletâ
   bridgeChoice = label;
   consent = structuredClone(txReview);
   const choice = label === "Provider error" ? "Use the Home bridge" : label;
+  let question;
   FakeElement.prototype.showModal = function () {
+    question = this.children[0].textContent;
     this.children.find(b => b.textContent === choice).onclick({isTrusted:true});
   };
   const start = injectedProviderCalls.length, before = requests.length, id = "choice-" + before;
   const payload = await approveTransaction(id);
+  if (!["Add", "Direct"].includes(label)) {
+    assert(question?.includes("127.0.0.1:61180") && !/localhost|\/chain\//.test(question),
+      "Show the registered RPC host even when Home opens through its alias", question);
+  }
+  if (label === "Cancel") assert(payload.error === "Home could not release the transaction. Request a new review.", label);
   const control = requests.slice(before).findLast(r => r.url.endsWith("/bridge"))?.body;
   if (label === "Add") assert(chainAdded && requests.slice(before).some(r => r.body?.action === "finish") && !JSON.stringify(payload).includes("/chain/esc/private"), label);
   assert(control?.action === (mode ? "release" : "cancel") && control.id === txReview.request_id && control.payload_hash === payloadHash

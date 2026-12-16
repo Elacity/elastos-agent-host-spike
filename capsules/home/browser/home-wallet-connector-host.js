@@ -497,12 +497,12 @@ async function completeBitcoinApproval(provider, connectorToken, handoff) {
   return Object.freeze({ status: "completed", effect: "signature" });
 }
 
-function chooseRpc(wallet, chain) {
+function chooseRpc(wallet, chain, bridgeHost) {
   return new Promise(resolve => {
     const dialog = document.createElement("dialog"), question = document.createElement("p");
     dialog.className = "home-prompt-card";
     dialog.style.margin = "auto";
-    question.textContent = `Check the RPC for ${chain} in ${wallet}. Choose the Home bridge if it uses ${window.location.host}. This choice leaves your wallet settings unchanged.`;
+    question.textContent = `Check the RPC for ${chain} in ${wallet}. Choose the Home bridge if it uses ${bridgeHost}. This choice leaves your wallet settings unchanged.`;
     dialog.setAttribute("aria-label", "Choose the RPC for this transaction");
     dialog.append(question);
     const finish = mode => { dialog.remove(); resolve(mode); };
@@ -525,7 +525,9 @@ async function releaseTransaction(provider, handoff, chains, selected, control) 
   const added = await ensureProviderChain(provider, target, chains, control);
   const generation = added ? added.generation : handoff.generation;
   let mode = added ? "bridge" : "wallet_rpc";
-  if (!added && generation) mode = await chooseRpc(selected?.name || "MetaMask", requireEvmChain(chains, target).chainName);
+  if (!added && generation) {
+    mode = await chooseRpc(selected?.name || "MetaMask", requireEvmChain(chains, target).chainName, handoff.bridge_host);
+  }
   if (!mode || normalizeChainId(await provider.request({method:"eth_chainId"})) !== target) throw new Error();
   await approvalSigner(provider, handoff);
   const reply = await control("release", {payload_hash, mode, generation:mode === "bridge" ? generation : undefined});
@@ -621,9 +623,11 @@ function requireHandoffResponse(response, connectorId, requestId) {
   ];
   const transaction = handoff?.intent === "transaction_intent";
   const held = transaction && !Object.hasOwn(handoff, "transaction");
+  const registered = held && handoff.generation !== null;
   const expectedKeys = transaction
     ? [...commonKeys, ...(held ? ["chain_id", "generation"] : ["transaction"])]
     : [...commonKeys, "message", "signature_type"];
+  if (registered) expectedKeys.push("bridge_host");
   if (
     !hasExactKeys(handoff, expectedKeys)
     || handoff.schema !== "elastos.wallet.webconnect_handoff/v1"
@@ -648,7 +652,9 @@ function requireHandoffResponse(response, connectorId, requestId) {
     if (
       handoff.status !== "awaiting_wallet_transaction"
       || (held ? !["0x14", "0x2105"].includes(handoff.chain_id)
-        || !(handoff.generation === null || /^[a-f0-9]{64}$/.test(handoff.generation))
+        || (registered && (!/^[a-f0-9]{64}$/.test(handoff.generation)
+          || typeof handoff.bridge_host !== "string"
+          || !/^(?:localhost|127\.0\.0\.1|\[::1\]):[0-9]{1,5}$/.test(handoff.bridge_host)))
         : !validTransaction(handoff.transaction, handoff.signer))
     ) {
       throw new Error("Runtime returned an invalid EVM transaction handoff.");

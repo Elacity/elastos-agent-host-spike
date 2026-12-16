@@ -168,7 +168,11 @@ export function startExtensionWindow(kind, homeClipboard) {
     }
     // R5 has no consumed-but-unsent state. Reuse its outcome/card/Close parts
     // once, with a closed local copy override. No control retries this request.
-    if (refusal) {
+    if (refusal?.cause === 'release') {
+      root.dataset.state = 'transaction-cancelled-before-send';
+      feedbackText(root.querySelector('.connection-status'), ['Transaction cancelled before sending.']);
+      feedbackText(root.querySelector('.connection-notice'), ['Request a new review to try again.']);
+    } else if (refusal) {
       root.dataset.state = 'request-consumed';
       root.dataset.extensionFeedback = 'consumed';
       const wallet = kind === 'metamask' ? 'your wallet' : 'UniSat';
@@ -312,10 +316,12 @@ export function startExtensionWindow(kind, homeClipboard) {
       } else if (message === 'Wallet did not switch to the Runtime-selected chain.') {
         preflightFailure = 'request-network-declined';
       }
-      if (preflightFailure) {
+      const cancelled = kind === 'metamask' && action.kind === 'approve' && selected?.transaction
+        && message === 'Home could not release the transaction. Request a new review.';
+      if (preflightFailure || cancelled) {
         providerAvailability = 'found';
         if (action.kind === 'approve') {
-          refusal = { id: selected.id, cause: preflightFailure === 'request-unsendable' ? 'account' : 'network',
+          refusal = { id: selected.id, cause: cancelled ? 'release' : preflightFailure === 'request-unsendable' ? 'account' : 'network',
             address: selected.address, network: kind === 'unisat' ? 'Bitcoin mainnet' : networkName(requestNetworks.get(selected.id)), knownIds: requests.map(request => request.request_id) };
           fixedOutcome = true; stage = 'request-consumed';
           requests = requests.filter(request => request.request_id !== selected.id);

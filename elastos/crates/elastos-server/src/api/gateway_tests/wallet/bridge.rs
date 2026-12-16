@@ -549,6 +549,15 @@ async fn tls_handshake_and_routing_in_memory() {
         .await
         .unwrap();
     let listener = Listener(endpoint(), f.state.clone());
+    // A loopback client can start a TLS record and then stop writing.
+    let (mut stalled, server) = duplex(65536);
+    stalled.write_all(&[0x16]).await.unwrap();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let result = listener.clone().select(peer, server, home.clone()).await;
+    assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed().as_secs(), 5);
+    tokio::time::resume();
     let (mut client, server) = duplex(65536);
     client.write_all(&[0x16]).await.unwrap();
     assert!(listener
@@ -837,6 +846,9 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         home(id, "handoff", handoff_input.clone()).await
     };
     assert_eq!(result["handoff"]["transaction"].is_object(), pin.is_none());
+    if result["handoff"]["generation"].is_null() {
+        assert!(result["handoff"].get("bridge_host").is_none());
+    }
     let saved =
         || transaction_effect_store_for_test(state, &owner.principal_id)["effects"][0].clone();
     let mode = saved()["external_dispatch"]["mode"].clone();
@@ -1097,7 +1109,9 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             assert!(f.control(release.clone()).await.is_none());
         } else {
             assert_eq!(result["handoff"]["generation"], generation);
+            assert_eq!(result["handoff"]["bridge_host"], HOST);
             assert!(!result.to_string().contains(&url));
+            assert!(!result.to_string().contains(url.rsplit('/').next().unwrap()));
         }
         release["mode"] = json!("bridge");
         release["generation"] = json!("00".repeat(32));

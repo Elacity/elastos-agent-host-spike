@@ -526,7 +526,11 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                 let chain = tx.chain_id.clone();
                 let owner = authority.context.principal_id();
                 if let Some(Extension(ep)) = &pin {
-                    reply["generation"] = json!(ep.generation(&state.data_dir, owner, &chain));
+                    let generation = ep.generation(&state.data_dir, owner, &chain);
+                    if generation.is_some() {
+                        reply["bridge_host"] = json!(ep.bridge_host());
+                    }
+                    reply["generation"] = json!(generation);
                 }
                 let pending = PendingHandoff {
                     wallet: authority.wallet,

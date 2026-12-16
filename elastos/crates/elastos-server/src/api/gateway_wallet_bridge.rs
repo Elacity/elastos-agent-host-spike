@@ -35,9 +35,16 @@ impl Endpoint {
         origin == self.0 || home_alias(&self.0).as_deref() == Some(origin)
     }
 
+    pub(super) fn bridge_host(&self) -> Option<&str> {
+        let host = self.0.strip_prefix("http://")?;
+        let (name, port) = host.rsplit_once(':')?;
+        port.parse::<u16>().ok()?;
+        matches!(name, "127.0.0.1" | "localhost" | "[::1]").then_some(host)
+    }
+
     fn registration(&self, chain: &str) -> anyhow::Result<(String, String)> {
         let pin = self.1.context("profile")?;
-        let host = self.0.strip_prefix("http://").context("Home")?;
+        let host = self.bridge_host().context("Home")?;
         let network = match chain {
             "0x14" => "esc",
             "0x2105" => "base",
@@ -46,7 +53,7 @@ impl Endpoint {
         let prefix = format!("https://{host}/chain/{network}");
         Ok((format!("{pin} {prefix}"), prefix))
     }
-    // A known chain needs only the generation, never a second copy of the private URL.
+    // A known chain needs the generation and display host, never the private URL.
     pub(super) fn generation(&self, data: &FsPath, owner: &str, chain: &str) -> Option<String> {
         let (key, _) = self.registration(chain).ok()?;
         Some(hex::encode(records(data, owner, None).ok()?.get(&key)?.1))
@@ -119,7 +126,8 @@ impl Listener {
         let service = MakeService::<_, axum::extract::Request>::make_service(&mut app, peer)
             .await
             .unwrap();
-        let (stream, service) = tls.accept(socket, service).await?;
+        let (stream, service) =
+            timeout(Duration::from_secs(5), tls.accept(socket, service)).await??;
         Ok((Box::new(stream), service))
     }
 }

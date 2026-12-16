@@ -10,6 +10,52 @@ const recordedReject=recordings.cases.find(c=>c.id==='MM-7-known-reject').snapsh
 assert.equal(recordedReject.code,4001);assert.equal(recordedReject.constructor,'Object');
 const skip=engine=>windowTestOptions(engine).skip;
 for(const engine of ['chromium','webkit']) {
+  test(`${engine} MetaMask: cancelling the RPC choice closes the request before send`,{skip:skip(engine)},async t=>{
+    const browser = await playwright[engine].launch({headless:true});
+    t.after(() => browser.close());
+    const f = await fixture(browser, 'metamask', {saved:true, requests:'transaction'});
+    try {
+      await f.state('transaction-waiting');
+      await f.top.evaluate(() => {
+        testState.chain = '0x14';
+        const send = runtimeFetch;
+        window.runtimeFetch = async (url, init) => {
+          if (url.endsWith('/bridge')) {
+            testState.control = JSON.parse(init.body).action;
+            return {};
+          }
+          const result = await send(url, init);
+          if (url.endsWith('/handoff')) {
+            delete result.handoff.transaction;
+            Object.assign(result.handoff, {chain_id:'0x14', generation:'ab'.repeat(32), bridge_host:'127.0.0.1:61180'});
+          }
+          return result;
+        };
+      });
+      await f.action('send-request').click();
+      const dialog = f.top.getByRole('dialog');
+      assert.match(await dialog.innerText({timeout:3000}), /127\.0\.0\.1:61180/);
+      const reads = await f.frame.evaluate(() => window.__windowReadsFinished);
+      await dialog.getByRole('button', {name:'Cancel'}).click();
+      await f.state('transaction-cancelled-before-send');
+      await f.frame.waitForFunction(count => window.__windowReadsFinished > count, reads);
+      await f.top.clock.runFor(1100);
+      const text = await f.frame.locator('body').innerText();
+      assert.match(text, /Transaction cancelled before sending/);
+      assert.match(text, /Request a new review/);
+      assert.doesNotMatch(text, /may have been sent|may still be in progress/);
+      assert.equal(await f.top.evaluate(() => testState.control), 'cancel');
+      assert.equal(await f.top.evaluate(() => testState.calls.some(c => c.method === 'eth_sendTransaction')), false);
+      assert.equal(await f.action('send-request').count(), 0);
+      assert.equal(await f.action('close-window').count(), 1);
+      await f.top.evaluate(() => {
+        testState.requests = [{...testState.requests[0], request_id:'approval-2', status:'pending'}];
+      });
+      await f.frame.evaluate(() => dispatchEvent(new Event('focus')));
+      await f.state('transaction-waiting');
+      assert.equal(await f.frame.locator('main').getAttribute('data-request-id'), 'approval-2');
+    } finally { await f.close(); }
+  });
   test(`${engine} MetaMask: recorded plain-object switch rejection is declined before broadcast`,{skip:skip(engine)},async()=>{
     const browser=await playwright[engine].launch({headless:true});try{const f=await fixture(browser,'metamask',{saved:true,requests:'transaction'});try{
       await f.state('transaction-waiting');await f.top.evaluate(rejection=>{testState.added=true;testState.refuseSwitch='reject';testState.switchRejection=rejection;},{code:recordedReject.code,message:recordedReject.message});
