@@ -30,6 +30,9 @@ use elastos_server::{api, fetcher, ownership};
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
+mod object;
+use object::object_provider_bridge_config;
+
 pub(crate) struct ServerInfrastructure {
     pub(crate) audit_log: Arc<primitives::audit::AuditLog>,
     pub(crate) session_registry: Arc<session::SessionRegistry>,
@@ -120,54 +123,12 @@ use elastos_server::protected_content_runtime::derive_protected_content_runtime_
 #[cfg(all(test, unix))]
 use managed_tests::derive_protected_content_runtime_issuer;
 
-fn chain_provider_bridge_config_without_protected_network(
-    runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
-) -> provider::BridgeProviderConfig {
-    #[cfg(all(test, unix))]
-    managed_tests::observe_chain_issuer(runtime_operation_issuer);
-    provider::BridgeProviderConfig {
-        extra: serde_json::json!({
-            "protected_content_runtime_issuer": format!(
-                "0x{}",
-                hex::encode(runtime_operation_issuer.as_bytes())
-            )
-        }),
-        ..Default::default()
-    }
-}
-
-fn chain_provider_bridge_config(
-    data_dir: &Path,
-    runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
-) -> anyhow::Result<provider::BridgeProviderConfig> {
-    let protected_content_config =
-        elastos_server::protected_content_runtime::load_runtime_protected_content_chain_provider_config(
-            data_dir,
-        )?;
-    let mut config =
-        chain_provider_bridge_config_without_protected_network(runtime_operation_issuer);
-    if let Some(protected_content_config) = protected_content_config {
-        config.extra["protected_content_network"] =
-            protected_content_config.protected_content_network().clone();
-    }
-    Ok(config)
-}
-
-fn chain_provider_protected_startup_config(
-    data_dir: &Path,
-    runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
-) -> Option<provider::BridgeProviderConfig> {
-    match chain_provider_bridge_config(data_dir, runtime_operation_issuer) {
-        Ok(config) if config.extra.get("protected_content_network").is_some() => Some(config),
-        Ok(_) => None,
-        Err(_) => {
-            tracing::warn!(
-                "Protected-content Chain configuration is invalid; protected operations remain unavailable"
-            );
-            None
-        }
-    }
-}
+mod chain_config;
+#[cfg(unix)]
+use chain_config::chain_provider_bridge_config;
+use chain_config::{
+    chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
+};
 
 #[cfg(all(test, unix))]
 fn media_provider_root_dir(data_dir: &Path) -> PathBuf {
@@ -460,39 +421,6 @@ fn prepare_wallet_storage_parent(wallet_root: &Path) -> anyhow::Result<()> {
         )
     })?;
     Ok(())
-}
-
-/// Object-provider init config. The encryption field is empty.
-///
-/// `init` reads `base_path` and the public runtime DID in `extra.runtime_did`.
-/// Existing object bytes are not encrypted under Home's device key. The child
-/// is confined to its file roots, so it cannot open `identity/device.key`.
-/// Home passes that public DID in the init config. There is no runtime-did file.
-/// The helper receives no signing key. A missing DID refuses the spawn.
-fn object_provider_bridge_config(
-    data_dir: &Path,
-    device_key: &[u8; 32],
-) -> anyhow::Result<provider::BridgeProviderConfig> {
-    #[cfg(all(test, unix))]
-    managed_tests::observe_object_key(device_key);
-    let (_, did) = elastos_identity::derive_did(device_key);
-    object_config_for_did(data_dir, &did)
-}
-
-fn object_config_for_did(
-    data_dir: &Path,
-    did: &str,
-) -> anyhow::Result<provider::BridgeProviderConfig> {
-    if elastos_identity::decode_did_key(did).is_err() {
-        anyhow::bail!("no public runtime DID");
-    }
-    Ok(provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: Default::default(),
-        extra: elastos_server::library::object_helper_init_extra(did),
-    })
 }
 
 /// Wallet-provider init config. The encryption field is empty.
@@ -1032,8 +960,16 @@ fn startup_data_dir() -> PathBuf {
 // Only the fixture supplies a verified endpoint until the installer handoff exists.
 #[cfg(all(test, unix))]
 mod managed;
+
+// Only the CLI test target has the legacy server startup entry points.
+#[cfg(all(test, unix))]
+macro_rules! cli_only {
+    ($($item:item)*) => { $($item)* };
+}
 #[cfg(all(test, unix))]
 mod managed_tests;
+#[cfg(all(test, unix))]
+include!("server_infra/chain_receipt_tests.rs");
 
 // Each composition exposes a small Send future. The startup implementation,
 // including model refresh settlement, proves Send once at this boundary.

@@ -9,11 +9,12 @@ impl ManagedStartup {
         self,
         registry: &ProviderRegistry,
     ) -> Result<()> {
+        let expected = self.endpoint.peer;
         let mut stream = self.endpoint.chain_stream()?;
         let hello =
             tokio::time::timeout(Duration::from_secs(10), proxy::line(&mut stream)).await??;
         let DidOpen::Did { home } = serde_json::from_slice(&hello)?;
-        ensure!(home == self.endpoint.peer, "wrong DID peer");
+        ensure!(home == expected, "wrong DID peer");
         let key = elastos_identity::load_existing_device_key(&self.root)?;
         ensure!(
             elastos_identity::derive_did(&key).1 == self.did,

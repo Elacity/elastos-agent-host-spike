@@ -148,6 +148,9 @@ custody-provider = { path = "../../../capsules/custody-provider", optional = tru
 url = "2.5"
 
 [dev-dependencies]
+# Parse the provider request schema independently of Rust formatting.
+syn = { version = "2", features = ["full"] }
+quote = "1"
 # Match workspace test features when Cargo builds the linked startup example.
 regex-automata = "0.4.18"
 elastos-compute = { path = "../elastos-compute", features = ["test-fixtures", "test-hooks"] }

@@ -172,14 +172,28 @@ where
 {
     let lock = acquire_host_process_lock(data_dir, role, addr)?;
     prepare_files(data_dir)?;
+    recover_agent_spend(data_dir);
+    Ok(lock)
+}
+
+impl FileLock {
+    /// Managed startup holds the host lock across two file checks.
+    /// Recover only after the second check admits the local roots.
+    pub fn recover_agent_spend(&self) {
+        if let Some(data_dir) = &self.host_dir {
+            recover_agent_spend(data_dir);
+        }
+    }
+}
+
+fn recover_agent_spend(data_dir: &Path) {
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         tracing::warn!("agent spend heal skipped: local apps are off");
-        return Ok(lock);
+        return;
     }
     if let Err(reason) = crate::agents::raise_spend_file_to_signed_floor(data_dir) {
         tracing::warn!("agent spend heal did not run: {reason}");
     }
-    Ok(lock)
 }
 
 pub fn acquire_host_process_lock(
