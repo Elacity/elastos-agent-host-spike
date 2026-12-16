@@ -1949,7 +1949,11 @@ pub(super) async fn observe_full(
             observe_tick(root, registry, true).await;
             fs::write("pending", std::process::id().to_string()).unwrap();
         }
-        while local_apps::local_apps_refusal(root).is_some() {
+        while let Some(status) = local_apps::local_apps_refusal(root) {
+            assert_ne!(
+                status, VERIFY_FAILED,
+                "localhost startup refused before Ready"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if pending {
@@ -1965,7 +1969,10 @@ pub(super) async fn observe_full(
     tokio::time::timeout(LIMIT, async {
         if Path::new("disconnect").exists() {
             tokio::select! {
-                result = follow => panic!("early exit: {result:?}"),
+                result = follow => panic!(
+                    "localhost ended before disconnect: {result:?}, status: {:?}",
+                    local_apps::local_apps_refusal(root)
+                ),
                 () = observe => (),
             }
         } else {
@@ -1982,14 +1989,21 @@ pub(super) async fn observe_full(
     .unwrap();
 }
 
-async fn typed_localhost_calls(registry: &ProviderRegistry) {
+pub(super) async fn typed_localhost_calls(registry: &ProviderRegistry) {
     use super::provider::{ResourceAction, ResourceRequest, ResourceResponse};
     use serde_json::json;
     let claim = registry.get("localhost").await.unwrap();
     assert_eq!(claim.schemes(), ["localhost"]);
-    for denied in [
+    for incompatible in [
         json!({"op":"init","config":{}}),
         json!({"op":"read","path":"Public/original","root":"/"}),
+        json!({"op":"read","path":"Public/private-fixture","new_field":true}),
+    ] {
+        let reply = claim.send_raw(&incompatible).await.unwrap();
+        assert_eq!(reply["code"], "localhost_schema_mismatch");
+        assert_eq!(reply["message"], "LocalhostCall schema mismatch.");
+    }
+    for denied in [
         json!({"op":"read","path":"chain://Public/original"}),
         json!({"op":"read","path":"Public/../identity/device.key"}),
         json!({"op":"read","path":"identity/device.key"}),
@@ -2120,6 +2134,9 @@ async fn start_case(case: StartCase) {
     let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(start, release) })
         .await
         .unwrap();
+    if let Err(error) = &result {
+        eprintln!("Runtime localhost result: {error:#}");
+    }
     wait_child(child);
     assert_eq!(
         result.is_err(),
