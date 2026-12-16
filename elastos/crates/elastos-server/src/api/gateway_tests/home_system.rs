@@ -1743,6 +1743,7 @@ async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str
     runtime.hold_capsule_registry_for_test().await.insert(
         id.to_string(),
         crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: id.to_string(),
             name: "documents".into(),
             status: "running".into(),
@@ -1751,6 +1752,7 @@ async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str
             session_id: id.to_string(),
             principal: Some(principal.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         },
     );

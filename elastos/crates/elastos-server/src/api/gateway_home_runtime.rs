@@ -2498,6 +2498,61 @@ pub(in crate::api) async fn load_live_runtime_coords(
     crate::runtime_control::read_runtime_coords(&path).await
 }
 
+/// A gateway write is complete after the managed Home and all watched agent
+/// Runtimes have enforced it. Give each Runtime its stop even if another fails.
+/// Retrying a durable batch repeats the sweep if the previous POST failed.
+pub async fn record_home_revocations(
+    data_dir: &FsPath,
+    notices: &[crate::signature_envelope::EnvelopeV1],
+) -> anyhow::Result<Vec<String>> {
+    crate::bundle_revocation::record_revocations(data_dir, notices)?;
+    let planes = crate::api::agent_plane::watched_runtimes(data_dir);
+    let agents = planes
+        .iter()
+        .map(|runtime| runtime.stop_revoked_bundles(data_dir));
+    let (home, agents) = tokio::join!(
+        enforce_managed_runtime_revocations(data_dir),
+        futures_util::future::join_all(agents),
+    );
+    let mut stopped = home?;
+    for result in agents {
+        stopped.extend(result?);
+    }
+    stopped.sort();
+    Ok(stopped)
+}
+
+pub(super) async fn enforce_managed_runtime_revocations(
+    data_dir: &FsPath,
+) -> anyhow::Result<Vec<String>> {
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        anyhow::ensure!(
+            !crate::runtime_control::home_runtime_coord_path(data_dir).try_exists()?,
+            "Managed Home Runtime is unreachable"
+        );
+        return Ok(Vec::new());
+    };
+    anyhow::ensure!(
+        coords.runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
+        "Expected the managed Home Runtime"
+    );
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
+    Ok(client
+        .post(format!(
+            "{}/api/capsules/enforce-revocations",
+            coords.api_url
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
 pub(super) async fn home_attach_shell(
     client: &reqwest::Client,
     api_url: &str,

@@ -2191,6 +2191,7 @@ async fn plan_inflight_row(
     let session = format!("session-plan-{n}");
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.clone(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -2199,6 +2200,7 @@ async fn plan_inflight_row(
             session_id: session.clone(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -2541,6 +2543,7 @@ async fn plant_approved(
     let session = format!("session-effect-{n}");
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.clone(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -2549,6 +2552,7 @@ async fn plant_approved(
             session_id: session.clone(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -2831,6 +2835,7 @@ async fn stop_capsule_says_stopping_while_an_effect_is_in_flight() {
     runtime.bind_plan_instance(session, agent);
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -2839,6 +2844,7 @@ async fn stop_capsule_says_stopping_while_an_effect_is_in_flight() {
             session_id: session.to_string(),
             principal: Some(agent.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -3394,6 +3400,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
         plant
             .runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: session.clone(),
                 name: "planted".to_string(),
                 status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -3402,6 +3409,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
                 session_id: session.clone(),
                 principal: Some(plant.agent.clone()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -3670,6 +3678,7 @@ async fn a_failed_stop_without_a_ticket_marks_stopping_and_refuses_dispatch() {
     plant
         .runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: plant.session.clone(),
             name: "launcher".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -3678,6 +3687,7 @@ async fn a_failed_stop_without_a_ticket_marks_stopping_and_refuses_dispatch() {
             session_id: plant.session.clone(),
             principal: Some(plant.agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -3762,6 +3772,7 @@ async fn a_stop_names_an_inflight_session_that_already_ended() {
     plant
         .runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: live.clone(),
             name: "planted-live".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -3770,6 +3781,7 @@ async fn a_stop_names_an_inflight_session_that_already_ended() {
             session_id: live.clone(),
             principal: Some(plant.agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -4153,6 +4165,7 @@ async fn a_failed_provider_stop_leaves_the_detached_run_able_to_dispatch() {
     plant
         .runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: plant.session.clone(),
             name: "detached".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -4161,6 +4174,7 @@ async fn a_failed_provider_stop_leaves_the_detached_run_able_to_dispatch() {
             session_id: plant.session.clone(),
             principal: Some(plant.agent.clone()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -4798,6 +4812,7 @@ async fn register_component_handle(runtime: &crate::runtime::Runtime, agent: &st
     .unwrap();
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -4810,6 +4825,7 @@ async fn register_component_handle(runtime: &crate::runtime::Runtime, agent: &st
             session_id: session.to_string(),
             principal: Some(agent.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
@@ -5479,6 +5495,7 @@ async fn a_grant_registered_by_a_racer_is_revoked() {
 async fn register_open_row(runtime: &crate::runtime::Runtime, agent: &str, session: &str) {
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -5487,6 +5504,7 @@ async fn register_open_row(runtime: &crate::runtime::Runtime, agent: &str, sessi
             session_id: session.to_string(),
             principal: Some(agent.to_string()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         })
         .await;
