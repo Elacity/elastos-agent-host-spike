@@ -2,7 +2,6 @@
 
 pub use agent_conformance::census::loopback_socket_count;
 use agent_conformance::harness::{RunningChild, ThrowawayHome};
-use agent_conformance::runtime::runtime_under_test;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -16,8 +15,7 @@ pub struct Operator<'a> {
 impl<'a> Operator<'a> {
     pub fn start(home: &'a ThrowawayHome) -> Result<Self, Box<dyn std::error::Error>> {
         super::admit_operator_platform();
-        let runtime = runtime_under_test()?;
-        super::write_operator_home(home, &runtime.binary)?;
+        let (runtime, _) = super::write_operator_home(home)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         drop(listener);
@@ -28,7 +26,7 @@ impl<'a> Operator<'a> {
             return Err("unknown operator API fixture host".into());
         }
         let child = home.start(
-            &runtime.binary,
+            &runtime,
             &[
                 "serve",
                 "--addr",

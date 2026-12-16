@@ -202,11 +202,13 @@ struct RecoveryHandoff {
 }
 
 fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<RecoveryHandoff>> {
-    if !crate::install_transaction::pending_restart_recovery(data, binary)? {
+    let directory = data.join(DIRECTORY);
+    if !crate::install_transaction::pending_restart_recovery(data, binary, || {
+        path_present(&directory.join(ACTIVE_REQUEST))
+    })? {
         return Ok(None);
     }
     let kept = "Home restart recovery needs its retained update controller. Recovery files are kept for operator repair.";
-    let directory = data.join(DIRECTORY);
     check_controller_directory(&directory).context(kept)?;
     let lease = acquire_lease(&directory)?;
     let receipt_path = directory.join(RECEIPT);

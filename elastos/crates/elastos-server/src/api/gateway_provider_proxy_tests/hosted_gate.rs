@@ -104,6 +104,45 @@ fn an_approval_already_ended_by_time_is_refused() {
     assert!(!approved_for_owner(dir.path(), OFFER, "proof-owner"));
 }
 
+#[test]
+fn hosted_run_reports_an_auth_read_error_when_the_binding_lookup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner_id, _) = enroll_owner(dir.path());
+    let data = dir.path().to_path_buf();
+    let request = serde_json::json!({
+        "offer_id": OFFER,
+        "operation": "text.generate",
+        "input": {"prompt": "hi"},
+        "request_id": "model-v1:1700000000000:binding",
+    });
+
+    // Root resolution fills the cache. Pause the binding lookup on its first hit.
+    crate::auth::invalidate_verified_auth_state_cache_for_test(&data);
+    let (hit, resume) = crate::auth::install_verified_auth_state_cache_hit_hook(&data);
+    let run = std::thread::spawn(move || {
+        crate::api::gateway::bus_model_provider_request(
+            "runs_create",
+            &request,
+            Some(&data),
+            Some(&owner_id),
+            "binding-session",
+            "capability:binding",
+            "binding-capsule",
+        )
+    });
+    hit.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the binding lookup reused the verified state");
+    std::fs::write(
+        crate::auth::auth_state_path(dir.path()).unwrap(),
+        b"invalid",
+    )
+    .unwrap();
+    resume.send(()).unwrap();
+    let (code, message) = run.join().unwrap().unwrap_err();
+    assert_eq!(code, "principal_context_required", "{message}");
+    assert!(message.contains("auth state"), "{message}");
+}
+
 /// The Bus admits the agent. The owner then loses admin. The charge refuses
 /// and the spent total stays zero. Restoring admin lets the same charge proceed.
 #[test]
