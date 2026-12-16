@@ -3,6 +3,7 @@ use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
 
 mod managed;
+mod object;
 
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
