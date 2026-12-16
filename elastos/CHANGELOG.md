@@ -12,6 +12,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
+- If a Home update stops, run elastos home --browser. In v2.0.2, this command starts automatic recovery once Home records the planned restart (CandidatePending or later). If the update stopped earlier, during Staging or Prepared, v2.0.2 asks you to run elastos update. This retries the upgrade from the command line. After it succeeds, run elastos home --browser again. Once this release's controller is installed, Home also recovers automatically during those two earlier stages.
 - Home, `elastos identity show` and Chat say when the stored nickname cannot be
   read, as "nickname unreadable" with the file path, including in Home State
   Probe. Before, a storage error looked the same as a Home with no nickname. A
