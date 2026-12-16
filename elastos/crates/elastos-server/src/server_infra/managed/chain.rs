@@ -507,6 +507,61 @@ mod proxy_tests {
         Conflict,
     }
 
+    /// Wire name of one `Request` variant in chain-provider `protocol.rs`.
+    /// Serde snake_case, same conversion as `chain_call_covers_provider_protocol`.
+    /// Product code writes the item-finality wire string only in the listing handler.
+    fn protocol_request_op(variant: &str) -> String {
+        let source = include_str!("../../../../../../capsules/chain-provider/src/protocol.rs");
+        let file = syn::parse_file(source).expect("parse chain-provider protocol.rs");
+        let request = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Enum(item) if item.ident == "Request" => Some(item),
+                _ => None,
+            })
+            .expect("chain-provider Request enum");
+        assert!(
+            request.variants.iter().any(|item| item.ident == variant),
+            "protocol has no {variant}"
+        );
+        let mut op = String::new();
+        for c in variant.chars() {
+            if c.is_ascii_uppercase() && !op.is_empty() {
+                op.push('_');
+            }
+            op.push(c.to_ascii_lowercase());
+        }
+        op
+    }
+
+    fn item_finality_read(op: &str, subject: Value) -> Value {
+        let mut request = subject;
+        request["op"] = op.into();
+        let call = serde_json::from_value::<elastos_server::managed::ChainCall>(request.clone())
+            .expect("typed Chain carries the protocol item-finality read");
+        assert_eq!(serde_json::to_value(call).unwrap(), request);
+        request
+    }
+
+    fn provider_journeys() -> Vec<Value> {
+        let item_finality = protocol_request_op("ClassifyProtectedContentItemFinality");
+        vec![
+            json!({"op":"prepare_transaction","network":"test","from":"a","to":"b","value":"1","data":"0x"}),
+            json!({"op":"broadcast_transaction","network":"test","signed_transaction":"0x01"}),
+            json!({"op":"resolve_protected_content_purchase","seller":"a","chain_namespace":"eip155","network":"test","ledger":"b","token_id":"1"}),
+            json!({"op":"resolve_protected_content_policy","encrypted_content":"a","content_access_id":"b","action":"stream"}),
+            item_finality_read(
+                &item_finality,
+                json!({"network":"test","content_access_id":"b"}),
+            ),
+            item_finality_read(
+                &item_finality,
+                json!({"network":"test","ledger":"b","token_id":"1"}),
+            ),
+        ]
+    }
+
     async fn exercise(mode: Mode) {
         let root = tempfile::tempdir().unwrap();
         let (_, did) = elastos_identity::load_or_create_did(root.path()).unwrap();
@@ -550,14 +605,7 @@ mod proxy_tests {
             )
             .await
         };
-        let journeys = [
-            json!({"op":"prepare_transaction","network":"test","from":"a","to":"b","value":"1","data":"0x"}),
-            json!({"op":"broadcast_transaction","network":"test","signed_transaction":"0x01"}),
-            json!({"op":"resolve_protected_content_purchase","seller":"a","chain_namespace":"eip155","network":"test","ledger":"b","token_id":"1"}),
-            json!({"op":"resolve_protected_content_policy","encrypted_content":"a","content_access_id":"b","action":"stream"}),
-            json!({"op":"classify_protected_content_item_finality","network":"test","content_access_id":"b"}),
-            json!({"op":"classify_protected_content_item_finality","network":"test","ledger":"b","token_id":"1"}),
-        ];
+        let journeys = provider_journeys();
         let helper = async {
             let mut reader = BufReader::new(&mut probe);
             let read = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
