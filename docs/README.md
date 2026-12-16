@@ -63,8 +63,10 @@ Each top-level ledger has one job:
 - [Capsule Inspector](CAPSULE_INSPECTOR.md): live facts and gate preview; Inbox
   owns approval and Runtime owns dispatch
 - [Capsule authoring](CAPSULE_AUTHORING.md): supported roles, ABI, Bus, manifests, and verification
+- [Bus v1 removal](BUS_V1_REMOVAL.md): draft migration and removal. The ABI owner sets the date and the release
 - [Capsule templates](../templates/capsules/README.md): checked-in starting points
-- [ElastOS Bus WIT](../elastos/wit/elastos-bus-v1.wit): executable Component interface
+- [ElastOS Bus v1 WIT](../elastos/wit/elastos-bus-v1.wit): Bus v1 component interface
+- [ElastOS Bus v2 WIT](../elastos/wit-bus-v2/elastos-bus-v2.wit): draft Bus v2 resident interface
 
 ## Provider and content contracts
 
