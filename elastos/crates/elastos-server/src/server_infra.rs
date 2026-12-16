@@ -1027,6 +1027,12 @@ fn startup_data_dir() -> PathBuf {
 // Only the fixture supplies a verified endpoint until the installer handoff exists.
 #[cfg(all(test, unix))]
 mod managed;
+
+// Only the CLI test target has the legacy server startup entry points.
+#[cfg(all(test, unix))]
+macro_rules! cli_only {
+    ($($item:item)*) => { $($item)* };
+}
 #[cfg(all(test, unix))]
 mod managed_tests;
 
