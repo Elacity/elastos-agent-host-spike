@@ -301,9 +301,9 @@ jobs:
       - name: core size against elastos/CORE-BUDGET
         run: python3 -I scripts/core-size.py --check
 
-  # One reviewed input per Linux architecture. PRs restore their base's cache; only a
-  # trusted writer run can save a verified recipe result in this namespace, whose
-  # develop- prefix release-package.yml shares.
+  # Only trusted CI runs save verified engines. PRs and release-package.yml
+  # restore exact develop-llama keys for each architecture. On AMD64 both
+  # workflows include the APT package manifest in the recipe.
   engine-llama-amd64:
     name: engine-llama-amd64
     runs-on: ubuntu-24.04
@@ -364,6 +364,7 @@ jobs:
             cat scripts/build/build-llama-server-bundle.sh
             cat scripts/verify-linux-engine.py
             printf '\n%s\n%s\n' "$BUILD_CONTAINER_IMAGE" "$ENGINE_BUILD_TOOLS"
+            sha256sum /var/cache/apt/ci-packages
           } | sha256sum | cut -d ' ' -f 1)
           echo "cache-key=develop-llama-amd64-${recipe_hash}" >> "$GITHUB_OUTPUT"
       - name: restore pinned AMD64 engine
@@ -382,9 +383,18 @@ jobs:
           bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 "$RUNNER_TEMP/llama-amd64-bundle"
       - name: verify accepted AMD64 engine archive
         run: |
-          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
-          archive="$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
-          binary_sha=$(tar -xOf "$archive" llama-b10516/llama-server | sha256sum)
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle" || verify_status=$?
+          # Report the count even when the pinned archive is missing.
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/llama-amd64-bundle/llama-*-bin-*-amd64-cpu.tar.gz)
+          if (( ${#archives[@]} != 1 )); then
+            echo "expected one AMD64 engine archive, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          if [[ -n ${verify_status:-} ]]; then exit "$verify_status"; fi
+          test -f "${archives[0]}"
+          archive_name=${archives[0]##*/}
+          binary_sha=$(tar -xOf "${archives[0]}" "${archive_name%%-bin-*}/llama-server" | sha256sum)
           gcc_version=$(gcc --version)
           gxx_version=$(g++ --version)
           ld_version=$(ld --version)
@@ -392,6 +402,7 @@ jobs:
           binutils_version=$(dpkg-query -W -f='${Version}' binutils)
           cmake_package=$(dpkg-query -W -f='${Version}' cmake)
           printf 'llama-server sha256: %s\n' "${binary_sha%% *}"
+          printf 'Toolchain (this job):\n'
           printf 'gcc: %s\n' "${gcc_version%%$'\n'*}"
           printf 'g++: %s\n' "${gxx_version%%$'\n'*}"
           printf 'binutils: %s\n' "$binutils_version"
