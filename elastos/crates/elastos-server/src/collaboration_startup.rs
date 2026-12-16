@@ -3636,13 +3636,7 @@ mod tests {
         );
         let (index, cid) =
             crate::library::publish_tests::publish_for_gateway(dir, &identity.principal_id).await;
-        let unlock = || {
-            HomeKeyVault::unlock_with_kek(
-                dir,
-                zeroize::Zeroizing::new("test Home passphrase".into()),
-            )
-        };
-        unlock()?;
+        crate::HomeKeyVault::unlock_for_test(dir)?;
         // Only a rebuild from the protected records can distinguish these entries.
         publish_cid_for_test(dir, "stale");
         assert!(cid_is_published_here(dir, &cid));
@@ -3698,7 +3692,7 @@ mod tests {
             assert_eq!(locked[kind], serde_json::json!([]), "{kind}");
         }
 
-        unlock()?;
+        crate::HomeKeyVault::unlock_for_test(dir)?;
         let resumed = discovery.registered_context_snapshot_for_test();
         service.shutdown().await?;
         HomeKeyVault::lock(dir);
@@ -3729,13 +3723,7 @@ mod tests {
             None,
             now_secs(),
         );
-        let unlock = || {
-            crate::HomeKeyVault::unlock_with_kek(
-                dir,
-                zeroize::Zeroizing::new("test Home passphrase".into()),
-            )
-        };
-        unlock()?;
+        crate::HomeKeyVault::unlock_for_test(dir)?;
         crate::HomeKeyVault::lock(dir);
         crate::gateway_cmd::verify_ready_after_prepare(dir)?;
         let mut service = start_collaboration_runtime_service(
@@ -3754,7 +3742,7 @@ mod tests {
         assert_eq!(before["direct"], serde_json::json!([]));
         assert_eq!(before["profile_updates"], serde_json::json!([]));
         assert!(!crate::HomeKeyVault::is_unlocked(dir));
-        unlock()?;
+        crate::HomeKeyVault::unlock_for_test(dir)?;
         let after = discovery.registered_context_snapshot_for_test();
         service.shutdown().await?;
         crate::HomeKeyVault::lock(dir);

@@ -569,9 +569,20 @@ pub(crate) fn configured_principal_roots_ready(
 }
 
 #[cfg(unix)]
-pub(crate) fn wrapped_archive_key_path(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+pub(crate) struct ArchiveKeyState {
+    wrapped_path: Option<PathBuf>,
+    pub(crate) locked: bool,
+}
+
+#[cfg(unix)]
+pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeyState> {
     let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
-    Ok(observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path))
+    let wrapped_path =
+        observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path);
+    Ok(ArchiveKeyState {
+        locked: wrapped_path.is_some() && !crate::HomeKeyVault::is_unlocked(data_dir),
+        wrapped_path,
+    })
 }
 
 /// Validate the Home key once per snapshot, including Homes with no objects.
@@ -580,8 +591,10 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
     #[cfg(not(unix))]
     let _ = data_dir;
     #[cfg(unix)]
-    if let Some(path) = wrapped_archive_key_path(data_dir)? {
-        use crate::home_key_custody::{HomeKeyVault, WrappedHomeKeyEnvelopeV1};
+    let key = archive_key_state(data_dir)?;
+    #[cfg(unix)]
+    if let Some(path) = key.wrapped_path {
+        use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
 
         anyhow::ensure!(
             cfg!(feature = "passphrase-unlock"),
@@ -592,7 +605,7 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
             "Home cannot read the wrapped recovery key. Check its format and permissions.",
         )?;
         envelope.validate_structure()?;
-        if !HomeKeyVault::is_unlocked(data_dir) {
+        if key.locked {
             return Ok(PrincipalRootScanMode::LockedReadiness);
         }
     }
@@ -828,7 +841,7 @@ mod locked_startup {
         let uri = format!("{root}/Documents/secret.md");
         let path = rooted_localhost_fs_path(dir, &uri).unwrap();
         write_principal_root_object(dir, id, &root, &uri, &path, b"protected")?;
-        HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new("test Home passphrase".into()))?;
+        HomeKeyVault::unlock_for_test(dir)?;
         HomeKeyVault::lock(dir);
         let declaration = PrincipalRootUpgradeDeclarationV1 {
             inventory: crate::api::auth_gateway::principal_root_protected_object_inventory(
@@ -957,7 +970,7 @@ mod locked_startup {
         let home = tempfile::tempdir()?;
         let dir = home.path();
         locked_root(dir)?;
-        let path = wrapped_archive_key_path(dir)?.unwrap();
+        let path = archive_key_state(dir)?.wrapped_path.unwrap();
         let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         envelope["ciphertext"] = "!".into();
         std::fs::write(path, serde_json::to_vec(&envelope)?)?;
@@ -1030,7 +1043,7 @@ mod locked_startup {
             Ok(())
         })?;
         verify_ready_after_prepare(dir)?;
-        HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new("test Home passphrase".into()))?;
+        HomeKeyVault::unlock_for_test(dir)?;
         let ready = verify_ready_after_prepare(dir);
         HomeKeyVault::lock(dir);
         assert!(ready.is_err());

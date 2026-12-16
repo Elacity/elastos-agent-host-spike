@@ -174,6 +174,11 @@ type StartupActions = HashMap<StartupTask, Box<dyn Fn(&Path) -> Result<()> + Sen
 static DEFERRED: LazyLock<Mutex<HashMap<PathBuf, StartupActions>>> = LazyLock::new(Mutex::default);
 
 impl HomeKeyVault {
+    #[cfg(all(test, feature = "passphrase-unlock"))]
+    pub(crate) fn unlock_for_test(dir: &Path) -> Result<()> {
+        Self::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".into()))
+    }
+
     /// Serialize the scan and its commit with lock and unlock. A locked
     /// scan leaves one retry per task, even if startup is repeated.
     pub(crate) fn run_startup(
