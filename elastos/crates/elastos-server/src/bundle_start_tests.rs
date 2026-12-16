@@ -1806,16 +1806,17 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     // impl that owns the type is the anchor, and the close matches that
     // function's own indent.
     assert_eq!(source.matches("impl VerifiedBundle {").count(), 1);
-    let maker = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
+    let maker = fn_body(&source, "impl VerifiedBundle {", "async fn check(");
     let walk = ["checked_bundle", "_within_reported("].concat();
     assert_eq!(start.matches(&walk).count(), 0);
     assert_eq!(closure.matches(&walk).count(), 0);
     assert_eq!(resident.matches(&walk).count(), 0);
     assert_eq!(member.matches(&walk).count(), 0);
-    // The one walk lives in the closure verifier. The member calls it, then
+    // The member selects the release child or the slot walk, then
     // the moment after it, then the one maker. The CID, the signature, the
     // manifest and the imports are that maker, in that order.
     let walked = [
+        "verify_release_child(",
         "verify_bundle_closure(",
         "after_walk(asked)",
         "VerifiedBundle::check(",
@@ -1836,8 +1837,9 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     );
     let order = [
         "bundle.cid() != *asked",
-        "bundle_admission::check_bundle_signature(signature, asked, trust)",
-        "bundle_admission::admit_bundle_manifest(",
+        "bundle_admission::signed_bundle(&signature, bundle, trust)",
+        "AdmissionPolicy::ClosureNode(",
+        "admit_capsule(source, policy, budget, store)",
         "validate_component_imports_for_manifest(",
     ];
     let places: Vec<usize> = order
@@ -1863,12 +1865,20 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert!(!closure.contains("signature_verifier"));
     assert!(!start.contains("signature_verifier"));
     assert!(!resident.contains("signature_verifier"));
-    assert_eq!(
-        closure
-            .matches(", &trust, &mut left, &mut after_walk)")
-            .count(),
-        2
+    let launch = "installed_launch_release_pins(data_dir)";
+    assert_eq!(closure.matches(launch).count(), 1);
+    assert!(closure.find(launch) < closure.find(reading));
+    assert!(
+        !closure.contains("non_unix_installed_release_blocks"),
+        "a by-CID start adds no non-Unix release refusal"
     );
+    assert!(closure.contains("let ctx = (&*trust, release.as_deref());"));
+    assert!(closure.contains("let mut walk = (&mut left, &mut after_walk);"));
+    for call in ["&asked, None", "&pinned, Some(name)"] {
+        assert!(closure.contains(&format!(
+            ".admit_closure_member(data_dir, {call}, ctx, &mut walk)"
+        )));
+    }
     assert!(!member.contains("signature_verifier"));
     assert!(!member.contains("self.check_bundle_signature"));
     assert!(trust_now.contains("self.signature_verifier.read().await"));
@@ -1884,7 +1894,25 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let production = &source[..source.find("\npub(crate) mod tests {").unwrap()];
     assert_eq!(production.matches(".admit_closure_member(").count(), 2);
     assert_eq!(production.matches(".admit_bundle_closure(").count(), 2);
-    assert_eq!(production.matches("admit_bundle_manifest(").count(), 1);
+    let policy = "AdmissionPolicy::ClosureNode(";
+    assert_eq!(production.matches(policy).count(), 1);
+    let admission = include_str!("bundle_admission.rs");
+    let node = fn_body(admission, "admit_capsule(", "let finish_node =");
+    // The closure closes with `};`. A bare `}` continues into `admit_capsule`.
+    let close = node
+        .find("\n    };\n")
+        .expect("finish_node closes on its own line");
+    let node = &node[..close];
+    assert_eq!(node.matches("admit_bundle_manifest_in(").count(), 1);
+    assert!(
+        !node.contains("return finish_node("),
+        "finish_node span overruns admit_capsule"
+    );
+    assert!(
+        !node.contains("admit_stored_bundle"),
+        "finish_node span overruns into admit_stored_bundle"
+    );
+    assert_eq!(admission.matches("return finish_node(").count(), 2);
     assert_eq!(
         production.matches("self.signature_verifier.read()").count(),
         2,
@@ -1919,7 +1947,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         2
     );
     assert_eq!(closure.matches("let mut left = budget;").count(), 1);
-    assert_eq!(production.matches("&mut left").count(), 2);
+    assert_eq!(production.matches("&mut left").count(), 1);
     assert_eq!(production.matches("left.max_").count(), 4);
     for shrinks in [
         "left.max_entries = left.max_entries.saturating_sub(report.entries);",
@@ -2060,13 +2088,13 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
     };
     assert_eq!(module.matches("struct VerifiedBundle {").count(), 1);
     assert_eq!(module.matches("impl VerifiedBundle {").count(), 1);
-    assert_eq!(module.matches("pub(crate) fn check(").count(), 1);
+    assert_eq!(module.matches("pub(crate) async fn check(").count(), 1);
     let in_module: Vec<&str> = module
         .lines()
         .filter(|line| verified_bundle_literal(line, true))
         .collect();
     assert_eq!(in_module.len(), 1, "{in_module:?}");
-    let check = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
+    let check = fn_body(&source, "impl VerifiedBundle {", "async fn check(");
     let in_check: Vec<&str> = check
         .lines()
         .filter(|line| verified_bundle_literal(line, true))
@@ -2107,11 +2135,13 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
         &body[..body.find("\n    }\n").unwrap()]
     };
     assert_eq!(
-        closure
-            .matches("(VerifiedBundle, AcceptedSignature)")
+        source
+            .matches("(VerifiedBundle, Option<AcceptedSignature>)")
             .count(),
         1
     );
+    assert!(check.contains("(Self, Option<AcceptedSignature>)"));
+    assert!(closure.contains("accepted.ok_or(BundleRefusal::SignatureNotAccepted)?"));
     let start = {
         let body = &source[source.find("pub(crate) async fn start_by_bundle(").unwrap()..];
         &body[..body.find("\n    }\n").unwrap()]
@@ -10873,4 +10903,187 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
         .unwrap()
         .unwrap();
     assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+}
+
+#[cfg(unix)]
+mod release_by_cid {
+    use super::*;
+    use crate::setup::release_closure_tests as rows;
+    use serde_json::{json, Value};
+
+    fn program(name: &str) -> Value {
+        serde_json::from_str(&manifest(name)).unwrap()
+    }
+
+    fn needs(mut manifest: Value, child: &str) -> Value {
+        manifest["requires"] = json!([{"name":child,"kind":"capsule"}]);
+        manifest
+    }
+
+    fn release(members: &[(Value, &[u8])]) -> crate::installed_release::tests::Fixture {
+        let archive = |(m, bytes): &(Value, &[u8])| {
+            let payload = crate::setup::tests::pack_manifest(m, &[(ENTRYPOINT, bytes)]);
+            (m["name"].as_str().unwrap().to_owned(), payload)
+        };
+        let archives: Vec<_> = members.iter().map(archive).collect();
+        let (fixture, admission, _) =
+            rows::signed_closure_with_seed(&archives, &[], &[], Some([71; 32]));
+        for (name, archive) in archives {
+            rows::plant_release_tree(&fixture, &admission, &name, &archive);
+        }
+        fixture
+    }
+
+    #[tokio::test]
+    async fn member_program_opens_its_named_program_once() {
+        let publisher = key(71);
+        let other = key(72);
+        let home = Home::trusting(&[&publisher, &other]).await;
+        let quiet = quiet_component();
+        let member = needs(program("root"), "dep");
+        let fixture = release(&[(member, &quiet), (program("dep"), &quiet)]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep = bundle_cid(&data.join("capsules/dep")).unwrap();
+        let mut seen = vec![];
+        let budget = BUNDLE_WALK_BUDGET;
+        let runtime = &home.runtime;
+        let run = runtime.run_by_bundle_observed(data, &root, vec![], None, budget, |cid| {
+            seen.push(cid.to_string())
+        });
+        let (handle, accepted) = run.await.unwrap();
+        assert_eq!(handle.manifest.name, "root");
+        assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+        assert_eq!(seen, [root.clone(), dep.clone()]);
+
+        let path = bundle_signature_path(data, &dep.parse().unwrap());
+        fs::write(&path, signed(&dep, &other)).unwrap();
+        let run = || runtime.run_by_bundle(data, &root, vec![], None);
+        let err = run().await.unwrap_err();
+        assert_eq!(err.code(), "bundle_signature_not_accepted");
+        fs::write(path, signed(&dep, &publisher)).unwrap();
+        run().await.unwrap();
+    }
+
+    /// The held walk is compared with the child's signed archive before load.
+    /// A changed installed file refuses with `bundle_release_bytes` and
+    /// starts nothing. Skipping that comparison lets the launch continue.
+    #[tokio::test]
+    async fn a_changed_release_child_is_refused_before_load() {
+        let publisher = key(71);
+        let home = Home::trusting(&[&publisher]).await;
+        let quiet = quiet_component();
+        let member = needs(program("root"), "dep");
+        let fixture = release(&[(member, &quiet), (program("dep"), &quiet)]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep_file = data.join("capsules/dep").join(ENTRYPOINT);
+        let mut bytes = fs::read(&dep_file).unwrap();
+        assert!(!bytes.is_empty(), "the child entrypoint is empty");
+        bytes[0] ^= 0xff;
+        fs::write(&dep_file, bytes).unwrap();
+        let mut seen = Vec::new();
+        let err = home
+            .runtime
+            .run_by_bundle_observed(data, &root, vec![], None, BUNDLE_WALK_BUDGET, |cid| {
+                seen.push(cid.to_string())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bundle_release_bytes", "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("installed bytes differ from the signed release archive"),
+            "{text}"
+        );
+        assert_eq!(seen, [root]);
+        assert!(home.runtime.list_capsules().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_program_is_refused_even_with_a_trusted_signature() {
+        let publisher = key(71);
+        let home = Home::trusting(&[&publisher]).await;
+        let fixture = release(&[(program("anchor"), &quiet_component())]);
+        let folder = home.bundle("foreign", &manifest("foreign"), &quiet_component());
+        let cid = rows::sign_slot(&fixture.data, &folder, &publisher);
+        let data = &fixture.data;
+        let run = home.runtime.run_by_bundle(data, &cid, vec![], None);
+        assert_eq!(run.await.err().unwrap().code(), "bundle_not_release_row");
+    }
+
+    // Manifest, entrypoint and two receipts per member.
+    #[tokio::test]
+    async fn content_keeps_the_walked_page_and_core() {
+        pictures(false, 12, None).await;
+    }
+
+    #[tokio::test]
+    async fn content_refuses_a_program_in_the_page_position() {
+        pictures(true, 12, Some("bundle_member_kind_refused")).await;
+    }
+
+    #[tokio::test]
+    async fn content_refuses_one_entry_over_budget() {
+        pictures(false, 11, Some("bundle_walk_over_budget")).await;
+    }
+
+    async fn pictures(wrong_kind: bool, max_entries: usize, refusal: Option<&str>) {
+        let home = Home::trusting(&[&key(71)]).await;
+        let mut core = program("core");
+        core["asks"] = json!([{"resource": PROBE, "actions": ["read"]}]);
+        let page = needs(page_manifest("page", &[]), "core");
+        let content = needs(content_manifest("pictures", &[]), "page");
+        let quiet = quiet_component();
+        let viewer: (_, &[u8]) = match wrong_kind {
+            true => (program("page"), &quiet),
+            false => (page, b"original"),
+        };
+        let fixture = release(&[(content, b"picture"), viewer, (core, &calling_component())]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/pictures"), &key(71));
+        let calls = home.calls.clone();
+        home.runtime.set_bridge_hostcall(Arc::new(move |_, id, person| {
+            let mut seen = calls.lock().unwrap();
+            seen.push((id.into(), person.map(str::to_owned), None));
+            let response = if seen.len() == 1 {
+                json!({"type":"capability_token","token":"fixture"})
+            } else {
+                json!({"type":"resource_result","result":{"status":"ok","data":{}},"audit":"test"})
+            };
+            Ok(json!({"id":1,"response":response}).to_string())
+        }));
+        let slot = bundle_slot(data, &root.parse().unwrap());
+        let mut edits = [
+            (slot, b"changed".to_vec()),
+            (data.join("capsules/page"), b"changed".to_vec()),
+            (data.join("capsules/core"), quiet),
+        ]
+        .map(|(dir, bytes)| (bundle_cid(&dir).unwrap(), dir, bytes))
+        .into_iter();
+        let change = |cid: &elastos_bundle_identity::LabCid| {
+            let (expected, dir, bytes) = edits.next().unwrap();
+            assert_eq!(expected, cid.to_string());
+            fs::write(dir.join(ENTRYPOINT), bytes).unwrap();
+        };
+        let budget = Budget {
+            max_entries,
+            ..BUNDLE_WALK_BUDGET
+        };
+        let person = Some(PERSON.into());
+        let run = home
+            .runtime
+            .start_by_bundle(data, &root, vec![], person, budget, change);
+        if let Some(code) = refusal {
+            assert_eq!(run.await.err().unwrap().code(), code);
+            assert!(home.calls().is_empty());
+            return;
+        }
+        let started = run.await.unwrap();
+        assert!(edits.next().is_none());
+        assert_eq!(started.page.unwrap().files[ENTRYPOINT], b"original");
+        let file = format!("elastos://launch/content/{ENTRYPOINT}");
+        assert_eq!(started.launch.unwrap().read(&file).unwrap(), b"picture");
+        assert_eq!(home.calls().len(), 2, "the original core called the bridge");
+    }
 }

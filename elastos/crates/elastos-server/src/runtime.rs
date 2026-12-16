@@ -2343,40 +2343,63 @@ mod verified_bundle {
 
     use elastos_bundle_identity::{CheckedBundle, LabCid};
     use elastos_common::CapsuleManifest;
-    use elastos_runtime::signature::SignatureVerifier;
 
     use crate::bundle_admission::{
         self, AcceptedSignature, AdmittedBundle, BundleKind, BundleRefusal,
     };
 
-    /// A bundle the by-CID start has checked. The walked CID is the one asked
-    /// for, a publisher this Home trusts signed it, and the manifest was
-    /// admitted. A program loads from [`VerifiedBundle::into_component`].
-    /// The signature this start reports is the [`AcceptedSignature`] returned
-    /// beside the bundle, not a field of the bundle.
+    /// Only this maker can request a node without closing the graph.
+    #[cfg(unix)]
+    pub(crate) struct ClosureNode<'a>(pub Option<&'a crate::capsule_record::ReleasePins>, ());
+
+    /// A slot or a child held under archive custody. A program loads
+    /// from [`VerifiedBundle::into_component`].
     pub(crate) struct VerifiedBundle {
         cid: LabCid,
         admitted: AdmittedBundle,
     }
 
     impl VerifiedBundle {
-        /// Builds the bundle the start keeps. The walked CID equals `asked`,
-        /// the signature verifies under `trust`, the manifest is admitted,
-        /// and a program's imports pass.
-        pub(crate) fn check(
+        pub(crate) async fn check(
             bundle: &CheckedBundle,
             asked: &LabCid,
-            signature: &Path,
-            trust: &SignatureVerifier,
-        ) -> std::result::Result<(Self, AcceptedSignature), BundleRefusal> {
+            store: &Path,
+            (trust, pins): super::ClosureTrust<'_>,
+            child: Option<&bundle_admission::VerifiedReleaseChild>,
+            budget: elastos_bundle_identity::Budget,
+        ) -> std::result::Result<(Self, Option<AcceptedSignature>), BundleRefusal> {
+            let bundle = child.map_or(bundle, |child| &child.walked().bundle);
             if bundle.cid() != *asked {
                 return Err(BundleRefusal::CidMismatch {
                     asked: asked.to_string(),
                     computed: bundle.cid().to_string(),
                 });
             }
-            let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
-            let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
+            let signature = bundle_admission::bundle_signature_path(store, asked);
+            let signed = match child {
+                None => Some(bundle_admission::signed_bundle(&signature, bundle, trust)?),
+                Some(_) => None,
+            };
+            let accepted = signed.as_ref().map(|slot| slot.accepted().clone());
+            #[cfg(unix)]
+            let admitted = {
+                use bundle_admission::{admit_capsule, AdmissionPolicy, CapsuleSource};
+                let source = match child {
+                    Some(child) => CapsuleSource::ReleaseChild(child),
+                    None => CapsuleSource::Supplied(signed.as_ref().unwrap()),
+                };
+                let policy = AdmissionPolicy::ClosureNode(ClosureNode(pins, ()));
+                let node = admit_capsule(source, policy, budget, store).await?;
+                node.into_bundle()
+                    .ok_or(BundleRefusal::SignatureNotAccepted)?
+            };
+            #[cfg(not(unix))]
+            let admitted = {
+                let _ = (pins, budget);
+                let signer = accepted.as_ref().ok_or(BundleRefusal::Unsigned)?;
+                bundle_admission::admit_module_record(bundle, &signer.signer_did)?;
+                bundle_admission::admit_bundle_manifest(bundle)?
+            };
             if admitted.kind == BundleKind::Program {
                 crate::component::validate_component_imports_for_manifest(
                     &admitted.component,
@@ -2428,7 +2451,11 @@ mod verified_bundle {
     }
 }
 
+use crate::capsule_record::ReleasePins;
+#[cfg(unix)]
+pub(crate) use verified_bundle::ClosureNode;
 use verified_bundle::VerifiedBundle;
+type ClosureTrust<'a> = (&'a SignatureVerifier, Option<&'a ReleasePins>);
 
 /// Test only: the four tables the installed bridge host call reads for one
 /// capsule id, so a row can make a late call under exactly what an end left.
@@ -5010,6 +5037,11 @@ impl Runtime {
             .map_err(|_| BundleRefusal::CidFormInvalid(cid.to_string()))?;
         let store_dir = shared_home_bundle_and_trust_dir(data_dir);
         let data_dir = store_dir.as_path();
+        #[cfg(unix)]
+        let release = crate::setup::installed_launch_release_pins(data_dir)
+            .map_err(bundle_admission::stage_release_refusal)?;
+        #[cfg(not(unix))]
+        let release: Option<Arc<ReleasePins>> = None;
         // One start spends one budget over its whole closure. Every listed
         // entry, a file or a folder, and the file bytes come off what the
         // next bundle may take.
@@ -5024,8 +5056,11 @@ impl Runtime {
         // already-running residents of a revoked publisher is the tracked KT3
         // follow-up.
         let trust = self.trust_now().await;
-        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
-            self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
+        let ctx = (&*trust, release.as_deref());
+        let mut walk = (&mut left, &mut after_walk);
+        let (mut admitted, accepted) =
+            self.admit_closure_member(data_dir, &asked, None, ctx, &mut walk)?;
+        let accepted = accepted.ok_or(BundleRefusal::SignatureNotAccepted)?;
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the
@@ -5078,9 +5113,8 @@ impl Runtime {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
-            let (mut member, _) = {
-                self.admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)?
-            };
+            let (mut member, _) =
+                self.admit_closure_member(data_dir, &pinned, Some(name), ctx, &mut walk)?;
             if member.manifest().name != name {
                 return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
@@ -5324,11 +5358,11 @@ impl Runtime {
     }
 
     /// The checks every bundle of a start by CID passes, the one asked for
-    /// and each pinned one alike, in this order: the store has a slot for
+    /// and each pinned one alike: locate the slot or release child for
     /// `cid`; one walk of it, inside what is `left` of the closure's budget;
     /// and then [`VerifiedBundle::check`], which builds the value this start
     /// keeps. That function requires the files to recompute to `cid`, accepts
-    /// the signature beside the slot under `trust` (the start's one reading
+    /// archive custody or the slot signature under `trust` (the start's one reading
     /// of who is trusted), and only then judges the manifest and a program's
     /// imports. Its fields are private to the module that defines the struct.
     /// Every listed entry and the file bytes come off `left`.
@@ -5343,29 +5377,42 @@ impl Runtime {
         &self,
         data_dir: &Path,
         asked: &LabCid,
-        trust: &SignatureVerifier,
-        left: &mut Budget,
-        after_walk: &mut impl FnMut(&LabCid),
-    ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
-        let slot = bundle_admission::locate_bundle_slot(data_dir, asked)?;
-        // The one walk of the slot, shared with install. The manifest and
-        // the component below come from this value; the slot is not read
-        // again. A start walks this folder only and admits each pin itself.
-        let walked = bundle_admission::verify_bundle_closure(
-            &slot,
-            trust,
-            *left,
-            None,
-            bundle_admission::RequirementRelease::UnpinnedRefused,
-        )?;
-        let bundle = walked.bundle;
-        let report = walked.report;
+        edge_name: Option<&str>,
+        ctx: ClosureTrust<'_>,
+        (left, after_walk): &mut (&mut Budget, &mut impl FnMut(&LabCid)),
+    ) -> std::result::Result<(VerifiedBundle, Option<AcceptedSignature>), BundleRefusal> {
+        use bundle_admission::verify_release_child;
+        use futures_lite::future::block_on;
+        let (trust, pins) = ctx;
+        let budget = **left;
+        let child = match pins.zip(edge_name) {
+            Some((p, name)) => Some(block_on(verify_release_child(p, name, budget, data_dir))?),
+            None => None,
+        };
+        let slot_walk;
+        let walked = if let Some(child) = &child {
+            child.walked()
+        } else {
+            let slot = bundle_admission::locate_bundle_slot(data_dir, asked)?;
+            slot_walk = bundle_admission::verify_bundle_closure(
+                &slot,
+                trust,
+                **left,
+                None,
+                bundle_admission::RequirementRelease::UnpinnedRefused,
+            )?;
+            &slot_walk
+        };
+        let report = &walked.report;
         after_walk(asked);
         let bytes = report.bytes;
         left.max_entries = left.max_entries.saturating_sub(report.entries);
         left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
-        let signature = bundle_admission::bundle_signature_path(data_dir, asked);
-        VerifiedBundle::check(&bundle, asked, &signature, trust)
+        let bundle = &walked.bundle;
+        let child = child.as_ref();
+        block_on(VerifiedBundle::check(
+            bundle, asked, data_dir, ctx, child, budget,
+        ))
     }
 
     /// Test only: whether who is trusted could be replaced at this moment.

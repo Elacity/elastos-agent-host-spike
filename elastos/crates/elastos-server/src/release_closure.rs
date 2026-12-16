@@ -79,7 +79,9 @@ impl<'a> Session<'a> {
         &mut self,
         row: &AdmittedRow,
         budget: Budget,
+        walked: Option<&WalkedBundle>,
     ) -> anyhow::Result<(Vec<u8>, usize)> {
+        anyhow::ensure!(walked.is_none() || self.fetch.is_none(), "local walks only");
         anyhow::ensure!(
             budget.max_entries > 0,
             "bundle_walk_over_budget: {} passes the entry limit",
@@ -101,6 +103,31 @@ impl<'a> Session<'a> {
             "bundle_walk_over_budget: {} manifest passes the total bytes limit",
             row.name()
         );
+        if let Some(walked) = walked {
+            use sha2::{Digest, Sha256};
+            // Use launch accounting. The walk already includes actual receipts
+            // and directories, but bundle entries hold only files.
+            let (mut expected, _) = artifact_tree(&folder, budget, None, true)?;
+            expected.retain(|_, value| *value != ARTIFACT_DIRECTORY);
+            let mut files = ArtifactFiles::new();
+            let mut markers = std::collections::BTreeMap::new();
+            for entry in walked.bundle.entries() {
+                let len = entry.content.len() as u64;
+                if marker_name(&entry.path) {
+                    anyhow::ensure!(len <= MARKER_MAX_BYTES, "oversized install receipt");
+                    markers.insert(entry.path.clone(), entry.content.clone());
+                } else {
+                    let digest = Sha256::digest(&entry.content).into();
+                    files.insert(entry.path.clone(), (len, digest));
+                }
+            }
+            check_markers(&markers, &marker_receipts(row), &files)?;
+            anyhow::ensure!(
+                expected == files,
+                "installed bytes differ from the signed release archive"
+            );
+            return Ok((manifest, walked.report.entries));
+        }
         let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
             let installed = self.data.join(row.info().install_path.as_ref().unwrap());
