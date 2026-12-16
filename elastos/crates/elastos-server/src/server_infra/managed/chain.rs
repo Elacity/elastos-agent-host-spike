@@ -129,10 +129,16 @@ impl ManagedStartup {
             let _ = bridge.shutdown().await;
             return Err(error);
         }
+        // chain_stopped exists only for tests and the runtime test-hooks feature.
+        // This crate has no test-hooks feature. A non-test build waits on the
+        // relay alone, so the product path does not call that hook.
+        #[cfg(test)]
         let result = tokio::select! {
             result = proxy::relay_chain(&mut stream, home, runtime, registry) => result,
             Some(()) = bridge.chain_stopped() => Err(anyhow::anyhow!("Chain helper exited")),
         };
+        #[cfg(not(test))]
+        let result = proxy::relay_chain(&mut stream, home, runtime, registry).await;
         // A failed protocol shutdown still reaps the child. Settle the
         // registry entry with the bridge's idempotent shutdown in that case.
         let stopped = bridge.shutdown().await;
