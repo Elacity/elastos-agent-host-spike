@@ -285,6 +285,8 @@ async function runInboxHomeChromeSmoke() {
   const filterReview = new FakeElement("button");
   filterReview.className = "summary-card";
   filterReview.dataset.filter = "review";
+  const browserOffConfirm = new FakeElement("button");
+  browserOffConfirm.textContent = "Turn off internet access";
   const nodes = new Map([
     ["locked-shell", new FakeElement("section")],
     ["inbox-shell", new FakeElement("section")],
@@ -317,6 +319,10 @@ async function runInboxHomeChromeSmoke() {
     documentElement,
     getElementById(id) {
       return nodes.get(id) || null;
+    },
+    querySelector(selector) {
+      if (selector === '#browser-internet-confirm [value="off"]') return browserOffConfirm;
+      return null;
     },
     querySelectorAll(selector) {
       if (selector === ".summary-card[data-filter]") {
@@ -432,6 +438,9 @@ async function runInboxHomeChromeSmoke() {
       ["Don't allow", "Allow", "Turn off Browser Exit"]);
     assert.deepEqual(buttons({ kind: "browser_internet_decision", action_ref: off }),
       ["Turn off Browser Exit", "Allow local browsing"]);
+    const retry = { app: "inbox", action_id: "browser-internet-turn-off:shared-retry" };
+    assert.deepEqual(buttons({ kind: "browser_internet_decision", action_ref: retry }), ["Retry"],
+      "a revoked shared Off offers Retry, not Allow");
   }
   // Community presence: four answers, no Dismiss; the Runtime keeps the card
   // until the person decides.

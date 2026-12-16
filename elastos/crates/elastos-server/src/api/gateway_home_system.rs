@@ -3882,17 +3882,32 @@ fn home_services_local_exit_shared(
 // require the account that issued the grant to share its own Exit.
 pub(super) fn shared_exit_settings_time(data_dir: &std::path::Path) -> anyhow::Result<Option<u64>> {
     let mut latest = None;
+    let mut unreadable = false;
     for (principal, _) in exit_principals(data_dir)? {
         let Some(context) = ctx_or_warn(data_dir, &principal, "shared_exit_settings_time") else {
             continue;
         };
-        let selection = home_services_selection_state(data_dir, &context)?;
+        let selection = match home_services_selection_state(data_dir, &context) {
+            Ok(selection) => selection,
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %principal.principal_id,
+                    error = %err,
+                    "shared_exit_settings_time: services state unreadable; skipped"
+                );
+                unreadable = true;
+                continue;
+            }
+        };
         if selection
             .local_offer_ids
             .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID)
         {
             latest = latest.max(Some(selection.updated_at));
         }
+    }
+    if unreadable && latest.is_none() {
+        anyhow::bail!("shared Exit settings are unreadable");
     }
     Ok(latest)
 }
@@ -6741,9 +6756,19 @@ async fn home_realtime_snapshot(
         .entries
         .iter()
         .map(|entry| {
+            let action = entry
+                .action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
+            let secondary = entry
+                .secondary_action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
             format!(
-                "{}:{}:{}:{}",
-                entry.id, entry.kind, entry.severity, entry.read
+                "{}:{}:{}:{}:{}:{}",
+                entry.id, entry.kind, entry.severity, entry.read, action, secondary
             )
         })
         .collect::<Vec<_>>();

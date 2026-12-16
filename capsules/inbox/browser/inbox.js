@@ -853,6 +853,7 @@
 
     const sharedExitOffLabel = "Turn off Browser Exit";
     const sharedExitOffAction = "browser-internet-turn-off:shared";
+    const sharedExitRetryAction = "browser-internet-turn-off:shared-retry";
 
     function browserOffButton(actionId) {
       const sharedExit = actionId === sharedExitOffAction;
@@ -963,6 +964,19 @@
       }
       if (entry.kind === "browser_internet_decision") {
         const sharedExit = actionId === sharedExitOffAction;
+        if (actionId === sharedExitRetryAction) {
+          actions.appendChild(createButton("Retry", async () => {
+            setButtonsDisabled(true);
+            try {
+              await inboxAction(actionId);
+              await loadInbox();
+              notifyHome();
+            } finally {
+              setButtonsDisabled(false);
+            }
+          }, "primary"));
+          return;
+        }
         if (actionId?.startsWith("browser-internet-turn-off:")) {
           actions.appendChild(browserOffButton(actionId));
         }

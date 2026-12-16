@@ -12067,6 +12067,69 @@ async fn browser_exit_inbox_can_stop_sharing_without_a_local_grant() {
 }
 
 #[tokio::test]
+async fn browser_exit_interrupted_shared_off_offers_retry_with_or_without_browser() {
+    use crate::carrier::BrowserExitPermit;
+    const URL: &str = "/api/apps/browser/internet";
+    const RETRY: &str = "browser-internet-turn-off:shared-retry";
+    for installed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let owner = passkey_authority(data);
+        let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+        let app = gateway_router(internet_test_state(data));
+        let services = app_token_for_authority(data, SERVICES_CAPSULE_ID, &owner);
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+        home_system::select_local_browser_exit(&app, &services, true).await;
+        let permit = BrowserExitPermit::admit(data).unwrap();
+        let stop = internet_route(&app, &inbox, URL, Some(json!({"action": "revoke"})));
+        tokio::select! {
+            result = stop => panic!("Stop returned before drain: {result:?}"),
+            () = permit.cancelled() => {}
+        }
+        let (_, pending) = internet_route(&app, &inbox, URL, None).await;
+        assert_eq!(pending["status"], "revoked", "installed={installed}");
+        assert_eq!(pending["stop_pending"], true, "installed={installed}");
+        if !installed {
+            std::fs::rename(
+                data.join("capsules/browser"),
+                data.join("uninstalled-browser"),
+            )
+            .unwrap();
+        }
+        let (_, summary) = internet_route(&app, &inbox, "/api/apps/inbox/summary", None).await;
+        let entry = summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "browser-internet:permission")
+            .expect("pending shared Off stays in Inbox");
+        assert_eq!(
+            entry["action_ref"]["action_id"], RETRY,
+            "installed={installed}"
+        );
+        assert_eq!(entry["title"], "Browser access", "installed={installed}");
+        assert_eq!(
+            entry["body"], "Browser cannot open websites. Turned off.",
+            "installed={installed}"
+        );
+        assert!(entry.get("secondary_action_ref").is_none());
+        drop(permit);
+        let (status, body) = internet_route(
+            &app,
+            &inbox,
+            "/api/apps/inbox/actions",
+            Some(json!({"action_id": RETRY})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, stopped) = internet_route(&app, &inbox, URL, None).await;
+        assert_eq!(stopped["stop_pending"], false, "installed={installed}");
+        assert!(BrowserExitPermit::admit(data).is_err());
+    }
+}
+
+#[tokio::test]
 async fn browser_exit_interrupted_stop_without_local_page_keeps_inbox_retry() {
     use crate::carrier::BrowserExitPermit;
     use elastos_runtime::capability::{token::TokenId, CapabilityStore};

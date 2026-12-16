@@ -16,6 +16,7 @@ const RECORD: &str = "browser-internet.json";
 const TOKEN: &str = "browser-internet-token.json";
 const REQUEST_TTL: u64 = 1800;
 const SHARED_OFF: &str = "browser-internet-turn-off:shared";
+const SHARED_OFF_RETRY: &str = "browser-internet-turn-off:shared-retry";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -433,7 +434,16 @@ pub(super) fn notification(
         None | Some(Consent::Refused { .. } | Consent::Requested { .. })
             if crate::carrier::BrowserExitPermit::admit(&state.data_dir).is_ok() =>
         {
-            shared_exit_settings_time(&state.data_dir).ok().flatten()
+            match shared_exit_settings_time(&state.data_dir) {
+                Ok(at) => at,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "shared Exit settings unreadable; Off stays available"
+                    );
+                    Some(0)
+                }
+            }
         }
         _ => None,
     };
@@ -445,6 +455,25 @@ pub(super) fn notification(
                 at,
                 "Approved contacts can use this Home to open websites. Sharing settings updated.",
                 SHARED_OFF.into(),
+            ));
+        }
+    }
+    // A shared-only Off that is still closing has no local grant. Return it
+    // before the Browser check, with a retry that is not the sharing action.
+    if let Some(Consent::Revoked {
+        at, token_id: None, ..
+    }) = &record
+    {
+        let stop_pending = state
+            .browser_internet
+            .activity
+            .try_lock()
+            .map_or(true, |activity| activity.stop_pending());
+        if stop_pending {
+            return Some(decision(
+                *at,
+                "Browser cannot open websites. Turned off.",
+                SHARED_OFF_RETRY.into(),
             ));
         }
     }
@@ -488,23 +517,22 @@ pub(super) fn notification(
             "Browser cannot open websites. Not allowed.",
             "browser-internet-request".into(),
         ),
-        Consent::Revoked { at, token_id, .. } => (
-            *at,
-            "Browser cannot open websites. Turned off.",
-            if state
+        Consent::Revoked { at, token_id, .. } => {
+            let action_id = if state
                 .browser_internet
                 .activity
                 .try_lock()
                 .map_or(true, |activity| activity.stop_pending())
             {
-                format!(
-                    "browser-internet-turn-off:{}",
-                    token_id.as_deref().unwrap_or("shared")
-                )
+                match token_id {
+                    Some(token_id) => format!("browser-internet-turn-off:{token_id}"),
+                    None => SHARED_OFF_RETRY.into(),
+                }
             } else {
                 "browser-internet-request".into()
-            },
-        ),
+            };
+            (*at, "Browser cannot open websites. Turned off.", action_id)
+        }
     };
     Some(decision(at, body, action_id))
 }
@@ -866,8 +894,13 @@ async fn revoke(
         Some(Consent::Revoked { token_id, .. }) => token_id.as_deref(),
         None | Some(Consent::Refused { .. } | Consent::Requested { .. }) => None,
     };
+    let shared_retry = SHARED_OFF_RETRY
+        .strip_prefix("browser-internet-turn-off:")
+        .unwrap_or(SHARED_OFF_RETRY);
     anyhow::ensure!(
-        expected_id.is_none_or(|id| id == stored_id.unwrap_or("shared")),
+        expected_id.is_none_or(|id| {
+            id == stored_id.unwrap_or("shared") || (stored_id.is_none() && id == shared_retry)
+        }),
         "Browser internet grant has changed"
     );
     if let Some(granted @ Consent::Granted { .. }) = &record {

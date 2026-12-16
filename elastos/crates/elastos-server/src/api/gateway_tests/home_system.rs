@@ -5267,6 +5267,139 @@ async fn browser_exit_inbox_uses_latest_sharing_account() {
 }
 
 #[cfg(unix)]
+fn services_state_path(
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+) -> std::path::PathBuf {
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let uri = format!("{root}/.AppData/ElastOS/Home/services-state.json");
+    elastos_common::localhost::rooted_localhost_fs_path(data_dir, &uri).unwrap()
+}
+
+#[cfg(unix)]
+fn deny_services_state_read(data_dir: &std::path::Path, authority: &TestPasskeyAuthority) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = services_state_path(data_dir, authority);
+    assert!(path.is_file(), "missing {}", path.display());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+#[cfg(unix)]
+fn browser_exit_off_card(summary: &serde_json::Value) -> serde_json::Value {
+    summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["action_ref"]["action_id"] == "browser-internet-turn-off:shared")
+        .cloned()
+        .expect("the owner still has Turn off Browser Exit")
+}
+
+/// One unreadable account must not hide sharing that another account recorded.
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_inbox_keeps_off_when_another_services_state_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let admin = passkey_authority_with_name(data, Some("owner"));
+    let guest = passkey_authority_with_name_role(
+        data,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app = gateway_router(test_state(data));
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    for (account, at) in [(&guest, 40u64), (&admin, 15u64)] {
+        let token = app_token_for_authority(data, SERVICES_CAPSULE_ID, account);
+        select_local_browser_exit(&app, &token, true).await;
+        let mut saved = services_contact_saved_state(data, account, "services-state.json");
+        saved["updated_at"] = json!(at);
+        write_home_principal_object_json_for_authority(data, account, "services-state.json", saved);
+    }
+    deny_services_state_read(data, &guest);
+    let (status, summary) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    let card = browser_exit_off_card(&summary);
+    assert_eq!(
+        card["created_at"], 15,
+        "the readable account still sets the card"
+    );
+    assert_eq!(card["title"], "Shared Browser Exit");
+}
+
+/// A scan that cannot prove sharing is off keeps the Off control on screen.
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_inbox_keeps_off_when_shared_settings_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let admin = passkey_authority_with_name(data, Some("owner"));
+    let app = gateway_router(test_state(data));
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    let token = app_token_for_authority(data, SERVICES_CAPSULE_ID, &admin);
+    select_local_browser_exit(&app, &token, true).await;
+    deny_services_state_read(data, &admin);
+    let (status, summary) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    let card = browser_exit_off_card(&summary);
+    assert_eq!(card["title"], "Shared Browser Exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_action_change_refreshes_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority(data);
+    let app = gateway_router(test_state(data));
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    std::fs::write(
+        data.join("browser-internet.json"),
+        json!({
+            "status": "requested",
+            "request_id": "req",
+            "expires_at": now_ts() + 1800,
+            "at": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cursor = String::new();
+    assert!(home_inbox_changed(&app, &owner.home_token, &mut cursor).await);
+    let services = app_token_for_authority(data, SERVICES_CAPSULE_ID, &owner);
+    select_local_browser_exit(&app, &services, true).await;
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let (_, summary) = home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+    let entry = summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "browser-internet:permission")
+        .unwrap();
+    assert_eq!(entry["kind"], "browser_internet_request");
+    assert_eq!(
+        entry["action_ref"]["action_id"],
+        "browser-internet-allow:req"
+    );
+    assert_eq!(
+        entry["secondary_action_ref"]["action_id"],
+        "browser-internet-turn-off:shared"
+    );
+    assert!(
+        home_inbox_changed(&app, &owner.home_token, &mut cursor).await,
+        "Inbox refreshes when only the action id changes"
+    );
+    assert!(!home_inbox_changed(&app, &owner.home_token, &mut cursor).await);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn browser_exit_unsharing_keeps_local_browser_working() {
     let dir = tempfile::tempdir().unwrap();
