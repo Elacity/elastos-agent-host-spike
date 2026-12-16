@@ -489,6 +489,12 @@ a universal CRUD interface or hand-maintained architecture table. New provider
 families must define a typed contract before becoming visible in Home. The
 [documentation index](README.md) lists the current provider contracts.
 
+The managed `localhost` relay limits each request and reply to 129 MiB,
+including the JSON fields and final newline. A read or write can carry
+about 32 MiB of file data when each byte takes four characters in a JSON
+array. The exact limit depends on the byte values and the other fields.
+An oversized frame closes the channel.
+
 For model inference, Runtime owns hosted credentials, exact HTTPS destinations,
 caller authority and selection policy. The confined provider owns backend
 adaptation, streaming, cancellation and error translation. Every hosted

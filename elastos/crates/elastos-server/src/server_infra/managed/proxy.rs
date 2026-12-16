@@ -38,9 +38,12 @@ pub(super) async fn publish(
                 result = line(&mut local) => result?,
                 _ = remote.fill_buf() => anyhow::bail!("lost or unsolicited localhost reply"),
             };
-            let Ok(call) = serde_json::from_slice::<LocalhostCall>(&bytes) else {
-                send(local.get_mut(), refused()).await?;
-                continue;
+            let call = match serde_json::from_slice::<LocalhostCall>(&bytes) {
+                Ok(call) => call,
+                Err(error) => {
+                    send(local.get_mut(), schema_mismatch(error)).await?;
+                    continue;
+                }
             };
             let closing = matches!(call, LocalhostCall::Shutdown {});
             send(remote.get_mut(), (home, call)).await?;
@@ -57,7 +60,9 @@ pub(super) async fn publish(
     }
     .await;
     let owner = provider_claims::ClaimOwner::Builtin("localhost");
-    provider_claims::unregister(registry, &owner, "localhost").await?;
+    if let Err(error) = provider_claims::unregister(registry, &owner, "localhost").await {
+        tracing::warn!(%error, "Failed to withdraw localhost claim");
+    }
     result
 }
 
@@ -78,10 +83,13 @@ async fn send(out: &mut (impl io::AsyncWrite + Unpin), value: impl serde::Serial
     Ok(out.write_all(&bytes).await?)
 }
 
-fn refused() -> ProviderResponse {
+fn schema_mismatch(error: serde_json::Error) -> ProviderResponse {
+    // Serde's error text can include request values and field names.
+    const MESSAGE: &str = "LocalhostCall schema mismatch.";
+    tracing::warn!(kind = ?error.classify(), line = error.line(), column = error.column(), "{MESSAGE}");
     ProviderResponse::Error {
-        code: "localhost_refused".into(),
-        message: "Local file request refused.".into(),
+        code: "localhost_schema_mismatch".into(),
+        message: MESSAGE.into(),
     }
 }
 
@@ -89,7 +97,10 @@ async fn dispatch(bridge: &ProviderBridge, call: LocalhostCall) -> Result<Provid
     let request = serde_json::to_value(call)?;
     let path = request["path"].as_str().unwrap_or_default();
     if path.starts_with('/') || rooted_localhost_fs_path(Path::new(""), path).is_none() {
-        return Ok(refused());
+        return Ok(ProviderResponse::Error {
+            code: "localhost_refused".into(),
+            message: "Local file request refused.".into(),
+        });
     }
     let reply = bridge.send_raw(&request).await?;
     let mut response: ProviderResponse = serde_json::from_value(reply)?;
@@ -129,8 +140,18 @@ pub(super) async fn serve(
     let (input, mut output) = channel.into_split();
     let mut input = BufReader::new(input);
     loop {
-        let (sender, call): (Peer, LocalhostCall) =
-            serde_json::from_slice(&line(&mut input).await?)?;
+        let bytes = line(&mut input).await?;
+        let (sender, call) = match serde_json::from_slice::<(Peer, LocalhostCall)>(&bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Only a valid envelope from this Home can receive a refusal.
+                let (sender, _): (Peer, serde::de::IgnoredAny) = serde_json::from_slice(&bytes)?;
+                ensure!(sender == home, "wrong localhost request");
+                send(&mut output, (runtime, schema_mismatch(error))).await?;
+                continue;
+            }
+        };
+        drop(bytes);
         ensure!(sender == home, "wrong localhost request");
         if matches!(call, LocalhostCall::Shutdown {}) {
             return Ok(output);
