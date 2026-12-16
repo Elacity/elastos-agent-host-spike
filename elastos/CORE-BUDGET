@@ -312,6 +312,9 @@
 # macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
+# CORE-1 G2a adds only server admission checks. The Runtime crate stays at 18197 code lines.
+# CORE-1 G2b reuses strict trusted-key verification for signed agent manifests
+# with dependency CIDs. core-size.py measured 18197 -> 18202 (+5).
 # #2123: Home toggle and select handling stays outside elastos-runtime. scripts/core-size.py measured 18197 + 0 = 18197.
 # +11: CORE-3 admitted Load lets the Linux worker set only O_NONBLOCK on stdin. Measured 18197 -> 18208 with python3 scripts/core-size.py on the merged tree.
 # +28: macos_start selects stderr for the watcher and its child. Only the
@@ -321,4 +324,5 @@
 # #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
 # #2089 keeps CLI folder admission in elastos-server. python3 scripts/core-size.py measured 18236 Runtime code lines (+0).
 # CORE-1 G2a adds only server admission checks. The Runtime crate stays at 18236 code lines (+0).
-18236
+# #2172 adds 5 lines for signed agent manifests to G2a's 18236. python3 scripts/core-size.py measured 18241 on the merged tree.
+18241

@@ -1883,6 +1883,18 @@ fn binds() -> Vec<Bind> {
         call: String::new(),
         needle: "close_walked_launch(".to_owned(),
     });
+    for needle in [
+        "admit_capsule(",
+        "manifest_signed_by_release(",
+        "CapsuleSource::HeldWalk(",
+    ] {
+        binds.push(Bind {
+            file: "elastos-server/src/agent_admission.rs",
+            function: "close_walked_launch",
+            call: String::new(),
+            needle: needle.to_owned(),
+        });
+    }
     for (function, needle) in [
         (
             "admit_installed_release_capsule",
@@ -2100,7 +2112,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
     // Slice 2 has 29 closure binds. G2a adds run_signer's shared admission call.
-    assert_eq!(closure, 30, "a closure row was added or dropped");
+    // G2b adds the admit_capsule call in close_walked_launch.
+    assert_eq!(closure, 31, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2108,7 +2121,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        30,
+        31,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2167,9 +2180,10 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
     // Slice 2 has 56 binds. G2a adds the shared component and archive check.
+    // G2b adds three checks in close_walked_launch.
     assert_eq!(
         binds.len(),
-        57,
+        60,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
