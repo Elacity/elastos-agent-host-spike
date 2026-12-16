@@ -10885,6 +10885,124 @@ async fn a_retry_after_an_unsettled_stop_does_not_report_success() -> anyhow::Re
     Ok(())
 }
 
+/// An unsettled stop is still listed after retention. A sweep at that age
+/// fails while the revocation is unsaved, and the activation stop is cleared
+/// only once that save succeeds.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unsettled_stop_aged_past_retention_does_not_report_success() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let cid = stage_resident(&home, &publisher).await;
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &cid, Some(person))
+        .await?;
+    let id = handle.id.0.clone();
+    wait_capsule_running(&home.runtime, &id).await;
+    let resource = elastos_runtime::capability::ResourceId::new("elastos://content/resident");
+    let request = home
+        .pending
+        .create_request(
+            elastos_runtime::session::SessionId::from_string(id.as_str()),
+            resource.clone(),
+            Action::Read,
+        )
+        .await;
+    let token = home.capabilities.grant(
+        &id,
+        resource,
+        Action::Read,
+        TokenConstraints::default(),
+        None,
+    );
+    home.pending
+        .grant_request(request.id.as_str(), token.clone(), GrantDuration::Session)
+        .await
+        .expect("the resident holds a grant");
+    let blocked = home
+        .dir
+        .path()
+        .join("runtime-data/capability_store/pending_revocations");
+    fs::create_dir_all(blocked.parent().unwrap())?;
+    fs::create_dir(&blocked)?;
+    let dir = home.dir.path();
+    record_revocations(dir, &[withdrawal(&publisher, &cid)])?;
+    let first = home.runtime.stop_revoked_bundles(dir).await;
+    assert!(
+        first.is_err(),
+        "a failed save must fail the sweep: {first:?}"
+    );
+    let row = home.runtime.get_capsule(&id).await.unwrap();
+    let ended_at = row.ended_at.expect("the unsettled end is recorded");
+    assert!(
+        !row.authority_settled,
+        "the grant revocation was not saved: {row:?}"
+    );
+    assert!(
+        home.runtime
+            .context_left_for_test(&id)
+            .await
+            .contains(&"stop request"),
+        "the stop stays while the revocation is unsaved"
+    );
+    let aged = home
+        .runtime
+        .list_capsules_at(ended_at + crate::runtime::ENDED_CAPSULE_RETENTION)
+        .await;
+    let retry = home.runtime.stop_revoked_bundles(dir).await;
+    assert!(
+        retry.is_err(),
+        "a retry past retention must not report success while the revocation is unsaved: {retry:?}"
+    );
+    assert!(
+        aged.iter()
+            .any(|row| row.id == id && !row.authority_settled),
+        "an unsettled row stays listed past retention: {aged:?}"
+    );
+    assert!(
+        home.runtime
+            .context_left_for_test(&id)
+            .await
+            .contains(&"stop request"),
+        "the stop stays until the revocation is saved"
+    );
+    assert!(
+        blocked.is_dir(),
+        "the pending revocation list was saved over the blocked path"
+    );
+    fs::remove_dir(&blocked)?;
+    let saved = home.runtime.stop_revoked_bundles(dir).await?;
+    assert_eq!(saved, vec![id.clone()]);
+    assert!(
+        blocked.is_file(),
+        "the pending revocation list was written once the path could be saved"
+    );
+    assert!(
+        !home.capabilities.can_still_validate(&token).await,
+        "the grant is revoked"
+    );
+    let settled = home
+        .runtime
+        .get_capsule(&id)
+        .await
+        .expect("the settled row stays until its retention");
+    assert!(
+        settled.authority_settled,
+        "the row records the saved revocation: {settled:?}"
+    );
+    assert!(
+        !home
+            .runtime
+            .context_left_for_test(&id)
+            .await
+            .contains(&"stop request"),
+        "the stop is cleared only after the revocation is saved"
+    );
+    Ok(())
+}
+
 /// A folder start admitted by a by-CID slot keeps that slot's signer.
 /// Revoking the slot signer stops the resident even when the embedded
 /// capsule signature names a different trusted key.

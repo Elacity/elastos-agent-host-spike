@@ -140,6 +140,16 @@ pub async fn open_capability_store(data_dir: &Path) -> anyhow::Result<Capability
     Ok(store)
 }
 
+/// An end that did not save. `detail` is the error callers already match.
+/// `unlisted` is every grant token that did not land on the pending list.
+/// The request is denied either way, so a later settle cannot see those ids.
+/// The caller writes `unlisted` itself.
+#[derive(Debug)]
+pub(crate) struct SettleMiss {
+    pub detail: String,
+    pub unlisted: Vec<TokenId>,
+}
+
 /// Deny every pending request and revoke every granted request of exactly
 /// `session_id`, settled by the Runtime with a reason that names `cause`.
 /// Tokens are revoked through `CapabilityManager::revoke`. Other sessions'
@@ -162,7 +172,16 @@ pub async fn settle_and_revoke(
     session_id: &str,
     cause: &str,
 ) -> Result<(), String> {
-    settle_and_revoke_guests(store, manager, data_dir, session_id, cause, None, None).await
+    settle_and_revoke_guests(store, manager, data_dir, session_id, cause, None, None)
+        .await
+        .map_err(|miss| miss.detail)
+}
+
+/// Writes grant token ids that an earlier end could not put on the pending
+/// list. The request is already denied, so this is the only copy of those ids.
+pub(crate) fn save_unlisted_revocations(data_dir: &Path, tokens: &[TokenId]) -> Result<(), String> {
+    keep_pending(data_dir, tokens)
+        .map_err(|error| format!("pending revocations not saved: {error}"))
 }
 
 /// [`settle_and_revoke`], and it tells `guests` that each grant of this session is revoked.
@@ -174,7 +193,7 @@ pub(crate) async fn settle_and_revoke_guests(
     cause: &str,
     host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
-) -> Result<(), String> {
+) -> Result<(), SettleMiss> {
     let reason = format!("instance ended: {cause}");
     for request in store.list_session_pending(session_id).await {
         // Fails only if the request left Pending after the listing; a grant
@@ -234,15 +253,17 @@ pub(crate) async fn settle_and_revoke_guests(
             }
         }
     }
-    match (unsaved, kept, data_dir.is_some()) {
-        (None, Ok(()), _) => Ok(()),
-        (Some(error), Ok(()), false) => Err(format!("{error}")),
-        (Some(error), Ok(()), true) => Err(format!("{error}; kept in pending revocations")),
-        (None, Err(list), _) => Err(format!("pending revocations not saved: {list}")),
+    let detail = match (&unsaved, &kept, data_dir.is_some()) {
+        (None, Ok(()), _) => return Ok(()),
+        (Some(error), Ok(()), false) => format!("{error}"),
+        (Some(error), Ok(()), true) => format!("{error}; kept in pending revocations"),
+        (None, Err(list), _) => format!("pending revocations not saved: {list}"),
         (Some(error), Err(list), _) => {
-            Err(format!("{error}; pending revocations not saved: {list}"))
+            format!("{error}; pending revocations not saved: {list}")
         }
-    }
+    };
+    let unlisted = if kept.is_err() { tokens } else { Vec::new() };
+    Err(SettleMiss { detail, unlisted })
 }
 
 #[cfg(unix)]

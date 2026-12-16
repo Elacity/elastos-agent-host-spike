@@ -21,6 +21,7 @@ use elastos_compute::providers::{
 use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
 
+use elastos_runtime::capability::token::TokenId;
 use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::primitives::audit::AuditEvent;
 use elastos_runtime::primitives::SecureTimestamp;
@@ -104,11 +105,17 @@ fn is_human_principal_id(principal_id: &str) -> bool {
         })
 }
 
-/// How long an ended activation stays listed, so its session, status and cause
-/// can still be read after the response that started it has long gone. The end
-/// hands the entry's removal at this instant to the [`RETENTION_SWEEPER`]; a
-/// listing also prunes an entry this old.
+/// How long a settled ended activation stays listed, so its session, status
+/// and cause can still be read after the response that started it has gone.
+/// That end hands the entry's removal to the [`RETENTION_SWEEPER`]; a listing
+/// also prunes a settled entry this old. An end whose revocation is not saved
+/// is not on this clock.
 pub const ENDED_CAPSULE_RETENTION: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ended rows kept while their revocation is still unsaved, and activation
+/// stops kept after that row has been dropped. A store that never recovers
+/// cannot grow either map past this many.
+pub(crate) const UNSETTLED_ENDED_CAP: usize = 32;
 
 /// Unknown steps kept for one agent. Older names are dropped past this.
 /// Evicting the session row drops that session's names as well.
@@ -1239,7 +1246,7 @@ async fn settle_instance_authority(
     cause: &str,
     host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), crate::api::handlers::settle::SettleMiss> {
     match authority {
         Some(authority) => {
             let _ = crate::api::gateway::close_instance_plans(
@@ -1290,6 +1297,13 @@ struct ActivationStop {
     /// The Home this activation ran on, so its stop wakes only that Home's
     /// parked plan waits. `None` for a stop that cannot name its Home.
     data_dir: Option<PathBuf>,
+    /// When this end failed to save its revocation. The cap drops the oldest
+    /// of those stops first, once the row is already gone.
+    unsettled_at: StdMutex<Option<std::time::Instant>>,
+    /// Grant tokens that did not land on the pending list. The request is
+    /// already denied, so this is the copy a later sweep writes. The cap
+    /// drops these ids with the stop.
+    unlisted: StdMutex<Vec<TokenId>>,
 }
 
 impl ActivationStop {
@@ -1305,6 +1319,8 @@ impl ActivationStop {
             order: Arc::default(),
             settled: tokio::sync::Notify::new(),
             data_dir,
+            unsettled_at: StdMutex::new(None),
+            unlisted: StdMutex::new(Vec::new()),
         }
     }
 
@@ -2125,11 +2141,11 @@ impl ActivationContextHeld {
     /// `failed`, with a cause that names it, and keeps the stop request so a
     /// later sweep still matches its members. A settled end takes the stop
     /// request away only after the entry records the end, so a stop that
-    /// finds the entry not ended also finds its request. Its retention is
-    /// timed from
-    /// that write: the entry's removal goes to the [`RETENTION_SWEEPER`]
-    /// here, so it happens at its 60 s even if nothing lists or registers
-    /// again and every tokio runtime has shut down.
+    /// finds the entry not ended also finds its request. A settled end's
+    /// removal goes to the [`RETENTION_SWEEPER`] from that write. An end
+    /// whose revocation is not saved is not scheduled and is not pruned by
+    /// age. The registry keeps at most [`UNSETTLED_ENDED_CAP`] of those rows,
+    /// and at most that many activation stops whose row is already gone.
     /// The mark at the start of [`Self::end_instance`] has decided the end.
     /// An effect already in flight keeps the token on the plan book until
     /// that effect is settled or its record is unknown. Otherwise the token
@@ -2184,11 +2200,18 @@ impl ActivationContextHeld {
                 .await;
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string(), true),
-                    Err(error) => (
-                        CAPSULE_FAILED.to_string(),
-                        format!("{cause}; revocation not saved: {error}"),
-                        false,
-                    ),
+                    Err(miss) => {
+                        *self
+                            .stop
+                            .unlisted
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner()) = miss.unlisted;
+                        (
+                            CAPSULE_FAILED.to_string(),
+                            format!("{cause}; revocation not saved: {}", miss.detail),
+                            false,
+                        )
+                    }
                 };
                 self.settled = Some(ended.clone());
                 ended
@@ -2272,14 +2295,18 @@ impl ActivationContextHeld {
                 .write()
                 .unwrap_or_else(|err| err.into_inner())
                 .remove(&self.id.0);
+        } else {
+            *self
+                .stop
+                .unsettled_at
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(ended_at);
         }
         self.armed = false;
 
-        // The sweeper removes the entry at its retention, whichever runtime
-        // ran the end and whether or not the start runtime still lives. A
-        // reader that pruned it first, or an entry a later start replaced,
-        // leaves the removal a no-op: only this end's own `ended_at` goes.
-        if recorded {
+        // A saved revocation is removed on the retention clock. An unsaved one
+        // stays, so a later sweep can write it, up to the cap.
+        if recorded && authority_settled {
             RETENTION_SWEEPER.schedule(
                 &self.registry,
                 &self.id.0,
@@ -2287,6 +2314,18 @@ impl ActivationContextHeld {
                 ended_at + self.retention,
                 &self.plan_book,
             );
+        } else if !authority_settled {
+            let removed = {
+                let mut capsules = self.registry.write().await;
+                prune_unsettled_over_cap(&mut capsules)
+            };
+            if !removed.is_empty() {
+                let mut book = plan_book(&self.plan_book);
+                for id in &removed {
+                    purge_unknown_session(&mut book, id);
+                }
+            }
+            cap_orphan_stops(&self.registry, &self.activation_stops).await;
         }
     }
 
@@ -4408,6 +4447,7 @@ impl Runtime {
     pub(crate) async fn end_planted_session_for_test(&self, session_id: &str) {
         let mut capsules = self.running_capsules.write().await;
         if let Some(info) = capsules.get_mut(session_id) {
+            info.authority_settled = true;
             info.ended_at = Some(std::time::Instant::now());
             info.status = CAPSULE_STOPPED.to_string();
         }
@@ -5449,7 +5489,88 @@ impl Runtime {
         Ok((handle, accepted))
     }
 
+    /// Writes the revocation for an ended activation whose first settle did
+    /// not save, or for a selected id whose row is already gone. The
+    /// activation stop is removed only after that write succeeds.
+    async fn persist_unsettled_revocation(&self, id: &str) -> anyhow::Result<()> {
+        let unlisted = {
+            let stops = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            stops
+                .get(id)
+                .map(|stop| {
+                    stop.unlisted
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .clone()
+                })
+                .unwrap_or_default()
+        };
+        let authority = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let host = self.host_state();
+        let guests = self.component_provider.as_ref();
+        if unlisted.is_empty() {
+            // No token was left off the list. A second settle that finds no
+            // grant has nothing left to write.
+            settle_instance_authority(
+                authority.as_ref(),
+                id,
+                "revoked",
+                Some(host.as_ref()),
+                guests.map(Arc::as_ref),
+            )
+            .await
+            .map_err(|miss| anyhow::anyhow!("revocation not saved: {}", miss.detail))?;
+        } else {
+            // The request is already denied, so settle would find no grant and
+            // report success without writing these ids. Write them, or stay
+            // unsettled.
+            let dir = authority
+                .as_ref()
+                .and_then(InstanceAuthority::revocation_dir)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("revocation not saved: no pending list for the unlisted tokens")
+                })?;
+            crate::api::handlers::settle::save_unlisted_revocations(dir, &unlisted)
+                .map_err(|error| anyhow::anyhow!("revocation not saved: {error}"))?;
+        }
+        let ended_at = {
+            let mut capsules = self.running_capsules.write().await;
+            capsules.get_mut(id).and_then(|info| {
+                if info.ended_at.is_some() && !info.authority_settled {
+                    info.authority_settled = true;
+                    info.ended_at
+                } else {
+                    None
+                }
+            })
+        };
+        self.activation_stops
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(id);
+        let Some(ended_at) = ended_at else {
+            return Ok(());
+        };
+        RETENTION_SWEEPER.schedule(
+            &self.running_capsules,
+            id,
+            ended_at,
+            ended_at + ENDED_CAPSULE_RETENTION,
+            &self.plan_book,
+        );
+        Ok(())
+    }
+
     /// Stop each matching instance, including any still waiting for its worker.
+    /// An id selected while its revocation was unsaved is an error when the
+    /// row has gone, until a later call saves that revocation.
     pub async fn stop_revoked_bundles(&self, data_dir: &Path) -> anyhow::Result<Vec<String>> {
         let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
         let mut ids = {
@@ -5458,35 +5579,62 @@ impl Runtime {
                 .activation_stops
                 .read()
                 .unwrap_or_else(|err| err.into_inner());
-            capsules
-                .values()
-                .filter(|row| {
-                    let Some(stop) = stops.get(&row.id) else {
-                        return false;
-                    };
-                    if check_members(&stop.members, &set).is_ok() {
-                        return false;
-                    }
-                    let live = row.ended_at.is_none()
-                        && matches!(row.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING);
-                    live || (row.ended_at.is_some() && !row.authority_settled)
-                })
-                .map(|row| row.id.clone())
-                .collect::<Vec<_>>()
+            let mut ids = Vec::new();
+            for row in capsules.values() {
+                let Some(stop) = stops.get(&row.id) else {
+                    continue;
+                };
+                if check_members(&stop.members, &set).is_ok() {
+                    continue;
+                }
+                let live = row.ended_at.is_none()
+                    && matches!(row.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING);
+                if live || (row.ended_at.is_some() && !row.authority_settled) {
+                    ids.push(row.id.clone());
+                }
+            }
+            for (id, stop) in stops.iter() {
+                if capsules.contains_key(id) {
+                    continue;
+                }
+                if !stop.flag.requested.load(Ordering::Acquire) {
+                    continue;
+                }
+                if check_members(&stop.members, &set).is_ok() {
+                    continue;
+                }
+                ids.push(id.clone());
+            }
+            ids
         };
         ids.sort();
         // Issue every stop before waiting out a slow worker. A failure on
         // one activation must still let the others finish their cleanup.
-        let stops = ids
-            .iter()
-            .map(|id| self.stop_capsule_with_reason(id, "revoked"));
-        for result in futures_util::future::join_all(stops).await {
-            if let Some(row) = result? {
-                anyhow::ensure!(
-                    row.ended_at.is_some() && row.authority_settled,
-                    "revoked capsule did not stop cleanly"
-                );
+        let results = futures_util::future::join_all(
+            ids.iter()
+                .map(|id| self.stop_capsule_with_reason(id, "revoked")),
+        )
+        .await;
+        let mut failure = None;
+        for (id, result) in ids.iter().zip(results) {
+            let persisted = match result {
+                Ok(Some(row)) if row.ended_at.is_some() && row.authority_settled => Ok(()),
+                Ok(Some(row)) if row.ended_at.is_some() => {
+                    self.persist_unsettled_revocation(&row.id).await
+                }
+                Ok(Some(_)) => Err(anyhow::anyhow!("revoked capsule did not stop cleanly")),
+                Ok(None) => self.persist_unsettled_revocation(id).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = persisted {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
+        }
+        cap_orphan_stops(&self.running_capsules, &self.activation_stops).await;
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(ids)
     }
@@ -6268,6 +6416,9 @@ impl Runtime {
         {
             let mut capsules = self.running_capsules.write().await;
             if let Some(info) = capsules.get_mut(id) {
+                // A planted row is not an unsaved revocation, so retention can
+                // remove it.
+                info.authority_settled = true;
                 info.ended_at = Some(
                     std::time::Instant::now()
                         .checked_sub(ENDED_CAPSULE_RETENTION + std::time::Duration::from_secs(1))
@@ -6688,8 +6839,10 @@ impl Runtime {
             })
     }
 
-    /// List all registered capsules, sorted by id. An entry that ended more
-    /// than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here.
+    /// List all registered capsules, sorted by id. A settled entry that ended
+    /// more than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here. An
+    /// unsettled entry stays until its revocation is saved, up to
+    /// [`UNSETTLED_ENDED_CAP`].
     pub async fn list_capsules(&self) -> Vec<RunningCapsuleInfo> {
         if let Some(component) = &self.component_provider {
             component.reap_joined_residents().await;
@@ -6925,9 +7078,10 @@ impl Runtime {
     }
 }
 
-/// Takes an ended entry away only if it is still this end's: a reader may have
-/// pruned it first, or a later start may have replaced it, and neither is this
-/// end's to remove.
+/// Takes a settled ended entry away only if it is still this end's: a reader
+/// may have pruned it first, or a later start may have replaced it, and
+/// neither is this end's to remove. An entry whose revocation is not saved
+/// stays.
 fn remove_ended_entry(
     capsules: &mut HashMap<String, RunningCapsuleInfo>,
     id: &str,
@@ -6935,7 +7089,7 @@ fn remove_ended_entry(
 ) -> bool {
     if capsules
         .get(id)
-        .is_some_and(|info| info.ended_at == Some(ended_at))
+        .is_some_and(|info| info.authority_settled && info.ended_at == Some(ended_at))
     {
         capsules.remove(id);
         true
@@ -6944,26 +7098,83 @@ fn remove_ended_entry(
     }
 }
 
-/// Removes the entries whose activation ended at least
-/// [`ENDED_CAPSULE_RETENTION`] before `now`. The end schedules its own
-/// removal with the [`RETENTION_SWEEPER`]; a reader still
-/// prunes, so the boundary can be read at an injected instant and an entry
-/// registered already ended cannot outlive its retention either.
+/// Drops the oldest unsettled ended rows past [`UNSETTLED_ENDED_CAP`].
+fn prune_unsettled_over_cap(capsules: &mut HashMap<String, RunningCapsuleInfo>) -> Vec<String> {
+    let mut unsettled: Vec<(std::time::Instant, String)> = capsules
+        .iter()
+        .filter_map(|(id, info)| {
+            let ended_at = info.ended_at?;
+            if info.authority_settled {
+                None
+            } else {
+                Some((ended_at, id.clone()))
+            }
+        })
+        .collect();
+    if unsettled.len() <= UNSETTLED_ENDED_CAP {
+        return Vec::new();
+    }
+    unsettled.sort();
+    let excess = unsettled.len() - UNSETTLED_ENDED_CAP;
+    let mut removed = Vec::new();
+    for (_, id) in unsettled.into_iter().take(excess) {
+        capsules.remove(&id);
+        removed.push(id);
+    }
+    removed
+}
+
+/// Drops the oldest activation stops whose row is already gone, past
+/// [`UNSETTLED_ENDED_CAP`]. A stop for a row that is still listed stays.
+async fn cap_orphan_stops(
+    registry: &CapsuleRegistry,
+    stops: &StdRwLock<HashMap<String, Arc<ActivationStop>>>,
+) {
+    let present: HashSet<String> = registry.read().await.keys().cloned().collect();
+    let mut guard = stops.write().unwrap_or_else(|err| err.into_inner());
+    let mut orphans: Vec<(std::time::Instant, String)> = guard
+        .iter()
+        .filter(|(id, stop)| !present.contains(*id) && stop.flag.requested.load(Ordering::Acquire))
+        .map(|(id, stop)| {
+            let at = stop
+                .unsettled_at
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .unwrap_or_else(std::time::Instant::now);
+            (at, id.clone())
+        })
+        .collect();
+    if orphans.len() <= UNSETTLED_ENDED_CAP {
+        return;
+    }
+    orphans.sort();
+    let excess = orphans.len() - UNSETTLED_ENDED_CAP;
+    for (_, id) in orphans.into_iter().take(excess) {
+        guard.remove(&id);
+    }
+}
+
+/// Removes settled entries whose activation ended at least
+/// [`ENDED_CAPSULE_RETENTION`] before `now`, and unsettled entries past
+/// [`UNSETTLED_ENDED_CAP`]. The settled end schedules its own removal with
+/// the [`RETENTION_SWEEPER`]; a reader still prunes, so the boundary can be
+/// read at an injected instant.
 fn prune_ended(
     capsules: &mut HashMap<String, RunningCapsuleInfo>,
     now: std::time::Instant,
 ) -> Vec<String> {
     let mut removed = Vec::new();
     capsules.retain(|id, info| match info.ended_at {
-        Some(ended_at) => {
+        Some(ended_at) if info.authority_settled => {
             let keep = now.duration_since(ended_at) < ENDED_CAPSULE_RETENTION;
             if !keep {
                 removed.push(id.clone());
             }
             keep
         }
-        None => true,
+        _ => true,
     });
+    removed.extend(prune_unsettled_over_cap(capsules));
     removed
 }
 
