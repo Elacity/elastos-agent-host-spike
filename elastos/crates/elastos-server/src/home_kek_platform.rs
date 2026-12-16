@@ -22,6 +22,7 @@ mod platform {
         anyhow::bail!("Home platform key storage is unavailable")
     }
 
+    #[cfg(test)]
     #[test]
     fn unavailable_refuses_seal_and_unseal() {
         let did = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
@@ -32,6 +33,12 @@ mod platform {
 }
 
 pub use platform::{probe_platform_kek, seal_or_unseal_platform_kek};
+
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
+pub(crate) fn hold_keychain_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
 mod platform {
@@ -63,25 +70,19 @@ mod platform {
 
     #[cfg(test)]
     static KEYCHAIN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-    #[cfg(test)]
-    static KEYCHAIN_PROMPTS_ALLOWED: AtomicUsize = AtomicUsize::new(0);
 
     #[cfg(test)]
     fn note_keychain_attempt() {
-        if SecKeychain::user_interaction_allowed().unwrap_or(true) {
-            KEYCHAIN_PROMPTS_ALLOWED.fetch_add(1, Ordering::SeqCst);
-        }
+        assert!(
+            !SecKeychain::user_interaction_allowed().expect("read Keychain prompt state"),
+            "Keychain operation would run with prompts enabled"
+        );
         KEYCHAIN_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     }
 
     #[cfg(test)]
     fn keychain_attempts() -> usize {
         KEYCHAIN_ATTEMPTS.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    fn keychain_prompts_allowed() -> usize {
-        KEYCHAIN_PROMPTS_ALLOWED.load(Ordering::SeqCst)
     }
 
     struct PromptGate {
@@ -153,8 +154,6 @@ mod platform {
             .checked_add(1)
             .context("too many nested Keychain calls")?;
         gate.depth = depth;
-        #[cfg(test)]
-        note_keychain_attempt();
         Ok(KeychainPromptGuard)
     }
 
@@ -185,7 +184,10 @@ mod platform {
     }
 
     fn login_keychain(writing: bool) -> Result<SecKeychain> {
-        let _quiet = refuse_keychain_prompts()?;
+        open_login_keychain(writing, &refuse_keychain_prompts()?)
+    }
+
+    fn open_login_keychain(writing: bool, _quiet: &KeychainPromptGuard) -> Result<SecKeychain> {
         let mut attributes = 0;
         // SAFETY: callerSecuritySession is -1. Only the attributes output is requested.
         let result = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut attributes) };
@@ -197,8 +199,12 @@ mod platform {
         // Runtime can set HOME to a data directory. Resolve the OS account instead.
         // Pin reads and inserts to login even if the default Keychain changes.
         let user = User::from_uid(Uid::effective())?.context("missing login account")?;
+        #[cfg(test)]
+        note_keychain_attempt();
         let keychain = SecKeychain::open(user.dir.join("Library/Keychains/login.keychain-db"))?;
         let mut status = 0;
+        #[cfg(test)]
+        note_keychain_attempt();
         // SAFETY: the owned Keychain and status output live through the call.
         let result = unsafe { SecKeychainGetStatus(keychain.as_concrete_TypeRef(), &mut status) };
         if result != 0 {
@@ -223,12 +229,16 @@ mod platform {
 
         fn seal_or_unseal(&self, did: &str, new: Option<&Key>) -> Result<Key> {
             elastos_identity::decode_did_key(did)?;
-            let login = login_keychain(new.is_some())?;
-            let _quiet = refuse_keychain_prompts()?;
+            let quiet = refuse_keychain_prompts()?;
+            let login = open_login_keychain(new.is_some(), &quiet)?;
             if let Some(key) = new {
                 // Add only. The setter would overwrite an existing Home key.
+                #[cfg(test)]
+                note_keychain_attempt();
                 login.add_generic_password(self.0, did, key.as_ref())?;
             }
+            #[cfg(test)]
+            note_keychain_attempt();
             let (password, _) = login.find_generic_password(self.0, did)?;
             let stored = Self::decode(&password)?;
             if let Some(key) = new {
@@ -265,11 +275,6 @@ mod platform {
         use rand::RngCore;
         use security_framework_sys::base::errSecItemNotFound;
         use std::os::unix::process::CommandExt;
-
-        fn hold_keychain_tests() -> std::sync::MutexGuard<'static, ()> {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-        }
 
         struct RestorePromptFlag(bool);
 
@@ -329,6 +334,8 @@ mod platform {
         #[test]
         fn keychain_round_trip_isolates_homes_and_deletes_on_drop() -> Result<()> {
             let _serial = hold_keychain_tests();
+            let _restore = RestorePromptFlag(prompts_allowed()?);
+            set_prompts_allowed(true)?;
             let service = format!("{}.test.{:032x}", HOME.0, rand::random::<u128>());
             let dids = homes();
             let login = login_keychain(true)?;
@@ -338,19 +345,30 @@ mod platform {
                 service: &service,
                 dids: &dids,
             };
+            let access = |did: &str, new: Option<&Key>| {
+                assert!(prompts_allowed().expect("read initial prompt state"));
+                let attempts = keychain_attempts();
+                let result = backend.seal_or_unseal(did, new);
+                // Open, status, then find or add. A successful add also reads back.
+                let expected = if new.is_some() && result.is_ok() {
+                    4
+                } else {
+                    3
+                };
+                assert_eq!(keychain_attempts() - attempts, expected);
+                assert!(prompts_allowed().expect("read restored prompt state"));
+                result
+            };
             for did in &dids {
-                ensure!(
-                    backend.seal_or_unseal(did, None).is_err(),
-                    "created on read"
-                );
+                ensure!(access(did, None).is_err(), "created on read");
             }
-            round_trip(&dids, |did, key| backend.seal_or_unseal(did, key))?;
+            round_trip(&dids, access)?;
             for did in &dids {
                 let (password, _) = {
                     let _quiet = refuse_keychain_prompts()?;
                     login.find_generic_password(&service, did)?
                 };
-                let stored = backend.seal_or_unseal(did, None)?;
+                let stored = access(did, None)?;
                 ensure!(
                     password.as_ref() == &stored[..],
                     "wrong login Keychain item"
@@ -448,12 +466,12 @@ mod platform {
                 ensure!(!prompts_allowed()?);
             }
             ensure!(!prompts_allowed()?, "Keychain call turned prompts on");
-            set_prompts_allowed(before)?;
+            set_prompts_allowed(true)?;
+            ensure!(prompts_allowed()?);
             let attempts = keychain_attempts();
-            let prompts = keychain_prompts_allowed();
             let _opened = login_keychain(true);
-            ensure!(keychain_attempts() > attempts);
-            ensure!(keychain_prompts_allowed() == prompts);
+            assert_eq!(keychain_attempts() - attempts, 2, "open and status");
+            ensure!(prompts_allowed()?);
             Ok(())
         }
 
@@ -506,10 +524,10 @@ mod platform {
                 let attempts = keychain_attempts();
                 ensure!(probe_platform_kek() == PlatformKekAvailability::Unavailable);
                 let did = homes()[0].clone();
-                let read = seal_or_unseal_platform_kek(&did, None)
-                    .unwrap_err()
-                    .to_string();
-                ensure!(read == "only Runtime can access Home keys");
+                for new in [None, Some(&Key::default())] {
+                    let error = seal_or_unseal_platform_kek(&did, new).unwrap_err();
+                    ensure!(error.to_string() == "only Runtime can access Home keys");
+                }
                 ensure!(keychain_attempts() == attempts);
                 return Ok(());
             }

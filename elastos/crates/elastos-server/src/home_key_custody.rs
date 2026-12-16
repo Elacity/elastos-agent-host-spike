@@ -23,6 +23,7 @@ const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
 #[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 #[test]
 fn macos_keychain_is_available() {
+    let _serial = crate::home_kek_platform::hold_keychain_tests();
     assert_eq!(probe_platform_kek(), PlatformKekAvailability::Available);
 }
 
