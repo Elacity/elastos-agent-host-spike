@@ -101,6 +101,8 @@ pub struct CapsuleListResponse {
 #[derive(Serialize)]
 pub struct CapsuleInfoResponse {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_cid: Option<String>,
     name: String,
     status: String,
     /// The instance's session: the id the bridge and pending store use.
@@ -122,6 +124,7 @@ pub async fn list_capsules(
         .await
         .into_iter()
         .map(|info| CapsuleInfoResponse {
+            bundle_cid: info.bundle_cid,
             id: info.id,
             name: info.name,
             status: info.status,
@@ -132,6 +135,22 @@ pub async fn list_capsules(
         .collect();
 
     Json(CapsuleListResponse { capsules })
+}
+
+/// The shell requests a sweep. Only the Home's verified store selects guests.
+pub(crate) async fn enforce_revocations(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    let dir = data_dir.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    runtime
+        .stop_revoked_bundles(&dir)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not enforce bundle revocations");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Deserialize)]
@@ -610,7 +629,7 @@ pub async fn launch_capsule(
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-            crate::agent_admission::close_walked_launch(data_dir, &walked)
+            let members = crate::agent_admission::close_walked_launch(data_dir, &walked)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(any(not(unix), elastos_unsupported_os_check))]
             if !walked.manifest.requires.is_empty()
@@ -625,12 +644,15 @@ pub async fn launch_capsule(
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
                 agent_launch_grant(data_dir, &walked.manifest.name, agent_id, req.launch_grant)?;
-            let admission = admit_agent_launch(
+            let mut admission = admit_agent_launch(
                 Some(data_dir),
                 walked,
                 Some(launcher.principal_str()),
                 agent_id,
             )?;
+            #[cfg(any(not(unix), elastos_unsupported_os_check))]
+            let members = Vec::new();
+            admission.members = members;
             let audit = (
                 agent_id.to_string(),
                 launcher.principal_str().to_string(),
@@ -1004,6 +1026,7 @@ pub async fn stop_capsule(
                 info.status,
                 info.session_id,
                 info.cause,
+                info.bundle_cid,
                 runtime.plan_stop_decision(&id, info.ended_at.is_some()),
             )
         }
@@ -1025,6 +1048,7 @@ pub async fn stop_capsule(
                         "stopped".to_string()
                     },
                     id,
+                    None,
                     None,
                     decision,
                 )
@@ -1090,6 +1114,7 @@ fn capsule_stop_response(
     status_text: String,
     session_id: String,
     cause: Option<String>,
+    bundle_cid: Option<String>,
     decision: crate::runtime::PlanStopDecision,
 ) -> axum::response::Response {
     let status = if decision.stopping {
@@ -1098,6 +1123,7 @@ fn capsule_stop_response(
         StatusCode::OK
     };
     let answer = CapsuleInfoResponse {
+        bundle_cid,
         id: body_id,
         name,
         status: if decision.stopping {
@@ -1418,6 +1444,7 @@ pub(crate) mod tests {
             .unwrap();
         let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
         let entry = |id: &str, principal: &str| crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: id.into(),
             name: "documents".into(),
             status: "running".into(),
@@ -9166,6 +9193,7 @@ pub(crate) mod tests {
         let planted = "planted-model-session";
         home.runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: planted.to_string(),
                 name: "planted".to_string(),
                 status: "running".to_string(),
@@ -11613,6 +11641,7 @@ pub(crate) mod tests {
         let planted = format!("{}-planted", run.id);
         home.runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: planted.clone(),
                 name: "planted".to_string(),
                 status: "running".to_string(),
@@ -11840,6 +11869,7 @@ pub(crate) mod tests {
             "failed".to_string(),
             "session".to_string(),
             Some("failed: boom".to_string()),
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -11857,6 +11887,7 @@ pub(crate) mod tests {
             "running".to_string(),
             "session".to_string(),
             None,
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -11872,6 +11903,7 @@ pub(crate) mod tests {
             "failed".to_string(),
             "session".to_string(),
             Some("failed: boom".to_string()),
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: true,
                 unknown_steps: vec!["step-9".to_string()],

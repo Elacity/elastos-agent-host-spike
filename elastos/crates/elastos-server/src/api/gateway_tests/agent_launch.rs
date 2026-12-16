@@ -394,6 +394,7 @@ fn audit_tuples(world: &World, kind: &str) -> Vec<(String, String, String, Strin
 
 fn plain_host_row(principal: &str) -> crate::runtime::RunningCapsuleInfo {
     crate::runtime::RunningCapsuleInfo {
+        bundle_cid: None,
         id: "plain-host-session".to_string(),
         name: HOST.to_string(),
         status: "running".to_string(),
@@ -968,6 +969,7 @@ async fn runtime_stop(world: &World, body: Value) -> (StatusCode, String) {
 
 fn named_row(id: &str, principal: &str) -> crate::runtime::RunningCapsuleInfo {
     crate::runtime::RunningCapsuleInfo {
+        bundle_cid: None,
         id: id.to_string(),
         name: HOST.to_string(),
         status: "running".to_string(),

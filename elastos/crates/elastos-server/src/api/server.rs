@@ -551,6 +551,10 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             capsule_mgmt_routes.route("/api/capsules/stop-agent", post(routes::stop_agent_session));
     }
     let capsule_mgmt_routes = capsule_mgmt_routes
+        .route(
+            "/api/capsules/enforce-revocations",
+            post(routes::enforce_revocations),
+        )
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))
         .route(

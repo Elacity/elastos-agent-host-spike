@@ -80,6 +80,7 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 /// these bytes; it reads neither back from the folder.
 #[derive(Debug)]
 pub(crate) struct AdmissionContext {
+    pub(crate) members: crate::bundle_admission::SignedMembers,
     actor: String,
     bundle_cid: String,
     manifest: CapsuleManifest,
@@ -108,8 +109,20 @@ impl AdmissionContext {
 
     /// The exact manifest and entrypoint bytes admission walked. The loader
     /// compiles these and reads neither back from the folder.
-    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
-        (self.manifest, self.entrypoint, self.manifest_bytes)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        CapsuleManifest,
+        Vec<u8>,
+        Vec<u8>,
+        crate::bundle_admission::SignedMembers,
+    ) {
+        (
+            self.manifest,
+            self.entrypoint,
+            self.manifest_bytes,
+            self.members,
+        )
     }
 }
 
@@ -130,6 +143,7 @@ impl AdmissionContext {
         Self {
             actor: actor.to_string(),
             bundle_cid: "test-cid".to_string(),
+            members: Vec::new(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             manifest_bytes: manifest.into_bytes(),
             entrypoint: Vec::new(),
@@ -294,6 +308,7 @@ pub(crate) fn admit_launch(
     )?);
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
+        members: Vec::new(),
         actor: agent_id.to_string(),
         bundle_cid,
         manifest,
@@ -396,7 +411,10 @@ pub(crate) fn manifest_signed_by_release(
 /// after [`verify_agent_host`], which refuses that requirement, so a Home
 /// with no capsule records does not skip the name on this walk.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
+pub(crate) fn close_walked_launch(
+    data_dir: &Path,
+    walked: &WalkedLaunch,
+) -> anyhow::Result<crate::bundle_admission::SignedMembers> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
     if let Some(pins) = &release {
@@ -414,8 +432,7 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
         data_dir,
         crate::bundle_admission::RequirementRelease::from_pins(release.as_deref(), false),
     )
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    Ok(())
+    .map_err(|refusal| anyhow::anyhow!("{refusal}"))
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.
@@ -1017,6 +1034,7 @@ pub(crate) mod tests {
             manifest_bytes: Vec<u8>,
         ) -> Self {
             Self {
+                members: Vec::new(),
                 actor: "agent".to_string(),
                 bundle_cid,
                 manifest_bytes,

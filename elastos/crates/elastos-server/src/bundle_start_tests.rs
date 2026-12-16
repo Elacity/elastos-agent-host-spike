@@ -1995,7 +1995,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let detached =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
                     Vec::new(),\n            Some(principal.into_bridge_principal_string()),\n            \
-                    None,\n            LaunchMode::Detached,\n        )";
+                    None,\n            LaunchMode::DetachedBundle(members.clone()),\n        )";
     assert_eq!(resident.matches(detached).count(), 1);
     // One capsule is loaded, from the walked bytes and the judged manifest:
     // sealed when that manifest has no asks on the bounded path, unsealed on
@@ -10435,4 +10435,200 @@ async fn an_unconfigured_runtime_checks_the_default_verifier_and_no_revocation_s
     let via = runtime.check_bundle_signature(&file, &pin).await;
     assert_eq!(via, direct);
     assert_eq!(via.unwrap_err(), BundleRefusal::TrustSetEmpty);
+}
+
+#[cfg(unix)]
+async fn stage_resident(home: &RealBridge, publisher: &SigningKey) -> String {
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest = v2_manifest("resident", serde_json::json!([]));
+    home.staged_bytes("resident", &manifest, &bytes, publisher)
+        .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_enforces_resident_revocation() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = ServerHome::trusting(&publisher).await;
+    let runtime = &home.bridge.runtime;
+    let cid = stage_resident(&home.bridge, &publisher).await;
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = runtime
+        .start_resident_by_bundle(&home.bridge.data(), &cid, Some(person))
+        .await?;
+    let id = handle.id.as_str();
+    wait_capsule_running(runtime, id).await;
+    record_revocations(home.bridge.dir.path(), &[withdrawal(&publisher, &cid)])?;
+    let (status, body) = home
+        .call("POST", "/api/capsules/enforce-revocations", None)
+        .await;
+    let row = runtime
+        .list_capsules()
+        .await
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body} resident is {}", row.status);
+    assert_eq!(row.bundle_cid.as_deref(), Some(cid.as_str()));
+    let listed = home.json("GET", "/api/capsules").await;
+    assert_eq!(listed["capsules"][0]["bundle_cid"], cid);
+    assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(row.cause.as_deref(), Some("revoked"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resident_revoked_during_walk_is_stopped() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let cid = stage_resident(&home, &publisher).await;
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let start = home
+        .runtime
+        .start_resident_by_bundle_observed(
+            &home.data(),
+            &cid,
+            Some(person),
+            BUNDLE_WALK_BUDGET,
+            |_| record_revocations(home.dir.path(), &[withdrawal(&publisher, &cid)]).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        start.err(),
+        Some(BundleRefusal::Revoked {
+            cid,
+            reason: "Withdrawn".into()
+        })
+    );
+    assert!(home
+        .runtime
+        .list_capsules()
+        .await
+        .iter()
+        .all(|row| row.ended_at.is_some()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_pin_signer_can_stop_dependent_residents() -> anyhow::Result<()> {
+    let (publisher, other) = (key(138), key(139));
+    let home = ServerHome::trusting(&publisher).await;
+    let bridge = &home.bridge;
+    let dir = bridge.dir.path();
+    let keys = [&publisher, &other].map(|key| hex::encode(key.verifying_key().to_bytes()));
+    bridge
+        .runtime
+        .configure_capsule_admission(dir, &keys, false)
+        .await?;
+    let pin = bridge
+        .staged_bytes("helper", &manifest("helper"), &quiet_component(), &other)
+        .await;
+    let mut root: serde_json::Value =
+        serde_json::from_str(&v2_manifest("app", serde_json::json!([])))?;
+    root["requires"] = serde_json::json!([{"name":"helper", "kind":"capsule", "cid":pin}]);
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let cid = bridge
+        .staged_bytes("app", &root.to_string(), &bytes, &publisher)
+        .await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+        let (handle, _) = bridge
+            .runtime
+            .start_resident_by_bundle(&bridge.data(), &cid, Some(person))
+            .await?;
+        wait_capsule_running(&bridge.runtime, handle.id.as_str()).await;
+        ids.push(handle.id.0);
+    }
+    let route = "/api/capsules/enforce-revocations";
+    record_revocations(dir, &[withdrawal(&publisher, &pin)])?;
+    assert_eq!(home.call("POST", route, None).await.0, StatusCode::OK);
+    for id in &ids {
+        assert_eq!(
+            bridge.runtime.get_capsule(id).await.unwrap().status,
+            "running"
+        );
+    }
+    record_revocations(dir, &[withdrawal(&other, &pin)])?;
+    assert_eq!(
+        http(&home.app, "invalid", "POST", route, None, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for id in &ids {
+        assert_eq!(
+            bridge.runtime.get_capsule(id).await.unwrap().status,
+            "running"
+        );
+    }
+    assert_eq!(home.call("POST", route, None).await.0, StatusCode::OK);
+    for id in &ids {
+        let row = bridge.runtime.get_capsule(id).await.unwrap();
+        assert_eq!(row.status, "stopped");
+        assert_eq!(row.cause.as_deref(), Some("revoked"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_persists_before_enforcement_and_retries_without_starting_a_child(
+) -> anyhow::Result<()> {
+    use crate::api::gateway::record_home_revocations;
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let dir = home.dir.path();
+    let cid = stage_resident(&home, &publisher).await;
+    let notices = [withdrawal(&publisher, &cid)];
+    let coords = crate::runtime_control::home_runtime_coord_path(dir);
+    fs::write(&coords, "{}")?;
+    assert!(record_home_revocations(dir, &notices).await.is_err());
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let start = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &cid, Some(person))
+        .await;
+    assert!(matches!(start, Err(BundleRefusal::Revoked { .. })));
+    fs::remove_file(&coords)?;
+    assert!(record_home_revocations(dir, &notices).await?.is_empty());
+    assert!(!coords.try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recorded_folder_resident_stops_on_revocation() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let mut app = serde_json::from_str(&v2_manifest("resident", serde_json::json!([])))?;
+    elastos_runtime::signature::sign_capsule(
+        &publisher,
+        &mut app,
+        &elastos_runtime::signature::hash_content(&bytes),
+    )?;
+    let dir = home.dir.path();
+    let folder = home.bundle("resident", &serde_json::to_string(&app)?, &bytes);
+    crate::setup::write_install_cid(dir, &folder, &folder)?;
+    let cid = bundle_cid(&folder)?;
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = home
+        .runtime
+        .start_local_with_signer(&folder, vec![], Some(person), None, None)
+        .await?;
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    record_revocations(dir, &[withdrawal(&publisher, &cid)])?;
+    let stopped = home.runtime.stop_revoked_bundles(dir).await?;
+    assert_eq!(stopped, vec![handle.id.0]);
+    Ok(())
 }

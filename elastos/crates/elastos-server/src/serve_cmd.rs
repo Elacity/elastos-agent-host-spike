@@ -203,6 +203,7 @@ pub async fn run_serve(
 
                     let runtime_arc = session_runtime;
                     let capsule_info = elastos_server::runtime::RunningCapsuleInfo {
+                        bundle_cid: None,
                         id: handle.id.0.clone(),
                         name: handle.manifest.name.clone(),
                         status: "running".to_string(),

@@ -2795,6 +2795,7 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
     .expect("effect hold");
     retiring
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "shadow".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -2995,6 +2996,7 @@ async fn a_pending_plan_stays_when_its_capsule_is_still_running() {
     let capsule = "capsule:still-running";
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: capsule.to_string(),
             name: "still".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -5644,6 +5646,7 @@ async fn a_guest_malformed_stop_is_forbidden_and_names_no_id() {
 
 fn planted_capsule(id: &str, agent: &str, ended: bool) -> crate::runtime::RunningCapsuleInfo {
     crate::runtime::RunningCapsuleInfo {
+        bundle_cid: None,
         id: id.to_string(),
         name: HOST.to_string(),
         status: if ended {
@@ -6024,6 +6027,7 @@ async fn a_409_stop_answer_is_signed_failed_and_owed() {
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: "session-no-start".to_string(),
             name: "no start record".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -6183,6 +6187,7 @@ async fn register_live(home: &Home, session: &str, agent: &str) {
     crate::api::agent_plane::plane_runtime(&home.data)
         .expect("plane")
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -6344,6 +6349,7 @@ async fn a_stop_for_one_session_leaves_another_sessions_ask_waiting() {
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: "session-kept".to_string(),
             name: "kept".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),

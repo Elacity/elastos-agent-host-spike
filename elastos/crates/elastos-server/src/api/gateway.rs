@@ -202,6 +202,7 @@ use gateway_custody::*;
 use gateway_esp::*;
 use gateway_home_external_link::*;
 pub(crate) use gateway_home_runtime::is_wallet_connector_capsule_id;
+pub use gateway_home_runtime::record_home_revocations;
 use gateway_home_runtime::*;
 use gateway_home_shared_content::*;
 use gateway_onchain_directory::*;

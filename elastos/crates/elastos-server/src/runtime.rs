@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
-use crate::bundle_revocation::load_revocations;
+use crate::bundle_revocation::{load_revocations, RevocationSet};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
 use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
@@ -240,6 +240,8 @@ impl RetentionSweeper {
 pub struct RunningCapsuleInfo {
     /// Unique capsule instance ID
     pub id: String,
+    /// Root identity retained even after the signed closure is released.
+    pub bundle_cid: Option<String>,
     /// Capsule name from manifest
     pub name: String,
     /// Current status (`starting`, `running`, `stopped` or `failed`)
@@ -283,11 +285,24 @@ struct TrustReload {
 
 /// The verified closure a start by CID admitted before anything is loaded.
 struct AdmittedClosure {
+    members: BundleMembers,
     starts: VerifiedBundle,
     accepted: AcceptedSignature,
     launch: Option<Arc<LaunchContent>>,
     page: Option<crate::page_launch::Page>,
     content_name: Option<String>,
+}
+
+/// Each admission owns the root followed by the pins from the same walk.
+type BundleMembers = Arc<[(String, String)]>;
+
+fn check_members(
+    members: &BundleMembers,
+    set: &RevocationSet,
+) -> std::result::Result<(), BundleRefusal> {
+    members
+        .iter()
+        .try_for_each(|(cid, signer)| bundle_admission::check_bundle_not_revoked(set, cid, signer))
 }
 
 /// The Home data directory that owns staged bundles (`capsules/by-cid`) and
@@ -416,13 +431,14 @@ pub(crate) enum Signer {
 }
 
 /// Whether a start waits for the activation to end.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchMode {
     /// Wait for the guest's `run` to end: a CLI run, a bundle start, a test.
     Bounded,
     /// A component returns once its guest entered `run`, and stays in the
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
+    /// The activation's stop owns these identities until the watcher ends it.
+    DetachedBundle(BundleMembers),
 }
 
 /// One admitted agent's model identity and ceiling for one activation.
@@ -433,6 +449,7 @@ struct AgentModelCeiling {
 }
 
 struct AdmittedComponentStart {
+    members: bundle_admission::SignedMembers,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
     manifest_bytes: Vec<u8>,
@@ -1225,6 +1242,7 @@ struct StopCalls {
 /// One activation's stop. The cause and the flag are written on commit.
 /// The first commit's cause stays. A ticket that is dropped or fails is withdrawn.
 struct ActivationStop {
+    members: BundleMembers,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1237,6 +1255,7 @@ struct ActivationStop {
 impl ActivationStop {
     fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
+            members: Arc::default(),
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
                 cause: None,
@@ -1269,9 +1288,10 @@ impl ActivationStop {
                 return;
             }
             if self.order.precedes_exit(id) {
-                calls
-                    .cause
-                    .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+                calls.cause.get_or_insert_with(|| match reason {
+                    "revoked" => reason.to_owned(),
+                    _ => format!("{CAPSULE_STOPPED}: {reason}"),
+                });
             }
             calls.committed = calls.committed.saturating_add(1);
             self.flag.requested.store(true, Ordering::Release);
@@ -1922,6 +1942,7 @@ impl ActivationContextHeld {
         handle: &CapsuleHandle,
         component: Arc<ComponentProvider>,
         live_run: Option<AgentLiveRun>,
+        members: BundleMembers,
     ) -> Self {
         let authority = runtime
             .instance_authority
@@ -1930,11 +1951,13 @@ impl ActivationContextHeld {
             .clone();
         // The stop request lives as long as the activation: the bridge looks
         // it up by capsule id on every call, and the stop route by instance id.
-        let stop = Arc::new(ActivationStop::new(
+        let mut stop = ActivationStop::new(
             authority
                 .as_ref()
                 .map(|authority| authority.data_dir.clone()),
-        ));
+        );
+        stop.members = members;
+        let stop = Arc::new(stop);
         runtime
             .activation_stops
             .write()
@@ -3371,6 +3394,10 @@ impl Runtime {
                 },
             );
         }
+        // The agent watcher needs this turn to finish a stop.
+        drop(_turn);
+        self.recheck_local_bundle(&started.0, Some(facts.data_dir))
+            .await?;
         Ok(started)
     }
 
@@ -4267,6 +4294,7 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) async fn plant_open_agent_row_for_test(&self, agent_id: &str, session_id: &str) {
         self.register_capsule(RunningCapsuleInfo {
+            bundle_cid: None,
             id: session_id.to_string(),
             name: "planted".to_string(),
             status: CAPSULE_RUNNING.to_string(),
@@ -4395,12 +4423,13 @@ impl Runtime {
                 })?;
         }
         let cid = admission.bundle_cid().to_string();
-        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
+        let (manifest, entrypoint, manifest_bytes, members) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None, None),
             Some(AdmittedComponentStart {
+                members,
                 manifest,
                 entrypoint,
                 manifest_bytes,
@@ -4441,23 +4470,28 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
+        let mut members = Vec::new();
         let (manifest, walked, mut manifest_bytes, admitted_model, live_run, admitted_cid) =
             match admitted {
                 Some(AdmittedComponentStart {
+                    members: signed,
                     manifest,
                     entrypoint,
                     manifest_bytes,
                     model_admission,
                     live_run,
                     cid,
-                }) => (
-                    Some(manifest),
-                    Some(entrypoint),
-                    manifest_bytes,
-                    Some(model_admission),
-                    live_run,
-                    Some(cid),
-                ),
+                }) => {
+                    members = signed;
+                    (
+                        Some(manifest),
+                        Some(entrypoint),
+                        manifest_bytes,
+                        Some(model_admission),
+                        live_run,
+                        Some(cid),
+                    )
+                }
                 None => (None, None, Vec::new(), None, None, None),
             };
         let mut manifest: CapsuleManifest = match manifest {
@@ -4657,7 +4691,7 @@ impl Runtime {
                         manifest.name
                     )));
                 }
-                bundle_admission::judge_release_closure(
+                members = bundle_admission::judge_release_closure(
                     &cid.cid_text(),
                     &manifest.name,
                     &manifest_bytes,
@@ -4759,14 +4793,31 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
-        if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        let resident = handle.manifest.bus_contract.as_deref()
+            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let detached = handle.manifest.is_component_capsule()
+            && (resident || !matches!(mode, LaunchMode::Bounded));
+        if let (Signer::Key { did }, Some(cid)) = (&signer, &bundle_cid) {
+            if !members
+                .iter()
+                .any(|(id, signer)| id == cid && signer == did)
+            {
+                members.insert(0, (cid.clone(), did.clone()));
+            }
+        }
+        let mode = if detached && !members.is_empty() {
+            LaunchMode::DetachedBundle(members.into())
+        } else {
+            mode
+        };
+        if resident {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
                 .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
             }
         }
+        let recheck = matches!(mode, LaunchMode::DetachedBundle(_)) && live_run.is_none();
         self.start_loaded(
             provider,
             &mut handle,
@@ -4776,7 +4827,10 @@ impl Runtime {
             mode,
         )
         .await?;
-
+        if recheck {
+            self.recheck_local_bundle(&handle, folder_data_dir.as_deref())
+                .await?;
+        }
         Ok((handle, signer))
     }
 
@@ -5080,6 +5134,7 @@ impl Runtime {
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let root_pin = admitted.cid().to_string();
+        let mut members = vec![(root_pin.clone(), accepted.signer_did.clone())];
         let root_name = admitted.manifest().name.clone();
         let pins = admitted.take_pins();
         let child = (below_root, false);
@@ -5097,8 +5152,9 @@ impl Runtime {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
-            let (mut member, _) =
+            let (mut member, signature) =
                 self.admit_closure_member(data_dir, &pinned, view, &mut left, &mut after_walk)?;
+            members.push((pinned.to_string(), signature.signer_did));
             if member.manifest().name != name {
                 return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
@@ -5153,6 +5209,7 @@ impl Runtime {
             ));
         };
         Ok(AdmittedClosure {
+            members: members.into(),
             starts,
             accepted,
             launch,
@@ -5184,6 +5241,7 @@ impl Runtime {
             launch,
             page: kept_page,
             content_name,
+            ..
         } = self
             .admit_bundle_closure(data_dir, cid, budget, true, after_walk)
             .await?;
@@ -5291,7 +5349,10 @@ impl Runtime {
             ));
         }
         let AdmittedClosure {
-            starts, accepted, ..
+            starts,
+            accepted,
+            members,
+            ..
         } = self
             .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
             .await?;
@@ -5322,10 +5383,92 @@ impl Runtime {
             Vec::new(),
             Some(principal.into_bridge_principal_string()),
             None,
-            LaunchMode::Detached,
+            LaunchMode::DetachedBundle(members.clone()),
         );
         started.await.map_err(failed)?;
+        // From registration on, a concurrent sweep sees the activation. This
+        // second reading covers a withdrawal that preceded registration.
+        self.recheck_registered_bundle(&handle, &members, Some(data_dir))
+            .await?;
         Ok((handle, accepted))
+    }
+
+    async fn recheck_local_bundle(
+        &self,
+        handle: &CapsuleHandle,
+        data_dir: Option<&Path>,
+    ) -> Result<()> {
+        let stop = self
+            .activation_stops
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&handle.id.0)
+            .cloned();
+        if let Some(stop) = stop.filter(|s| !s.members.is_empty()) {
+            self.recheck_registered_bundle(handle, &stop.members, data_dir)
+                .await
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn recheck_registered_bundle(
+        &self,
+        handle: &CapsuleHandle,
+        members: &BundleMembers,
+        data_dir: Option<&Path>,
+    ) -> std::result::Result<(), BundleRefusal> {
+        let checked = self
+            .revocation_trust_dir(data_dir)
+            .and_then(|dir| load_revocations(&dir))
+            .and_then(|set| check_members(members, &set));
+        if let Err(refusal) = checked {
+            self.stop_capsule_with_reason(&handle.id.0, "revoked")
+                .await
+                .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
+            return Err(refusal);
+        }
+        Ok(())
+    }
+
+    /// Stop each matching instance, including any still waiting for its worker.
+    pub async fn stop_revoked_bundles(&self, data_dir: &Path) -> anyhow::Result<Vec<String>> {
+        let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        let mut ids = {
+            let capsules = self.running_capsules.read().await;
+            let stops = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            capsules
+                .values()
+                .filter(|row| {
+                    row.ended_at.is_none()
+                        && matches!(row.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING)
+                })
+                .filter(|row| {
+                    stops
+                        .get(&row.id)
+                        .is_some_and(|stop| check_members(&stop.members, &set).is_err())
+                })
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        ids.sort();
+        // Issue every stop before waiting out a slow worker. A failure on
+        // one activation must still let the others finish their cleanup.
+        let stops = ids
+            .iter()
+            .map(|id| self.stop_capsule_with_reason(id, "revoked"));
+        for result in futures_util::future::join_all(stops).await {
+            if let Some(row) = result? {
+                anyhow::ensure!(
+                    row.ended_at.is_some() && row.status != CAPSULE_FAILED,
+                    "revoked capsule did not stop cleanly"
+                );
+            }
+        }
+        Ok(ids)
     }
 
     /// The checks every bundle of a start by CID passes, the one asked for
@@ -5748,7 +5891,7 @@ impl Runtime {
         // with the same admission, grants, and limits as a v1 start.
         let v2_resident = handle.manifest.bus_contract.as_deref()
             == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-        let detached_component = if (mode == LaunchMode::Detached || v2_resident)
+        let detached_component = if (!matches!(mode, LaunchMode::Bounded) || v2_resident)
             && handle.manifest.is_component_capsule()
         {
             Some(self.component_provider.clone().ok_or_else(|| {
@@ -5771,8 +5914,13 @@ impl Runtime {
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
+        let members = match mode {
+            LaunchMode::DetachedBundle(members) => members,
+            _ => Arc::default(),
+        };
+        let bundle_cid = members.first().map(|(cid, _)| cid.clone());
         let held = detached_component.as_ref().map(|component| {
-            ActivationContextHeld::new(self, handle, component.clone(), carried.take())
+            ActivationContextHeld::new(self, handle, component.clone(), carried.take(), members)
         });
         drop(live_run);
         drop(carried);
@@ -5798,6 +5946,7 @@ impl Runtime {
             }
             let id = handle.id.clone();
             self.register_capsule(RunningCapsuleInfo {
+                bundle_cid,
                 id: id.0.clone(),
                 name: handle.manifest.name.clone(),
                 status: CAPSULE_STARTING.to_string(),
@@ -7960,7 +8109,7 @@ pub(crate) mod tests {
             "the attached bridge reads the active manifest ceiling"
         );
 
-        let held = ActivationContextHeld::new(&runtime, &handle, component, None);
+        let held = ActivationContextHeld::new(&runtime, &handle, component, None, Arc::default());
         let mut filled = runtime.context_left_for_test(&id).await;
         filled.sort_unstable();
         assert_eq!(
@@ -8019,6 +8168,7 @@ pub(crate) mod tests {
         let id = handle.id.0.clone();
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: name.to_string(),
                 status: CAPSULE_STARTING.to_string(),
@@ -8030,7 +8180,7 @@ pub(crate) mod tests {
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(runtime, &handle, component, None)
+        let held = ActivationContextHeld::new(runtime, &handle, component, None, Arc::default())
             .retained_for(ROW_RETENTION);
         (held, id)
     }
@@ -12220,6 +12370,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: "documents".into(),
                 status: CAPSULE_STARTING.to_string(),
@@ -12231,7 +12382,8 @@ pub(crate) mod tests {
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         runtime.watch_activation(handle.id.clone(), handle.clone(), component, held);
         (Arc::new(runtime), handle, temp, pause)
     }
@@ -12488,6 +12640,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: name.to_string(),
                 status: CAPSULE_STARTING.to_string(),
@@ -12499,7 +12652,8 @@ pub(crate) mod tests {
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         if panic_start {
             component.panic_next_v2.store(true, Ordering::Release);
         }
@@ -12617,6 +12771,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: "gap".into(),
                 status: CAPSULE_STARTING.to_string(),
@@ -12628,7 +12783,8 @@ pub(crate) mod tests {
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
         tokio::time::timeout(std::time::Duration::from_secs(2), hold.0.notified())
             .await
@@ -12755,6 +12911,7 @@ pub(crate) mod tests {
                 };
                 runtime
                     .register_capsule(RunningCapsuleInfo {
+                        bundle_cid: None,
                         id: ID.to_string(),
                         name: ID.to_string(),
                         status: CAPSULE_RUNNING.to_string(),
@@ -12785,7 +12942,11 @@ pub(crate) mod tests {
                     .unwrap();
 
                 drop(ActivationContextHeld::new(
-                    &runtime, &handle, component, None,
+                    &runtime,
+                    &handle,
+                    component,
+                    None,
+                    Arc::default(),
                 ));
                 (
                     runtime,
