@@ -2912,7 +2912,7 @@ fn main() {
         assert!(second.contains("\"op\":\"init\"") && second.contains("protected_content_network"));
         ok();
     }
-    for line in lines {
+    while let Some(line) = lines.next() {
         if line.contains("\"op\":\"shutdown\"") {
             std::fs::write(dir.join("stopped"), []).unwrap();
             ok();
@@ -2922,8 +2922,8 @@ fn main() {
             assert!(line.contains("\"hash\":\"0x1234\""));
             if !folded {
                 std::fs::write(dir.join("reading"), []).unwrap();
-                // The test restarts this generation with a read in flight.
-                std::thread::sleep(std::time::Duration::from_secs(15));
+                // Block on stdin until the resolver restart stops this generation.
+                let _ = lines.next();
                 panic!("expected a resolver restart");
             }
             println!("{{\"status\":\"ok\",\"data\":{{\"minted\":true}}}}");
