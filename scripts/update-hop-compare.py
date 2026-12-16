@@ -2787,7 +2787,29 @@ class CliProcesses:
                 if identity is not None:
                     self.providers[row["pid"]] = identity["start"]
 
-    def cleanup(self):
+    def gateway_groups(self, home, errors):
+        """Read this fixture's gateway records, including children orphaned before observation."""
+        data = home / CLI_DATA
+        directory = data / "gateway-owned-runtimes"
+        for path in directory.rglob("*.json"):
+            try:
+                inside(self.output / "homes", path.relative_to(self.output / "homes"))
+                record = cli_private_json(path, limit=64 * 1024)
+                need(isinstance(record, dict) and set(record) == {"pid", "process_start", "coords_path"},
+                     "invalid gateway ownership record")
+                pid, start, coords = record["pid"], record["process_start"], record["coords_path"]
+                need(type(pid) is int and pid > 1 and path.name == f"{pid}.json"
+                     and isinstance(start, str) and 0 < len(start) <= 256
+                     and isinstance(coords, str) and Path(coords).is_absolute()
+                     and ".." not in Path(coords).parts and Path(coords).is_relative_to(data),
+                     "invalid gateway ownership identity")
+                yield pid, start
+            except FileNotFoundError:
+                continue  # The controller can retire a record during shutdown.
+            except (OSError, ValueError) as error:
+                errors.append(cli_safe_error(error))
+
+    def cleanup(self, failed_homes=()):
         errors, owned = [], []
         retained = {}
         def signature(row):
@@ -2796,6 +2818,7 @@ class CliProcesses:
         def census():
             live_groups = {proc.pid for proc in self.processes if proc.poll() is None}
             historical = {proc.pid for proc in self.processes}
+            gateway_groups = {entry for home in failed_homes for entry in self.gateway_groups(home, errors)}
             rows = cli_census()
             descendants = cli_descendant_pids(rows, live_groups)
             verified_groups = set(live_groups)
@@ -2823,6 +2846,10 @@ class CliProcesses:
                                      if os.path.realpath(executable) == os.path.realpath(path)), None)
                 if root:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
+                    verified_groups.add(row["group"])
+                    verified_pids.add(row["pid"])
+                elif (row["group"] == row["pid"] == identity["group"]
+                      and (row["pid"], identity["start"]) in gateway_groups):
                     verified_groups.add(row["group"])
                     verified_pids.add(row["pid"])
                 elif row["pid"] in self.providers:
@@ -3513,19 +3540,25 @@ def cli_process_executable(pid):
 def cli_private_json(path, limit=256 * 1024, private=True):
     """A Home record the observer reads. Private records are exactly 0600; the host lock
     (private=False) follows the person's umask and must only be closed to others' writes."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        mode = stat.S_IMODE(info.st_mode)
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
-             and (mode == 0o600 if private else mode & 0o7022 == 0) and info.st_size <= limit,
-             "private Home record ownership or bound differs")
-        raw = stream.read(limit + 1)
-        need(len(raw) <= limit, "private Home record grew beyond its bound")
-        def unique(pairs):
-            need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
-            return dict(pairs)
-        return json.loads(raw, object_pairs_hook=unique)
+    for attempt in range(3):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            # A rename can retire the open inode before fstat. Validate each new descriptor.
+            if attempt < 2 and info.st_nlink == 0:
+                continue
+            mode = stat.S_IMODE(info.st_mode)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                 and (mode == 0o600 if private else mode & 0o7022 == 0) and info.st_size <= limit,
+                 "private Home record ownership or bound differs")
+            raw = stream.read(limit + 1)
+            break
+    need(len(raw) <= limit, "private Home record grew beyond its bound")
+
+    def unique(pairs):
+        need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
+        return dict(pairs)
+    return json.loads(raw, object_pairs_hook=unique)
 
 
 def cli_home_base(value, public=False):
@@ -3907,9 +3940,17 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
                      and cli_private_json(journal) == record, "candidate birth or restart phase changed")
                 session.identities.append(child)
                 processes.providers[child["pid"]] = child["start"]
+                processes.observe_providers(child["pid"])
             if name == "automatic":
                 need(processes.signal_process(child["pid"], signal.SIGKILL, child["start"]), "candidate exited before kill")
                 ready = session.wait_ready("old", request)
+                # The controller publishes restored before it retires the request.
+                deadline = time.monotonic() + 5
+                while (controller / "active-request.json").exists():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(.05, remaining))
             else:
                 kill_group(proc)
                 deadline = time.monotonic() + 35
@@ -4568,6 +4609,7 @@ def cli_run(config, output, local_rehearsal=None):
         cli_ubuntu_layout(processes, manifest, home_path, evidence,
                           SimpleNamespace(phase=phase, install=install, setup=setup, verify=verify, prepare=prepare, command=command))
 
+    failed_homes = []
     try:
         holder_mapping = manifest["holder"]["files"]
         binaries = {target: relative for target, relative in holder_mapping.items() if "/ipfs-repo/" not in target}
@@ -4728,10 +4770,10 @@ def cli_run(config, output, local_rehearsal=None):
             entry["status"] = "passed"
     except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result["failure"] = cli_safe_error(error)
-        homes = sorted(path for path in (output / "homes").iterdir() if path.is_dir()) if (output / "homes").is_dir() else []
-        result["diagnostics"] = cli_failure_diagnostics(processes, manifest, homes, "after-failure")
+        failed_homes = sorted(path for path in (output / "homes").iterdir() if path.is_dir()) if (output / "homes").is_dir() else []
+        result["diagnostics"] = cli_failure_diagnostics(processes, manifest, failed_homes, "after-failure")
     finally:
-        result["cleanup"] = processes.cleanup()
+        result["cleanup"] = processes.cleanup(failed_homes=failed_homes)
         try:
             if installer_bootstrap is not None:
                 installer_bootstrap.close()

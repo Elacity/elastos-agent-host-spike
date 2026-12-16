@@ -1290,6 +1290,32 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertTrue(any(item["pid"] == 31000 for item in result["ended"]))
 
     @patch.object(observer, "cli_process_identity", new=cleanup_test_identity)
+    def test_failed_cleanup_drains_only_matching_gateway_groups(self):
+        manager = observer.CliProcesses(self.root)
+        home = self.root / "homes/initial-home"
+        data = home / observer.CLI_DATA
+        records = data / "gateway-owned-runtimes/generation"
+        records.mkdir(parents=True)
+        rows = [{"pid": pid, "parent": 1, "group": group, "command": "/proc/self/fd/9"}
+                for pid, group in ((31000, 31000), (31001, 31000), (32000, 32000), (33000, 33001))]
+        for pid, start in ((31000, "fixture:31000"), (32000, "old"), (33000, "fixture:33000")):
+            self.write_private(records / f"{pid}.json", {
+                "pid": pid, "process_start": start, "coords_path": str(data / f"child-{pid}.json")})
+
+        def kill(pid, sig):
+            if sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["pid"] != pid]
+
+        with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+             patch.object(observer.os, "killpg") as groups, patch.object(observer.os, "kill", side_effect=kill) as pids, \
+             patch.object(observer.time, "sleep"):
+            result = manager.cleanup(failed_homes=[home])
+        self.assertEqual(groups.call_args_list, [unittest.mock.call(31000, sig)
+                                                for sig in (observer.signal.SIGTERM, observer.signal.SIGKILL)])
+        self.assertEqual({call.args[0] for call in pids.call_args_list}, {31000, 31001})
+        self.assertEqual(result["remaining_pids"], [])
+
+    @patch.object(observer, "cli_process_identity", new=cleanup_test_identity)
     def test_cleanup_does_not_signal_recycled_historic_process_groups(self):
         class Exited:
             pid, returncode = 30000, 0
@@ -2370,6 +2396,30 @@ class CliFixtureTests(unittest.TestCase):
                     self.assertIn("CI controller diagnostic is unavailable", str(raised.exception))
                 killed.assert_called_once()
 
+    def test_private_json_reopens_replaced_checkpoints_at_most_three_times(self):
+        real_fstat = os.fstat
+        replacement = self.root / "next.tmp"
+        for relative in ("update-controller/status.json", ".elastos.update-journal.json"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True)
+            for changes, mode in ((2, 0o600), (3, 0o600), (1, 0o644)):
+                self.write_private(path, {"version": 0})
+
+                def publish(fd):
+                    if checked.call_count <= changes:
+                        self.write_private(replacement, {"version": checked.call_count})
+                        replacement.chmod(mode)
+                        replacement.replace(path)
+                    return real_fstat(fd)
+
+                with self.subTest(path=relative, changes=changes, mode=mode), patch.object(os, "fstat", side_effect=publish) as checked:
+                    if changes == 2:
+                        self.assertEqual(observer.cli_private_json(path), {"version": 2})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ownership"):
+                            observer.cli_private_json(path)
+                    self.assertEqual(checked.call_count, min(changes + 1, 3))
+
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
             reply = opener.return_value.open.return_value.__enter__.return_value
@@ -3308,7 +3358,7 @@ class CliFixtureTests(unittest.TestCase):
                 journal.unlink(missing_ok=True)
                 session.command.assert_not_called()
 
-    def run_system_crashes(self, staging=None, fault=None):
+    def run_system_crashes(self, staging=None, fault=None, check_providers=False):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             home = Path(directory)
             manifest, paths, support, journal, record = self.crash_fixture(home)
@@ -3347,6 +3397,9 @@ class CliFixtureTests(unittest.TestCase):
             def kill(pid, sig, start=None, group=False):
                 name = plan["request_id"]
                 self.assertEqual(sig, observer.signal.SIGKILL)
+                if check_providers and name in ("automatic", "cold"):
+                    manager.observe_providers.assert_called_once_with(child["pid"])
+                    manager.observe_providers.reset_mock()
                 if name == "automatic":
                     self.assertEqual((pid, start, group), (53, "candidate", False))
                     return fault != "automatic kill"
@@ -3386,7 +3439,8 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertEqual((release, request), ("old", plan["request_id"]))
                 if request == "staging":
                     self.assertEqual(journal.exists(), staging == "candidate_pending")
-                active.unlink()
+                if request != "automatic" or fault not in ("late unlink", "stuck request"):
+                    active.unlink()
                 journal.unlink(missing_ok=True)
                 for path in backups:
                     shutil.rmtree(path)
@@ -3403,7 +3457,18 @@ class CliFixtureTests(unittest.TestCase):
             session.current.side_effect, session.command.side_effect = current, command
             session.wait_ready.side_effect = ready
             session.start.side_effect = lambda label, *args: ready(*args)
+            elapsed = 0
+
+            def sleep(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+                self.assertLessEqual(elapsed, 5.01)
+                if fault == "late unlink" and elapsed >= .1:
+                    active.unlink()
+
             with patch.object(observer, "cli_home_snapshot", return_value={}), \
+                 patch.object(observer.time, "monotonic", side_effect=lambda: elapsed), \
+                 patch.object(observer.time, "sleep", side_effect=sleep), \
                  patch.object(observer, "cli_census", return_value=[]), \
                  patch.object(observer, "cli_process_identity", return_value=child), \
                  patch.object(observer, "cli_process_executable", return_value=str(paths["runtime_binary"])):
@@ -3417,6 +3482,14 @@ class CliFixtureTests(unittest.TestCase):
                 call("staging-pending", ["home", "--browser"]), call("staging-offline", ["update"])
             ] if staging in ("staging", "prepared") else [])
             return proof
+
+    def test_system_crash_observes_candidate_providers_before_each_kill(self):
+        self.run_system_crashes(check_providers=True)
+
+    def test_automatic_recovery_waits_for_request_removal_with_a_deadline(self):
+        self.run_system_crashes(fault="late unlink")
+        with self.assertRaisesRegex(ValueError, "pending work"):
+            self.run_system_crashes(fault="stuck request")
 
     def test_system_crash_routes_by_journal_after_kill(self):
         for phase, route in ((None, "restored"), ("staging", "offline"), ("prepared", "offline"),
