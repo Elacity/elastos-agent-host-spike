@@ -385,8 +385,8 @@ fn places() -> Vec<Place> {
             "localhost, object, chain path allow-list; Windows P2-11 parked",
         ),
         place(
-            "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "elastos-server/src/server_infra/did_start.rs",
+            "spawn_did_provider",
             [spawn.as_str(), "_confined"].concat(),
             1,
             "DID: admitted binary and confined storage",
@@ -443,7 +443,7 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
-            "register_protected_content_decrypt_provider",
+            "register_protected_content_decrypt_provider_checked",
             spawn.clone(),
             1,
             P2_2,

@@ -57,6 +57,8 @@ mod confine_helper_tests;
 mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
+extern crate self as elastos_server;
+#[cfg(test)]
 mod managed_tests;
 pub mod provider_install;
 mod release_closure;
@@ -166,3 +168,15 @@ fn watch_reexec_fixture() {
         assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
     }
 }
+
+// The spend fixture is private to the library test build. Compile the same
+// startup code here so the fixture exercises PreparedStartup::recheck.
+#[cfg(all(test, unix))]
+#[expect(
+    dead_code,
+    reason = "other migration entry points run in the binary suite"
+)]
+mod localhost_file_migration;
+#[cfg(all(test, unix))]
+#[path = "server_infra/managed_spend_tests.rs"]
+mod server_infra;

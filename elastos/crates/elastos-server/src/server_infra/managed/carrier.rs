@@ -251,7 +251,7 @@ mod tests {
         .await
         .unwrap();
         served.unwrap();
-        assert_eq!(event.unwrap(), None);
+        assert!(event.unwrap().is_none());
         let warning = fs::read_to_string(log).unwrap();
         assert!(
             warning.contains("Carrier node failed: Carrier relay requires"),
@@ -446,10 +446,8 @@ mod tests {
                     .unwrap();
             }
             let inspect = async {
-                assert_eq!(
-                    client.follow_carrier(HOME).await.unwrap().as_ref(),
-                    Some(&did)
-                );
+                let session = client.follow_carrier(HOME).await.unwrap().unwrap();
+                assert_eq!(session.did, did);
                 assert!(registry.carrier_invoker_registered().await);
                 let provider = registry
                     .registration_for_uri("elastos://availability/status")
@@ -465,7 +463,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(status["data"]["node_did"], did);
                 }
-                drop(client);
+                drop(session);
             };
             let (served, ()) = timeout(LIMIT, async {
                 tokio::join!(

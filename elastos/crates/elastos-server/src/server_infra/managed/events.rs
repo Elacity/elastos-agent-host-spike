@@ -12,20 +12,28 @@ async fn receive<T: serde::de::DeserializeOwned>(stream: &mut BufReader<UnixStre
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Home keeps this channel open for the lifetime of its generation.
+/// Dropping it tells Runtime to retire the listener and local routes.
+pub(in crate::server_infra) struct CarrierSession {
+    pub(in crate::server_infra) did: String,
+    _channel: BufReader<UnixStream>,
+}
+
 impl Endpoint {
-    pub(super) async fn accept_carrier(&self) -> Result<BufReader<UnixStream>> {
+    pub(super) async fn accept_carrier(self) -> Result<BufReader<UnixStream>> {
+        let expected = self.peer;
         let mut channel = self.chain_stream()?;
         let CarrierOpen::Carrier { home } = receive(&mut channel).await?;
-        ensure!(home == self.peer, "wrong Carrier peer");
+        ensure!(home == expected, "wrong Carrier peer");
         Ok(channel)
     }
 
-    /// Keep this endpoint open for the lifetime of the Home generation.
     pub(in crate::server_infra) async fn follow_carrier(
-        &self,
+        self,
         home: Peer,
-    ) -> Result<Option<String>> {
-        Peer::check_pair(self.peer, home)?;
+    ) -> Result<Option<CarrierSession>> {
+        let runtime = self.peer;
+        Peer::check_pair(runtime, home)?;
         #[cfg(test)]
         {
             use super::super::managed_tests::carrier::{LegacyHome, RESTORE};
@@ -38,11 +46,14 @@ impl Endpoint {
         let mut channel = self.chain_stream()?;
         proxy::send(channel.get_mut(), CarrierOpen::Carrier { home }).await?;
         let event: CarrierEvent = receive(&mut channel).await?;
-        ensure!(event.runtime == self.peer, "wrong Carrier response");
+        ensure!(event.runtime == runtime, "wrong Carrier response");
         match event.status {
             CarrierStatus::Online { did } => {
                 elastos_identity::decode_did_key(&did)?;
-                Ok(Some(did))
+                Ok(Some(CarrierSession {
+                    did,
+                    _channel: channel,
+                }))
             }
             CarrierStatus::Unavailable => Ok(None),
             CarrierStatus::Failed => anyhow::bail!("Configured Carrier listener could not start"),
@@ -85,7 +96,7 @@ mod tests {
             };
             let ((), result) = tokio::join!(respond, client.follow_carrier(HOME));
             if accepted {
-                assert_eq!(result.unwrap().as_ref(), Some(&did));
+                assert_eq!(result.unwrap().unwrap().did, did);
             } else {
                 assert!(result.is_err());
             }

@@ -517,7 +517,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
-            "register_protected_content_decrypt_provider",
+            "register_protected_content_decrypt_provider_checked",
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
@@ -849,8 +849,8 @@ fn rows() -> Vec<Row> {
             2,
         ),
         row(
-            "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "elastos-server/src/server_infra/did_start.rs",
+            "spawn_did_provider",
             confined_spawn.clone(),
             "native provider",
             "admitted binary+OS gate+confined storage",
