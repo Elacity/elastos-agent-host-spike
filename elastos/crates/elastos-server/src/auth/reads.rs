@@ -577,14 +577,16 @@ pub(crate) fn wrapped_archive_key_path(data_dir: &Path) -> anyhow::Result<Option
 /// Validate the Home key once per snapshot, including Homes with no objects.
 /// Only startup readiness can defer opening a root's recovery archive.
 fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode> {
+    #[cfg(not(unix))]
+    let _ = data_dir;
     #[cfg(unix)]
     if let Some(path) = wrapped_archive_key_path(data_dir)? {
         use crate::home_key_custody::{HomeKeyVault, WrappedHomeKeyEnvelopeV1};
 
         ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
-        let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").map_err(|_| {
-            anyhow!("Home cannot read the wrapped recovery key. Check its format and permissions.")
-        })?;
+        let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").context(
+            "Home cannot read the wrapped recovery key. Check its format and permissions.",
+        )?;
         // The v1 reader checks the schema, purpose and KDF. Check the two
         // variable-length fields normally checked during decryption as well.
         let fields = serde_json::to_value(envelope)?;
@@ -666,7 +668,15 @@ pub(super) fn scan_principal_root_with_protection(
     )?;
     if let Some(protection) = protection.filter(|_| scan.encrypted > 0) {
         if mode == PrincipalRootScanMode::LockedReadiness {
+            anyhow::ensure!(
+                protection.crypto.cipher == DEFAULT_PRINCIPAL_ROOT_CIPHER,
+                "unsupported principal-root cipher"
+            );
             let archive = recovery_kit_archive(protection)?;
+            anyhow::ensure!(
+                archive.cipher == DEFAULT_PRINCIPAL_ROOT_CIPHER,
+                "unsupported recovery kit archive cipher"
+            );
             anyhow::ensure!(
                 b64_url_decode(&archive.nonce)?.len() == 12
                     && b64_url_decode(&archive.encrypted_recovery_kit)?.len() > 16,
@@ -828,6 +838,85 @@ mod locked_startup {
     }
 
     #[test]
+    fn gateway_reports_locked_start_without_paths() -> anyhow::Result<()> {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "auth::reads::locked_startup::locked_home_passes_configured_and_gateway_readiness",
+                "--nocapture",
+            ])
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.trim(),
+            "[gateway] Home is locked. Unlock Home to open protected files."
+        );
+        Ok(())
+    }
+
+    fn assert_locked_start_rejected(
+        change: impl FnOnce(&mut PrincipalRootProtectionV1),
+        expected: &str,
+    ) -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        locked_root(dir)?;
+        verify_ready_after_prepare(dir)?;
+        mutate_auth_state(dir, |state| {
+            change(&mut state.principal_root_protections[0]);
+            Ok(())
+        })?;
+        let error = verify_ready_after_prepare(dir).expect_err(expected);
+        assert_eq!(error.to_string(), expected);
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        Ok(())
+    }
+
+    #[test]
+    fn locked_start_rejects_missing_archive() -> anyhow::Result<()> {
+        assert_locked_start_rejected(
+            |root| root.protectors[0].archive = None,
+            "principal-root protection has no recoverable data key archive",
+        )
+    }
+
+    #[test]
+    fn locked_start_rejects_bad_archive_nonce() -> anyhow::Result<()> {
+        assert_locked_start_rejected(
+            |root| root.protectors[0].archive.as_mut().unwrap().nonce = b64_url(&[1; 11]),
+            "invalid recovery kit archive",
+        )
+    }
+
+    #[test]
+    fn locked_start_rejects_tag_only_archive() -> anyhow::Result<()> {
+        assert_locked_start_rejected(
+            |root| {
+                let archive = root.protectors[0].archive.as_mut().unwrap();
+                archive.encrypted_recovery_kit = b64_url(&[1; 16]);
+            },
+            "invalid recovery kit archive",
+        )
+    }
+
+    #[test]
+    fn locked_start_rejects_unsupported_root_cipher() -> anyhow::Result<()> {
+        assert_locked_start_rejected(
+            |root| root.crypto.cipher = "chacha20-poly1305".into(),
+            "unsupported principal-root cipher",
+        )
+    }
+
+    #[test]
+    fn locked_start_rejects_unsupported_archive_cipher() -> anyhow::Result<()> {
+        assert_locked_start_rejected(
+            |root| root.protectors[0].archive.as_mut().unwrap().cipher = "chacha20-poly1305".into(),
+            "unsupported recovery kit archive cipher",
+        )
+    }
+
+    #[test]
     fn locked_startup_checks_object_key_and_plaintext() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path();
@@ -870,7 +959,11 @@ mod locked_startup {
         let len = bytes.len();
         bytes.resize(8193, b' ');
         std::fs::write(&enc, &bytes)?;
-        assert!(verify_ready_after_prepare(dir).is_err());
+        let error = verify_ready_after_prepare(dir).unwrap_err();
+        assert_eq!(
+            error.root_cause().to_string(),
+            "the wrapped key file is too large"
+        );
         std::fs::write(&enc, &bytes[..len])?;
         std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o640))?;
         assert!(verify_ready_after_prepare(dir).is_err());
