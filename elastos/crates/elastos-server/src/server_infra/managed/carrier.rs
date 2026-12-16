@@ -368,6 +368,14 @@ mod tests {
                 .context("offline listener unavailable")?;
             assert_eq!(session.did, did);
             assert!(registry.carrier_invoker_registered().await);
+            for request in [
+                serde_json::json!({"op": "get_ticket", "shared": true}),
+                serde_json::json!({"op": "get_ticket", "exported": true}),
+                serde_json::json!({"op": "get_ticket"}),
+            ] {
+                let error = registry.send_raw("peer", &request).await.unwrap_err();
+                assert!(error.to_string().contains("relay address"), "{error}");
+            }
             drop(session);
             Ok::<_, anyhow::Error>(())
         };

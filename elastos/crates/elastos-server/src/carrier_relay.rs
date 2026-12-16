@@ -1870,7 +1870,7 @@ mod tests {
                 })
                 .chain([iroh::TransportAddr::Relay(relay.clone())]),
         );
-        let exported = super::super::exported_endpoint_addr(address.clone());
+        let exported = super::super::exported_endpoint_addr(address.clone(), false);
         assert_eq!(exported.id, peer);
         assert!(
             exported.addrs.is_empty(),
@@ -1901,9 +1901,11 @@ mod tests {
                 )
                 .to_ascii_lowercase()
         };
-        let exported =
-            super::super::export_connect_ticket(&encode(vec![address.clone(), address.clone()]))
-                .unwrap();
+        let exported = super::super::export_connect_ticket(
+            &encode(vec![address.clone(), address.clone()]),
+            false,
+        )
+        .unwrap();
         let decoded = super::super::decode_ticket_endpoints(&exported);
         assert_eq!(decoded.len(), 2);
         for endpoint in decoded {
@@ -1912,15 +1914,19 @@ mod tests {
                 vec![iroh::TransportAddr::Ip("1.1.1.1:0".parse().unwrap())]
             );
         }
-        assert!(super::super::export_connect_ticket(&encode(vec![])).is_err());
-        assert!(super::super::export_connect_ticket(&encode(vec![
-            address;
-            crate::collaboration_network::MAX_ENDPOINTS_PER_TICKET
-                + 1
-        ]))
+        assert!(super::super::export_connect_ticket(&encode(vec![]), false).is_err());
+        assert!(super::super::export_connect_ticket(
+            &encode(vec![
+                address;
+                crate::collaboration_network::MAX_ENDPOINTS_PER_TICKET
+                    + 1
+            ]),
+            false
+        )
         .is_err());
         assert!(super::super::export_connect_ticket(
-            &"a".repeat(crate::collaboration_network::MAX_CONNECT_TICKET_BYTES + 1)
+            &"a".repeat(crate::collaboration_network::MAX_CONNECT_TICKET_BYTES + 1),
+            false
         )
         .is_err());
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use futures_lite::future::Boxed;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::{Endpoint, Watcher};
+use iroh::Endpoint;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
@@ -1300,7 +1300,10 @@ async fn fetch_ticket_and_node_id(
         .and_then(|value| value.as_str())
         .map(|value| value.to_string())
         .ok_or_else(|| anyhow::anyhow!("ticket response missing node_id"))?;
-    Ok((crate::carrier::export_connect_ticket(&ticket)?, node_id))
+    Ok((
+        crate::carrier::normalize_published_ticket(&ticket)?,
+        node_id,
+    ))
 }
 
 pub(crate) async fn fetch_local_carrier_bootstrap(
@@ -2170,16 +2173,7 @@ fn finalize_reserved_request(
 }
 
 fn local_endpoint_ticket(endpoint: &Endpoint) -> Option<String> {
-    let mut watcher = endpoint.watch_addr();
-    let addr = crate::carrier::shared_endpoint_addr(watcher.get());
-    let ticket_json = serde_json::json!({
-        "topic": null,
-        "endpoints": [addr],
-    });
-    let ticket_bytes = serde_json::to_vec(&ticket_json).ok()?;
-    let mut ticket = data_encoding::BASE32_NOPAD.encode(&ticket_bytes);
-    ticket.make_ascii_lowercase();
-    Some(ticket)
+    crate::carrier::configured_carrier_ticket(endpoint)
 }
 
 async fn send_json_line<T: Serialize>(

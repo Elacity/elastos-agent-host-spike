@@ -37,7 +37,9 @@ use base64::Engine as _;
 use futures_lite::StreamExt;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, SecretKey, Watcher};
+#[cfg(test)]
+use iroh::Watcher;
+use iroh::{Endpoint, SecretKey};
 use iroh_gossip::net::Gossip;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
@@ -964,7 +966,9 @@ impl GossipState {
             topic_peers: Arc::new(Mutex::new(HashMap::new())),
             did_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
             did,
-            direct_only: false,
+            // Standalone fixtures have no configured relay. The listener sets
+            // the selected network before handing this state to providers.
+            direct_only: true,
             community_hub: false,
         }
     }
@@ -1844,35 +1848,59 @@ fn published_direct_endpoint_addr(addr: iroh::EndpointAddr) -> iroh::EndpointAdd
     next
 }
 
-/// Shared tickets preserve direct-only LAN, VPN and routed addresses when
-/// there is no public address. Relay-mode tickets export public IP hints only;
-/// Runtime supplies the approved relay. Shell tickets retain local routes.
-pub(crate) fn exported_endpoint_addr(addr: iroh::EndpointAddr) -> iroh::EndpointAddr {
+/// Readiness and filtering use the same snapshot. Only the configured
+/// network decides which IP addresses may leave this Home.
+fn require_ticket_ready(addr: &iroh::EndpointAddr, direct_only: bool) -> Result<()> {
+    anyhow::ensure!(
+        direct_only || addr.relay_urls().next().is_some(),
+        "Carrier is waiting for its relay address. Try again shortly."
+    );
+    Ok(())
+}
+
+fn exported_endpoint_addr(addr: iroh::EndpointAddr, direct_only: bool) -> iroh::EndpointAddr {
+    let mut next = published_direct_endpoint_addr(addr);
     let public = |transport: &iroh::TransportAddr| match transport {
         iroh::TransportAddr::Ip(addr) => is_public_ip(addr.ip()),
         _ => false,
     };
-    let mut next = addr;
-    let relay_enabled = next.addrs.iter().any(iroh::TransportAddr::is_relay);
-    if relay_enabled || next.addrs.iter().any(public) {
-        next.addrs
-            .retain(|transport| !transport.is_ip() || public(transport));
+    if !direct_only || next.addrs.iter().any(public) {
+        next.addrs.retain(public);
     }
-    next.addrs.retain(|transport| transport.is_ip());
     next
 }
 
-/// Ordinary shared tickets keep the build's direct routes while the meeting
-/// point is off. A selected relay owns the public-address export policy.
-pub(crate) fn shared_endpoint_addr(addr: iroh::EndpointAddr) -> iroh::EndpointAddr {
-    if addr.addrs.iter().any(iroh::TransportAddr::is_relay) {
-        exported_endpoint_addr(addr)
+fn shared_endpoint_addr(addr: iroh::EndpointAddr, direct_only: bool) -> iroh::EndpointAddr {
+    if direct_only {
+        published_direct_endpoint_addr(addr)
     } else {
-        addr
+        exported_endpoint_addr(addr, direct_only)
     }
 }
 
-pub(crate) fn export_connect_ticket(ticket: &str) -> Result<String> {
+fn export_connect_ticket(ticket: &str, direct_only: bool) -> Result<String> {
+    map_connect_ticket(ticket, |addr| {
+        require_ticket_ready(&addr, direct_only)?;
+        Ok(shared_endpoint_addr(addr, direct_only))
+    })
+}
+
+/// The running provider checked readiness and removed the relay URL. A
+/// bootstrap receipt can validate its wire format but cannot infer its mode.
+pub(crate) fn normalize_published_ticket(ticket: &str) -> Result<String> {
+    map_connect_ticket(ticket, |addr| {
+        anyhow::ensure!(
+            addr.addrs.iter().all(iroh::TransportAddr::is_ip),
+            "unexpected transport in published Carrier ticket"
+        );
+        Ok(addr)
+    })
+}
+
+fn map_connect_ticket(
+    ticket: &str,
+    map: impl Fn(iroh::EndpointAddr) -> Result<iroh::EndpointAddr>,
+) -> Result<String> {
     anyhow::ensure!(
         ticket.len() <= crate::collaboration_network::MAX_CONNECT_TICKET_BYTES,
         "Carrier ticket exceeds its bound"
@@ -1897,7 +1925,7 @@ pub(crate) fn export_connect_ticket(ticket: &str) -> Result<String> {
             && endpoints.len() <= crate::collaboration_network::MAX_ENDPOINTS_PER_TICKET,
         "Carrier ticket endpoint count exceeds its bound"
     );
-    let endpoints: Vec<_> = endpoints.into_iter().map(shared_endpoint_addr).collect();
+    let endpoints: Vec<_> = endpoints.into_iter().map(map).collect::<Result<_>>()?;
     let bytes = serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":endpoints}))?;
     let encoded = data_encoding::BASE32_NOPAD
         .encode(&bytes)
@@ -5789,6 +5817,10 @@ impl CarrierAvailabilityProvider {
         let mut state = self.state.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis();
 
+        let ticket =
+            carrier_connect_ticket(&state.endpoint, state.direct_only).map_err(|error| {
+                ProviderError::Provider(format!("Carrier ticket export failed: {error}"))
+            })?;
         if !state.joined_topics.contains(&topic_name) {
             if state.joined_topics.len() >= MAX_TOPICS {
                 return Ok(carrier_availability_error(
@@ -5919,7 +5951,7 @@ impl CarrierAvailabilityProvider {
             Some(serde_json::json!({
                 "transport": "carrier-file",
                 "endpoint_id": state.endpoint.id().to_string(),
-                "connect_ticket": carrier_connect_ticket(&state.endpoint).map_err(|error| ProviderError::Provider(format!("Carrier ticket export failed: {error}")))?,
+                "connect_ticket": ticket,
             }))
         } else {
             None
@@ -7978,14 +8010,19 @@ fn remote_content_provider_response_bytes(response: &serde_json::Value) -> Resul
         .map_err(|err| anyhow::anyhow!("remote content provider returned invalid base64: {err}"))
 }
 
-fn carrier_connect_ticket(endpoint: &Endpoint) -> Result<String> {
-    export_connect_ticket(&local_carrier_connect_ticket(endpoint))
+fn carrier_connect_ticket(endpoint: &Endpoint, direct_only: bool) -> Result<String> {
+    export_connect_ticket(&local_carrier_connect_ticket(endpoint), direct_only)
 }
 
-// Local shell and named isolated fixtures retain local reachability.
+/// Callers with only a local endpoint use the same configuration as bind.
+pub(crate) fn configured_carrier_ticket(endpoint: &Endpoint) -> Option<String> {
+    let direct_only = relay::ClientSettings::configured().ok()?.relay.is_none();
+    carrier_connect_ticket(endpoint, direct_only).ok()
+}
+
+// The raw snapshot stays local to the export path and isolated fixtures.
 pub(crate) fn local_carrier_connect_ticket(endpoint: &Endpoint) -> String {
-    let mut watcher = endpoint.watch_addr();
-    let addr = watcher.get();
+    let addr = endpoint.addr();
     let ticket_json = serde_json::json!({
         "topic": null,
         "endpoints": [addr],
@@ -9472,20 +9509,17 @@ impl Provider for CarrierGossipProvider {
             }
 
             "get_ticket" => {
-                let mut watcher = state.endpoint.watch_addr();
-                let addr = if state.direct_only {
-                    published_direct_endpoint_addr(watcher.get())
+                let addr = state.endpoint.addr();
+                require_ticket_ready(&addr, state.direct_only)
+                    .map_err(|error| ProviderError::Provider(error.to_string()))?;
+                // The shell also supplies bootstrap receipts. Apply the same
+                // sharing policy even when it sends an empty request body.
+                let addr = if request["exported"].as_bool() == Some(true)
+                    && request["shared"].as_bool() != Some(true)
+                {
+                    exported_endpoint_addr(addr, state.direct_only)
                 } else {
-                    watcher.get()
-                };
-                // The publisher bootstrap asks for the ticket it shares beyond
-                // this host; local callers keep every address (#336).
-                let addr = if request["shared"].as_bool() == Some(true) {
-                    shared_endpoint_addr(addr)
-                } else if request["exported"].as_bool() == Some(true) {
-                    exported_endpoint_addr(addr)
-                } else {
-                    addr
+                    shared_endpoint_addr(addr, state.direct_only)
                 };
                 let ticket_json = serde_json::json!({
                     "topic": null,
@@ -11031,13 +11065,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn relay_ticket_requires_a_relay_address_before_publication() {
+        let id = iroh::SecretKey::from_bytes(&[201; 32]).public();
+        let pending = iroh::EndpointAddr::new(id)
+            .with_ip_addr("192.168.4.5:5000".parse().unwrap())
+            .with_ip_addr("100.101.102.103:5000".parse().unwrap())
+            .with_ip_addr("[fe80::1]:5000".parse().unwrap());
+        assert!(shared_endpoint_addr(pending.clone(), false)
+            .addrs
+            .is_empty());
+        assert!(exported_endpoint_addr(pending.clone(), false)
+            .addrs
+            .is_empty());
+        let mixed = pending
+            .clone()
+            .with_ip_addr("1.1.1.1:5000".parse().unwrap());
+        for addr in [iroh::EndpointAddr::new(id), pending, mixed.clone()] {
+            let error = export_connect_ticket(&encode_ticket_for(addr), false).unwrap_err();
+            assert!(error.to_string().contains("relay address"));
+        }
+        let ready = mixed.with_relay_url("https://relay.example/".parse().unwrap());
+        assert!(normalize_published_ticket(&encode_ticket_for(ready.clone())).is_err());
+        let ticket = export_connect_ticket(&encode_ticket_for(ready), false).unwrap();
+        assert_eq!(
+            decode_ticket_endpoints(&ticket),
+            vec![iroh::EndpointAddr::new(id).with_ip_addr("1.1.1.1:5000".parse().unwrap())]
+        );
+        assert_eq!(normalize_published_ticket(&ticket).unwrap(), ticket);
+    }
+
+    #[tokio::test]
+    async fn relay_holder_waits_for_an_address_before_joining_or_announcing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[74u8; 32]);
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        // A direct socket supplies local IPs but can never acquire a relay
+        // during the test. Configure the publisher for a pending relay.
+        wait_for_direct_endpoint_addr(&node.endpoint).await;
+        node.gossip_state.lock().await.direct_only = false;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_pinned_ipfs(&registry).await;
+        let provider = CarrierAvailabilityProvider::with_provider_registry(
+            node.gossip_state.clone(),
+            Arc::downgrade(&registry),
+        );
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let result = provider
+            .send_raw(&serde_json::json!({"op": "ensure", "cid": cid}))
+            .await;
+        let topic = content_availability_topic_name(cid);
+        {
+            let state = node.gossip_state.lock().await;
+            assert!(!state.joined_topics.contains(&topic));
+            assert!(!state.buffers.lock().await.contains_key(&topic));
+        }
+        shutdown_test_carrier_node(node).await;
+        assert!(matches!(result, Err(error) if error.to_string().contains("relay address")));
+    }
+
+    #[test]
     fn relay_off_keeps_lan_vpn_and_routed_ticket_addresses() {
         let id = iroh::SecretKey::from_bytes(&[201; 32]).public();
         let mixed = iroh::EndpointAddr::new(id)
             .with_ip_addr("192.168.4.5:5000".parse().unwrap())
             .with_ip_addr("100.101.102.103:5000".parse().unwrap())
             .with_ip_addr("[2606:4700::123]:5000".parse().unwrap());
-        assert_eq!(shared_endpoint_addr(mixed.clone()), mixed);
+        assert_eq!(shared_endpoint_addr(mixed.clone(), true), mixed);
         let ticket =
             serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":[mixed.clone()]}))
                 .unwrap();
@@ -11045,7 +11141,7 @@ pub(crate) mod tests {
             .encode(&ticket)
             .to_ascii_lowercase();
         assert_eq!(
-            decode_ticket_endpoints(&export_connect_ticket(&ticket).unwrap()),
+            decode_ticket_endpoints(&export_connect_ticket(&ticket, true).unwrap()),
             vec![mixed]
         );
         for address in [
@@ -11056,7 +11152,7 @@ pub(crate) mod tests {
         ] {
             let addr = iroh::EndpointAddr::new(id).with_ip_addr(address.parse().unwrap());
             assert_eq!(
-                shared_endpoint_addr(addr.clone()),
+                shared_endpoint_addr(addr.clone(), true),
                 addr,
                 "relay off lost {address}"
             );
@@ -22803,7 +22899,7 @@ pub(crate) mod tests {
                     .iter()
                     .map(|addr| iroh::TransportAddr::Ip(addr.parse().unwrap())),
             );
-            exported_endpoint_addr(addr)
+            exported_endpoint_addr(addr, true)
                 .addrs
                 .into_iter()
                 .map(|transport| match transport {
@@ -22932,8 +23028,7 @@ pub(crate) mod tests {
             })
             .collect();
         let ticket = {
-            let json =
-                serde_json::json!({ "topic": null, "endpoints": [exported_endpoint_addr(addr)] });
+            let json = serde_json::json!({ "topic": null, "endpoints": [exported_endpoint_addr(addr, true)] });
             data_encoding::BASE32_NOPAD.encode(&serde_json::to_vec(&json).unwrap())
         };
         endpoint.close().await;

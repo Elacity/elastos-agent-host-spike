@@ -1163,7 +1163,7 @@ pub(super) async fn approve_custody_request(
         ticket: state
             .carrier_endpoint
             .as_ref()
-            .map(crate::carrier::local_carrier_connect_ticket),
+            .and_then(crate::carrier::configured_carrier_ticket),
     };
     // A Home that could not answer refuses before the approval is spent.
     custody_consent::check_approval(&host, &profile_did, request_id, now_ts())?;
@@ -1323,7 +1323,7 @@ pub(super) fn install_custody_consent(state: &GatewayState) {
     let ticket: NodeTicket = Arc::new(move || {
         endpoint
             .as_ref()
-            .map(crate::carrier::local_carrier_connect_ticket)
+            .and_then(crate::carrier::configured_carrier_ticket)
     });
     messages.set_handler(Arc::new(
         NodeConsentHandler::new(Arc::new(messages.downgrade()), ticket)
