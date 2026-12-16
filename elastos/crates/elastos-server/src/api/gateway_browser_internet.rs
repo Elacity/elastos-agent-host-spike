@@ -242,10 +242,6 @@ fn load(data: &FsPath) -> anyhow::Result<Option<Consent>> {
     read_json(&data.join(RECORD))
 }
 
-pub(crate) fn browser_internet_granted(data: &FsPath) -> bool {
-    matches!(load(data), Ok(Some(Consent::Granted { .. })))
-}
-
 pub(super) fn revoked(data: &FsPath) -> bool {
     matches!(load(data), Ok(Some(Consent::Revoked { .. })))
 }

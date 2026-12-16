@@ -5297,7 +5297,7 @@ async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
     assert_eq!(ui["message"], response["message"]);
     assert_eq!(
         response["message"],
-        "Browser Exit is off. Open Inbox and select Allow for Browser."
+        "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off."
     );
 }
 
@@ -6537,6 +6537,7 @@ async fn test_services_exit_activation_waits_for_provider_ack() {
 #[path = "../../../../../tools/browser-local-exit/src/forward.rs"]
 mod exit_helper;
 
+#[cfg(unix)]
 #[derive(Default)]
 struct HeldExitClose {
     opening: tokio::sync::Notify,
@@ -6545,12 +6546,14 @@ struct HeldExitClose {
     completed: tokio::sync::Notify,
 }
 
+#[cfg(unix)]
 struct ServicesCarrierRelayProvider {
     hold: Option<Arc<HeldExitClose>>,
     path: std::path::PathBuf,
     calls: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl elastos_runtime::provider::Provider for ServicesCarrierRelayProvider {
     async fn handle(
@@ -6640,6 +6643,62 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
     .unwrap();
     assert_eq!(grant.provider_principal_id, bob.authority.principal_id);
     assert_eq!(grant.grant_id, grant_id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_contact_grant_serves_a_home_without_a_switch_record_until_off() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let (trusted_key, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
+    let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
+    let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    // The owner never opened Browser locally: no internet decision and no
+    // switch record. An approved contact grant keeps the shared Exit working
+    // until the owner explicitly turns it Off.
+    assert!(!right.path().join("browser-internet.json").exists());
+    assert!(!right.path().join("browser-exit-enabled.json").exists());
+    accept_services_contact_pair(&alice, &bob);
+    let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
+    let request_id = action.strip_prefix("service-approve-request:").unwrap();
+    let grant_id = format!(
+        "services-remote-exit-grant-{}",
+        hex::encode(&Sha256::digest(request_id.as_bytes())[..8])
+    );
+    let source = alice.peer_id.parse::<iroh::PublicKey>().unwrap();
+    let request = json!({"grant_id":grant_id,"principal_id":alice.authority.principal_id,
+        "stream_id":"consumer:stream:1","target":"tls://example.com:443"});
+    let token = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+    let (status, body) = services_contact_post(
+        &bob.app,
+        &token,
+        "/api/apps/inbox/actions",
+        json!({"action_id":action}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let grant = crate::api::gateway::authorize_home_service_exit(
+        right.path(),
+        &network,
+        &source,
+        &request,
+        now_ts(),
+    )
+    .unwrap();
+    assert_eq!(grant.grant_id, grant_id);
+    crate::carrier::commit_browser_exit(right.path(), false, || Ok(()))
+        .await
+        .unwrap();
+    assert!(crate::api::gateway::authorize_home_service_exit(
+        right.path(),
+        &network,
+        &source,
+        &request,
+        now_ts(),
+    )
+    .is_err());
 }
 
 #[cfg(unix)]

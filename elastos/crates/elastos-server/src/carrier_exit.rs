@@ -44,7 +44,11 @@ fn browser_exit_enabled(data_dir: &std::path::Path) -> Result<bool> {
     let file = match options.open(data_dir.join(EXIT_ENABLED)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(crate::api::gateway::browser_internet_granted(data_dir));
+            // No switch record: the owner has not turned Exit off, so an
+            // approved contact grant keeps working until an explicit Off
+            // record closes it. The local Browser internet allow does not
+            // gate a shared exit.
+            return Ok(true);
         }
         Err(error) => return Err(error.into()),
     };
@@ -465,11 +469,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn browser_exit_missing_flag_requires_existing_consent() {
+    fn browser_exit_missing_flag_is_not_off_until_an_explicit_off_record() {
         let home = tempfile::tempdir().unwrap();
         let data = home.path();
         let consent = data.join("browser-internet.json");
-        assert!(BrowserExitPermit::admit(data).is_err(), "fresh Home");
+        // No switch record: the owner has not turned Exit off, so a fresh
+        // Home admits streams without a local Browser internet decision.
+        BrowserExitPermit::admit(data).unwrap();
         for record in [
             json!({"status":"requested","request_id":"req","expires_at":10,"at":1}),
             json!({"status":"refused","request_id":"req","by_principal_id":"owner","at":1}),
@@ -477,12 +483,9 @@ mod tests {
             json!({"status":"granted"}),
         ] {
             std::fs::write(&consent, record.to_string()).unwrap();
-            assert!(BrowserExitPermit::admit(data).is_err(), "{record}");
+            BrowserExitPermit::admit(data).unwrap();
         }
-        let grant = json!({"status":"granted","token_id":"old","at":1,
-            "owner":{"principal_id":"owner","proof_binding_id":"binding"}});
-        std::fs::write(&consent, grant.to_string()).unwrap();
-        BrowserExitPermit::admit(data).unwrap();
+        // Only an explicit Off record closes admission.
         std::fs::write(data.join(EXIT_ENABLED), b"false").unwrap();
         assert!(BrowserExitPermit::admit(data).is_err());
     }

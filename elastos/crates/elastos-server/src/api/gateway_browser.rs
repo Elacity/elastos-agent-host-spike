@@ -280,7 +280,7 @@ impl BrowserOpenFailure {
             "Browser Exit is off" => return Self::message(
                 status,
                 BrowserOpenFailureCode::ExitOff,
-                "Browser Exit is off. Open Inbox and select Allow for Browser.",
+                "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off.",
                 anyhow::anyhow!(diagnostic),
             ),
             "Browser lifecycle already owns a different open intent" =>
