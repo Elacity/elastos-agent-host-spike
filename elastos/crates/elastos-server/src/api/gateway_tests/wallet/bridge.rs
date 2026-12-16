@@ -73,6 +73,7 @@ fn verified_leaf_only() {
 }
 #[derive(Default)]
 struct Reads {
+    mined_hash: std::sync::Mutex<Option<String>>,
     count: AtomicUsize,
     seen: std::sync::Mutex<Vec<Value>>,
     started: tokio::sync::Notify,
@@ -92,6 +93,22 @@ impl Provider for Reads {
     async fn send_raw(&self, r: &Value) -> Result<Value, ProviderError> {
         chain_provider_protocol::decode_request_frame(&r.to_string())
             .unwrap_or_else(|err| panic!("chain-provider rejected bridge read {r}: {err:?}"));
+        if r["op"] == "transaction"
+            && self
+                .mined_hash
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|h| r["hash"] == h)
+        {
+            return Ok(
+                json!({"status":"ok","data":{"network":r["network"],"hash":r["hash"],
+                "transaction":{"hash":r["hash"],"from":MOCK_MANAGED_EVM_ADDRESS}}}),
+            );
+        }
+        if r["op"] == "prepare_transaction" {
+            return MockChainProvider.send_raw(r).await;
+        }
         self.seen.lock().unwrap().push(r.clone());
         self.count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r["network"], "esc-mainnet");
@@ -165,21 +182,25 @@ impl Fixture {
             reads,
         }
     }
-    async fn control(&self, v: Value) -> Option<Value> {
-        let r = self
-            .home
+    async fn home_post(&self, path: &str, v: Value) -> Response {
+        self.home
             .clone()
             .oneshot(
                 test_browser_request(HOST, "http://127.0.0.1:61180")
                     .method("POST")
-                    .uri("/api/apps/home/wallet-connector/bridge")
+                    .uri(path)
                     .header("x-elastos-home-token", &self.token)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(v.to_string()))
                     .unwrap(),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+    async fn control(&self, v: Value) -> Option<Value> {
+        let r = self
+            .home_post("/api/apps/home/wallet-connector/bridge", v)
+            .await;
         if !r.status().is_success() {
             assert_eq!(r.status(), StatusCode::CONFLICT);
             return None;
@@ -222,12 +243,13 @@ impl Fixture {
         code
     }
     async fn offer(&self, chain: &str) {
+        let who = self.who.clone();
         self.state
             .browser_internet
             .bridge
             .lock()
             .await
-            .offer(self.who.clone(), "tx".into(), chain);
+            .offer(who, "tx".into(), chain, None);
     }
     async fn add(&self) -> Option<String> {
         let v = self
@@ -793,9 +815,52 @@ async fn handoff_then_unlink(pin: Option<&'static str>) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let owner = passkey_authority(d);
+    exercise(d, owner, pin, "unlink").await;
+}
+
+async fn poll_purchase(state: &GatewayState, owner: &TestPasskeyAuthority) {
+    use super::super::listing_object::*;
+    let app = MARKETPLACE_CAPSULE_ID;
+    let token = projection_launch_token_for_authority_context(&state.data_dir, app, owner);
+    let buyer = runtime_wallet_authority_for_app_token(&state.data_dir, app, &token);
+    let request = runtime_custody_purchase_transaction_request(
+        &owner.principal_id,
+        &RuntimeCustodyCreatorAccount {
+            account_id: "linked".into(),
+            address: MOCK_MANAGED_EVM_ADDRESS.into(),
+            external_signer: true,
+            connector_id: Some(WALLET_METAMASK_CAPSULE_ID.into()),
+        },
+        &crate::protected_content_market::RuntimeMarketItem {
+            chain_namespace: "eip155:20".into(),
+            network: "esc-mainnet".into(),
+            ..listing_market_item()
+        },
+        &serde_json::from_value(default_listing_offers()[1].clone()).unwrap(),
+        &RuntimePurchaseBinding::Market {
+            asset_uri: "elastos://market/item",
+            attempt_id: "0123456789abcdef0123456789abcdef",
+        },
+        &ResolvedProtectedContentPurchaseStep {
+            stage: "buy".into(),
+            to: LISTING_MARKET_CONTRACT.into(),
+            value: LISTING_NATIVE_PRICE.into(),
+            data: LISTING_MARKET_BUY_DATA.into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        complete_runtime_custody_purchase_stage(state, &buyer, &request)
+            .await
+            .unwrap(),
+        RuntimeCustodyPurchaseStageOutcome::AwaitingApproval
+    ));
+}
+
+async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static str>, case: &str) {
     let launch = |app| projection_launch_token_for_authority_context(d, app, &owner);
     let wallet = launch(WALLET_CAPSULE_ID);
-    let address = format!("0x{}", "11".repeat(20));
+    let address = MOCK_MANAGED_EVM_ADDRESS;
     let account = json!({"account_id":"linked","principal_id":owner.principal_id,
         "proof_binding_id":owner.proof_binding_id,"chain_namespace":"eip155:20","address":address,
         "proof_type":"siwe","connector_id":WALLET_METAMASK_CAPSULE_ID,"linked_at":now_ts()});
@@ -803,7 +868,14 @@ async fn handoff_then_unlink(pin: Option<&'static str>) {
         accounts: TokioMutex::new(vec![account]),
         ..Default::default()
     });
-    let state = wallet_chain_test_state_with_shared_wallet_provider(d, provider.clone()).await;
+    let f = Fixture::new(d, &owner).await;
+    let state = &f.state;
+    let install = async |g: &Fixture| {
+        let registry = g.state.provider_registry.as_ref().unwrap();
+        let result = registry.register_sub_provider("wallet", provider.clone());
+        result.await.unwrap();
+    };
+    install(&f).await;
     let ep = Endpoint(endpoint().0, pin);
     let app = gateway_router_with_api_url(state.clone(), ep.0.clone()).layer(Extension(ep));
     let post = async |path: &str, token: &str, origin, body: Value| {
@@ -821,33 +893,338 @@ async fn handoff_then_unlink(pin: Option<&'static str>) {
     };
     let tx =
         json!({"from":address, "to":format!("0x{}", "22".repeat(20)), "value":"0x1", "data":"0x"});
-    post(
-        "/api/apps/browser/wallet/request-transaction",
-        &launch(BROWSER_CAPSULE_ID),
-        "null",
-        json!({
-            "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
-            "chain_namespace":"eip155:20", "address":address,
-            "page_url":"https://shop.example/", "origin":"https://shop.example"
-        }),
-    )
-    .await;
+    let browser = launch(BROWSER_CAPSULE_ID);
+    if case == "purchase_poll" {
+        poll_purchase(state, &owner).await;
+    } else {
+        post(
+            "/api/apps/browser/wallet/request-transaction",
+            &browser,
+            "null",
+            json!({
+                "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
+                "chain_namespace":"eip155:20", "address":address,
+                "page_url":"https://shop.example/", "origin":"https://shop.example"
+            }),
+        )
+        .await;
+    }
     let approval = provider.approvals.lock().await[0].clone();
     let id = approval["request_id"].as_str().unwrap();
-    let home = async |action: &str, body| {
+    let home = async |id: &str, action: &str, body| {
         let path = format!("/api/apps/home/wallet-connector/approvals/{id}/{action}");
         post(&path, &owner.home_token, "http://127.0.0.1:61180", body).await
     };
-    let mut input = json!({"wallet_token":wallet,"payload_hash":approval["payload_hash"]});
-    input["review_id"] = home("review", input.clone()).await["review_id"].clone();
-    home("confirm", input).await;
-    let connector = json!({
+    let confirm = async |id: &str, approval: &Value| {
+        let mut input = json!({"wallet_token":wallet,"payload_hash":approval["payload_hash"]});
+        input["review_id"] = home(id, "review", input.clone()).await["review_id"].clone();
+        home(id, "confirm", input).await;
+    };
+    confirm(id, &approval).await;
+    let handoff_input = json!({
         "schema":"elastos.home.wallet-connector.effect.request/v1",
         "connector_id":WALLET_METAMASK_CAPSULE_ID,
         "connector_token":launch(WALLET_METAMASK_CAPSULE_ID)
     });
-    let result = home("handoff", connector).await;
-    assert!(result["handoff"]["transaction"].is_object());
+    if case == "overlap" {
+        f.offer("0x2105").await;
+        let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+        let r = f.home_post(&path, handoff_input.clone()).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("Finish"));
+        assert_eq!(provider.approvals.lock().await[0]["status"], "pending");
+        f.control(json!({"action":"revoke"})).await.unwrap();
+    }
+    let result = home(id, "handoff", handoff_input.clone()).await;
+    assert_eq!(result["handoff"]["transaction"].is_object(), pin.is_none());
+    let saved =
+        || transaction_effect_store_for_test(state, &owner.principal_id)["effects"][0].clone();
+    let mode = saved()["external_dispatch"]["mode"].clone();
+    assert_eq!(mode, json!(pin.is_none().then_some("wallet_rpc")));
+    if case != "unlink" {
+        let signed = mock_sign_eip155_transaction(&approval["payload"]).unwrap();
+        let hash = signed_evm_transaction_hash_for_test(&signed);
+        let mut connector = handoff_input.clone();
+        connector["payload_hash"] = approval["payload_hash"].clone();
+        connector["signer"] = approval["address"].clone();
+        let complete = async |g: &Fixture, tx: Option<&str>| {
+            let mut body = connector.clone();
+            body["transaction_hash"] = json!(tx);
+            body["declined"] = json!(tx.is_none());
+            let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+            g.home_post(&path, body).await.status().is_success()
+        };
+        if pin.is_none() {
+            let auth = runtime_wallet_authority_for_app_token(d, BROWSER_CAPSULE_ID, &browser);
+            let effect = saved();
+            let effect_id = effect["effect_id"].as_str().unwrap();
+            if case == "downgrade" {
+                let root = f.who.root.localhost_root();
+                let uri = format!("{root}/.AppData/ElastOS/Runtime/transaction-effects.json");
+                let path = rooted_localhost_fs_path(d, &uri).unwrap();
+                let bytes = crate::auth::read_principal_root_object(
+                    d,
+                    &owner.principal_id,
+                    root,
+                    &uri,
+                    &path,
+                )
+                .unwrap();
+                let disk: Value = serde_json::from_slice(&bytes).unwrap();
+                let row = &disk["effects"][0];
+                assert!(row.get("external_dispatch").is_none());
+                assert_eq!(
+                    row["approval_snapshot"]["external_dispatch"],
+                    effect["external_dispatch"]
+                );
+                return;
+            }
+            if case == "expired" || case == "declined" {
+                use RuntimeTransactionEffectProgress::*;
+                let expected = if case == "expired" {
+                    let mut rows = provider.approvals.lock().await;
+                    rows[0]["status"] = json!("expired");
+                    rows[0]["approved_at"] = json!(now_ts());
+                    HandoffExpired
+                } else {
+                    assert!(complete(&f, None).await);
+                    InConnector(WALLET_METAMASK_CAPSULE_ID.into())
+                };
+                assert_eq!(
+                    runtime_transaction_effect_progress(state, &auth, effect_id)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                return;
+            }
+            if case == "race" {
+                let lock = transaction_effect_lock(d, &owner.principal_id).await;
+                let held = lock.lock().await;
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    complete(&f, None)
+                )
+                .await
+                .is_err());
+                drop(held);
+                let (rejected, sent) = tokio::join!(complete(&f, None), complete(&f, Some(&hash)));
+                assert_ne!(rejected, sent);
+                assert_eq!(saved()["external_dispatch"]["completed"], sent);
+                assert_eq!(
+                    provider.approvals.lock().await[0]["status"] == "completed",
+                    sent
+                );
+                return;
+            }
+            // Stop after recording the hash, before the wallet receives it.
+            let actor = WALLET_METAMASK_CAPSULE_ID;
+            let wallet = runtime_wallet_authority_for_app_token(
+                d,
+                actor,
+                connector["connector_token"].as_str().unwrap(),
+            );
+            let mut body = connector.clone();
+            body["transaction_hash"] = json!(hash);
+            let input = serde_json::from_value(body).unwrap();
+            drop(
+                complete_dispatch(state, &wallet, id, &endpoint().0, &input)
+                    .await
+                    .unwrap(),
+            );
+            drop(app);
+            let fresh = Fixture::new(d, &owner).await;
+            install(&fresh).await;
+            assert!(!complete(&fresh, None).await);
+            assert!(!complete(&fresh, Some(&format!("0x{}", "ab".repeat(32)))).await);
+            let (a, b) = tokio::join!(complete(&fresh, Some(&hash)), complete(&fresh, Some(&hash)));
+            assert_ne!(a, b);
+            assert!(!complete(&fresh, Some(&hash)).await);
+            *fresh.reads.mined_hash.lock().unwrap() = Some(hash.clone());
+            let result = complete_runtime_transaction_effect(
+                &fresh.state,
+                &auth,
+                RuntimeTransactionLookup::ApprovalId(id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.transaction_hash, hash);
+            assert_eq!(saved()["receipt"]["transaction"]["hash"], hash);
+            return;
+        }
+        let assert_handoff_retired = async || {
+            assert!(f
+                .control(json!({"action":"add","id":id,"error":4902}))
+                .await
+                .is_none());
+            poll_purchase(state, &owner).await;
+            let next = provider.approvals.lock().await[1].clone();
+            let next_id = next["request_id"].as_str().unwrap();
+            assert_ne!(next_id, id);
+            confirm(next_id, &next).await;
+            let reply = home(next_id, "handoff", handoff_input.clone()).await;
+            assert_eq!(reply["request_id"], next_id);
+        };
+        if matches!(case, "purchase_poll" | "completed" | "browser_duplicate") {
+            let book = state.browser_internet.bridge.lock().await;
+            let handoff = book.handoff(&owner.principal_id).unwrap();
+            let binding = ExternalBridgeBinding {
+                generation_digest: "ab".repeat(32),
+                extension_origin: PIN.into(),
+                bridge_origin: format!("https://{HOST}"),
+            };
+            if case == "purchase_poll" {
+                // Marketplace polls while Home holds the approved handoff open.
+                assert_eq!(provider.approvals.lock().await[0]["status"], "approved");
+                poll_purchase(state, &owner).await;
+                handoff.release(state, Some(binding)).await.unwrap();
+                assert_eq!(saved()["approval_snapshot"], approval);
+                assert_eq!(saved()["external_dispatch"]["state"], "released");
+                return;
+            }
+            if case == "browser_duplicate" {
+                // A duplicate Browser request returns the live status but
+                // keeps the pending snapshot Home binds its consent to.
+                assert_eq!(provider.approvals.lock().await[0]["status"], "approved");
+                post(
+                    "/api/apps/browser/wallet/request-transaction",
+                    &browser,
+                    "null",
+                    json!({
+                        "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
+                        "chain_namespace":"eip155:20", "address":address,
+                        "page_url":"https://shop.example/", "origin":"https://shop.example"
+                    }),
+                )
+                .await;
+                handoff.release(state, Some(binding)).await.unwrap();
+                assert_eq!(saved()["approval_snapshot"], approval);
+                assert_eq!(saved()["external_dispatch"]["state"], "released");
+                return;
+            }
+            // The chain is already selected. Neither Add nor Finish ran.
+            handoff.release(state, Some(binding.clone())).await.unwrap();
+            let (network, _) = handoff.sending(state, 20, &signed, &binding).await.unwrap();
+            let receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
+                "network":network,"transaction_hash":hash});
+            handoff.forwarded(state, &hash, &receipt).await.unwrap();
+            drop(book);
+            assert!(complete(&f, Some(&hash)).await);
+            assert_handoff_retired().await;
+            return;
+        }
+        if case == "cause" {
+            let mut body = connector.clone();
+            body["transaction_hash"] = json!(hash);
+            let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+            let r = f.home_post(&path, body).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("transaction"));
+            return;
+        }
+        if case == "finish" || case == "overlap" {
+            if case == "overlap" {
+                f.offer("0x2105").await;
+            } else {
+                let add = f
+                    .control(json!({"action":"add","id":id,"error":4902}))
+                    .await
+                    .unwrap();
+                let path = add["rpcUrls"][0]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix(&format!("https://{HOST}"))
+                    .unwrap();
+                assert_eq!(f.read(path, "eth_chainId").await, Some(json!("0x14")));
+                f.control(json!({"action":"finish","id":id,"added":true}))
+                    .await
+                    .unwrap();
+                assert!(f.read(path, "eth_blockNumber").await.is_some());
+            }
+            let book = state.browser_internet.bridge.lock().await;
+            assert_eq!(book.handoff(&owner.principal_id).unwrap().id, id);
+            return;
+        }
+        assert!(!complete(&f, Some(&hash)).await);
+        let bridge = &state.browser_internet.bridge;
+        let binding = ExternalBridgeBinding {
+            generation_digest: "ab".repeat(32),
+            extension_origin: PIN.into(),
+            bridge_origin: format!("https://{HOST}"),
+        };
+        let guard = bridge.lock().await;
+        let h = guard.handoff(&owner.principal_id).unwrap();
+        h.release(&f.state, Some(binding.clone())).await.unwrap();
+        assert!(h.release(&f.state, None).await.is_err());
+        drop(guard);
+        assert_eq!(saved()["external_dispatch"]["state"], "released");
+        let send = async || {
+            let book = bridge.lock().await;
+            let h = book.handoff(&owner.principal_id)?;
+            h.sending(&f.state, 20, &signed, &binding).await.ok()
+        };
+        let revoke = json!({"action":"revoke"});
+        if case == "sending_recheck" {
+            // The live provider approval moved on after release; sending
+            // must recheck it inside the serialized critical section.
+            let mut rows = provider.approvals.lock().await;
+            rows[0]["status"] = json!("expired");
+            drop(rows);
+            assert!(send().await.is_none());
+            assert_eq!(saved()["external_dispatch"]["state"], "released");
+            return;
+        }
+        if case == "decline_first" {
+            assert!(complete(&f, None).await && send().await.is_none());
+            assert_handoff_retired().await;
+            return;
+        }
+        if case == "decline" {
+            let (ok, sent) = tokio::join!(complete(&f, None), send());
+            assert_eq!(ok, sent.is_none());
+            assert!(send().await.is_none());
+            return;
+        }
+        if case == "revoke_first" {
+            assert!(f.control(revoke).await.is_some() && send().await.is_none());
+        } else if case == "revoke_race" {
+            let (r, sent) = tokio::join!(f.control(revoke), send());
+            assert!(r.is_some() && send().await.is_none());
+            assert_eq!(
+                saved()["external_dispatch"]["state"] == "sending",
+                sent.is_some()
+            );
+        } else if case != "restart" {
+            let (a, b) = tokio::join!(send(), send());
+            assert_ne!(a.is_some(), b.is_some());
+            let (network, _) = a.or(b).unwrap();
+            assert!(!complete(&f, Some(&hash)).await);
+            assert!(!complete(&f, None).await);
+            if case == "forwarded" {
+                let receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
+                "network":network,"transaction_hash":hash});
+                let book = bridge.lock().await;
+                let h = book.handoff(&owner.principal_id).unwrap();
+                h.forwarded(&f.state, &hash, &receipt).await.unwrap();
+            }
+            f.control(revoke).await.unwrap();
+            assert_eq!(saved()["external_dispatch"]["state"], case);
+        }
+        drop(app);
+        drop(f);
+        let fresh = Fixture::new(d, &owner).await;
+        install(&fresh).await;
+        fresh.register().await;
+        let wrong = format!("0x{}", "ab".repeat(32));
+        assert!(!complete(&fresh, Some(&wrong)).await);
+        assert_eq!(complete(&fresh, Some(&hash)).await, case == "forwarded");
+        assert!(!complete(&fresh, Some(&hash)).await);
+        return;
+    }
     let active = state
         .browser_internet
         .bridge
@@ -1388,4 +1765,434 @@ async fn wallet_bridge_refuses_a_symlinked_registration_directory() {
     std::os::unix::fs::symlink(dir.path().join("missing-wallet-bridge"), parent).unwrap();
     f.offer("0x14").await;
     assert!(f.add().await.is_none());
+}
+
+#[tokio::test]
+async fn home_dispatch() {
+    for case in [
+        "decline_first",
+        "decline",
+        "revoke_first",
+        "revoke_race",
+        "restart",
+        "sending",
+        "forwarded",
+    ] {
+        let (dir, owner) = setup();
+        exercise(dir.path(), owner, Some(PIN), case).await;
+    }
+}
+
+#[tokio::test]
+async fn dispatch_purchase_poll_preserves_approved_handoff() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "purchase_poll").await;
+}
+
+#[tokio::test]
+async fn dispatch_browser_duplicate_preserves_approved_handoff() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "browser_duplicate").await;
+}
+
+#[tokio::test]
+async fn dispatch_sending_rechecks_live_approval() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "sending_recheck").await;
+}
+
+#[tokio::test]
+async fn dispatch_completed_retires_add_and_allows_next_transaction() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "completed").await;
+}
+
+#[tokio::test]
+async fn dispatch_expired() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "expired").await;
+}
+
+#[tokio::test]
+async fn dispatch_declined() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "declined").await;
+}
+
+#[tokio::test]
+async fn dispatch_race() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "race").await;
+}
+
+#[tokio::test]
+async fn dispatch_retry() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "retry").await;
+}
+
+#[tokio::test]
+async fn dispatch_downgrade() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "downgrade").await;
+}
+
+#[tokio::test]
+async fn dispatch_finish() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "finish").await;
+}
+
+#[tokio::test]
+async fn dispatch_overlap() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "overlap").await;
+}
+
+#[tokio::test]
+async fn dispatch_cause() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "cause").await;
+}
+
+/// Posts a gateway step and returns its JSON body, asserting the step
+/// succeeded.
+async fn post_ok(
+    app: &Router,
+    path: &str,
+    token: &str,
+    origin: &'static str,
+    body: Value,
+) -> Value {
+    let req = test_browser_request(HOST, origin)
+        .method("POST")
+        .uri(path)
+        .header("x-elastos-home-token", token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let r = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{path}");
+    serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 65536).await.unwrap())
+        .unwrap()
+}
+
+/// Drives the shared MetaMask flow to a confirmed transaction that is waiting
+/// for its connector handoff: the Browser asked for a transaction and Home
+/// reviewed and confirmed it. Returns the fixture, a gateway router built with
+/// `pin`, the wallet provider, the approval row and its request id.
+async fn confirmed_metamask_transaction(
+    d: &FsPath,
+    owner: &TestPasskeyAuthority,
+    pin: Option<&'static str>,
+) -> (Fixture, Router, Arc<MockWalletProvider>, Value, String) {
+    let launch = |app| projection_launch_token_for_authority_context(d, app, owner);
+    let wallet = launch(WALLET_CAPSULE_ID);
+    let address = MOCK_MANAGED_EVM_ADDRESS;
+    let account = json!({"account_id":"linked","principal_id":owner.principal_id,
+        "proof_binding_id":owner.proof_binding_id,"chain_namespace":"eip155:20","address":address,
+        "proof_type":"siwe","connector_id":WALLET_METAMASK_CAPSULE_ID,"linked_at":now_ts()});
+    let provider = Arc::new(MockWalletProvider {
+        accounts: TokioMutex::new(vec![account]),
+        ..Default::default()
+    });
+    let f = Fixture::new(d, owner).await;
+    f.state
+        .provider_registry
+        .as_ref()
+        .unwrap()
+        .register_sub_provider("wallet", provider.clone())
+        .await
+        .unwrap();
+    let ep = Endpoint(endpoint().0, pin);
+    let app = gateway_router_with_api_url(f.state.clone(), ep.0.clone()).layer(Extension(ep));
+    let browser = launch(BROWSER_CAPSULE_ID);
+    let tx =
+        json!({"from":address, "to":format!("0x{}", "22".repeat(20)), "value":"0x1", "data":"0x"});
+    post_ok(
+        &app,
+        "/api/apps/browser/wallet/request-transaction",
+        &browser,
+        "null",
+        json!({
+            "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
+            "chain_namespace":"eip155:20", "address":address,
+            "page_url":"https://shop.example/", "origin":"https://shop.example"
+        }),
+    )
+    .await;
+    let approval = provider.approvals.lock().await[0].clone();
+    let id = approval["request_id"].as_str().unwrap().to_string();
+    let review_input = json!({"wallet_token":wallet,"payload_hash":approval["payload_hash"]});
+    let review = post_ok(
+        &app,
+        &format!("/api/apps/home/wallet-connector/approvals/{id}/review"),
+        &owner.home_token,
+        "http://127.0.0.1:61180",
+        review_input,
+    )
+    .await;
+    post_ok(
+        &app,
+        &format!("/api/apps/home/wallet-connector/approvals/{id}/confirm"),
+        &owner.home_token,
+        "http://127.0.0.1:61180",
+        json!({"wallet_token":wallet,"payload_hash":approval["payload_hash"],
+            "review_id":review["review_id"].clone()}),
+    )
+    .await;
+    (f, app, provider, approval, id)
+}
+
+#[tokio::test]
+async fn dispatch_handoff_conflicts_when_the_release_cannot_persist() {
+    let (dir, owner) = setup();
+    let d = dir.path();
+    let (f, app, provider, _approval, id) = confirmed_metamask_transaction(d, &owner, None).await;
+    let handoff_input = json!({
+        "schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":WALLET_METAMASK_CAPSULE_ID,
+        "connector_token":projection_launch_token_for_authority_context(
+            d, WALLET_METAMASK_CAPSULE_ID, &owner)
+    });
+    let store_path = rooted_localhost_fs_path(
+        d,
+        &format!(
+            "{}/.AppData/ElastOS/Runtime/transaction-effects.json",
+            f.who.root.localhost_root()
+        ),
+    )
+    .unwrap();
+    assert!(store_path.is_file());
+    let runtime_dir = store_path.parent().unwrap().to_path_buf();
+    use std::os::unix::fs::PermissionsExt;
+    // The handoff must refuse, leaving no dispatched transaction and the
+    // approval still open, when the effect store cannot record the release.
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+    let req = test_browser_request(HOST, "http://127.0.0.1:61180")
+        .method("POST")
+        .uri(&path)
+        .header("x-elastos-home-token", &owner.home_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(handoff_input.to_string()))
+        .unwrap();
+    let r = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("could not release"), "{text}");
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        transaction_effect_store_for_test(&f.state, &owner.principal_id)["effects"][0]
+            .get("external_dispatch")
+            .is_none()
+    );
+    assert_eq!(provider.approvals.lock().await[0]["status"], "approved");
+}
+
+#[tokio::test]
+async fn dispatch_sending_and_forwarded_refuse_mismatched_bridge_inputs() {
+    // A wallet_rpc release carries no bridge binding, so a bridge send on it
+    // must refuse without touching the released dispatch.
+    let (dir, owner) = setup();
+    let d = dir.path();
+    let (f, app, _provider, approval, id) = confirmed_metamask_transaction(d, &owner, None).await;
+    let state = &f.state;
+    let connector_token =
+        projection_launch_token_for_authority_context(d, WALLET_METAMASK_CAPSULE_ID, &owner);
+    let handoff_input = json!({
+        "schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":WALLET_METAMASK_CAPSULE_ID,
+        "connector_token":connector_token
+    });
+    let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+    let result = post_ok(
+        &app,
+        &path,
+        &owner.home_token,
+        "http://127.0.0.1:61180",
+        handoff_input,
+    )
+    .await;
+    assert!(result["handoff"]["transaction"].is_object());
+    let signed = mock_sign_eip155_transaction(&approval["payload"]).unwrap();
+    let binding = ExternalBridgeBinding {
+        generation_digest: "ab".repeat(32),
+        extension_origin: PIN.into(),
+        bridge_origin: format!("https://{HOST}"),
+    };
+    let wallet =
+        runtime_wallet_authority_for_app_token(d, WALLET_METAMASK_CAPSULE_ID, &connector_token);
+    let handoff = PendingHandoff {
+        wallet,
+        id: id.clone(),
+        payload_hash: approval["payload_hash"].as_str().unwrap().to_string(),
+        handoff: result["handoff"].clone(),
+        origin: "http://127.0.0.1:61180".into(),
+    };
+    assert!(handoff.sending(state, 20, &signed, &binding).await.is_err());
+    assert_eq!(
+        transaction_effect_store_for_test(state, &owner.principal_id)["effects"][0]
+            ["external_dispatch"]["state"],
+        "released"
+    );
+    // A bridge release refuses a send for the wrong chain or the wrong
+    // binding, a forward for a hash it never sent or a receipt that does not
+    // match the transaction, and accepts only the matching inputs.
+    let (dir, owner) = setup();
+    let d = dir.path();
+    let (f, app, _provider, approval, id) =
+        confirmed_metamask_transaction(d, &owner, Some(PIN)).await;
+    let state = &f.state;
+    let connector_token =
+        projection_launch_token_for_authority_context(d, WALLET_METAMASK_CAPSULE_ID, &owner);
+    let handoff_input = json!({
+        "schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":WALLET_METAMASK_CAPSULE_ID,
+        "connector_token":connector_token
+    });
+    let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+    let result = post_ok(
+        &app,
+        &path,
+        &owner.home_token,
+        "http://127.0.0.1:61180",
+        handoff_input,
+    )
+    .await;
+    assert!(result["handoff"]["transaction"].is_null());
+    let signed = mock_sign_eip155_transaction(&approval["payload"]).unwrap();
+    let hash = signed_evm_transaction_hash_for_test(&signed);
+    let binding = ExternalBridgeBinding {
+        generation_digest: "ab".repeat(32),
+        extension_origin: PIN.into(),
+        bridge_origin: format!("https://{HOST}"),
+    };
+    let book = state.browser_internet.bridge.lock().await;
+    let h = book.handoff(&owner.principal_id).unwrap();
+    h.release(state, Some(binding.clone())).await.unwrap();
+    assert!(h.sending(state, 2105, &signed, &binding).await.is_err());
+    let other = ExternalBridgeBinding {
+        generation_digest: "cd".repeat(32),
+        ..binding.clone()
+    };
+    assert!(h.sending(state, 20, &signed, &other).await.is_err());
+    let (network, sent) = h.sending(state, 20, &signed, &binding).await.unwrap();
+    assert_eq!(sent, hash);
+    let wrong = format!("0x{}", "ab".repeat(32));
+    let wrong_receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
+        "network":network,"transaction_hash":wrong});
+    assert!(h.forwarded(state, &wrong, &wrong_receipt).await.is_err());
+    assert!(h.forwarded(state, &hash, &wrong_receipt).await.is_err());
+    let receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
+        "network":network,"transaction_hash":hash});
+    h.forwarded(state, &hash, &receipt).await.unwrap();
+}
+
+async fn released_metamask_transaction(
+    d: &FsPath,
+    owner: &TestPasskeyAuthority,
+) -> (Fixture, String, Value) {
+    let (mut f, app, _provider, approval, id) =
+        confirmed_metamask_transaction(d, owner, None).await;
+    f.home = app;
+    let connector_token =
+        projection_launch_token_for_authority_context(d, WALLET_METAMASK_CAPSULE_ID, owner);
+    let handoff_input = json!({
+        "schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":WALLET_METAMASK_CAPSULE_ID,
+        "connector_token":connector_token
+    });
+    let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+    let result = post_ok(
+        &f.home,
+        &path,
+        &owner.home_token,
+        "http://127.0.0.1:61180",
+        handoff_input,
+    )
+    .await;
+    assert!(result["handoff"]["transaction"].is_object());
+    let signed = mock_sign_eip155_transaction(&approval["payload"]).unwrap();
+    let hash = signed_evm_transaction_hash_for_test(&signed);
+    let body = json!({
+        "schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":WALLET_METAMASK_CAPSULE_ID,
+        "connector_token":connector_token,
+        "payload_hash":approval["payload_hash"],
+        "signer":approval["address"],
+        "transaction_hash":hash
+    });
+    let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+    (f, path, body)
+}
+
+async fn assert_complete_conflict(field: &str, value: Value) {
+    let (dir, owner) = setup();
+    let (f, path, body) = released_metamask_transaction(dir.path(), &owner).await;
+    let dispatch = || {
+        transaction_effect_store_for_test(&f.state, &owner.principal_id)["effects"][0]
+            ["external_dispatch"]
+            .clone()
+    };
+    let before = dispatch();
+    assert_eq!(before["completed"], false);
+    let mut invalid = body.clone();
+    invalid[field] = value;
+    let response = f.home_post(&path, invalid).await;
+    // A later wallet refusal alone cannot prove that Home left the dispatch open.
+    assert_eq!(dispatch(), before, "{field}");
+    assert_eq!(response.status(), StatusCode::CONFLICT, "{field}");
+    assert_eq!(f.home_post(&path, body).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_decline() {
+    assert_complete_conflict("declined", json!(true)).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_signature() {
+    assert_complete_conflict("signature", json!(format!("0x{}", "ab".repeat(65)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_signature_type() {
+    assert_complete_conflict("signature_type", json!("personal_sign")).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_public_key() {
+    assert_complete_conflict("public_key", json!(format!("0x02{}", "ab".repeat(32)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_mismatched_payload_hash() {
+    assert_complete_conflict("payload_hash", json!(format!("0x{}", "ab".repeat(32)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_mismatched_signer() {
+    assert_complete_conflict("signer", json!(format!("0x{}", "ab".repeat(20)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_a_foreign_home_origin() {
+    let (dir, owner) = setup();
+    let (f, path, body) = released_metamask_transaction(dir.path(), &owner).await;
+    // The handoff was released from the 127.0.0.1 Home origin; the same
+    // request addressed to localhost binds a different origin and must
+    // conflict instead of completing.
+    let wrong = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri(&path)
+        .header("x-elastos-home-token", &owner.home_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let r = f.home.clone().oneshot(wrong).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    // The approval is still open, so the correctly addressed request completes.
+    assert_eq!(f.home_post(&path, body).await.status(), StatusCode::OK);
 }
