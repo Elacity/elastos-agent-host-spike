@@ -4608,6 +4608,13 @@ impl Runtime {
             )
             .await?
         };
+        let bundle_cid = admitted_cid.or_else(|| folder_cid.as_ref().map(FolderIdentity::cid_text));
+        if let (Signer::Key { did }, Some(cid)) = (&signer, &bundle_cid) {
+            self.revocation_trust_dir(folder_data_dir.as_deref())
+                .and_then(|dir| load_revocations(&dir))
+                .and_then(|set| bundle_admission::check_bundle_not_revoked(&set, cid, did))
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+        }
         // A release folder resolves its dependencies against the installed release.
         // Other folder starts keep the pinned-bundle admission rule.
         #[cfg(unix)]
@@ -4744,12 +4751,8 @@ impl Runtime {
         };
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
-            self.bind_component_context(
-                &handle,
-                admitted_cid.or_else(|| folder_cid.as_ref().map(FolderIdentity::cid_text)),
-                folder_data_dir.as_deref(),
-            )
-            .await?;
+            self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
+                .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
             }
@@ -9059,6 +9062,37 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(dir.join("app.component.wasm"), &component).unwrap();
         component
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_refuses_a_revoked_recorded_folder() -> anyhow::Result<()> {
+        let (runtime, home) = component_runtime().await;
+        let publisher = crate::bundle_admission::tests::key(92);
+        runtime
+            .configure_capsule_admission(
+                home.path(),
+                &[hex::encode(publisher.verifying_key().to_bytes())],
+                false,
+            )
+            .await?;
+        let folder = home.path().join("recorded");
+        signed_component_folder(&folder, "recorded", &publisher);
+        crate::setup::write_install_cid(home.path(), &folder, &folder)?;
+        let cid = crate::setup::recorded_install_cid(home.path(), &folder).unwrap();
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        crate::bundle_revocation::record_revocations(home.path(), &[notice])?;
+        let error = runtime
+            .run_local(&folder, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bundle_revoked") && error.contains(&cid),
+            "{error}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+        Ok(())
     }
 
     /// A folder start has no pin field, so its closure is the root alone:

@@ -10163,6 +10163,25 @@ pub(crate) mod tests {
 
     #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
     #[tokio::test]
+    async fn launch_refuses_a_revoked_admitted_agent() {
+        let home = ProbeLaunch::new(&["a"]).await;
+        let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        crate::bundle_revocation::record_revocations(&home.data_dir, &[notice]).unwrap();
+        let Err((status, text)) = home.launch(&home.agents[0]).await else {
+            panic!("the revoked agent started");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&cid),
+            "{text}"
+        );
+        assert!(home.runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[tokio::test]
     async fn http_agent_launch_refuses_a_revoked_host_without_requirements() {
         let home = install_probe_as_signed_agent_host();
         let folder = home.data.join("capsules/agent-host");

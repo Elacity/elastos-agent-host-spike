@@ -399,6 +399,12 @@ pub(crate) fn manifest_signed_by_release(
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
+    if let Some(pins) = &release {
+        let member = pins.resolve_installed_path(data_dir, &walked.directory);
+        if member.as_ref().map(|row| row.name()) != Some(walked.manifest.name.as_str()) {
+            return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
+        }
+    }
     crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
@@ -406,12 +412,7 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
         &trust,
         walked.left,
         data_dir,
-        crate::bundle_admission::RequirementRelease::from_pins(
-            release
-                .as_deref()
-                .filter(|pins| pins.member(data_dir, &walked.directory)),
-            false,
-        ),
+        crate::bundle_admission::RequirementRelease::from_pins(release.as_deref(), false),
     )
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     Ok(())
@@ -931,6 +932,22 @@ pub(crate) mod tests {
         crate::setup::copy_dir_recursive(&folder, &home.data.join("capsules/pinned-dep")).unwrap();
         publish_agent_folders(&mut home);
         (home, config)
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[test]
+    fn a_copied_agent_host_is_outside_the_signed_release() -> anyhow::Result<()> {
+        let home = installed_agent_host(Signed::ByPublisher);
+        let installed = home.data.join("capsules").join(AGENT_HOST);
+        let copy = home.data.join("copy");
+        crate::setup::copy_dir_recursive(&installed, &copy)?;
+        let original = walk_launch(&installed)?;
+        close_walked_launch(&home.data, &original)?;
+        let walked = walk_launch(&copy)?;
+        assert_eq!(walked.bundle_cid, original.bundle_cid);
+        let error = close_walked_launch(&home.data, &walked).unwrap_err();
+        assert!(error.to_string().contains(NOT_THE_STORED_HOST), "{error}");
+        Ok(())
     }
 
     #[test]

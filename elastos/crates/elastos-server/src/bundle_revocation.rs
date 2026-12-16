@@ -15,7 +15,7 @@ const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_REASON_BYTES: usize = 256;
 const FILE: &str = "ElastOS/System/Auth/bundle-revocations.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevocationPayload {
     pub schema: String,
@@ -49,13 +49,14 @@ pub(crate) fn verify_revocation_envelope(envelope: &EnvelopeV1) -> Result<Revoca
         verify_envelope(&serde_json::to_vec(envelope)?, REVOCATION_DOMAIN, &policy)?;
     let p: RevocationPayload = serde_json::from_slice(&bytes)?;
     ensure!(p.schema == REVOCATION_SCHEMA && p.publisher_did == signer && p.sequence > 0);
-    // A release above the folder walk limit uses its raw SHA-256 archive CID.
+    // A release above the walk limit uses a UnixFS or raw archive CID.
     if p.revoked_cid.parse::<LabCid>().is_err() {
         let cid = cid::Cid::try_from(p.revoked_cid.as_str())?;
         ensure!(
-            cid.version() == cid::Version::V1
-                && cid.codec() == 0x55
-                && cid.hash().code() == 0x12
+            matches!(
+                (cid.version(), cid.codec()),
+                (cid::Version::V0, 0x70) | (cid::Version::V1, 0x55)
+            ) && cid.hash().code() == 0x12
                 && cid.hash().digest().len() == 32
                 && cid.to_string() == p.revoked_cid
         );
@@ -121,8 +122,10 @@ fn read_store(dir: &Path) -> Result<RevocationSet> {
 }
 
 pub(crate) fn load_revocations(dir: &Path) -> Result<RevocationSet, BundleRefusal> {
-    read_store(dir)
-        .map_err(|_| BundleRefusal::Store("Cannot verify the bundle revocation store".into()))
+    read_store(dir).map_err(|error| {
+        tracing::warn!(%error, "Cannot verify the bundle revocation store");
+        BundleRefusal::Store("Cannot verify the bundle revocation store".into())
+    })
 }
 
 #[cfg(unix)]
@@ -138,16 +141,29 @@ pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
         .lock()
         .map_err(|_| anyhow::anyhow!("revocation lock failed"))?;
     let path = dir.join(FILE);
+    let lock_path = path.with_extension("json.lock");
+    // Check the merged size before creating anything. Another process can
+    // write in the meantime, so always merge again under the file lock.
+    merged_store(dir, &verified, envelopes)?;
     fs::create_dir_all(dir)?;
     custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
-    let lock = custody::open_regular_lock_file(&path.with_extension("json.lock"), "revocations")?;
+    let lock = custody::open_regular_lock_file(&lock_path, "revocations")?;
     let _lock = FileLock::exclusive(lock)?;
+    custody::write_secret_json_atomic(&path, &merged_store(dir, &verified, envelopes)?)
+}
+
+#[cfg(unix)]
+fn merged_store(
+    dir: &Path,
+    verified: &[RevocationPayload],
+    envelopes: &[EnvelopeV1],
+) -> Result<RevocationStore> {
     let mut set = read_store(dir)?;
-    for (p, envelope) in verified.into_iter().zip(envelopes) {
+    for (p, envelope) in verified.iter().zip(envelopes) {
         let key = (p.publisher_did.clone(), p.revoked_cid.clone());
         let previous = set.get(&key).map_or(0, |(old, _)| old.sequence);
         if p.sequence >= previous {
-            set.insert(key, (p, envelope.clone()));
+            set.insert(key, (p.clone(), envelope.clone()));
         }
     }
     ensure!(set.len() <= MAX_REVOCATIONS, "too many revocations");
@@ -157,7 +173,7 @@ pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
     };
     let size = serde_json::to_vec_pretty(&store)?.len();
     ensure!(size <= MAX_STORE_BYTES, "revocation store too large");
-    custody::write_secret_json_atomic(&path, &store)
+    Ok(store)
 }
 
 #[cfg(not(unix))]
@@ -205,6 +221,9 @@ mod tests {
             .map(|i| sign_revocation(&key(i), &notice(i, CID_A, 3, &"é".repeat(128))))
             .collect::<Result<Vec<_>>>()?;
         assert!(record_revocations(dir, &many).is_err());
+        let fresh = dir.join("new-home");
+        assert!(record_revocations(&fresh, &many).is_err());
+        assert!(!fresh.try_exists()?);
         assert!(record_revocations(dir, &vec![many[0].clone(); MAX_REVOCATIONS + 1]).is_err());
         assert_eq!(fs::read(path)?, original);
         Ok(())
@@ -251,9 +270,14 @@ mod tests {
         let raw = cid::Cid::new_v1(0x55, hash(0x12, 32)).to_string();
         let sign = |cid: &str| sign_revocation(&key(1), &notice(1, cid, 1, ""));
         sign(&raw)?;
+        let unixfs = cid::Cid::new_v0(hash(0x12, 32))?.to_string();
+        let home = tempfile::tempdir()?;
+        record_revocations(home.path(), &[sign(&unixfs)?])?;
+        let set = load_revocations(home.path())?;
+        assert!(set.contains_key(&(did(&key(1).verifying_key()), unixfs.clone())));
         for invalid in [
             raw.to_uppercase(),
-            cid::Cid::new_v0(hash(0x12, 32))?.to_string(),
+            format!("/ipfs/{unixfs}"),
             cid::Cid::new_v1(0x71, hash(0x12, 32)).to_string(),
             cid::Cid::new_v1(0x55, hash(0x13, 32)).to_string(),
             cid::Cid::new_v1(0x55, hash(0x12, 31)).to_string(),

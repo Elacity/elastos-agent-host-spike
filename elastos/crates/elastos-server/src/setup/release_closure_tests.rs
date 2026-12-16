@@ -5036,6 +5036,10 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
                 "{error}"
             );
             assert_eq!(runtime.list_capsules().await.len(), ended.len());
+            fs::write(home.data.join("capsules/dep/payload.bin"), b"dependency").unwrap();
+            let cid = revoke_release_member(&home.data, &admission, "large-component");
+            assert!(cid.starts_with("Qm"));
+            assert_revoked_at_launch(&home.data, "large-component", cid).await;
             continue;
         }
 
