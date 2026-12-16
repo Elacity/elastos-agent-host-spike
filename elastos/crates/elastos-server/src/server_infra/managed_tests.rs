@@ -3388,6 +3388,41 @@ pub(super) mod did {
     }
 }
 
+// Both targets use this fixture. The binary control used to start the whole
+// control plane, which saw no Chain registration when that start failed.
+#[cfg(feature = "product-bundle")]
+async fn legacy_chain_control() -> anyhow::Result<()> {
+    let root = super::default_data_dir();
+    elastos_server::protected_content_config::ensure_default_chain_provider_config(&root)?;
+    let issuer = elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&root)?;
+    let binary =
+        elastos_server::binaries::resolve_verified_native_provider_binary("chain-provider")?
+            .ok_or_else(|| anyhow::anyhow!("missing Chain control"))?;
+    let admitted = elastos_server::binaries::AdmittedProvider::admit_path(
+        &root,
+        "chain-provider",
+        binary.path(),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("missing signed Chain probe"))?;
+    assert_eq!(admitted.path(), root.join("bin/chain-provider"));
+    let generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
+    let bridge = ManagedStartup::launch_chain(&binary, &root, generic).await?;
+    let protected = super::chain_provider_protected_startup_config(&root, &issuer).unwrap();
+    let reply = bridge.accept_following_init(protected).await?;
+    assert!(matches!(
+        reply,
+        super::provider::bridge::ProviderResponse::Ok { .. }
+    ));
+    let registry = ProviderRegistry::new();
+    let provider = super::provider::CapsuleProvider::with_scheme(bridge, "chain");
+    registry
+        .register_sub_provider("chain", Arc::new(provider))
+        .await?;
+    registration::observe(&registry).await;
+    registry.unregister_sub_provider("chain").await?;
+    Ok(())
+}
+
 cli_only! {
 // The CLI observes the registry reply directly. The library also checks
 // the Wallet HTTP status and the custody consumer's failure classification.
@@ -3403,32 +3438,6 @@ pub(super) async fn assert_mint_receipts(home: Arc<ProviderRegistry>, receipt: s
     assert_eq!(refused["message"], "wrong creator");
     let accepted = home.send_raw("chain", &receipt).await.unwrap();
     assert_eq!(accepted["data"]["minted"], true);
-}
-
-pub(super) async fn launch_chain(
-    helper: &CheckedExecutable,
-    root: &Path,
-    config: super::provider::BridgeProviderConfig,
-) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
-    Ok(super::spawn_allow_listed_provider("chain-provider", helper, root, config).await?)
-}
-
-#[cfg(feature = "product-bundle")]
-async fn legacy_chain_control() -> anyhow::Result<()> {
-    // S10 server_infra.rs:2176,2182,2206. Exercise the inline startup.
-    let infra = super::setup_control_plane_infrastructure().await?;
-    registration::observe(&infra.provider_registry).await;
-    infra
-        .provider_registry
-        .unregister_sub_provider("chain")
-        .await?;
-    if let Some(mut service) = infra.collaboration_service {
-        service.shutdown().await?;
-    }
-    if let Some(mut carrier) = infra.carrier_service {
-        carrier.shutdown().await?;
-    }
-    Ok(())
 }
 
 }

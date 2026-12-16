@@ -93,9 +93,7 @@ impl ManagedStartup {
         if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some() {
             return proxy::send(stream.get_mut(), ()).await;
         }
-        let bridge =
-            super::super::managed_tests::launch_chain(&config.binary, &self.root, config.generic)
-                .await?;
+        let bridge = Self::launch_chain(&config.binary, &self.root, config.generic).await?;
         Self::publish_chain(
             home,
             self.runtime,
@@ -163,6 +161,21 @@ impl ManagedStartup {
             protected.extra["protected_content_runtime_issuer"]
         );
         self.reply()
+    }
+
+    /// Start the admitted chain helper on its path allow-list.
+    ///
+    /// The binary and the library each provide `spawn_allow_listed_provider`.
+    /// The signed probe stays with the tests.
+    pub(in crate::server_infra) async fn launch_chain(
+        helper: &CheckedExecutable,
+        root: &std::path::Path,
+        config: BridgeProviderConfig,
+    ) -> Result<Arc<ProviderBridge>> {
+        Ok(
+            super::super::spawn_allow_listed_provider("chain-provider", helper, root, config)
+                .await?,
+        )
     }
 }
 
@@ -321,14 +334,9 @@ mod proxy_tests {
         let home = ProviderRegistry::new();
         let runtime = ProviderRegistry::new();
         let config = startup.chain_config().unwrap().unwrap();
-        let bridge = crate::server_infra::spawn_allow_listed_provider(
-            "chain-provider",
-            &config.binary,
-            &root,
-            config.generic,
-        )
-        .await
-        .unwrap();
+        let bridge = ManagedStartup::launch_chain(&config.binary, &root, config.generic)
+            .await
+            .unwrap();
         let serve = async {
             let mut stream = startup.endpoint.chain_stream().unwrap();
             let ChainOpen::Chain { home } =
@@ -719,6 +727,34 @@ mod proxy_tests {
                 assert_eq!(envelope["source"], "custody");
                 assert_eq!(envelope["target"], "chain");
                 assert_eq!(envelope["abi"]["transfer"], "json");
+                // The helper echoes the stdin frame. invoke_provider keeps the
+                // Runtime envelope on that frame.
+                assert_eq!(
+                    envelope,
+                    &json!({
+                        "schema": "elastos.provider.invocation/v1",
+                        "source": "custody",
+                        "target": "chain",
+                        "op": op,
+                        "capability": format!("provider:custody->chain:{op}"),
+                        "transport": "runtime-local-provider-plane",
+                        "carrier": null,
+                        "transfer": "json",
+                        "range": null,
+                        "progress": null,
+                        "abi": {
+                            "schema": "elastos.provider.transfer-abi/v1",
+                            "transfer": "json",
+                            "transport": "runtime-local-provider-plane",
+                            "range_supported": false,
+                            "progress_supported": false,
+                            "progress_mode": "none",
+                            "transport_native_stream": false,
+                            "backpressure": "not_applicable",
+                            "cancel_supported": false
+                        }
+                    })
+                );
             }
             if mode == Mode::Recover {
                 let reply = home

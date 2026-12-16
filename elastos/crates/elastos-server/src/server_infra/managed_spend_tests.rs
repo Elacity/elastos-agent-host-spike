@@ -2,7 +2,6 @@
 use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
 use managed_tests::derive_protected_content_runtime_issuer;
-#[cfg(feature = "product-bundle")]
 use std::path::Path;
 
 mod chain_config;
@@ -14,16 +13,20 @@ use chain_config::{
 };
 use did_start::{did_provider_bridge_config, start_did_provider};
 
-// Replacement requires the real resolver and native launcher in both test targets.
-#[cfg(feature = "product-bundle")]
+// The library stand-in for the binary launcher. Managed chain startup calls it.
 async fn spawn_allow_listed_provider(
     name: &str,
     binary: &provider::CheckedExecutable,
     root: &Path,
     config: provider::BridgeProviderConfig,
-) -> anyhow::Result<std::sync::Arc<provider::ProviderBridge>> {
-    let admitted = crate::binaries::AdmittedProvider::admit(root, name)?
-        .ok_or_else(|| anyhow::anyhow!("missing probe authority"))?;
+) -> Result<std::sync::Arc<provider::ProviderBridge>, provider::bridge::BridgeError> {
+    let admitted = crate::binaries::AdmittedProvider::admit(root, name)
+        .map_err(|err| provider::bridge::BridgeError::Refused(err.to_string()))?
+        .ok_or_else(|| {
+            provider::bridge::BridgeError::Refused(format!(
+                "provider start is refused: {name} has no admitted authority"
+            ))
+        })?;
     let confined = provider::ProviderBridge::spawn_path_allow(
         name,
         admitted.authority(),
@@ -32,7 +35,7 @@ async fn spawn_allow_listed_provider(
         config,
     )
     .await?;
-    Ok(confined.bridge().clone())
+    Ok(std::sync::Arc::clone(confined.bridge()))
 }
 
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -80,56 +83,6 @@ mod managed_tests {
             matches!(read().await, Err(ProviderInvocationFailure::Refused {code, message}) if code == "invalid_receipt" && message == "wrong creator")
         );
         assert_eq!(read().await.unwrap()["minted"], true);
-    }
-
-    // Like the localhost ownership test, exercise signed stdio and real PIDs
-    // here. The CLI test runs this same probe under the OS path allow-list.
-    pub(super) async fn launch_chain(
-        helper: &super::provider::CheckedExecutable,
-        root: &Path,
-        mut config: super::provider::BridgeProviderConfig,
-    ) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
-        use std::os::unix::fs::DirBuilderExt;
-        let probe =
-            crate::binaries::AdmittedProvider::admit_path(root, "chain-provider", helper.path())?
-                .ok_or_else(|| anyhow::anyhow!("missing signed Chain probe"))?;
-        assert_eq!(probe.path(), root.join("bin/chain-provider"));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(root.join("chain-provider"))?;
-        config.base_path = root.to_string_lossy().into_owned();
-        Ok(Arc::new(
-            super::provider::ProviderBridge::spawn(helper, config).await?,
-        ))
-    }
-
-    // The library has no CLI startup. Launch the same signed helper in the
-    // Home process and send both Inits before making its local claim.
-    #[cfg(feature = "product-bundle")]
-    async fn legacy_chain_control() -> anyhow::Result<()> {
-        use crate::protected_content_runtime::chain_plane_runtime_issuer;
-        let root = super::default_data_dir();
-        crate::protected_content_config::ensure_default_chain_provider_config(&root)?;
-        let issuer = chain_plane_runtime_issuer(&root)?;
-        let binary = crate::binaries::resolve_verified_native_provider_binary("chain-provider")?
-            .ok_or_else(|| anyhow::anyhow!("missing Chain control"))?;
-        let generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
-        let bridge = launch_chain(&binary, &root, generic).await?;
-        let protected = super::chain_provider_protected_startup_config(&root, &issuer).unwrap();
-        let reply = bridge.accept_following_init(protected).await?;
-        assert!(matches!(
-            reply,
-            super::provider::bridge::ProviderResponse::Ok { .. }
-        ));
-        let registry = ProviderRegistry::new();
-        let provider = super::provider::CapsuleProvider::with_scheme(bridge, "chain");
-        registry
-            .register_sub_provider("chain", Arc::new(provider))
-            .await?;
-        registration::observe(&registry).await;
-        registry.unregister_sub_provider("chain").await?;
-        Ok(())
     }
 
     // The library selects the same Chain issuer as server startup, without
