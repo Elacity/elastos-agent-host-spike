@@ -1611,7 +1611,9 @@ impl ComponentProvider {
         // Compiling can take a long time, so it runs off the async workers and
         // one at a time. The wait for the slot is bounded. The compile job owns
         // its slot until it ends, also when its caller was cancelled.
-        let compile_permit = Self::compile_permit(self.compile_slot.clone()).await?;
+        let compile_permit = Self::compile_permit(self.compile_slot.clone())
+            .await
+            .map_err(ElastosError::Compute)?;
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
         let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
@@ -1637,13 +1639,13 @@ impl ComponentProvider {
         CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()))
     }
 
-    async fn compile_permit(slot: Arc<Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    async fn compile_permit(
+        slot: Arc<Semaphore>,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, String> {
         tokio::time::timeout(COMPONENT_COMPILE_WAIT_TIMEOUT, slot.acquire_owned())
             .await
-            .map_err(|_| {
-                ElastosError::Compute("Timed out waiting for the component compiler".into())
-            })?
-            .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))
+            .map_err(|_| "Timed out waiting for the component compiler".to_owned())?
+            .map_err(|_| "Component compiler is unavailable".to_owned())
     }
 
     /// Keep the admitted load in Home's driver until this entry is claimed.
@@ -1685,9 +1687,7 @@ impl ComponentProvider {
                 let permit = tokio::select! {
                     biased;
                     _ = &mut control => return Ok(Outcome::Stopped),
-                    permit = Self::compile_permit(slot) => {
-                        permit.map_err(|err| DriverCause::Failed(err.to_string()))?
-                    }
+                    permit = Self::compile_permit(slot) => permit.map_err(DriverCause::Failed)?,
                 };
                 let (ready, started) = oneshot::channel();
                 let driver = tokio::spawn(launch(ready, control, order.clone()));
@@ -1696,7 +1696,7 @@ impl ComponentProvider {
                     let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
                     if let Some(entry) = entries
                         .get_mut(&id)
-                        .filter(|entry| live.is_some() && entry.execution.owns_worker(&stop))
+                        .filter(|entry| entry.execution.owns_worker(&stop))
                     {
                         let reserved = order
                             .0
@@ -1704,12 +1704,13 @@ impl ComponentProvider {
                             .unwrap_or_else(|err| err.into_inner())
                             .boundary()
                             .is_some();
-                        if !reserved {
+                        if live.is_some() && !reserved {
                             entry.status = CapsuleStatus::Running;
                             // A live guest runs without the compile slot; a
                             // reserved exit keeps it until the driver reaps.
                             drop(permit);
                         }
+                        // GuestReady confirms the start even if Stop or exit won the race here.
                         let _ = reply.send(());
                     }
                 }
@@ -10149,9 +10150,10 @@ mod tests {
             .unwrap()
             .err()
             .unwrap();
-        assert!(error
-            .to_string()
-            .contains("Timed out waiting for the component compiler"));
+        assert_eq!(
+            error.to_string(),
+            "Compute error: Timed out waiting for the component compiler"
+        );
         reap.send(()).unwrap();
         a.await.unwrap();
         b.await.unwrap();
@@ -10509,6 +10511,64 @@ mod tests {
         );
         release.send(()).unwrap();
         assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+        assert!(provider.status(&handle).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_stop_preserves_a_fast_returning_worker_start() {
+        check_stop_after_worker_ready(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_stop_keeps_a_ready_worker_stopping_until_reap() {
+        check_stop_after_worker_ready(false).await;
+    }
+
+    async fn check_stop_after_worker_ready(returned_before_stop: bool) {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let (launch, launched) = oneshot::channel();
+        let (reap, held) = oneshot::channel();
+        let handle = provider
+            .register_worker(manifest, |ready, stop, order| async move {
+                assert!(launch.send((ready, order)).is_ok());
+                stop.await.unwrap();
+                held.await.unwrap();
+                Ok(Outcome::Returned)
+            })
+            .await
+            .unwrap();
+        let mut start = provider.start_resident(&handle);
+        let (ready, order) = tokio::select! {
+            _ = &mut start => panic!("start completed before Ready"),
+            result = launched => result.unwrap(),
+        };
+        // On this single-thread runtime, poll Stop before yielding to the Ready receiver.
+        ready.send(()).unwrap();
+        if returned_before_stop {
+            order.observe_worker_end(Outcome::Returned);
+        }
+        let intent = order.stop_intent();
+        let mut stop = provider.stop(&handle);
+        let mut activation = tokio::select! { biased;
+            _ = &mut stop => panic!("stop completed before reap"),
+            result = tokio::time::timeout(Duration::from_secs(2), start) => result
+                .expect("Ready must complete start before reap")
+                .expect("Stop after Ready must preserve the successful start"),
+        };
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Stopping
+        );
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        if !returned_before_stop {
+            order.observe_worker_end(Outcome::Returned);
+        }
+        assert_eq!(order.precedes_exit(intent), !returned_before_stop);
+        reap.send(()).unwrap();
+        stop.await.unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+        assert_eq!(provider.compile_slot.available_permits(), 1);
         assert!(provider.status(&handle).await.is_err());
     }
 
