@@ -4540,6 +4540,11 @@ async function checkSystemUpdate(page, passkey) {
   };
   await checkData("before", await sameAccount("Home lost the new passkey"));
   const upToDateCurrent = await reach("up-to-date", upToDate(SYSTEM_UPDATE_CURRENT), "System did not report Home up to date");
+  const crash = process.env.HOME_VIRTUAL_AUTH_CRASH;
+  if (crash === "cli") {
+    await checkData("cli", await reopen("cli", "Home did not reopen after offline recovery"));
+    return { up_to_date: upToDateCurrent, same_account: true };
+  }
   // The published release's System installs this release although its support changed: it
   // prepares the update while Home runs, restarts Home once and reconnects the same account.
   await reach("new-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
@@ -4549,10 +4554,18 @@ async function checkSystemUpdate(page, passkey) {
     await checkData("rollback", await reopen("rollback", "Home did not reopen after recovery"));
     await reach("retry-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
       "The recovered Home did not offer the upgrade");
-    const ready = join(SYSTEM_UPDATE_DIR, "retry-ready.json");
-    const deadline = Date.now() + 60_000;
-    while (!existsSync(ready) && Date.now() < deadline) await delay(100);
-    assert(existsSync(ready), "The runner did not capture the recovered Home log");
+    const waitForRunner = (name) => waitForJourneyEvidence(
+      () => existsSync(join(SYSTEM_UPDATE_DIR, name + "-ready.json")), Boolean, "prepare " + name, 120_000);
+    if (crash === "system") {
+      for (const name of ["staging", "automatic", "cold"]) {
+        await waitForRunner(name);
+        await approve();
+        await checkData(name, await reopen(name, "Home did not reopen after " + name));
+        await reach(name + "-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
+          "Home did not offer the same upgrade after " + name);
+      }
+    }
+    await waitForRunner("retry");
     await approve();
   }
   const updated = await reach("updated", updatedTo(SYSTEM_UPDATE_NEW),

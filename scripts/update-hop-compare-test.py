@@ -3140,7 +3140,19 @@ class CliFixtureTests(unittest.TestCase):
                 for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
+        crash = {"snapshot_sha256_matches": True, "user_data_preserved": True,
+                 "cutover": {"version": new, "user_data_preserved": True, "clean_teardown": True}}
+        for case, phase, killed, recovery in (
+                ("staging", "downloading", "controller-group", "restored"),
+                ("automatic", "candidate_running", "candidate", "restored"),
+                ("cold", "candidate_running", "controller-group", "retained-controller"),
+                ("cli", "staging", "cli-group", "offline")):
+            crash[case] = {"phase": phase, "sigkill": killed, "recovery": recovery, "version": pinned,
+                           "snapshot_sha256": "a" * 64, "restored_sha256": "a" * 64,
+                           "snapshot_sha256_matches": True, "user_data_preserved": True}
+        crash["cli"].update(pending_hint=True, clean_teardown=True)
         return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
+                "crash_rollback": crash, "cleanup": {"passed": True, "remaining_pids": []},
                 "old": {"version": pinned}, "new": {"version": new},
                 "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
                 "previous_release": {"version": pinned},
@@ -3167,6 +3179,69 @@ class CliFixtureTests(unittest.TestCase):
                           "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_check_result_requires_crash_rollback(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+        def check():
+            return observer.cli_check_result(result, "x86_64-linux")
+        self.assertEqual(check()["status"], "passed")
+        proof = result.pop("crash_rollback")
+        with self.subTest(missing="crash_rollback"), self.assertRaises(ValueError):
+            check()
+        for name, row in proof.items():
+            result["crash_rollback"] = dict(proof, **{name: False})
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                check()
+            if isinstance(row, dict):
+                for field in row:
+                    wrong = "b" * 64 if field.endswith("sha256") else False
+                    result["crash_rollback"][name] = dict(row, **{field: wrong})
+                    with self.subTest(case=name, field=field), self.assertRaises(ValueError):
+                        check()
+
+    def test_cli_crash_compares_restored_bytes_before_reopening_home(self):
+        home, manager, session = self.root, unittest.mock.Mock(), unittest.mock.Mock(cli_only=True)
+        data, binary = home / observer.CLI_DATA, home / ".local/bin/elastos"
+        journal, support = binary.parent / ".elastos.update-journal.json", data / "capsules/library/document"
+        paths = [binary, data / "components.json", data / "sources.json", data / "installation/release-head.json",
+                 data / "installation/release.json", support]
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old")
+        old = observer.digest(binary)
+        manifest = {"proof_kind": "harness-self-test", "old": {"version": "2.0.2", "binary_sha256": old},
+                    "new": {"version": "3.0.0", "binary_sha256": "b" * 64}}
+        def spawn(argv, *args):
+            self.assertEqual(argv, [str(binary), "update", "--yes"])
+            observer.write(journal, {"data_dir": str(data), "binary_basename": "elastos", "phase": "staging",
+                "entries": [{"id": key, "original_sha256": old, "staged_sha256": "b" * 64}
+                            for key in ("runtime_binary", "components", "sources", "release_head", "release_manifest")]})
+            journal.chmod(0o600)
+            return unittest.mock.Mock(pid=51, **{"poll.return_value": None, "wait.return_value": -9})
+        def command(label, args):
+            if args == ["update"]:
+                journal.unlink()
+                if damaged:
+                    damaged.write_bytes(b"changed")
+            return {"exit": 1, "timed_out": False}
+        manager.spawn.side_effect = spawn
+        manager.text.side_effect = lambda label, *args: ("An interrupted command-line update requires recovery. "
+            "Run `elastos update` again before starting Home." if label.endswith("pending") else "Checking for updates...")
+        session.stop.return_value, session.command.side_effect = 0, command
+        session.stages, session.start.return_value = home, {"generation": "restored"}
+        with patch.object(observer, "cli_home_snapshot", return_value={}):
+            for damaged in paths:
+                with self.subTest(file=damaged.name), self.assertRaisesRegex(ValueError, "release or support checksums"):
+                    observer.cli_crash_rollback_journey(manager, manifest, home, self.root, session)
+                manager.signal_process.assert_called_with(51, observer.signal.SIGKILL, group=True)
+                session.start.assert_not_called()
+                damaged.write_bytes(b"old")
+            damaged = None
+            row = observer.cli_crash_rollback_journey(manager, manifest, home, self.root, session)["cli"]
+            self.assertEqual(row["snapshot_sha256"], row["restored_sha256"])
+            session.start.assert_called_once_with("cli-restored", "old")
+            session.observe_data.assert_called_once_with("cli")
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
@@ -3261,7 +3336,8 @@ const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join =
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
 const currentPasskey = () => reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 const refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
-const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
+const markers = [], waitForJourneyEvidence = async (read, predicate) => assert(predicate(await read()));
+const existsSync = name => { markers.push(name); return true; }, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
 const page = { screenshot: async () => {}, reload: async () => {} };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
@@ -3340,6 +3416,22 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
     assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
     if (retry) console.log(JSON.stringify(rows));
   }
+}
+for (const mode of ["cli", "system"]) {
+  markers.length = 0;
+  process.env.HOME_VIRTUAL_AUTH_CRASH = mode;
+  [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
+  const first = offer("new", "2.0.2", "3.0.0");
+  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),
+    updated("3.0.0"), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
+    {...kept, status:"install"}, offer("next"), updated("3.0.1")];
+  await checkSystemUpdate(page, passkey);
+  assert.deepEqual(Object.keys(rows), mode === "cli" ? ["before", "cli"]
+    : ["before", "rollback", "staging", "automatic", "cold", "cutover", "next", "undo"]);
+  assert.equal(writes, 1);
+  assert.deepEqual([...new Set(markers)], mode === "cli" ? ["restart-cli.json"] :
+    ["restart-rollback.json", "staging-ready.json", "restart-staging.json", "automatic-ready.json",
+      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-undo.json"]);
 }
 """
         raw = subprocess.check_output(
