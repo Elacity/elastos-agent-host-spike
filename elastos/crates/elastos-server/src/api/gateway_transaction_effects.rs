@@ -331,7 +331,14 @@ impl PendingHandoff {
         raw: &str,
         binding: &ExternalBridgeBinding,
     ) -> anyhow::Result<(String, String)> {
-        update_dispatch(state, &self.wallet, &self.id, |e| {
+        let owner = self.wallet.verified_context().principal_id();
+        let lock = transaction_effect_lock(&state.data_dir, owner).await;
+        let _guard = lock.lock().await;
+        // Live provider approval and account state are rechecked inside the
+        // serialized critical section, before the dispatch may leave
+        // Released.
+        self.check(state).await?;
+        update_locked_dispatch(state, &self.wallet, &self.id, |e| {
             ensure!(
                 e.chain_namespace == format!("eip155:{chain}") && e.approval_expires_at > now_ts()
             );
@@ -346,7 +353,6 @@ impl PendingHandoff {
             d.tx_hash = Some(hash.clone());
             Ok((e.network.clone(), hash))
         })
-        .await
     }
 
     pub async fn forwarded(
