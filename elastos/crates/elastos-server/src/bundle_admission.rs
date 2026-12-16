@@ -434,8 +434,8 @@ pub struct AcceptedSignature {
 
 pub(crate) type BundleTrust<'a> = (&'a SignatureVerifier, &'a RevocationSet);
 
-fn store_revocations(store: &Path) -> Result<RevocationSet, BundleRefusal> {
-    load_revocations(&crate::runtime::shared_home_bundle_and_trust_dir(store))
+pub(crate) fn store_revocations(data_dir: &Path) -> Result<RevocationSet, BundleRefusal> {
+    load_revocations(&crate::runtime::shared_home_bundle_and_trust_dir(data_dir))
 }
 
 pub(crate) fn check_bundle_not_revoked(
@@ -881,6 +881,7 @@ impl<'a> From<&'a LabCid> for CapsuleSource<'a> {
 /// remaining walk budget. This check neither fetches nor publishes artifacts.
 #[cfg(unix)]
 pub(crate) async fn admit_capsule(
+    data_dir: &Path,
     source: CapsuleSource<'_>,
     pins: &crate::capsule_record::ReleasePins,
     row: &crate::capsule_record::AdmittedRow,
@@ -1012,7 +1013,7 @@ pub(crate) async fn admit_capsule(
     };
     close_release(
         (&record.bundle_cid, name, &manifest),
-        (&trust, &store_revocations(store)?),
+        (&trust, &store_revocations(data_dir)?),
         budget_after(budget, &report),
         store,
         RequirementRelease::Pins(pins),

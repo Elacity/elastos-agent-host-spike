@@ -454,8 +454,15 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
         if expected == "bundle_missing" {
             fs::remove_dir_all(&slot).unwrap();
         }
-        let verdict =
-            admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path()).await;
+        let verdict = admit_capsule(
+            data.path(),
+            (&cid).into(),
+            pins,
+            &row,
+            BUNDLE_WALK_BUDGET,
+            data.path(),
+        )
+        .await;
         if expected == "accepted" {
             verdict.unwrap();
         } else {
@@ -535,9 +542,16 @@ async fn admit_capsule_refuses_a_carrier_with_no_record() {
         ),
     )
     .unwrap();
-    let error = admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path())
-        .await
-        .unwrap_err();
+    let error = admit_capsule(
+        data.path(),
+        (&cid).into(),
+        pins,
+        &row,
+        BUNDLE_WALK_BUDGET,
+        data.path(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "bundle_record_missing", "{error}");
 }
 
@@ -607,6 +621,7 @@ async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     // for the leaf at the lower limit, even though all three fit separately.
     let admit = |max_entries| {
         admit_capsule(
+            &home.data,
             CapsuleSource::Folder(&folder),
             pins,
             &row,
@@ -1236,23 +1251,36 @@ async fn judge_staged_capsule_accepts_libexec_upstream_manifests() {
             installed: admission.records().cloned(),
             next: admission,
         };
-        judge_staged_capsule(stage.path(), name, &row, &install_path, &records)
-            .await
-            .unwrap();
+        judge_staged_capsule(
+            &home.data,
+            stage.path(),
+            name,
+            &row,
+            &install_path,
+            &records,
+        )
+        .await
+        .unwrap();
         let wrong_path = format!("libexec/{name}-other");
-        let error = judge_staged_capsule(stage.path(), name, &row, &wrong_path, &records)
-            .await
-            .unwrap_err();
+        let error =
+            judge_staged_capsule(&home.data, stage.path(), name, &row, &wrong_path, &records)
+                .await
+                .unwrap_err();
         assert!(
             error.to_string().contains("signed host row or destination"),
             "{error:#}"
         );
         let changed = row.with_install_path(&wrong_path);
-        assert!(
-            judge_staged_capsule(stage.path(), name, &changed, &install_path, &records)
-                .await
-                .is_err()
-        );
+        assert!(judge_staged_capsule(
+            &home.data,
+            stage.path(),
+            name,
+            &changed,
+            &install_path,
+            &records
+        )
+        .await
+        .is_err());
     }
 }
 
@@ -1348,9 +1376,16 @@ async fn judge_staged_capsule_refuses_an_inherited_install_path_with_a_wrong_bun
         installed: admission.records().cloned(),
         next: admission,
     };
-    let error = judge_staged_capsule(stage.path(), "root", &row, "capsules/root", &records)
-        .await
-        .unwrap_err();
+    let error = judge_staged_capsule(
+        &home.data,
+        stage.path(),
+        "root",
+        &row,
+        "capsules/root",
+        &records,
+    )
+    .await
+    .unwrap_err();
     let text = format!("{error:#}");
     assert!(text.contains("signed capsule record bundle CID"), "{text}");
 }
@@ -2357,6 +2392,146 @@ async fn installed_root_and_dep() -> (
     install_row(&home, &admission, "root", &root, true).await;
     assert!(!installed_bytes_differ(&admission, &home.data, "dep"));
     (home, admission, served)
+}
+
+fn revoke_release_member(
+    data: &Path,
+    admission: &crate::capsule_record::Admission,
+    name: &str,
+) -> String {
+    let pins = admission.pins.as_deref().unwrap();
+    let row = pins.resolve(name, false).unwrap();
+    let cid = pins.record(&row).unwrap().bundle_cid.clone();
+    let notice = crate::bundle_start_tests::withdrawal(&fixture_key(data), &cid);
+    crate::bundle_revocation::record_revocations(data, &[notice]).unwrap();
+    cid
+}
+
+async fn assert_revoked_at_launch(data: &Path, root: &str, cid: String) {
+    let error = verify_installed_launch_closure(data, root)
+        .await
+        .unwrap_err();
+    let refusal = error
+        .downcast::<crate::bundle_admission::BundleRefusal>()
+        .unwrap();
+    assert_eq!(refusal.code(), "bundle_revoked", "{refusal}");
+    assert!(refusal.to_string().contains(&cid), "{refusal}");
+}
+
+#[tokio::test]
+async fn launch_refuses_a_revoked_release_root() {
+    let (home, admission, _) = installed_root_and_dep().await;
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+    let cid = revoke_release_member(&home.data, &admission, "root");
+    assert_revoked_at_launch(&home.data, "root", cid).await;
+}
+
+#[tokio::test]
+async fn launch_refuses_a_revoked_release_dependency() {
+    let (home, admission, _) = installed_root_and_dep().await;
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+    let cid = revoke_release_member(&home.data, &admission, "dep");
+    assert_revoked_at_launch(&home.data, "root", cid).await;
+}
+
+#[tokio::test]
+async fn launch_refuses_a_revoked_release_cid_pin() {
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let root = pack_manifest(
+        &explicit_requirement("root", "dep", &bundle_cid_of(&dep)),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, _) = signed_closure_fixture(
+        &[("root".into(), root.clone()), ("dep".into(), dep.clone())],
+        &[],
+        &[],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "root", &root, true).await;
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+    let cid = revoke_release_member(&home.data, &admission, "dep");
+    assert_revoked_at_launch(&home.data, "root", cid).await;
+}
+
+#[tokio::test]
+async fn kept_overlay_refuses_a_revoked_release_member() {
+    let (home, admission, _) = installed_root_and_dep().await;
+    let manifest =
+        serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission,
+    };
+    let stage = tempfile::tempdir_in(&home.data).unwrap();
+    let artifacts = std::collections::BTreeSet::new();
+    let check =
+        || verify_kept_release_closures(&home.data, stage.path(), &manifest, &artifacts, &records);
+    check().await.unwrap();
+    let cid = revoke_release_member(&home.data, &records.next, "root");
+    let error = check().await.unwrap_err().to_string();
+    assert!(
+        error.contains("bundle_revoked") && error.contains(&cid),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn staged_update_refuses_a_revoked_release_member() {
+    let (home, admission, _) = installed_root_and_dep().await;
+    let stage = tempfile::tempdir_in(&home.data).unwrap();
+    fs::rename(home.data.join("capsules"), stage.path().join("capsules")).unwrap();
+    let row = admission
+        .pins
+        .as_deref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission,
+    };
+    let check = || {
+        judge_staged_capsule(
+            &home.data,
+            stage.path(),
+            "root",
+            &row,
+            "capsules/root",
+            &records,
+        )
+    };
+    check().await.unwrap();
+    let cid = revoke_release_member(&home.data, &records.next, "dep");
+    let error = check().await.unwrap_err().to_string();
+    assert!(
+        error.contains("bundle_revoked") && error.contains(&cid),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn launch_refuses_a_revoked_archive_identity() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let size = crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes as usize + 1;
+    let archive = pack_manifest(
+        &closure_manifest("large", &[]),
+        &[("payload.bin", &vec![1; size])],
+    );
+    let (home, admission, _) =
+        signed_closure_fixture(&[("large".into(), archive.clone())], &[], &[]);
+    let row = install_row(&home, &admission, "large", &archive, true).await;
+    verify_installed_launch_closure(&home.data, "large")
+        .await
+        .unwrap();
+    let cid = revoke_release_member(&home.data, &admission, "large");
+    assert_eq!(row.info().cid.as_ref(), Some(&cid));
+    assert_revoked_at_launch(&home.data, "large", cid).await;
 }
 
 /// Repair keeps an installed dependency only when its bytes are the signed
@@ -4005,7 +4180,7 @@ async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() 
         row.info().release_path.as_deref().unwrap(),
         crate::bundle_admission::tests::CID_A,
     );
-    let mismatch = judge_installed_closure(&home.data, &direct, &wrong)
+    let mismatch = judge_installed_closure(&home.data, &home.data, &direct, &wrong)
         .await
         .unwrap_err();
     let mismatch = format!("{mismatch:#}");

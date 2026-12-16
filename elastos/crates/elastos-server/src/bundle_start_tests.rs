@@ -10213,7 +10213,10 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
 }
 
 #[cfg(unix)]
-fn withdrawal(publisher: &SigningKey, cid: &str) -> crate::signature_envelope::EnvelopeV1 {
+pub(crate) fn withdrawal(
+    publisher: &SigningKey,
+    cid: &str,
+) -> crate::signature_envelope::EnvelopeV1 {
     use crate::signature_envelope::sign_envelope;
     let payload = serde_json::json!({
         "schema": "elastos.capsule.revocation/v1", "publisher_did": did(&publisher.verifying_key()),
@@ -10222,6 +10225,32 @@ fn withdrawal(publisher: &SigningKey, cid: &str) -> crate::signature_envelope::E
     let domain = "elastos.capsule.revocation.v1";
     let bytes = sign_envelope(publisher, payload.to_string().as_bytes(), domain).unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staging_refuses_a_revoked_root_before_writing_its_slot() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = home.bundle("root", &component_manifest_json("root"), &quiet_component());
+    let cid = bundle_cid(&folder)?;
+    let sig = home.dir.path().join("root.sig.json");
+    fs::write(&sig, signed(&cid, &publisher))?;
+    record_revocations(home.dir.path(), &[withdrawal(&publisher, &cid)])?;
+    let error = stage_bundle(&home.runtime, &home.data(), &folder, &sig)
+        .await
+        .unwrap_err();
+    let pin = cid.parse()?;
+    assert_eq!(
+        error,
+        BundleRefusal::Revoked {
+            cid,
+            reason: "Withdrawn".into()
+        }
+    );
+    assert!(!bundle_slot(&home.data(), &pin).try_exists()?);
+    assert!(!bundle_signature_path(&home.data(), &pin).try_exists()?);
+    Ok(())
 }
 
 #[cfg(unix)]

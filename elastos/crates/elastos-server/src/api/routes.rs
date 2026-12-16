@@ -610,12 +610,13 @@ pub async fn launch_capsule(
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-            if !walked.manifest.requires.is_empty() {
-                crate::agent_admission::close_walked_launch(data_dir, &walked)
-                    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-            }
+            crate::agent_admission::close_walked_launch(data_dir, &walked)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(any(not(unix), elastos_unsupported_os_check))]
-            if !walked.manifest.requires.is_empty() {
+            if !walked.manifest.requires.is_empty()
+                || !crate::bundle_admission::store_revocations(data_dir)
+                    .is_ok_and(|set| set.is_empty())
+            {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     AGENT_LAUNCH_REQUIREMENTS_UNCHECKED.to_string(),
@@ -10158,6 +10159,71 @@ pub(crate) mod tests {
                 "a build without agents ran the stop handler: {text}"
             );
         }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn http_agent_launch_refuses_a_revoked_host_without_requirements() {
+        let home = install_probe_as_signed_agent_host();
+        let folder = home.data.join("capsules/agent-host");
+        let walked = crate::agent_admission::walk_launch(&folder).unwrap();
+        assert!(walked.manifest.requires.is_empty());
+        crate::agent_admission::close_walked_launch(&home.data, &walked).unwrap();
+        let (owner, token, context) = route_owner(&home.data);
+        let caller = crate::agents::Caller {
+            principal_id: &owner,
+            proof_binding_id: context.proof_binding_id().unwrap(),
+            session_id: context.session_id(),
+        };
+        crate::agents::set_enabled(&home.data, &caller, true, 1).unwrap();
+        let agent = crate::agents::create(
+            &home.data,
+            &caller,
+            &crate::agents::CreateRequest {
+                display_name: "Probe".into(),
+                agent_host: "agent-host".into(),
+                request_id: "probe-create".into(),
+            },
+            |name| crate::agent_admission::verify_agent_host(&home.data, name),
+            1,
+        )
+        .unwrap()
+        .agent_id;
+        crate::agents::set_active(&home.data, &caller, &agent, true, 1).unwrap();
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &home.data,
+            &agent,
+            "agent-host",
+            &context,
+        )
+        .unwrap();
+        let publisher = crate::bundle_admission::tests::key(71);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &walked.bundle_cid);
+        crate::bundle_revocation::record_revocations(&home.data, &[notice]).unwrap();
+
+        let (runtime, _temp) = crate::runtime::tests::test_runtime().await;
+        runtime
+            .configure_capsule_admission(
+                &home.data,
+                &[hex::encode(publisher.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let runtime = Arc::new(runtime);
+        let app = axum::Router::new()
+            .route("/api/capsules", axum::routing::post(launch_capsule))
+            .layer(Extension(Some(home.data.clone())))
+            .layer(Extension(Arc::new(AuditLog::new())))
+            .layer(Extension(runtime.clone()));
+        let body = serde_json::json!({"path": folder, "agent_id": agent, "launch_grant": grant});
+        let (status, text) = post_system(&app, "/api/capsules", &token, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&walked.bundle_cid),
+            "{text}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]

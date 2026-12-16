@@ -49,7 +49,17 @@ pub(crate) fn verify_revocation_envelope(envelope: &EnvelopeV1) -> Result<Revoca
         verify_envelope(&serde_json::to_vec(envelope)?, REVOCATION_DOMAIN, &policy)?;
     let p: RevocationPayload = serde_json::from_slice(&bytes)?;
     ensure!(p.schema == REVOCATION_SCHEMA && p.publisher_did == signer && p.sequence > 0);
-    ensure!(p.revoked_cid.parse::<LabCid>()?.to_string() == p.revoked_cid);
+    // A release above the folder walk limit uses its raw SHA-256 archive CID.
+    if p.revoked_cid.parse::<LabCid>().is_err() {
+        let cid = cid::Cid::try_from(p.revoked_cid.as_str())?;
+        ensure!(
+            cid.version() == cid::Version::V1
+                && cid.codec() == 0x55
+                && cid.hash().code() == 0x12
+                && cid.hash().digest().len() == 32
+                && cid.to_string() == p.revoked_cid
+        );
+    }
     ensure!(p.reason.len() <= MAX_REASON_BYTES && !p.reason.chars().any(char::is_control));
     Ok(p)
 }
@@ -119,6 +129,11 @@ pub(crate) fn load_revocations(dir: &Path) -> Result<RevocationSet, BundleRefusa
 pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
     static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
+    ensure!(envelopes.len() <= MAX_REVOCATIONS, "too many revocations");
+    let verified = envelopes
+        .iter()
+        .map(verify_revocation_envelope)
+        .collect::<Result<Vec<_>>>()?;
     let _guard = custody::home_mutex(&LOCKS, dir)
         .lock()
         .map_err(|_| anyhow::anyhow!("revocation lock failed"))?;
@@ -128,9 +143,7 @@ pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
     let lock = custody::open_regular_lock_file(&path.with_extension("json.lock"), "revocations")?;
     let _lock = FileLock::exclusive(lock)?;
     let mut set = read_store(dir)?;
-    ensure!(envelopes.len() <= MAX_REVOCATIONS, "too many revocations");
-    for envelope in envelopes {
-        let p = verify_revocation_envelope(envelope)?;
+    for (p, envelope) in verified.into_iter().zip(envelopes) {
         let key = (p.publisher_did.clone(), p.revoked_cid.clone());
         let previous = set.get(&key).map_or(0, |(old, _)| old.sequence);
         if p.sequence >= previous {
@@ -194,6 +207,59 @@ mod tests {
         assert!(record_revocations(dir, &many).is_err());
         assert!(record_revocations(dir, &vec![many[0].clone(); MAX_REVOCATIONS + 1]).is_err());
         assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn refused_batches_leave_home_untouched() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fresh = temp.path().join("new-home");
+        let existing = temp.path().join("existing");
+        let valid = sign_revocation(&key(1), &notice(1, CID_A, 1, ""))?;
+        let mut unsigned = valid.clone();
+        unsigned.signatures.clear();
+        let wrong = sign_envelope(
+            &key(2),
+            &serde_json::to_vec(&notice(1, CID_A, 1, ""))?,
+            REVOCATION_DOMAIN,
+        )?;
+        let mut forged = valid.clone();
+        forged.signatures = sign_revocation(&key(2), &notice(2, CID_B, 1, ""))?.signatures;
+        record_revocations(
+            &existing,
+            &[sign_revocation(&key(1), &notice(1, CID_B, 1, ""))?],
+        )?;
+        let original = fs::read(existing.join(FILE))?;
+        for batch in [
+            vec![valid.clone(), unsigned],
+            vec![valid.clone(), serde_json::from_slice(&wrong)?],
+            vec![valid.clone(), forged],
+            vec![valid; MAX_REVOCATIONS + 1],
+        ] {
+            assert!(record_revocations(&fresh, &batch).is_err());
+            assert!(!fresh.try_exists()?);
+            assert!(record_revocations(&existing, &batch).is_err());
+            assert_eq!(fs::read(existing.join(FILE))?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_requires_a_canonical_bundle_or_archive_cid() -> Result<()> {
+        let hash =
+            |code, size| cid::multihash::Multihash::<64>::wrap(code, &vec![1; size]).unwrap();
+        let raw = cid::Cid::new_v1(0x55, hash(0x12, 32)).to_string();
+        let sign = |cid: &str| sign_revocation(&key(1), &notice(1, cid, 1, ""));
+        sign(&raw)?;
+        for invalid in [
+            raw.to_uppercase(),
+            cid::Cid::new_v0(hash(0x12, 32))?.to_string(),
+            cid::Cid::new_v1(0x71, hash(0x12, 32)).to_string(),
+            cid::Cid::new_v1(0x55, hash(0x13, 32)).to_string(),
+            cid::Cid::new_v1(0x55, hash(0x12, 31)).to_string(),
+        ] {
+            assert!(sign(&invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 
