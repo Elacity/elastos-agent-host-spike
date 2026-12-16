@@ -353,7 +353,7 @@ pub async fn start_collaboration_runtime_service(
     let discovery_service = Arc::new(discovery_service);
     // A locked Home can outlive this Community service.
     let discovery = Arc::downgrade(&discovery_service);
-    let register = move |dir: &Path| -> anyhow::Result<()> {
+    let register_profile_contexts = move |dir: &Path| -> anyhow::Result<()> {
         if *stopped.borrow() {
             return Ok(());
         }
@@ -372,10 +372,10 @@ pub async fn start_collaboration_runtime_service(
     crate::HomeKeyVault::run_startup(
         data_root,
         crate::home_key_custody::StartupTask::CommunityProfiles,
-        register,
+        register_profile_contexts,
     )?;
     #[cfg(not(unix))]
-    register(data_root)?;
+    register_profile_contexts(data_root)?;
     // A local initial join can fail while Carrier is starting. Keep the service
     // and its visible status alive so the same bounded worker can repair it.
     tracing::info!("collaboration startup: joining the configured Community topic");
