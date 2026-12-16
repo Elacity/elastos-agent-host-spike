@@ -2661,17 +2661,12 @@ pub(super) fn observe_chain_issuer(
     CHAIN_ISSUERS.with_borrow_mut(|seen| seen.push(hex::encode(issuer.as_bytes())));
 }
 
-#[cfg(feature = "product-bundle")]
-pub(super) mod chain {
+pub(super) mod chain_fixture {
     use super::*;
-    use elastos_server::protected_content_runtime::{
-        derive_protected_content_runtime_issuer, inactive_custody_state_root,
-    };
+    use elastos_server::protected_content_runtime::inactive_custody_state_root;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    const PROBE: &str = "server_infra::managed_tests::chain::home_chain_probe";
-
-    pub(in crate::server_infra) fn install(root: &Path, state: &str) -> String {
+    pub(in crate::server_infra) fn install(root: &Path) -> String {
         let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
         let binary = root.join("bin/chain-provider");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
@@ -2705,6 +2700,22 @@ pub(super) mod chain {
             .mode(0o700)
             .create(custody.parent().unwrap())
             .unwrap();
+        did
+    }
+}
+
+#[cfg(feature = "product-bundle")]
+mod chain {
+    use super::*;
+    use elastos_server::protected_content_runtime::{
+        derive_protected_content_runtime_issuer, inactive_custody_state_root,
+    };
+
+    const PROBE: &str = "server_infra::managed_tests::chain::home_chain_probe";
+
+    fn install(root: &Path, state: &str) -> String {
+        let did = chain_fixture::install(root);
+        let custody = inactive_custody_state_root(root);
         match state {
             "absent" => (),
             "unreadable" | "provisioned" => {
@@ -2762,6 +2773,7 @@ pub(super) mod chain {
     const LEGACY: Option<Operation> = <ManagedStartup as LegacyChain>::CHAIN_PROBE;
 
     fn run(state: &str, operation: Option<Operation>) {
+        CHAIN_ISSUERS.take();
         let runtime = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let root = runtime.path().canonicalize().unwrap();
