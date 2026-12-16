@@ -3738,7 +3738,7 @@ def cli_interrupt_update(process, directory, manifest, stop, existing=()):
 
 
 CLI_CRASH_CASES = {
-    "staging": (("downloading", "verifying"), "controller-group", ("restored", "offline")),
+    "staging": (("downloading", "verifying"), "controller-group", ("restored", "offline", "retained-controller")),
     "automatic": (("candidate_running",), "candidate", ("restored",)),
     "cold": (("candidate_running",), "controller-group", ("retained-controller",)),
     "cli": (("staging", "prepared", "committing"), "cli-group", ("offline",)),
@@ -3841,9 +3841,8 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
             need(bool(expected) == (entry["original"] is not None) and actual == expected,
                  "staged support differs from the original Home")
 
-    def offline(name):
+    def offline(name, pending):
         # A frozen controller cannot hand off a journal written before prepare_restart.
-        pending = cli_private_json(journal)
         refused = session.command(name + "-pending", ["home", "--browser"])
         need(refused["exit"] > 0 and not refused["timed_out"] and cli_private_json(journal) == pending
              and "interrupted command-line update requires recovery. Run `elastos update`"
@@ -3854,6 +3853,21 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
              and "Checking for updates" in processes.text(name + "-offline"), "offline recovery did not finish before discovery")
         cli_confirm_rollback(home, roots, original)
         session.publish("new")
+
+    def staging_recovery(request):
+        if not journal.exists():
+            return "restored"
+        # v2.0.2 writes CandidatePending before status changes to restarting.
+        pending = cli_private_json(journal)
+        restart = pending.get("restart")
+        if restart is None:
+            need(pending.get("phase") in ("staging", "prepared"), "missed staging journal")
+            offline("staging", pending)
+            return "offline"
+        need(pending.get("phase") == "prepared" and isinstance(restart, dict)
+             and restart.get("phase") == "candidate_pending" and restart.get("plan", {}).get("request_id") == request,
+             "wrong staging restart plan")
+        return "retained-controller"
 
     for name in (("cli",) if session.cli_only else ("staging", "automatic", "cold")):
         need(not journal.exists(), "stale crash journal")
@@ -3868,8 +3882,16 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
         phase, recovery = record["phase"], "restored"
         if name == "cli":
             kill_group(proc)
-            need(cli_private_json(journal) == record, "CLI passed the observed checkpoint")
-            offline(name)
+            need(journal.exists(), "CLI retired the journal before the kill")
+            stopped = cli_private_json(journal)
+            # Support preparation can add the support list and cycle through staging again.
+            fixed = ("schema", "transaction_id", "data_dir", "binary_basename", "entries")
+            need(stopped.get("phase") in CLI_CRASH_CASES[name][0] and stopped.get("restart") is None
+                 and all(key in record and stopped.get(key) == record[key] for key in fixed)
+                 and (not record.get("support") or stopped.get("support") == record["support"]),
+                 "CLI transaction changed or passed cutover")
+            phase = stopped["phase"]
+            offline(name, stopped)
             recovery = "offline"
             ready = session.start("cli-restored", "old")
         else:
@@ -3901,13 +3923,11 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
                     stopped = cli_private_json(controller / "status.json")
                     need(stopped["id"] == request and stopped["phase"] in CLI_CRASH_CASES[name][0], "missed download")
                     phase = stopped["phase"]
-                    if journal.exists():
-                        offline(name)
-                        recovery = "offline"
+                    recovery = staging_recovery(request)
                 ready = session.start(name + "-restored", "old", request)
-                if name == "cold":
-                    need("Finishing the interrupted Home restart" in processes.text("cold-restored", "stderr"),
-                         "candidate skipped retained controller handoff")
+                if recovery == "retained-controller":
+                    need("Finishing the interrupted Home restart" in processes.text(name + "-restored", "stderr"),
+                         "Home skipped retained controller handoff")
         need(not (controller / "active-request.json").exists() and not any(
             path for parent in (binary.parent, data, data / "installation") for path in parent.glob(".elastos.update-*"))
             and cli_home_snapshot(manifest, home) == before, "crash recovery left pending work or changed user state")
@@ -4827,7 +4847,8 @@ def cli_check_result(result, platform):
              and refusal.get("home_kept") is True, "missing or invalid rollback refusal: " + key)
     cli_check_user_data(home.get("user_data_zero_loss"), stages)
     cli_check_crash_rollback(result.get("crash_rollback"), previous["version"], target)
-    need(result.get("cleanup", {}).get("passed") is True and result["cleanup"].get("remaining_pids") == [],
+    cleanup = result.get("cleanup")
+    need(isinstance(cleanup, dict) and cleanup.get("passed") is True and cleanup.get("remaining_pids") == [],
          "crash journey left fixture processes behind")
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
