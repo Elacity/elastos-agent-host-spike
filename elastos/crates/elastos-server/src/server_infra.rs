@@ -26,9 +26,11 @@ use elastos_server::carrier::configured_carrier_bind_addr;
 use elastos_server::content::ContentProvider;
 use elastos_server::documents::DocumentsProvider;
 use elastos_server::sources::{default_data_dir, local_session_owner};
-use elastos_server::{api, fetcher, ownership};
+use elastos_server::{api, collaboration_startup, fetcher, library, local_apps, ownership};
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
+
+mod home_startup;
 
 pub(crate) struct ServerInfrastructure {
     pub(crate) audit_log: Arc<primitives::audit::AuditLog>,
@@ -2488,30 +2490,13 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    // Peers are served only CIDs an active publication lists: bring that
-    // index in line with the publish records before Carrier answers anyone.
-    // The reconcile loads auth state, which creates ElastOS/System/Auth.
-    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
-        tracing::info!(
-            "published CID reconcile stays stopped while a refused prepare left ElastOS unmade"
-        );
-    } else {
-        let data_dir = data_dir.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || {
-            elastos_server::library::reconcile_published_cids(&data_dir)
-        })
-        .await
-        {
-            tracing::warn!("Published CID index reconcile failed: {}", e);
-        }
-    }
-
     // Built-in Carrier node — ALWAYS starts, not conditional on spawn_host_providers.
     // Carrier is fundamental infrastructure: gossip, content, identity.
     // Identity is DID (derived from device_key), not raw device_key.
-    let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
-    let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
-    {
+    let bootstrap_node_ids = collaboration_configuration.community_bootstrap_node_ids();
+    let start_carrier = async {
+        let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
+        let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
         tracing::info!("collaboration startup: starting Carrier");
         match start_carrier_plane(
             &provider_registry,
@@ -2519,7 +2504,7 @@ async fn setup_server_infrastructure_impl(
             &carrier_did,
             &data_dir,
             carrier_bind_addr,
-            &collaboration_configuration.community_bootstrap_node_ids(),
+            &bootstrap_node_ids,
         )
         .await
         {
@@ -2570,19 +2555,16 @@ async fn setup_server_infrastructure_impl(
                 tracing::warn!("Carrier node failed: {:#}", e);
             }
         }
-    }
-
-    tracing::info!("collaboration startup: entering configured collaboration setup");
-    let collaboration_service =
-        elastos_server::collaboration_startup::start_collaboration_runtime_service(
-            &data_dir,
-            carrier_signing_key,
-            collaboration_configuration,
-            collaboration_carrier_provider,
-            provider_registry.clone(),
-            Some(capability_manager.clone()),
-        )
-        .await?;
+        Ok((carrier_signing_key, collaboration_carrier_provider))
+    };
+    let collaboration_service = home_startup::setup_home_services(
+        &data_dir,
+        collaboration_configuration,
+        start_carrier,
+        provider_registry.clone(),
+        Some(capability_manager.clone()),
+    )
+    .await?;
     if let (Some(collaboration), Some(carrier)) =
         (collaboration_service.as_ref(), carrier_service.as_ref())
     {

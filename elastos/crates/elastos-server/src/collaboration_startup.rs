@@ -3619,6 +3619,107 @@ mod tests {
     }
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[tokio::test]
+    async fn locked_gateway_starts_and_resumes_publications_and_profile() -> anyhow::Result<()> {
+        use crate::api::gateway::{gateway_router, GatewayState};
+        use crate::library::{cid_is_published_here, publish_cid_for_test};
+        use crate::HomeKeyVault;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (home, _) = configured_root(true);
+        let dir = home.path();
+        let identity = crate::collaboration_discovery_runtime::tests::durable_profile_identity(
+            dir,
+            "Alice",
+            None,
+            now_secs(),
+        );
+        let (index, cid) =
+            crate::library::publish_tests::publish_for_gateway(dir, &identity.principal_id).await;
+        let unlock = || {
+            HomeKeyVault::unlock_with_kek(
+                dir,
+                zeroize::Zeroizing::new("test Home passphrase".into()),
+            )
+        };
+        unlock()?;
+        // Only a rebuild from the protected records can distinguish these entries.
+        publish_cid_for_test(dir, "stale");
+        assert!(cid_is_published_here(dir, &cid));
+        assert!(cid_is_published_here(dir, "stale"));
+        let before = fs::read(&index)?;
+        HomeKeyVault::lock(dir);
+
+        crate::gateway_cmd::verify_ready_after_prepare(dir).expect("locked gateway readiness");
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut service = crate::server_infra::setup_home_services(
+            dir,
+            load_and_accept_collaboration_startup_configuration(dir)?,
+            async {
+                let carrier: Arc<dyn Provider> =
+                    FakeCarrier::new([FakeReply::JoinEcho, FakeReply::Pending]);
+                Ok((identity.device_key, Some(carrier)))
+            },
+            registry.clone(),
+            Some(
+                crate::collaboration_presence_grant::test_authority()
+                    .manager()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("locked gateway must start Community")
+        .expect("configured Community");
+        let context = service.gateway_context();
+        let discovery = context.discovery_service.expect("gateway discovery");
+        let router = gateway_router(GatewayState {
+            provider_registry: Some(registry),
+            collaboration_chat_product_port: context.chat_product_port,
+            collaboration_presence_product_port: context.presence_product_port,
+            collaboration_discovery_service: Some(discovery.clone()),
+            carrier_endpoint: context.carrier_endpoint,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Default::default(),
+            cache_dir: dir.join("gateway-cache"),
+            data_dir: dir.to_path_buf(),
+        });
+        let request = Request::get("/healthz")
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())?;
+        assert_eq!(router.oneshot(request).await?.status(), StatusCode::OK);
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        assert!(
+            fs::read(&index)? == before,
+            "locked gateway changed published-cids.json"
+        );
+        let locked = discovery.registered_context_snapshot_for_test();
+        for kind in ["direct", "profile_updates"] {
+            assert_eq!(locked[kind], serde_json::json!([]), "{kind}");
+        }
+
+        unlock()?;
+        let resumed = discovery.registered_context_snapshot_for_test();
+        service.shutdown().await?;
+        HomeKeyVault::lock(dir);
+        assert!(cid_is_published_here(dir, &cid));
+        assert!(
+            !cid_is_published_here(dir, "stale"),
+            "unlock must rebuild published-cids.json"
+        );
+        for kind in ["direct", "profile_updates"] {
+            assert_eq!(resumed[kind].as_array().unwrap().len(), 1, "{kind}");
+            assert_eq!(resumed[kind][0]["authority"]["kind"], "runtime_owned");
+            assert_eq!(
+                resumed[kind][0]["profile_did"],
+                identity.profile.document().profile_did
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
     async fn locked_startup_registers_community_profile_after_unlock() -> anyhow::Result<()> {
         let (home, _) = configured_root(true);
         let dir = home.path();

@@ -13302,7 +13302,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod publish_tests {
+pub(crate) mod publish_tests {
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
@@ -13471,6 +13471,38 @@ mod publish_tests {
     fn assert_refused(response: &Value, code: &str) {
         assert_eq!(response["status"], "error", "{response}");
         assert_eq!(response["code"], code, "{response}");
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    pub(crate) async fn publish_for_gateway(dir: &Path, principal: &str) -> (PathBuf, String) {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("content", Arc::new(RecordingContent::default()))
+            .await
+            .unwrap();
+        let uri = format!(
+            "{}/Documents/notes.txt",
+            crate::auth::principal_localhost_root(principal)
+        );
+        let write = handle_object_provider_runtime_request(
+            dir,
+            registry.clone(),
+            &json!({"op": "write", "principal_id": principal, "uri": uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"published")}),
+        )
+        .await;
+        assert_eq!(write["status"], "ok", "{write}");
+        let published = handle_object_provider_runtime_request(
+            dir,
+            registry,
+            &json!({"op": "publish", "principal_id": principal, "uri": uri}),
+        )
+        .await;
+        assert_eq!(published["status"], "ok", "{published}");
+        (
+            published_index_path(dir),
+            published["data"]["cid"].as_str().unwrap().to_owned(),
+        )
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]
