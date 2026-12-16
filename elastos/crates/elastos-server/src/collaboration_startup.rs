@@ -124,7 +124,7 @@ pub struct CollaborationRuntimeService {
     history_task: Option<tokio::task::JoinHandle<()>>,
     product_port: Option<CollaborationChatProductPort>,
     presence_port: Option<CollaborationPresenceProductPort>,
-    discovery_service: Option<CollaborationDiscoveryService>,
+    discovery_service: Option<Arc<CollaborationDiscoveryService>>,
     #[cfg(unix)]
     #[cfg(test)]
     worker_product_port: Option<CollaborationChatProductPort>,
@@ -348,12 +348,34 @@ pub async fn start_collaboration_runtime_service(
     )
     .await?;
     tracing::info!("collaboration startup: loading stored Profile authority");
-    let registered = discovery_service.register_runtime_owned_contexts(data_root)?;
-    if registered > 0 {
-        tracing::info!("collaboration ready for {registered} Profile(s)");
-    } else {
-        tracing::info!("collaboration: no Profile is ready yet; create or restore a Profile in Home with an active passkey and protected Profile authority; Community join continues without sign-in");
-    }
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let stopped = shutdown_rx.clone();
+    let discovery_service = Arc::new(discovery_service);
+    // A locked Home can outlive this Community service.
+    let discovery = Arc::downgrade(&discovery_service);
+    let register = move |dir: &Path| -> anyhow::Result<()> {
+        if *stopped.borrow() {
+            return Ok(());
+        }
+        let Some(service) = discovery.upgrade() else {
+            return Ok(());
+        };
+        let registered = service.register_runtime_owned_contexts(dir)?;
+        if registered > 0 {
+            tracing::info!("collaboration ready for {registered} Profile(s)");
+        } else {
+            tracing::info!("collaboration: no Profile is ready yet; create or restore a Profile in Home with an active passkey and protected Profile authority; Community join continues without sign-in");
+        }
+        Ok(())
+    };
+    #[cfg(unix)]
+    crate::HomeKeyVault::run_startup(
+        data_root,
+        crate::home_key_custody::StartupTask::CommunityProfiles,
+        register,
+    )?;
+    #[cfg(not(unix))]
+    register(data_root)?;
     // A local initial join can fail while Carrier is starting. Keep the service
     // and its visible status alive so the same bounded worker can repair it.
     tracing::info!("collaboration startup: joining the configured Community topic");
@@ -387,7 +409,6 @@ pub async fn start_collaboration_runtime_service(
     let driver = CollaborationTransportDriver::new(core, joined)
         .with_home_delivery(presence_port.clone(), provider_registry)
         .await?;
-    let (shutdown, shutdown_rx) = watch::channel(false);
     let discovery_shutdown_rx = shutdown_rx.clone();
     let presence_shutdown_rx = shutdown_rx.clone();
     let history_shutdown_rx = shutdown_rx.clone();
@@ -400,7 +421,7 @@ pub async fn start_collaboration_runtime_service(
     ));
     let discovery_task = tokio::spawn(run_collaboration_discovery_sync_worker(
         data_root.to_path_buf(),
-        discovery_service.clone(),
+        (*discovery_service).clone(),
         discovery_shutdown_rx,
     ));
     let presence_task = tokio::spawn(run_runtime_owned_presence_worker(
@@ -459,7 +480,8 @@ impl CollaborationRuntimeService {
 
     pub fn discovery_service(&self) -> CollaborationDiscoveryService {
         self.discovery_service
-            .clone()
+            .as_deref()
+            .cloned()
             .expect("a configured collaboration service always owns its discovery service")
     }
 
@@ -3595,6 +3617,52 @@ mod tests {
         worker.await.unwrap();
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn locked_startup_registers_community_profile_after_unlock() -> anyhow::Result<()> {
+        let (home, _) = configured_root(true);
+        let dir = home.path();
+        let identity = crate::collaboration_discovery_runtime::tests::durable_profile_identity(
+            dir,
+            "Alice",
+            None,
+            now_secs(),
+        );
+        let unlock = || {
+            crate::HomeKeyVault::unlock_with_kek(
+                dir,
+                zeroize::Zeroizing::new("test Home passphrase".into()),
+            )
+        };
+        unlock()?;
+        crate::HomeKeyVault::lock(dir);
+        crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+        let mut service = start_collaboration_runtime_service(
+            dir,
+            identity.device_key,
+            load_and_accept_collaboration_startup_configuration(dir)?,
+            Some(FakeCarrier::new([FakeReply::JoinEcho, FakeReply::Pending])),
+            Arc::new(ProviderRegistry::new()),
+            None,
+        )
+        .await
+        .expect("locked Home must start Community")
+        .expect("configured Community");
+        let discovery = service.discovery_service();
+        let before = discovery.registered_context_snapshot_for_test();
+        assert_eq!(before["direct"], serde_json::json!([]));
+        assert_eq!(before["profile_updates"], serde_json::json!([]));
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        unlock()?;
+        let after = discovery.registered_context_snapshot_for_test();
+        service.shutdown().await?;
+        crate::HomeKeyVault::lock(dir);
+        for kind in ["direct", "profile_updates"] {
+            assert_eq!(after[kind][0]["authority"]["kind"], "runtime_owned");
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_shutdown_cancels_and_joins_a_pending_provider_call() {

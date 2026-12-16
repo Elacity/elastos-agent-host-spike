@@ -583,23 +583,15 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
     if let Some(path) = wrapped_archive_key_path(data_dir)? {
         use crate::home_key_custody::{HomeKeyVault, WrappedHomeKeyEnvelopeV1};
 
+        anyhow::ensure!(
+            cfg!(feature = "passphrase-unlock"),
+            crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
+        );
         ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
         let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").context(
             "Home cannot read the wrapped recovery key. Check its format and permissions.",
         )?;
-        // The v1 reader checks the schema, purpose and KDF. Check the two
-        // variable-length fields normally checked during decryption as well.
-        let fields = serde_json::to_value(envelope)?;
-        let ciphertext = fields["ciphertext"].as_str().unwrap_or_default();
-        let fingerprint = fields["key_fingerprint"].as_str().unwrap_or_default();
-        anyhow::ensure!(
-            b64_url_decode(ciphertext)?.len() == 48
-                && fingerprint.len() == 64
-                && fingerprint
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-            "invalid wrapped recovery key"
-        );
+        envelope.validate_structure()?;
         if !HomeKeyVault::is_unlocked(data_dir) {
             return Ok(PrincipalRootScanMode::LockedReadiness);
         }
@@ -797,6 +789,32 @@ fn device_object_binding_uses_one_verified_auth_snapshot() {
     assert!(result.is_ok(), "{result:?}");
 }
 
+#[cfg(all(test, unix, not(feature = "passphrase-unlock")))]
+#[test]
+fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
+    use crate::home_key_custody::{Key, WrappedHomeKeyEnvelopeV1, PASSPHRASE_UNLOCK_DISABLED};
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    let key = load_or_create_recovery_archive_key(dir)?;
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    let envelope = WrappedHomeKeyEnvelopeV1::wrap(
+        ("recovery-archive", &did),
+        [5; 16],
+        &Key::new([9; 32]),
+        &key,
+    )?;
+    crate::auth_state_files::write_secret_json_atomic(
+        &recovery_archive_key_path(dir)?.with_extension("key.enc"),
+        &envelope,
+    )?;
+    let error = crate::gateway_cmd::verify_ready_after_prepare(dir)
+        .expect_err("a wrapped Home requires passphrase unlock");
+    assert_eq!(error.to_string(), PASSPHRASE_UNLOCK_DISABLED);
+    Ok(())
+}
+
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]
 mod locked_startup {
     use super::*;
@@ -930,6 +948,23 @@ mod locked_startup {
         assert!(notices[0].contains(&object.data_key_id));
         std::fs::write(&path, b"plaintext")?;
         assert!(verify_ready_after_prepare(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_start_rejects_invalid_ciphertext_encoding() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        locked_root(dir)?;
+        let path = wrapped_archive_key_path(dir)?.unwrap();
+        let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        envelope["ciphertext"] = "!".into();
+        std::fs::write(path, serde_json::to_vec(&envelope)?)?;
+        let error = verify_ready_after_prepare(dir).unwrap_err();
+        assert_eq!(
+            error.root_cause().to_string(),
+            "invalid wrapped key encoding"
+        );
         Ok(())
     }
 

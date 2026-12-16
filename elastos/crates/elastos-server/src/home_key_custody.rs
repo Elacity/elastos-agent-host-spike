@@ -106,10 +106,25 @@ impl WrappedHomeKeyEnvelopeV1 {
         Ok(e)
     }
 
-    pub(crate) fn open(&self, did: &str, kek: &Key) -> Result<Key> {
+    /// Return the decoded ciphertext so opening the key uses exactly the
+    /// same structural checks as locked startup.
+    pub(crate) fn validate_structure(&self) -> Result<Vec<u8>> {
         let bytes = b64_url_decode(&self.ciphertext)
             .map_err(|_| anyhow!("invalid wrapped key encoding"))?;
         ensure!(bytes.len() == 48, "invalid wrapped key length");
+        ensure!(
+            self.key_fingerprint.len() == 64
+                && self
+                    .key_fingerprint
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "invalid wrapped recovery key"
+        );
+        Ok(bytes)
+    }
+
+    pub(crate) fn open(&self, did: &str, kek: &Key) -> Result<Key> {
+        let bytes = self.validate_structure()?;
         let raw = Zeroizing::new(
             decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)
                 .map_err(|_| anyhow!("wrong Home passphrase or corrupted wrapped key"))?,
@@ -149,17 +164,64 @@ pub struct HomeKeyVault {
 static LOCKS: HomeMutexes = OnceLock::new();
 static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
 
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub(crate) enum StartupTask {
+    PublishedCids,
+    CommunityProfiles,
+}
+
+type StartupActions = HashMap<StartupTask, Box<dyn Fn(&Path) -> Result<()> + Send>>;
+static DEFERRED: LazyLock<Mutex<HashMap<PathBuf, StartupActions>>> = LazyLock::new(Mutex::default);
+
 impl HomeKeyVault {
+    /// Serialize the scan and its commit with lock and unlock. A locked
+    /// scan leaves one retry per task, even if startup is repeated.
+    pub(crate) fn run_startup(
+        dir: &Path,
+        task: StartupTask,
+        action: impl Fn(&Path) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let _guard = home_mutex(&LOCKS, dir)
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?;
+        match action(dir) {
+            Err(err) if err.is::<HomeLockedError>() => {
+                DEFERRED
+                    .lock()
+                    .map_err(|_| HomeVaultPoisonedError)?
+                    .entry(home_key(dir))
+                    .or_default()
+                    .insert(task, Box::new(action));
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
         let dir = dir.canonicalize()?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
-        let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
-            .insert(dir, Box::new(vault));
+            .insert(dir.clone(), Box::new(vault));
+        // Protected reads take the Auth directory lock themselves. Keep
+        // only this Home's lifecycle guard while finishing startup.
+        drop(directory);
+        let pending = DEFERRED
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?
+            .remove(&dir);
+        if let Some(actions) = pending {
+            for (task, action) in actions {
+                if let Err(error) = action(&dir) {
+                    tracing::warn!(?task, %error, "Home could not finish deferred startup work");
+                }
+            }
+        }
         Ok(())
     }
 

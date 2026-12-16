@@ -3230,17 +3230,18 @@ fn read_runtime_json_with_root_in_context<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Every readable `.json` entry of one Runtime Library folder.
+/// A locked record makes the whole scan incomplete. Other unreadable
+/// records retain the existing policy of excluding them from service.
 fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     dir_uri: &str,
-) -> Vec<T> {
+) -> anyhow::Result<Vec<T>> {
     let Some(dir) = rooted_localhost_fs_path(data_dir, dir_uri) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     #[cfg(test)]
     r5a_tests::record_runtime_json_dir_read(data_dir, dir_uri);
@@ -3249,8 +3250,18 @@ fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".json"))
         .filter_map(|name| {
-            read_runtime_json_with_root_in_context(data_dir, context, &format!("{dir_uri}/{name}"))
-                .ok()
+            match read_runtime_json_with_root_in_context(
+                data_dir,
+                context,
+                &format!("{dir_uri}/{name}"),
+            ) {
+                Ok(record) => Some(Ok(record)),
+                #[cfg(unix)]
+                Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => {
+                    Some(Err(error))
+                }
+                Err(_) => None,
+            }
         })
         .collect()
 }
@@ -3259,7 +3270,7 @@ fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
 fn publish_records_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
-) -> Vec<LibraryPublishRecord> {
+) -> anyhow::Result<Vec<LibraryPublishRecord>> {
     let root = context.root();
     read_runtime_json_dir_in_context::<LibraryPublishRecord>(
         data_dir,
@@ -3327,6 +3338,7 @@ fn plain_publish_records_in_context(
     context: &LibraryContext<'_>,
 ) -> Vec<LibraryPublishRecord> {
     publish_records_in_context(data_dir, context)
+        .unwrap_or_default()
         .into_iter()
         .filter(|record| !record_is_runtime_custody(record))
         .collect()
@@ -4868,13 +4880,22 @@ fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPubl
         .collect()
 }
 
-/// Start-up reconciliation admits each stored principal here, one context each.
 fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
+    try_publish_records(data_dir, principal_id).unwrap_or_default()
+}
+
+/// Start-up reconciliation admits each stored principal here, one context each.
+fn try_publish_records(
+    data_dir: &Path,
+    principal_id: &str,
+) -> anyhow::Result<Vec<LibraryPublishRecord>> {
     let context = match LibraryContext::existing(data_dir, principal_id) {
         Ok(context) => context,
+        #[cfg(unix)]
+        Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => return Err(error),
         Err(error) => {
             tracing::warn!(%error, "library: skipping unresolved publish-record principal");
-            return Vec::new();
+            return Ok(Vec::new());
         }
     };
     publish_records_in_context(data_dir, &context)
@@ -9911,14 +9932,33 @@ pub(crate) fn withdraw_as_alpha25_for_test(data_dir: &Path, principal_id: &str, 
 /// drops the publication id) therefore can't leave its old entry behind, and
 /// a record this Runtime cannot read is not served until it can.
 pub fn reconcile_published_cids(data_dir: &Path) {
-    let principals: BTreeSet<String> = crate::auth::list_passkey_principals(data_dir)
-        .unwrap_or_default()
+    #[cfg(unix)]
+    let result = crate::home_key_custody::HomeKeyVault::run_startup(
+        data_dir,
+        crate::home_key_custody::StartupTask::PublishedCids,
+        rebuild_published_cids,
+    );
+    #[cfg(not(unix))]
+    let result = rebuild_published_cids(data_dir);
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "library: published CID index not reconciled");
+    }
+}
+
+fn rebuild_published_cids(data_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if !crate::HomeKeyVault::is_unlocked(data_dir)
+        && crate::auth::reads::wrapped_archive_key_path(data_dir)?.is_some()
+    {
+        return Err(crate::home_key_custody::HomeLockedError.into());
+    }
+    let principals: BTreeSet<String> = crate::auth::list_passkey_principals(data_dir)?
         .into_iter()
         .map(|principal| principal.principal_id)
         .collect();
     let mut publications = std::collections::BTreeMap::new();
     for principal in &principals {
-        for record in publish_records(data_dir, principal) {
+        for record in try_publish_records(data_dir, principal)? {
             if record_is_published(&record) {
                 publications.insert(
                     published_index_key(principal, &record),
@@ -9927,11 +9967,9 @@ pub fn reconcile_published_cids(data_dir: &Path) {
             }
         }
     }
-    if let Err(err) = update_published_index(data_dir, |index| {
+    update_published_index(data_dir, |index| {
         index.publications = publications;
-    }) {
-        tracing::warn!(error = %err, "library: published CID index not reconciled");
-    }
+    })
 }
 
 /// Lists `cid` as published on this Home for any peer, as a test fixture's
@@ -13435,6 +13473,48 @@ mod publish_tests {
     fn assert_refused(response: &Value, code: &str) {
         assert_eq!(response["status"], "error", "{response}");
         assert_eq!(response["code"], code, "{response}");
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn locked_startup_preserves_published_cids_until_unlock() -> anyhow::Result<()> {
+        let home = home("person:local:publisher").await;
+        let dir = home.dir.path();
+        crate::collaboration_discovery_runtime::tests::fixture_passkey_proof_binding(
+            dir,
+            home.principal,
+            "publisher",
+        );
+        home.write("Documents/notes.txt", b"published").await;
+        let published = home.publish("Documents/notes.txt").await;
+        let cid = published["data"]["cid"].as_str().unwrap();
+        let unlock = || {
+            crate::HomeKeyVault::unlock_with_kek(
+                dir,
+                zeroize::Zeroizing::new("test Home passphrase".into()),
+            )
+        };
+        unlock()?;
+        assert!(cid_is_published_here(dir, cid));
+        publish_cid_for_test(dir, "stale");
+        let path = published_index_path(dir);
+        let before = fs::read(&path)?;
+        crate::HomeKeyVault::lock(dir);
+        crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+        reconcile_published_cids(dir);
+        assert!(
+            fs::read(&path)? == before,
+            "locked startup changed published-cids.json"
+        );
+        assert!(
+            read_publish_record(dir, home.principal, &home.uri("Documents/notes.txt"))
+                .is_err_and(|error| error.is::<crate::home_key_custody::HomeLockedError>())
+        );
+        unlock()?;
+        crate::HomeKeyVault::lock(dir);
+        assert!(cid_is_published_here(dir, cid));
+        assert!(!cid_is_published_here(dir, "stale"));
+        Ok(())
     }
 
     #[cfg(unix)]
