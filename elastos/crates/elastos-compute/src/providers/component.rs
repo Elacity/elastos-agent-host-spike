@@ -1273,9 +1273,18 @@ impl ComponentProvider {
                 let ticker = engine.clone();
                 std::thread::Builder::new()
                     .name("component-deadline-tick".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(DEADLINE_TICK);
-                        ticker.increment_epoch();
+                    .spawn(move || {
+                        // Linux workers admit timed futex waits. Keep waiting
+                        // through spurious wakes so each tick lasts a full interval.
+                        let timer = Condvar::new();
+                        let lock = Mutex::new(());
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            (guard, _) = timer
+                                .wait_timeout_while(guard, DEADLINE_TICK, |_| true)
+                                .unwrap();
+                            ticker.increment_epoch();
+                        }
                     })
                     .map_err(|err| format!("deadline ticker: {err}"))?;
                 Ok(engine)

@@ -5,10 +5,23 @@
 ))]
 use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderBridge};
 use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const WORKER: &str = env!("CARGO_BIN_EXE_elastos-component-worker");
+
+fn epoch_worker() -> std::path::PathBuf {
+    let path = Path::new(WORKER).with_file_name("examples/epoch_worker");
+    assert!(
+        path.is_file(),
+        "build the epoch_worker example before running bootstrap alone"
+    );
+    path
+}
 
 #[tokio::test]
 async fn checked_worker_reaches_ready_without_provider_init() {
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_elastos-component-worker"));
+    let binary = Path::new(WORKER);
     let digest = format!(
         "sha256:{}",
         hex::encode(Sha256::digest(std::fs::read(binary).unwrap()))
@@ -67,8 +80,18 @@ async fn ready_worker() -> (
     tokio::process::ChildStdin,
     tokio::process::ChildStdout,
 ) {
+    ready_binary(Path::new(WORKER)).await
+}
+
+async fn ready_binary(
+    binary: &Path,
+) -> (
+    tokio::process::Child,
+    tokio::process::ChildStdin,
+    tokio::process::ChildStdout,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
+    let mut child = tokio::process::Command::new(binary)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -196,8 +219,9 @@ async fn read_loaded(output: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_
     .unwrap()
 }
 
-async fn confined_worker() -> (tempfile::TempDir, elastos_runtime::provider::Confined) {
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_elastos-component-worker"));
+async fn confined_worker(
+    binary: &Path,
+) -> (tempfile::TempDir, elastos_runtime::provider::Confined) {
     let digest = format!(
         "sha256:{}",
         hex::encode(Sha256::digest(std::fs::read(binary).unwrap()))
@@ -225,7 +249,7 @@ async fn confined_worker() -> (tempfile::TempDir, elastos_runtime::provider::Con
 #[tokio::test]
 async fn checked_worker_exchanges_load_through_the_confined_pipe() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (_data, worker) = confined_worker().await;
+    let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut channel = worker.into_worker_channel().unwrap();
 
     let digest = hex::encode(Sha256::digest(b"a"));
@@ -347,7 +371,7 @@ fn v1_bytes(case: &str) -> Vec<u8> {
     let (start, run) = match case {
         "run_trap" => ("", "unreachable"),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
-        "replay" | "stop" | "limited" => ("", "(loop $again (br $again))"),
+        "replay" | "stop" | "limited" | "epoch" => ("", "(loop $again (br $again))"),
         _ => ("", ""),
     };
     wat::parse_str(format!(
@@ -406,11 +430,22 @@ async fn exchange_v1(
     if case == "digest" {
         run["digest"] = json!("00".repeat(32));
     }
+    if case == "trailing" {
+        let body = serde_json::to_vec(&run).unwrap();
+        let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(body);
+        bytes.push(b'x');
+        input.write_all(&bytes).await.unwrap();
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        return;
+    }
+    let sent = Instant::now();
     write_load(&mut input, run.clone()).await;
     let ready = !matches!(case, "start_trap" | "import" | "digest" | "v2");
     if ready {
         assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
     }
+    let started = Instant::now();
     match case {
         "digest" | "v2" => (),
         "replay" => write_load(&mut input, run).await,
@@ -419,9 +454,18 @@ async fn exchange_v1(
             let mut end = record("ended", if ready { 3 } else { 2 });
             end["outcome"] = json!(match case {
                 "returned" | "limited" => case,
+                "epoch" => "limited",
                 _ => "trapped",
             });
             assert_eq!(read_loaded(&mut output).await, end, "{case}");
+            if case == "epoch" {
+                let elapsed = started.elapsed();
+                assert!(
+                    sent.elapsed() >= Duration::from_millis(180)
+                        && elapsed < Duration::from_secs(2),
+                    "200 ms epoch deadline ended after {elapsed:?}"
+                );
+            }
         }
     }
     assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{case}");
@@ -429,13 +473,33 @@ async fn exchange_v1(
 
 #[tokio::test]
 async fn confined_v1() {
-    let (_data, worker) = confined_worker().await;
+    confined_run(Path::new(WORKER), "returned").await;
+}
+
+#[tokio::test]
+async fn confined_v1_epoch_deadline_limits_a_spin() {
+    confined_run(&epoch_worker(), "epoch").await;
+}
+
+async fn confined_run(binary: &Path, case: &str) {
+    let (_data, worker) = confined_worker(binary).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
     let (output, input) = tokio::io::split(&mut channel);
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
-        exchange_v1(input, output, "returned").await;
+        exchange_v1(input, output, case).await;
         assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v1_epoch_deadline_limits_a_spin() {
+    let (mut child, input, output) = ready_binary(&epoch_worker()).await;
+    tokio::time::timeout(Duration::from_secs(7), async {
+        exchange_v1(input, output, "epoch").await;
+        assert!(child.wait().await.unwrap().success());
     })
     .await
     .unwrap();
@@ -444,7 +508,7 @@ async fn confined_v1() {
 #[tokio::test]
 async fn worker_v1_lifecycle() {
     let success = ["returned", "run_trap", "start_trap", "import", "limited"];
-    let refusals = ["digest", "replay", "stop", "v2"];
+    let refusals = ["digest", "replay", "stop", "v2", "trailing"];
     for case in success.into_iter().chain(refusals) {
         let (mut child, mut input, output) = ready_worker().await;
         tokio::time::timeout(std::time::Duration::from_secs(7), async {
