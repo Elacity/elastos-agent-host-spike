@@ -13155,6 +13155,9 @@ pub(crate) mod tests {
             };
             let handle = fixture.load_admitted(bytes, manifest).await?;
             assert!(!live_child(None));
+            provider
+                .set_activation_order(&handle.id, Arc::default())
+                .await;
             let mut activation = provider.start_resident(&handle).await?;
             let owned = fixture.expected_child.get();
             let live = live_child(owned.map(|(pid, _)| *pid));

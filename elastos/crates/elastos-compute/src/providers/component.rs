@@ -2386,16 +2386,7 @@ impl ComponentProvider {
                 return Ok(UpdateDeadline::Continue(1));
             }
             if let Some(left) = remaining {
-                // The arm exempts one fire per host wait. A burn below one
-                // fuel slice since the arm means the guest never reached a
-                // yield, so the wall time since the wait ended was host or
-                // scheduler stall on a loaded machine, not guest running
-                // time. The arm is spent either way, so a guest that keeps
-                // burning between waits still spends the tick window.
-                let armed = bucket.host_arm;
-                if bucket.take_host_arm_if_unburned(left)
-                    || armed.is_some_and(|value| value.saturating_sub(left) < V2_FUEL_SLICE)
-                {
+                if bucket.take_host_arm_if_unburned(left) {
                     return Ok(UpdateDeadline::Continue(1));
                 }
             } else {
@@ -3235,13 +3226,15 @@ impl ResidentLifecycle for ComponentProvider {
         }
         let entry = entries.get_mut(&handle.id).unwrap();
         if let Execution::Worker(worker) = &mut entry.execution {
+            let order = entry.exit_order.clone().ok_or_else(|| {
+                ElastosError::Compute("worker activation order is missing".into())
+            })?;
             let send = worker
                 .start
                 .take()
                 .ok_or_else(|| ElastosError::Compute("worker already claimed".into()))?;
             let (reply, started) = oneshot::channel();
             entry.starting = true;
-            let order = entry.exit_order.clone().unwrap_or_default();
             let mut cancel = CancelStart(Some(worker.stop.clone()));
             let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
             drop(entries);
@@ -10077,6 +10070,35 @@ mod tests {
         assert!(order.precedes_exit(before) && !order.precedes_exit(late));
     }
 
+    async fn bind_worker_order(provider: &ComponentProvider, handle: &CapsuleHandle) {
+        provider
+            .set_activation_order(&handle.id, Arc::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn worker_start_requires_an_activation_order_before_claim() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let order = Arc::new(ActivationOrder::default());
+        let expected = order.clone();
+        let handle = provider
+            .register_worker(manifest, move |ready, _, bound| async move {
+                ready.send(()).unwrap();
+                assert!(Arc::ptr_eq(&bound, &expected));
+                Ok(Outcome::Returned)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            provider.start_resident(&handle).await,
+            Err(ElastosError::Compute(message)) if message == "worker activation order is missing"
+        ));
+        provider.set_activation_order(&handle.id, order).await;
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelled_worker_keeps_both_slots_and_exit_order_through_reap() {
         let provider = ComponentProvider::new();
@@ -10128,6 +10150,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &queued).await;
         let mut waiting = provider.start_resident(&queued);
         tokio::select! { biased;
             _ = &mut waiting => panic!("second start completed early"),
@@ -10143,6 +10166,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &third).await;
         let refused = provider.start_resident(&third).await.err().unwrap();
         assert!(refused.to_string().contains("v2 resident cap"));
         let error = tokio::time::timeout(Duration::from_secs(31), waiting)
@@ -10183,6 +10207,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let mut activation = provider.start_resident(&handle).await.unwrap();
         provider.stop(&handle).await.unwrap();
         assert_eq!(
@@ -10207,6 +10232,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let mut activation = provider.start_resident(&handle).await.unwrap();
         let error = provider.stop(&handle).await.unwrap_err();
         assert_eq!(error.to_string(), "Compute error: lost child");
@@ -10227,6 +10253,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let mut activation = provider.start_resident(&handle).await.unwrap();
         let error = provider.stop(&handle).await.unwrap_err();
         assert_eq!(error.to_string(), "Compute error: abnormal worker exit");
@@ -10248,6 +10275,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let mut activation = provider.start_resident(&handle).await.unwrap();
         let error = provider.stop(&handle).await.unwrap_err();
         assert_eq!(error.to_string(), "Compute error: compiler slot closed");
@@ -10413,6 +10441,7 @@ mod tests {
                 .await;
             assert!(host_state.guest_holds_grant(id, "picture"));
         }
+        bind_worker_order(&provider, &live).await;
         provider.start_resident(&live).await.unwrap();
         tokio::task::spawn_blocking(move || drop(provider))
             .await
@@ -10451,6 +10480,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let start = provider.start_resident(&handle);
         tokio::pin!(start);
         tokio::select! {
@@ -10499,6 +10529,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let mut activation =
             tokio::time::timeout(Duration::from_secs(2), provider.start_resident(&handle))
                 .await
@@ -10538,6 +10569,7 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_worker_order(&provider, &handle).await;
         let mut start = provider.start_resident(&handle);
         let (ready, order) = tokio::select! {
             _ = &mut start => panic!("start completed before Ready"),

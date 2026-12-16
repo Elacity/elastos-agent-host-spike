@@ -399,6 +399,9 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
             .await?;
         assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
         assert!(take_worker_transfers().is_empty());
+        provider
+            .set_activation_order(&handle.id, Arc::default())
+            .await;
         let start = provider.start_resident(&handle);
         if starting {
             let (result, stopped) = tokio::join!(start, async {
