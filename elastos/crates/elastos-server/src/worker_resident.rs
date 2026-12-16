@@ -111,6 +111,23 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     signal_kill: impl Fn(&mut T),
     exit: &mut watch::Receiver<Option<i32>>,
     loaded: Loaded,
+    request: Resident,
+) -> Result<Outcome> {
+    let order = request.order.clone();
+    let result = drive_until_reap(io, signal_kill, exit, loaded, request).await;
+    if result.is_err() {
+        // A Run-write error, a bad frame, or output after Ended freezes the
+        // sequence here, before the caller drains the channel.
+        order.observe_process_exit();
+    }
+    result
+}
+
+async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut T,
+    signal_kill: impl Fn(&mut T),
+    exit: &mut watch::Receiver<Option<i32>>,
+    loaded: Loaded,
     mut request: Resident,
 ) -> Result<Outcome> {
     let v2 = request.is_v2();
@@ -174,7 +191,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             n = io.read(&mut buf[pos..]), if !eof => {
                 let n = n?;
                 if n == 0 {
-                    request.order.observe_exit();
+                    request.order.observe_process_exit();
                     eof = true;
                     let drain = Instant::now() + 2 * SECOND;
                     deadline = Some(limit.unwrap_or(drain).min(drain));
@@ -202,7 +219,9 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                         ensure!(notify.send(()).is_ok(), "start caller left");
                     }
                     Event::Ended(result) => {
-                        request.order.observe_worker_end(result);
+                        // Reserve the sequence now. The limit bit waits for
+                        // EOF and a zero exit in `finish`.
+                        request.order.observe_process_exit();
                         ended = Some(result);
                     }
                 }
@@ -257,6 +276,10 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let finish = |outcome| {
+        // Only a complete zero exit may publish the guest's limit bit.
+        if eof && status == Some(0) {
+            request.order.observe_worker_end(outcome);
+        }
         if ready.is_some() {
             return Err(start_failure(outcome, v2));
         }
@@ -266,7 +289,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         let word = status.context("missing worker status")?;
         // A clean exit keeps status 0. SIGKILL does not replace that word,
         // so the Ended frame is the result and grace is not a failed stop.
-        if let (0, None, Some(outcome)) = (word, partial, ended) {
+        if let (true, 0, None, Some(outcome)) = (eof, word, partial, ended) {
             return finish(outcome);
         }
         ensure!(

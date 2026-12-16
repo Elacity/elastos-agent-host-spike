@@ -11,6 +11,7 @@ libc = "0.2"
 sha2 = "0.10"
 
 [features]
+# Test-only. A release worker leaves this off. See README.md.
 stop-target-fuel = ["elastos-compute/stop-target-fuel"]
 
 [lints.rust]

@@ -430,7 +430,7 @@ impl ActivationOrder {
         self.observe_end(outcome.is_some_and(ActivationOutcome::is_runtime_limit));
     }
 
-    /// Keep the first process exit ahead of stops received during drain.
+    /// Reserve the first exit sequence before a drain, without the limit bit.
     pub fn observe_process_exit(&self) {
         let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if order.boundary().is_none() {
@@ -438,7 +438,8 @@ impl ActivationOrder {
         }
     }
 
-    /// Record the typed Ended frame before any wait for EOF or reap.
+    /// Freeze the limit bit from an end that EOF and a zero exit validated.
+    /// The first recorded exit keeps its sequence.
     pub fn observe_worker_end(&self, outcome: Outcome) {
         self.observe_end(outcome == Outcome::Limited);
     }

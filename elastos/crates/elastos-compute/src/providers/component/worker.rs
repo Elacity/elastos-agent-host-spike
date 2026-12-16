@@ -72,9 +72,10 @@ impl WorkerStop {
     }
 }
 
-/// Shipped v1 fuel matches a local activation. The installed stop test
-/// builds the worker with `stop-target-fuel`, the same ceiling
-/// `prepare_stop_target_for_test` sets on a local entry.
+/// Shipped v1 fuel matches a local activation. `stop-target-fuel` is a
+/// test-only build: the separate stop-target worker uses the same ceiling
+/// `prepare_stop_target_for_test` sets on a local entry. A release worker
+/// leaves the feature off. See the component-worker README.
 #[cfg(not(feature = "stop-target-fuel"))]
 fn v1_fuel() -> u64 {
     super::COMPONENT_FUEL

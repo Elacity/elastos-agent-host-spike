@@ -183,10 +183,9 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         result = exchange => result,
     };
     if let Some(order) = order {
-        match &result {
-            Ok(Either::Right(outcome)) => order.observe_worker_end(*outcome),
-            _ => order.observe_exit(),
-        }
+        // `drive` already froze a validated limit bit. This records an exit
+        // the driver left open, and it cannot turn that bit on.
+        order.observe_exit();
     }
     let cleanup = tokio::task::spawn_blocking(move || drop(channel));
     // A load-only caller can inspect the wait word as soon as it receives the result.

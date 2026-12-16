@@ -311,22 +311,29 @@ async fn maximum_load_round_trips_through_the_worker_protocol() {
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-async fn direct_worker() -> Result<(
+async fn direct_worker(
+    stop_target_fuel: bool,
+) -> Result<(
     tempfile::TempDir,
     u32,
     elastos_provider_fence::ForkChild,
     impl AsyncRead + AsyncWrite + Unpin + Send,
 )> {
-    use crate::runtime::worker_load_installed_tests::worker_binary;
+    use crate::runtime::worker_load_installed_tests::{stop_target_worker_binary, worker_binary};
     use std::{
         os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
     use tokio::process::{ChildStdin, ChildStdout};
+    let bytes = if stop_target_fuel {
+        stop_target_worker_binary()
+    } else {
+        worker_binary()
+    };
 
     let temp = tempfile::tempdir()?;
     let binary = temp.path().join("stop-fixture");
-    crate::test_support::write_from_child(&binary, worker_binary(), 0o700);
+    crate::test_support::write_from_child(&binary, bytes, 0o700);
     let mut child = Command::new(binary)
         .env_clear()
         .current_dir(temp.path())
@@ -361,7 +368,7 @@ impl crate::runtime::tests::ResidentFixture<'_> {
         let child = self.expected_child.clone();
         self.provider
             .register_worker(manifest.clone(), move |ready, stop, order| async move {
-                let (_temp, pid, fork, io) = direct_worker()
+                let (_temp, pid, fork, io) = direct_worker(true)
                     .await
                     .map_err(|err| DriverCause::Failed(err.to_string()))?;
                 child
@@ -399,7 +406,7 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     if !crate::binaries::run_isolated(name) {
         return Ok(());
     }
-    let (_temp, pid, fork, io) = direct_worker().await?;
+    let (_temp, pid, fork, io) = direct_worker(false).await?;
     let exit = fork.exit_watch();
     let bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
@@ -492,6 +499,38 @@ async fn resident_stop_before_run_is_a_start_error() -> Result<()> {
     assert!(started.await.is_err());
     drop(io);
     assert_eq!(peer.read(&mut [0]).await?, 0, "Run was written");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_worker_frame_freezes_the_order_before_the_caller_drains() -> Result<()> {
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, _started, _stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let order = run.order.clone();
+    let (mut io, mut peer) = duplex(4096);
+    let (_sender, mut exit) = watch::channel(None);
+    let loaded = Loaded {
+        activation: "00".repeat(16),
+        generation: 1,
+        total: 1,
+        digest: Sha256::digest([42]).into(),
+    };
+    let task =
+        tokio::spawn(
+            async move { drive(&mut io, |_| unreachable!(), &mut exit, loaded, run).await },
+        );
+    let _run = control_frame(&mut peer).await;
+    peer.write_all(&[0xff, 0, 0, 0]).await?;
+    let error = task.await?.unwrap_err();
+    assert!(
+        error.to_string().contains("invalid worker length"),
+        "{error}"
+    );
+    assert!(!order.ended_by_runtime_limit());
+    assert!(
+        !order.precedes_exit(order.stop_intent()),
+        "the failure freezes the sequence before the caller drains"
+    );
     Ok(())
 }
 
@@ -846,7 +885,14 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
                 peer.write_all(&bytes.repeat(repeats)).await?;
                 if case == "limited_exit_first" {
                     tokio::time::sleep(Duration::from_millis(1)).await;
-                    assert!(order.ended_by_runtime_limit(), "Limited before EOF");
+                    assert!(
+                        !order.ended_by_runtime_limit(),
+                        "Limited waits for EOF and a zero exit"
+                    );
+                    assert!(
+                        !order.precedes_exit(order.stop_intent()),
+                        "Ended freezes the sequence before EOF"
+                    );
                     assert!(!task.is_finished());
                 }
                 peer.shutdown().await?;
@@ -876,6 +922,12 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
             "fast" | "exit_first" | "limited_exit_first" | "stop" | "force" | "run_trap"
         ) {
             assert!(matches!(result.await??, Either::Right(end) if end==outcome));
+            if case == "limited_exit_first" {
+                assert!(
+                    order.ended_by_runtime_limit(),
+                    "a zero exit after EOF keeps Limited"
+                );
+            }
         } else if case == "partial_force" {
             assert_eq!(
                 result.await?.unwrap_err().to_string(),
@@ -957,8 +1009,8 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
     peer.shutdown().await?;
     let result = result.await?;
     assert!(
-        order.ended_by_runtime_limit(),
-        "buffered Limited at completion"
+        !order.ended_by_runtime_limit(),
+        "an unvalidated Limited frame is not a limit stop"
     );
     assert!(order.precedes_exit(before) && !order.precedes_exit(order.stop_intent()));
     if word == libc::SIGKILL {
@@ -979,6 +1031,65 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
         }
     }
     owner.await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unvalidated_limited_end_is_a_failure_not_a_stop() -> Result<()> {
+    use elastos_common::worker_load::Event::Ended;
+    use elastos_compute::providers::{DriverCause, STOPPED_BEFORE_RUN, STOPPED_DURING_START};
+    for trailing in [false, true] {
+        let (io, mut peer) = duplex(4096);
+        let (sender, exit) = watch::channel(None);
+        let (done, result) = oneshot::channel();
+        let json = crate::runtime::tests::component_manifest_json("app");
+        let (run, started, _control) = request(json.as_bytes(), TestStop::Cooperate)?;
+        let order = run.order.clone();
+        let task = tokio::spawn(super::exchange_load(
+            io,
+            exit,
+            vec![42],
+            Some(run),
+            done,
+            |_| unreachable!(),
+        ));
+        let ack = ack(receive(&mut peer).await);
+        let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+        peer.write_all(&frame(ack)).await?;
+        assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+        let mut bytes = Vec::new();
+        receipt.write_event(&mut bytes, 2, Ended(Outcome::Limited))?;
+        if trailing {
+            bytes.push(1);
+        }
+        peer.write_all(&bytes).await?;
+        peer.shutdown().await?;
+        sender.send_replace(Some(1 << 8));
+        let error = result.await?.unwrap_err();
+        assert!(started.await.is_err(), "no GuestReady");
+        let message = error.to_string();
+        let cause = super::resident_result(Err(error));
+        if trailing {
+            assert_eq!(message, "output after Ended");
+            assert_eq!(cause, Err(DriverCause::Failed("output after Ended".into())));
+        } else {
+            assert_eq!(message, "abnormal worker exit");
+            assert_eq!(cause, Err(DriverCause::AbnormalExit));
+        }
+        let reports_stop = order.ended_by_runtime_limit()
+            || message == STOPPED_BEFORE_RUN
+            || message == STOPPED_DURING_START;
+        assert!(
+            !reports_stop,
+            "Ended(Limited) then {} is a failure, not a stop",
+            if trailing {
+                "trailing bytes"
+            } else {
+                "a non-zero exit"
+            }
+        );
+        task.await?;
+    }
     Ok(())
 }
 
@@ -1035,7 +1146,10 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
     tokio::time::sleep(Duration::from_millis(1)).await;
     let late = order.stop_intent();
     assert!(order.precedes_exit(before) && !order.precedes_exit(late));
-    assert!(order.ended_by_runtime_limit(), "Limited at first Ended");
+    assert!(
+        !order.ended_by_runtime_limit(),
+        "Limited waits for EOF and a zero exit"
+    );
     assert_eq!(provider.status(&handle).await?, CapsuleStatus::Stopping);
     peer.shutdown().await?;
     reap.send_replace(Some(0));

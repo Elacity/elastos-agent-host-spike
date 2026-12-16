@@ -2,42 +2,67 @@ use super::*;
 use elastos_runtime::signature::{sign_capsule, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, process::Command, sync::OnceLock};
+use std::{
+    fs,
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
 
 const WORKER: &str = "elastos-component-worker";
 
 // A server-only test run also needs the worker from this checkout.
+// The shared bytes match a release build. `stop-target-fuel` stays off.
 pub(super) fn worker_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let build = Command::new(env!("CARGO"))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "--features",
-                "stop-target-fuel",
-                "--message-format=json",
-                "-p",
-                WORKER,
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let path = build
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find_map(|row| row["executable"].as_str().map(PathBuf::from))
-            .unwrap();
-        assert_eq!(path.file_name().unwrap(), WORKER);
-        fs::read(path).unwrap()
-    })
+    BYTES.get_or_init(|| build_worker(None)).as_slice()
+}
+
+/// v1 fuel raised to the stop-test ceiling. Only tests that stop a spinning
+/// v1 guest install this build. See the component-worker README.
+pub(super) fn stop_target_worker_binary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| build_worker(Some("stop-target-fuel")))
+        .as_slice()
+}
+
+fn build_worker(feature: Option<&str>) -> Vec<u8> {
+    // Both builds write one executable path. Hold it until the bytes are read.
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().unwrap_or_else(|err| err.into_inner());
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["build", "--locked", "--offline"]);
+    if let Some(feature) = feature {
+        command.args(["--features", feature]);
+    }
+    let build = command
+        .args(["--message-format=json", "-p", WORKER])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let path = build
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|row| row["executable"].as_str().map(PathBuf::from))
+        .unwrap();
+    assert_eq!(path.file_name().unwrap(), WORKER);
+    fs::read(path).unwrap()
+}
+
+#[test]
+fn stop_target_worker_is_not_the_release_worker() {
+    assert_ne!(
+        worker_binary(),
+        stop_target_worker_binary(),
+        "stop-target-fuel must stay off the shared worker"
+    );
 }
 
 fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
@@ -77,6 +102,13 @@ async fn installed() -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
 }
 
 async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
+    launch_fixture(parked, worker_binary()).await
+}
+
+async fn launch_fixture(
+    parked: bool,
+    worker: &'static [u8],
+) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
     let (runtime, home) = tests::test_runtime().await;
     let data = home.path().canonicalize().unwrap();
     let key = SigningKey::from_bytes(&rand::random());
@@ -103,7 +135,7 @@ async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>)
     )
     .unwrap();
     fs::write(folder.join(manifest.entrypoint), &bytes).unwrap();
-    install_worker(&data, worker_binary(), key);
+    install_worker(&data, worker, key);
     crate::setup::record_install_cid(&data, &folder, &folder);
     runtime
         .configure_capsule_admission(&data, &[], true)
@@ -368,7 +400,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
     }
     use elastos_common::CapsuleStatus;
     use elastos_compute::providers::ActivationOutcome;
-    let (_, home, folder, parked) = fixture(true).await;
+    let (_, home, folder, parked) = launch_fixture(true, stop_target_worker_binary()).await;
     let provider = ComponentProvider::new();
     let before = children();
     let v1: CapsuleManifest = serde_json::from_str(&tests::component_manifest_json("spin"))?;
