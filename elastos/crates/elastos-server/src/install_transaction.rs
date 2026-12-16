@@ -110,6 +110,12 @@ struct Journal {
     pending_capsule_records: bool,
 }
 
+impl Journal {
+    fn before_restart(&self) -> bool {
+        self.restart.is_none() && matches!(self.phase, Phase::Staging | Phase::Prepared)
+    }
+}
+
 /// A restart controller keeps this record and the verified rollback until Home is ready.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1019,7 +1025,7 @@ impl InstallTransaction {
         if journal.restart.is_some() {
             return Ok(false);
         }
-        if !matches!(journal.phase, Phase::Staging | Phase::Prepared) {
+        if !journal.before_restart() {
             bail!("Pending release has no controller restart receipt; use its original recovery owner.");
         }
         self.recover()?;
@@ -2051,10 +2057,20 @@ pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyho
     Ok(())
 }
 
-/// A pending Home restart belongs to the retained update controller.
-pub(crate) fn pending_restart_recovery(data_dir: &Path, binary: &Path) -> anyhow::Result<bool> {
-    Ok(read_host_start_journal_at(data_dir, binary)?
-        .is_some_and(|journal| journal.restart.is_some()))
+/// Before restart planning, only a consumed request distinguishes Home from the CLI.
+/// Shipped v2.0.2 hands recovery to the controller only once the restart record
+/// exists (CandidatePending onward). Staging and Prepared without that record
+/// get automatic handoff only after this release's controller is installed.
+/// On v2.0.2, run `elastos update` and then `elastos home --browser` instead.
+pub(crate) fn pending_restart_recovery(
+    data_dir: &Path,
+    binary: &Path,
+    has_active_request: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let Some(journal) = read_host_start_journal_at(data_dir, binary)? else {
+        return Ok(false);
+    };
+    Ok(journal.restart.is_some() || (journal.before_restart() && has_active_request()?))
 }
 
 fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
@@ -2067,7 +2083,7 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
     {
         "An interrupted installation requires recovery. Run install.sh again before starting Home."
     } else {
-        "An interrupted command-line update requires recovery. Run `elastos update` again before starting Home."
+        "An interrupted command-line update requires recovery. Run `elastos update` again. After it succeeds, run `elastos home --browser`."
     }
 }
 

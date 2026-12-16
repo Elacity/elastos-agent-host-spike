@@ -200,7 +200,9 @@ localhost-provider = { path = "../../capsules/localhost-provider" }
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
 
 [features]
-default = ["product-bundle"]
+default = ["product-bundle", "passphrase-unlock"]
+# Passphrase unlock requires Argon2 to clear its internal digest.
+passphrase-unlock = ["argon2/zeroize"]
 product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.

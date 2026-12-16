@@ -653,6 +653,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - name: gba-viewer gate
         run: bash examples/gba-viewer/verify.sh
       - name: stand-in contract journeys
@@ -684,9 +687,11 @@ jobs:
           cargo fetch --locked --manifest-path elastos/Cargo.toml
       # P2-12: the elastos.module.v1 verifier stays buildable inside a wasm32
       # guest, so a capsule's own loader can check every piece it loads.
-      - name: module-record guest verifier builds for wasm32
+      - name: module-record guest load gate runs in Wasm
         working-directory: elastos
-        run: cargo build --locked --offline --target wasm32-unknown-unknown --release -p elastos-module-record-guest
+        run: |
+          cargo build --locked --offline --target wasm32-unknown-unknown --release -p elastos-module-record-guest
+          node --test tests/fixtures/module-record-guest/load-gate.test.mjs
       # Every PR, including spark/*, exercises the generated Bus v2 guest.
       # Keep the full build, admission, presentation and stop assertions in this row.
       - name: generated Bus v2 scaffold journey
@@ -945,6 +950,7 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           for name in \
+            auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
             protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \
