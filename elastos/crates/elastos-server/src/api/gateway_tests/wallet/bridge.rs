@@ -900,6 +900,19 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             assert_eq!(saved()["receipt"]["transaction"]["hash"], hash);
             return;
         }
+        let assert_handoff_retired = async || {
+            assert!(f
+                .control(json!({"action":"add","id":id,"error":4902}))
+                .await
+                .is_none());
+            poll_purchase(state, &owner).await;
+            let next = provider.approvals.lock().await[1].clone();
+            let next_id = next["request_id"].as_str().unwrap();
+            assert_ne!(next_id, id);
+            confirm(next_id, &next).await;
+            let reply = home(next_id, "handoff", handoff_input.clone()).await;
+            assert_eq!(reply["request_id"], next_id);
+        };
         if matches!(case, "purchase_poll" | "completed" | "browser_duplicate") {
             let book = state.browser_internet.bridge.lock().await;
             let handoff = book.handoff(&owner.principal_id).unwrap();
@@ -945,20 +958,9 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             handoff.forwarded(state, &hash, &receipt).await.unwrap();
             drop(book);
             assert!(complete(&f, Some(&hash)).await);
-            assert!(f
-                .control(json!({"action":"add","id":id,"error":4902}))
-                .await
-                .is_none());
-            poll_purchase(state, &owner).await;
-            let next = provider.approvals.lock().await[1].clone();
-            let next_id = next["request_id"].as_str().unwrap();
-            assert_ne!(next_id, id);
-            confirm(next_id, &next).await;
-            let reply = home(next_id, "handoff", handoff_input).await;
-            assert_eq!(reply["request_id"], next_id);
+            assert_handoff_retired().await;
             return;
         }
-        drop(app);
         if case == "cause" {
             let mut body = connector.clone();
             body["transaction_hash"] = json!(hash);
@@ -1023,6 +1025,7 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         }
         if case == "decline_first" {
             assert!(complete(&f, None).await && send().await.is_none());
+            assert_handoff_retired().await;
             return;
         }
         if case == "decline" {
@@ -1056,6 +1059,7 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             f.control(revoke).await.unwrap();
             assert_eq!(saved()["external_dispatch"]["state"], case);
         }
+        drop(app);
         drop(f);
         let fresh = Fixture::new(d, &owner).await;
         install(&fresh).await;
@@ -1920,13 +1924,15 @@ async fn dispatch_sending_and_forwarded_refuse_mismatched_bridge_inputs() {
     h.forwarded(state, &hash, &receipt).await.unwrap();
 }
 
-#[tokio::test]
-async fn dispatch_complete_refuses_a_foreign_home_origin() {
-    let (dir, owner) = setup();
-    let d = dir.path();
-    let (_f, app, _provider, approval, id) = confirmed_metamask_transaction(d, &owner, None).await;
+async fn released_metamask_transaction(
+    d: &FsPath,
+    owner: &TestPasskeyAuthority,
+) -> (Fixture, String, Value) {
+    let (mut f, app, _provider, approval, id) =
+        confirmed_metamask_transaction(d, owner, None).await;
+    f.home = app;
     let connector_token =
-        projection_launch_token_for_authority_context(d, WALLET_METAMASK_CAPSULE_ID, &owner);
+        projection_launch_token_for_authority_context(d, WALLET_METAMASK_CAPSULE_ID, owner);
     let handoff_input = json!({
         "schema":"elastos.home.wallet-connector.effect.request/v1",
         "connector_id":WALLET_METAMASK_CAPSULE_ID,
@@ -1934,7 +1940,7 @@ async fn dispatch_complete_refuses_a_foreign_home_origin() {
     });
     let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
     let result = post_ok(
-        &app,
+        &f.home,
         &path,
         &owner.home_token,
         "http://127.0.0.1:61180",
@@ -1953,6 +1959,62 @@ async fn dispatch_complete_refuses_a_foreign_home_origin() {
         "transaction_hash":hash
     });
     let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+    (f, path, body)
+}
+
+async fn assert_complete_conflict(field: &str, value: Value) {
+    let (dir, owner) = setup();
+    let (f, path, body) = released_metamask_transaction(dir.path(), &owner).await;
+    let dispatch = || {
+        transaction_effect_store_for_test(&f.state, &owner.principal_id)["effects"][0]
+            ["external_dispatch"]
+            .clone()
+    };
+    let before = dispatch();
+    assert_eq!(before["completed"], false);
+    let mut invalid = body.clone();
+    invalid[field] = value;
+    let response = f.home_post(&path, invalid).await;
+    // A later wallet refusal alone cannot prove that Home left the dispatch open.
+    assert_eq!(dispatch(), before, "{field}");
+    assert_eq!(response.status(), StatusCode::CONFLICT, "{field}");
+    assert_eq!(f.home_post(&path, body).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_decline() {
+    assert_complete_conflict("declined", json!(true)).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_signature() {
+    assert_complete_conflict("signature", json!(format!("0x{}", "ab".repeat(65)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_signature_type() {
+    assert_complete_conflict("signature_type", json!("personal_sign")).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_hash_with_public_key() {
+    assert_complete_conflict("public_key", json!(format!("0x02{}", "ab".repeat(32)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_mismatched_payload_hash() {
+    assert_complete_conflict("payload_hash", json!(format!("0x{}", "ab".repeat(32)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_mismatched_signer() {
+    assert_complete_conflict("signer", json!(format!("0x{}", "ab".repeat(20)))).await;
+}
+
+#[tokio::test]
+async fn dispatch_complete_refuses_a_foreign_home_origin() {
+    let (dir, owner) = setup();
+    let (f, path, body) = released_metamask_transaction(dir.path(), &owner).await;
     // The handoff was released from the 127.0.0.1 Home origin; the same
     // request addressed to localhost binds a different origin and must
     // conflict instead of completing.
@@ -1963,16 +2025,8 @@ async fn dispatch_complete_refuses_a_foreign_home_origin() {
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let r = app.clone().oneshot(wrong).await.unwrap();
+    let r = f.home.clone().oneshot(wrong).await.unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
     // The approval is still open, so the correctly addressed request completes.
-    let right = test_browser_request(HOST, "http://127.0.0.1:61180")
-        .method("POST")
-        .uri(&path)
-        .header("x-elastos-home-token", &owner.home_token)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let r = app.clone().oneshot(right).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(f.home_post(&path, body).await.status(), StatusCode::OK);
 }
