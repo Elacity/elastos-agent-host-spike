@@ -11,7 +11,7 @@ use elastos_runtime::provider::ProviderRegistry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::carrier::{configured_carrier_ticket, decode_ticket_endpoints};
+use crate::carrier::{decode_ticket_endpoints, local_carrier_connect_ticket};
 use crate::collaboration_config::{create_owner_only_file, read_owner_only_file};
 use crate::collaboration_profile_authority::load_profile_authority;
 use crate::custody_consent::CustodyWriteGuard;
@@ -2196,7 +2196,7 @@ fn stopped_tombstone(data_dir: &Path, root_path: &str, now: u64) -> anyhow::Resu
 /// that node is the one the descriptor routes to.
 fn node_address(node: &ServedNode, carrier: Option<&iroh::Endpoint>) -> Option<String> {
     let routed_to = peer_did(&node.descriptor.transport)?;
-    let ticket = configured_carrier_ticket(carrier?)?;
+    let ticket = local_carrier_connect_ticket(carrier?);
     if ticket_peer_did(&ticket)? != routed_to {
         tracing::warn!("custody node details route to another Carrier node than this Home's");
         return None;

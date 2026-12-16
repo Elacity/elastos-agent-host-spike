@@ -3608,7 +3608,7 @@ pub(super) mod carrier {
         };
         let result = result
             .as_ref()
-            .map(|session| session.as_ref().map(|s| &s.did));
+            .map(|session| session.as_ref().and_then(CarrierSession::did));
         let report = (LISTENER.take(), result.map_err(|e| format!("{e:#}")));
         fs::write("observed", serde_json::to_vec(&report).unwrap()).unwrap();
     }

@@ -23,6 +23,7 @@ use elastos_server::api::browser_engine_protocol::{
 };
 use elastos_server::binaries;
 use elastos_server::carrier::configured_carrier_bind_addr;
+use elastos_server::content::ContentProvider;
 use elastos_server::documents::DocumentsProvider;
 use elastos_server::sources::{default_data_dir, local_session_owner};
 use elastos_server::{api, fetcher, ownership};
@@ -32,8 +33,7 @@ use serde::{Deserialize, Serialize};
 mod carrier_start;
 mod did_start;
 mod object;
-use carrier_start::carrier_peer_attestation_exchange_config_from_env;
-pub(crate) use carrier_start::{register_content_plane, start_carrier_plane};
+use carrier_start::{carrier_peer_attestation_exchange_config_from_env, start_owned_carrier_plane};
 #[cfg(test)]
 pub(crate) use did_start::did_provider_bridge_config;
 use did_start::start_did_provider;
@@ -1016,6 +1016,27 @@ pub(crate) fn setup_gateway_infrastructure() -> InfrastructureSetup<'static> {
 // must fail closed can, while the runtime host keeps warning and degrading.
 // ---------------------------------------------------------------------------
 
+/// Register the in-process content plane: the `content` scheme provider and
+/// the `elastos://content` sub-provider a Carrier replica receive dispatches
+/// to for `import_exact`.
+pub(crate) async fn register_content_plane(
+    provider_registry: &Arc<provider::ProviderRegistry>,
+    data_dir: &Path,
+) -> anyhow::Result<Arc<ContentProvider>> {
+    let content_provider = Arc::new(ContentProvider::new(
+        data_dir.to_path_buf(),
+        Arc::downgrade(provider_registry),
+    ));
+    claims::register_builtin(provider_registry, "content", content_provider.clone()).await?;
+    provider_registry
+        .register_sub_provider("content", content_provider.clone())
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!("failed to register elastos://content sub-provider: {err}")
+        })?;
+    Ok(content_provider)
+}
+
 /// One kubo node this host's own kubo must stay peered with.
 ///
 /// Wire-identical to one element of the ipfs-provider's `extra.peering`
@@ -1374,6 +1395,29 @@ pub(crate) async fn register_chain_provider_plane(
         .register_sub_provider("chain", chain_provider)
         .await
         .map_err(|err| anyhow::anyhow!("failed to register elastos://chain sub-provider: {err}"))
+}
+
+/// Start the Carrier node and wire it as the registry's provider invoker, so
+/// inbound `provider_invoke` frames dispatch into this registry and outbound
+/// invocations can route over Carrier.
+pub(crate) async fn start_carrier_plane(
+    provider_registry: &Arc<provider::ProviderRegistry>,
+    signing_key: &ed25519_dalek::SigningKey,
+    did: &str,
+    data_dir: &Path,
+    bind_addr: Option<std::net::SocketAddr>,
+    community_bootstrap_node_ids: &[String],
+) -> anyhow::Result<elastos_server::carrier::CarrierNode> {
+    let (node, _) = start_owned_carrier_plane(
+        provider_registry,
+        signing_key,
+        did,
+        data_dir,
+        bind_addr,
+        community_bootstrap_node_ids,
+    )
+    .await?;
+    Ok(node)
 }
 
 async fn serve_capability_store(
@@ -2344,7 +2388,7 @@ async fn setup_server_infrastructure_impl(
         )
         .await
         {
-            Ok((carrier_node, _)) => {
+            Ok(carrier_node) => {
                 let gossip_provider: Arc<dyn provider::Provider> =
                     Arc::new(elastos_server::carrier::CarrierGossipProvider::new(
                         carrier_node.gossip_state.clone(),

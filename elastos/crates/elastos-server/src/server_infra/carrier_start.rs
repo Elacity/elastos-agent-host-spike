@@ -1,33 +1,11 @@
-//! Native content and Carrier startup shared by the CLI and managed tests.
+//! Carrier startup shared by the CLI and managed Runtime.
 use elastos_runtime::provider;
-use elastos_server::{content::ContentProvider, provider_claims as claims};
 use std::{path::Path, sync::Arc};
-
-/// Register the in-process content plane: the `content` scheme provider and
-/// the `elastos://content` sub-provider a Carrier replica receive dispatches
-/// to for `import_exact`.
-pub(crate) async fn register_content_plane(
-    provider_registry: &Arc<provider::ProviderRegistry>,
-    data_dir: &Path,
-) -> anyhow::Result<Arc<ContentProvider>> {
-    let content_provider = Arc::new(ContentProvider::new(
-        data_dir.to_path_buf(),
-        Arc::downgrade(provider_registry),
-    ));
-    claims::register_builtin(provider_registry, "content", content_provider.clone()).await?;
-    provider_registry
-        .register_sub_provider("content", content_provider.clone())
-        .await
-        .map_err(|err| {
-            anyhow::anyhow!("failed to register elastos://content sub-provider: {err}")
-        })?;
-    Ok(content_provider)
-}
 
 /// Start the Carrier node and wire it as the registry's provider invoker, so
 /// inbound `provider_invoke` frames dispatch into this registry and outbound
 /// invocations can route over Carrier.
-pub(crate) async fn start_carrier_plane(
+pub(super) async fn start_owned_carrier_plane(
     provider_registry: &Arc<provider::ProviderRegistry>,
     signing_key: &ed25519_dalek::SigningKey,
     did: &str,

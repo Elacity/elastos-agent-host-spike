@@ -9,9 +9,7 @@ mod chain_config;
 mod did_start;
 mod managed;
 mod object;
-use carrier_start::{
-    carrier_peer_attestation_exchange_config_from_env, register_content_plane, start_carrier_plane,
-};
+use carrier_start::{carrier_peer_attestation_exchange_config_from_env, start_owned_carrier_plane};
 use chain_config::{
     chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
 };
@@ -66,7 +64,7 @@ mod managed_tests {
         let (signer, did) = elastos_identity::load_existing_did(&root)?;
         let config = load_and_accept_collaboration_startup_configuration(&root)?;
         let registry = Arc::new(ProviderRegistry::new());
-        let (node, _) = super::start_carrier_plane(
+        let (node, _) = super::start_owned_carrier_plane(
             &registry,
             &signer,
             &did,

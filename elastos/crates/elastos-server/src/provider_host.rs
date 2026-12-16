@@ -422,7 +422,7 @@ pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderH
         );
     }
 
-    let (carrier_node, _) = server_infra::start_carrier_plane(
+    let carrier_node = server_infra::start_carrier_plane(
         &registry,
         &signing_key,
         &did,
