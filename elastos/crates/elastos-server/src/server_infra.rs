@@ -30,6 +30,15 @@ use elastos_server::{api, fetcher, ownership};
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
+mod carrier_start;
+mod did_start;
+mod object;
+use carrier_start::{carrier_peer_attestation_exchange_config_from_env, start_owned_carrier_plane};
+#[cfg(test)]
+pub(crate) use did_start::did_provider_bridge_config;
+use did_start::start_did_provider;
+use object::object_provider_bridge_config;
+
 pub(crate) struct ServerInfrastructure {
     pub(crate) audit_log: Arc<primitives::audit::AuditLog>,
     pub(crate) session_registry: Arc<session::SessionRegistry>,
@@ -120,54 +129,12 @@ use elastos_server::protected_content_runtime::derive_protected_content_runtime_
 #[cfg(all(test, unix))]
 use managed_tests::derive_protected_content_runtime_issuer;
 
-fn chain_provider_bridge_config_without_protected_network(
-    runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
-) -> provider::BridgeProviderConfig {
-    #[cfg(all(test, unix))]
-    managed_tests::observe_chain_issuer(runtime_operation_issuer);
-    provider::BridgeProviderConfig {
-        extra: serde_json::json!({
-            "protected_content_runtime_issuer": format!(
-                "0x{}",
-                hex::encode(runtime_operation_issuer.as_bytes())
-            )
-        }),
-        ..Default::default()
-    }
-}
-
-fn chain_provider_bridge_config(
-    data_dir: &Path,
-    runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
-) -> anyhow::Result<provider::BridgeProviderConfig> {
-    let protected_content_config =
-        elastos_server::protected_content_runtime::load_runtime_protected_content_chain_provider_config(
-            data_dir,
-        )?;
-    let mut config =
-        chain_provider_bridge_config_without_protected_network(runtime_operation_issuer);
-    if let Some(protected_content_config) = protected_content_config {
-        config.extra["protected_content_network"] =
-            protected_content_config.protected_content_network().clone();
-    }
-    Ok(config)
-}
-
-fn chain_provider_protected_startup_config(
-    data_dir: &Path,
-    runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
-) -> Option<provider::BridgeProviderConfig> {
-    match chain_provider_bridge_config(data_dir, runtime_operation_issuer) {
-        Ok(config) if config.extra.get("protected_content_network").is_some() => Some(config),
-        Ok(_) => None,
-        Err(_) => {
-            tracing::warn!(
-                "Protected-content Chain configuration is invalid; protected operations remain unavailable"
-            );
-            None
-        }
-    }
-}
+mod chain_config;
+#[cfg(unix)]
+use chain_config::chain_provider_bridge_config;
+use chain_config::{
+    chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
+};
 
 #[cfg(all(test, unix))]
 fn media_provider_root_dir(data_dir: &Path) -> PathBuf {
@@ -460,39 +427,6 @@ fn prepare_wallet_storage_parent(wallet_root: &Path) -> anyhow::Result<()> {
         )
     })?;
     Ok(())
-}
-
-/// Object-provider init config. The encryption field is empty.
-///
-/// `init` reads `base_path` and the public runtime DID in `extra.runtime_did`.
-/// Existing object bytes are not encrypted under Home's device key. The child
-/// is confined to its file roots, so it cannot open `identity/device.key`.
-/// Home passes that public DID in the init config. There is no runtime-did file.
-/// The helper receives no signing key. A missing DID refuses the spawn.
-fn object_provider_bridge_config(
-    data_dir: &Path,
-    device_key: &[u8; 32],
-) -> anyhow::Result<provider::BridgeProviderConfig> {
-    #[cfg(all(test, unix))]
-    managed_tests::observe_object_key(device_key);
-    let (_, did) = elastos_identity::derive_did(device_key);
-    object_config_for_did(data_dir, &did)
-}
-
-fn object_config_for_did(
-    data_dir: &Path,
-    did: &str,
-) -> anyhow::Result<provider::BridgeProviderConfig> {
-    if elastos_identity::decode_did_key(did).is_err() {
-        anyhow::bail!("no public runtime DID");
-    }
-    Ok(provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: Default::default(),
-        extra: elastos_server::library::object_helper_init_extra(did),
-    })
 }
 
 /// Wallet-provider init config. The encryption field is empty.
@@ -1032,8 +966,16 @@ fn startup_data_dir() -> PathBuf {
 // Only the fixture supplies a verified endpoint until the installer handoff exists.
 #[cfg(all(test, unix))]
 mod managed;
+
+// Only the CLI test target has the legacy server startup entry points.
+#[cfg(all(test, unix))]
+macro_rules! cli_only {
+    ($($item:item)*) => { $($item)* };
+}
 #[cfg(all(test, unix))]
 mod managed_tests;
+#[cfg(all(test, unix))]
+include!("server_infra/chain_receipt_tests.rs");
 
 // Each composition exposes a small Send future. The startup implementation,
 // including model refresh settlement, proves Send once at this boundary.
@@ -1466,24 +1408,16 @@ pub(crate) async fn start_carrier_plane(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> anyhow::Result<elastos_server::carrier::CarrierNode> {
-    let carrier_node = elastos_server::carrier::start_carrier_node_with_registry_bound(
+    let (node, _) = start_owned_carrier_plane(
+        provider_registry,
         signing_key,
         did,
-        data_dir.to_path_buf(),
-        Some(Arc::downgrade(provider_registry)),
+        data_dir,
         bind_addr,
         community_bootstrap_node_ids,
     )
     .await?;
-    provider_registry
-        .set_carrier_invoker(Arc::new(
-            elastos_server::carrier::CarrierProviderInvoker::with_carrier_node_and_registry(
-                &carrier_node,
-                Arc::downgrade(provider_registry),
-            ),
-        ))
-        .await;
-    Ok(carrier_node)
+    Ok(node)
 }
 
 async fn serve_capability_store(
@@ -1493,97 +1427,6 @@ async fn serve_capability_store(
         .await
         .map(Arc::new)
         .map_err(|err| anyhow::anyhow!("capability store unavailable: {err}"))
-}
-
-/// DID-provider init config.
-///
-/// The child receives the device signing seed and the existing
-/// `elastos-did-storage` key. It does not receive the raw device key.
-/// The local below is the storage-key hex. It is not the raw device key.
-/// Its name is the authority-census needle for the row
-/// `elastos-server/src/server_infra.rs` / `did_provider_bridge_config` /
-/// `encryption_key: device_key_hex` in `home_held_authority`.
-pub(crate) fn did_provider_bridge_config(
-    data_dir: &Path,
-    device_key: &[u8; 32],
-) -> provider::BridgeProviderConfig {
-    let signing_seed = elastos_identity::derive_did_seed(device_key);
-    let storage_key = elastos_identity::derive_storage_key(device_key);
-    #[cfg(all(test, unix))]
-    managed_tests::did::derived(&signing_seed, &storage_key);
-    let device_key_hex = hex::encode(storage_key);
-    provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: device_key_hex.into(),
-        extra: serde_json::json!({
-            "signing_seed": hex::encode(signing_seed),
-        }),
-    }
-}
-
-async fn start_did_provider(
-    data_dir: &Path,
-    provider_registry: &provider::ProviderRegistry,
-    device_key: &[u8; 32],
-) -> anyhow::Result<Option<Arc<provider::ProviderBridge>>> {
-    // Refuse a symlink root before admission reads the signed release through it.
-    if std::fs::symlink_metadata(data_dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let Some(admitted) = binaries::AdmittedProvider::admit(data_dir, "did-provider")? else {
-        return Ok(None);
-    };
-    let data_dir_metadata = std::fs::symlink_metadata(data_dir).with_context(|| {
-        format!(
-            "failed to inspect DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    if data_dir_metadata.file_type().is_symlink() {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let confined_data_dir = std::fs::canonicalize(data_dir).with_context(|| {
-        format!(
-            "failed to resolve DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    let did_config = did_provider_bridge_config(&confined_data_dir, device_key);
-    // The bridge re-checks the admitted signed digest at spawn and starts the
-    // bytes it checked.
-    let checked = admitted
-        .checked_executable(data_dir)
-        .map_err(anyhow::Error::msg)?;
-    let confined = provider::ProviderBridge::spawn_confined(
-        admitted.key(),
-        admitted.authority(),
-        &checked,
-        &confined_data_dir.join("did"),
-        did_config,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("Failed to spawn did-provider: {err}"))?;
-    let bridge = Arc::clone(confined.bridge());
-    let provider: Arc<dyn provider::Provider> =
-        Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
-    #[cfg(all(test, unix))]
-    managed_tests::did::launched();
-    if let Err(registration_error) = provider_registry
-        .register_sub_provider("did", provider)
-        .await
-    {
-        let shutdown_error = bridge.shutdown().await.err();
-        if let Some(shutdown_error) = shutdown_error {
-            anyhow::bail!(
-                "Failed to register elastos://did sub-provider: {registration_error}; shutdown failed: {shutdown_error}"
-            );
-        }
-        anyhow::bail!("Failed to register elastos://did sub-provider: {registration_error}");
-    }
-    tracing::info!("did-provider capsule from {}", admitted.path().display());
-    Ok(Some(bridge))
 }
 
 async fn start_did_provider_for_server(
@@ -2952,39 +2795,6 @@ pub(crate) fn availability_provider_config_from_env() -> Option<serde_json::Valu
     Some(serde_json::json!({
         "targets": [target]
     }))
-}
-
-fn carrier_peer_attestation_exchange_config_from_env() -> Option<serde_json::Value> {
-    if let Ok(raw) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG") {
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => return Some(value),
-            Err(err) => {
-                tracing::warn!(
-                    "Ignoring invalid ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG JSON: {}",
-                    err
-                );
-                return None;
-            }
-        }
-    }
-
-    let url = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_URL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())?;
-    let mut config = serde_json::json!({ "url": url });
-    if let Ok(value) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_AUTHORIZATION") {
-        let value = value.trim();
-        if !value.is_empty() {
-            config["authorization"] = serde_json::Value::String(value.to_string());
-        }
-    }
-    if let Ok(value) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_TIMEOUT_SECS") {
-        if let Ok(timeout_secs) = value.trim().parse::<u64>() {
-            config["timeout_secs"] = serde_json::Value::from(timeout_secs);
-        }
-    }
-    Some(config)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4547,12 +4357,15 @@ fn main() {
     #[test]
     fn did_caller_has_one_confined_start_and_no_plain_spawn() {
         let source = include_str!("server_infra.rs");
-        let start = source.find("async fn start_did_provider(").unwrap();
+        let startup = include_str!("server_infra/did_start.rs");
+        let start = source
+            .find("async fn start_did_provider_for_server(")
+            .unwrap();
         let end = source[start..]
             .find("\n    if spawn_host_providers {")
             .unwrap()
             + start;
-        let block = &source[start..end];
+        let block = format!("{startup}{}", &source[start..end]);
         assert_eq!(
             block
                 .matches("AdmittedProvider::admit(data_dir, \"did-provider\")")

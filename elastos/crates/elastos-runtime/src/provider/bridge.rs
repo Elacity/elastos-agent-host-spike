@@ -160,7 +160,7 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
-    /// Provider transport has ended; retries only owe engine settlement.
+    /// The fork is gone. Shutdown still owns resolver and engine cleanup.
     fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
@@ -1705,7 +1705,7 @@ impl ProviderBridge {
             .unwrap_or_else(|err| err.into_inner()) = Some(resolver);
     }
 
-    fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
+    pub(super) fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
         self.chain_resolver
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1765,7 +1765,8 @@ impl ProviderBridge {
                 }
             }
         }
-        self.shutdown_completed
+        // The host bridge still owns the resolver and its replacement.
+        self.fork_reaped
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -3084,50 +3085,14 @@ impl ProviderBridge {
             return Ok(());
         }
         let mut child_guard = self.child.lock().await;
+        // Attached and spawned providers use the same timed Shutdown.
+        // Only the latter also need a child wait.
+        let shutdown_result = self.protocol_shutdown().await;
         let Some(child) = child_guard.as_mut() else {
-            if self
-                .shutdown_completed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                // The child was already reaped (or the protocol shutdown was
-                // already delivered): shutdown is idempotent.
-                return Ok(());
-            }
-            // Never had a child process: the transport is the only handle on
-            // the provider, so the protocol shutdown must still be delivered
-            // for an attached provider to stop cleanly.
-            let result = tokio::time::timeout(
-                self.shutdown_timeout,
-                self.request_raw(ProviderRequest::Shutdown),
-            )
-            .await
-            .map_err(|_| BridgeError::Timeout)
-            .and_then(|result| result)
-            .and_then(|response| match response {
-                ProviderResponse::Ok { .. } => Ok(()),
-                ProviderResponse::Error { code, message } => {
-                    Err(BridgeError::Provider { code, message })
-                }
-            });
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
-            return result;
+            return shutdown_result;
         };
-
-        let shutdown_result = tokio::time::timeout(
-            self.shutdown_timeout,
-            self.request_raw(ProviderRequest::Shutdown),
-        )
-        .await
-        .map_err(|_| BridgeError::Timeout)
-        .and_then(|result| result)
-        .and_then(|response| match response {
-            ProviderResponse::Ok { .. } => Ok(()),
-            ProviderResponse::Error { code, message } => {
-                Err(BridgeError::Provider { code, message })
-            }
-        });
-
         let protocol_error = shutdown_result.err();
         let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
             Ok(Ok(status)) => {
@@ -3604,6 +3569,85 @@ mod tests {
 
     // Every delayed-reap test owns the same process-global fence hook.
     use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
+
+    #[tokio::test]
+    async fn non_chain_shutdown_after_abandon_is_idempotent() {
+        use std::sync::atomic::Ordering::Acquire;
+        let (output, mut peer) = tokio::io::duplex(256);
+        let bridge = ProviderBridge::from_io(tokio::io::empty(), output);
+        assert!(bridge.chain_resolver().is_none());
+        *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+        bridge.abandon_child_for_restart().await;
+        assert!(bridge.fork.lock().await.is_none());
+        assert!(bridge.fork_reaped.load(Acquire));
+        let (first, second) = tokio::join!(bridge.shutdown(), bridge.shutdown());
+        first.unwrap();
+        second.unwrap();
+        assert!(bridge.shutdown_completed.load(Acquire));
+        drop(bridge);
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut bytes)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty(), "Shutdown wrote to a retired helper");
+    }
+
+    // Exercise both exit notifications independently of the native launcher.
+    #[tokio::test]
+    async fn chain_watch_follows_the_replacement_until_permanent_exit() {
+        use super::super::{chain_resolver::ChainResolver, ProviderRegistry};
+        use std::sync::atomic::Ordering::Acquire;
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = ChainResolver::prepare(
+            "chain-provider",
+            &committed_authority("chain"),
+            &CheckedExecutable::refused(dir.path(), "fixture".into()),
+            dir.path(),
+            &ProviderConfig::default(),
+            None,
+        );
+        let child = |response: &'static [u8]| async move {
+            let bridge = Arc::new(ProviderBridge::from_io(response, tokio::io::sink()));
+            *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+            bridge
+        };
+        let host = child(b"").await;
+        let next = child(b"{\"status\":\"ok\",\"data\":42}\n").await;
+        host.install_chain_resolver(resolver.clone());
+        let registry = ProviderRegistry::new();
+        let provider = CapsuleProvider::with_scheme(host.clone(), "chain");
+        registry
+            .register_sub_provider("chain", Arc::new(provider))
+            .await
+            .unwrap();
+        let stopped = host.chain_stopped();
+        tokio::pin!(stopped);
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("live helper"),
+            () = resolver.replace_for_test(&host, next.clone()) => {}
+        }
+        let call = serde_json::json!({"op":"networks"});
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("replacement retired"),
+            reply = registry.send_raw("chain", &call) => assert_eq!(reply.unwrap()["data"], 42),
+        }
+        assert_eq!(registry.sub_provider_schemes().await, ["chain"]);
+        next.abandon_child_for_restart().await;
+        assert!(next.fork_reaped.load(Acquire));
+        assert!(!next.shutdown_completed.load(Acquire));
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
+                .await
+                .unwrap(),
+            Some(())
+        );
+        // Unregister shuts down the host and its resolver's replacement.
+        registry.unregister_sub_provider("chain").await.unwrap();
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        assert!(next.shutdown_completed.load(Acquire));
+    }
 
     fn sleeping_reap_child() -> libc::pid_t {
         // Resolve the bound before fork: only signal-safe syscalls run in the child.
@@ -4109,7 +4153,6 @@ mod tests {
                 base_path: "/tmp".into(),
                 allowed_paths: vec!["*".into()],
                 read_only: false,
-                encryption_key: Default::default(),
                 ..Default::default()
             },
         };
@@ -4452,6 +4495,111 @@ mod tests {
                 .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
             "background and playback calls must not gain per-call INFO noise"
         );
+    }
+
+    mod request_buffer {
+        use super::*;
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::io::Write;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+        use std::task::{Context, Poll};
+
+        struct Probe;
+        #[global_allocator]
+        static ALLOCATOR: Probe = Probe;
+        static WATCHED: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static LENGTH: AtomicUsize = AtomicUsize::new(0);
+        static WIPED: AtomicBool = AtomicBool::new(false);
+
+        // SAFETY: System owns every allocation. Only the test below registers
+        // a live buffer. Inspect its initialized prefix before freeing it,
+        // without allocating or panicking inside the allocator.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                if WATCHED.load(SeqCst) == ptr {
+                    WATCHED.store(std::ptr::null_mut(), SeqCst);
+                    let len = LENGTH.load(SeqCst);
+                    let wiped = len <= layout.size()
+                        && unsafe { std::slice::from_raw_parts(ptr, len) }
+                            .iter()
+                            .all(|&b| b == 0);
+                    WIPED.store(wiped, SeqCst);
+                }
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        fn watch(bytes: &[u8]) {
+            assert!(bytes.windows(64).any(|w| w == [b'a'; 64]));
+            LENGTH.store(bytes.len(), SeqCst);
+            WATCHED.store(bytes.as_ptr().cast_mut(), SeqCst);
+        }
+
+        fn assert_wiped(stage: &str) {
+            assert!(WATCHED.load(SeqCst).is_null(), "{stage}: buffer retained");
+            assert!(
+                WIPED.swap(false, SeqCst),
+                "{stage}: buffer released without wiping"
+            );
+        }
+
+        // Watch the actual Init write too, so bypassing RequestBuffer in
+        // send_json_line fails even if the buffer still works in isolation.
+        impl AsyncWrite for Probe {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if bytes != b"\n" {
+                    // Serializing Init consumes the original key. Its allocation
+                    // must be wiped before the bridge writes the wire copy.
+                    assert_wiped("Init key");
+                    watch(bytes);
+                }
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[tokio::test]
+        async fn wipes_each_growth_and_final_allocation_before_free() {
+            let mut buffer = RequestBuffer(vec![b'a'; 64].into());
+            for _ in 0..2 {
+                let padding = vec![b'b'; buffer.0.capacity()];
+                watch(&buffer.0);
+                buffer.write_all(&padding).unwrap();
+                assert_wiped("growth");
+            }
+            watch(&buffer.0);
+            drop(buffer);
+            assert_wiped("drop");
+
+            let bridge = ProviderBridge::from_io(&b"{\"status\":\"ok\"}\n"[..], Probe);
+            let config = ProviderConfig {
+                encryption_key: "a".repeat(64).into(),
+                extra: serde_json::json!({"padding": "b".repeat(512)}),
+                ..Default::default()
+            };
+            watch(config.encryption_key.as_bytes());
+            bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+            assert_wiped("Init wire");
+        }
     }
 
     #[tokio::test]

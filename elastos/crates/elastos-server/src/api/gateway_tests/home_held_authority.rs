@@ -1386,7 +1386,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/protected_content_runtime/custody.rs",
-        "register_protected_content_decrypt_provider",
+        "register_protected_content_decrypt_provider_checked",
         "require_isolated_provider",
         1,
         mark("dkm", "decrypt spawn", "decrypt provider", "The decrypt provider is spawned through the generic bridge"),
@@ -1584,7 +1584,7 @@ fn rows() -> Vec<HeldRow> {
         ),
     ),
     row(
-        "elastos-server/src/server_infra.rs",
+        "elastos-server/src/server_infra/did_start.rs",
         "did_provider_bridge_config",
         "encryption_key: device_key_hex",
         1,

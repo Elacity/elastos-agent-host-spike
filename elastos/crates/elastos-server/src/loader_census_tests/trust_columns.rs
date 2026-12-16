@@ -554,7 +554,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
-            function: "register_protected_content_decrypt_provider",
+            function: "register_protected_content_decrypt_provider_checked",
             call: "ProviderBridge::spawn",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
@@ -936,8 +936,8 @@ fn columns() -> Vec<TrustColumn> {
         // verify_installed_component_start and pins that signed digest.
         // A Home with no signed digest, including dev_mode, is refused.
         TrustColumn {
-            file: "elastos-server/src/server_infra.rs",
-            function: "start_did_provider",
+            file: "elastos-server/src/server_infra/did_start.rs",
+            function: "spawn_did_provider",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
             trust_root: "release-signature",
@@ -1531,16 +1531,17 @@ fn caller_paths() -> Vec<CallerPath> {
         },
         CallerPath {
             row_file: runtime,
-            row_function: "register_protected_content_decrypt_provider",
-            caller_file: infra,
-            caller_function: "setup_server_infrastructure_impl",
-            check: Some(
-                [
-                    "verify_provider_",
-                    "binary(\"protected-content-decrypt-provider\"",
-                ]
-                .concat(),
-            ),
+            row_function: "register_protected_content_decrypt_provider_checked",
+            caller_file: runtime,
+            caller_function: "register_protected_content_decrypt_provider",
+            check: Some("checked_native_provider(binary_path)".into()),
+        },
+        CallerPath {
+            row_file: runtime,
+            row_function: "register_protected_content_decrypt_provider_checked",
+            caller_file: "elastos-server/src/server_infra/managed/issuer.rs",
+            caller_function: "register_decrypt_provider",
+            check: Some("self.decrypt_selection(home)).await??".into()),
         },
         CallerPath {
             row_file: infra,
@@ -1662,6 +1663,14 @@ fn assert_legacy_launchers_unreachable(sources: &BTreeMap<String, String>) {
 }
 
 fn assert_caller_paths(sources: &BTreeMap<String, String>) {
+    // Only legacy setup may enter the decrypt registration by path.
+    assert_eq!(
+        production_callers(sources, "register_protected_content_decrypt_provider"),
+        BTreeSet::from([(
+            "elastos-server/src/server_infra.rs".into(),
+            "setup_server_infrastructure_impl".into(),
+        )])
+    );
     let paths = caller_paths();
     for row in paths
         .iter()
@@ -1886,6 +1895,41 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
     // a changed site.
     for (file, function, expression, expected) in [
         (
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            [
+                "verify_provider_",
+                "binary(\"protected-content-decrypt-provider\"",
+            ]
+            .concat(),
+            1,
+        ),
+        // Runtime verifies the signed release. Home carries its pin to the bridge.
+        (
+            "elastos-server/src/server_infra/managed/issuer.rs",
+            "serve_decrypt",
+            "setup::verify_signed_component_pin(&self.root, PROVIDER, &path)?".to_string(),
+            1,
+        ),
+        (
+            "elastos-server/src/server_infra/managed/issuer.rs",
+            "decrypt_selection",
+            "verify_signed_component_pin".to_string(),
+            0,
+        ),
+        (
+            "elastos-server/src/server_infra/managed/issuer.rs",
+            "decrypt_selection",
+            "CheckedExecutable::pinned(&path, &trust.helper_cid)".to_string(),
+            1,
+        ),
+        (
+            "elastos-server/src/protected_content_runtime/custody.rs",
+            "register_protected_content_decrypt_provider_checked",
+            ["ProviderBridge::", "spawn(\n            &helper,"].concat(),
+            1,
+        ),
+        (
             "elastos-server/src/main.rs",
             "open_browser",
             ["Command::", "new(cmd)"].concat(),
@@ -1914,8 +1958,8 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             0,
         ),
         (
-            "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "elastos-server/src/server_infra/did_start.rs",
+            "spawn_did_provider",
             ["ProviderBridge::", "spawn_confined("].concat(),
             1,
         ),

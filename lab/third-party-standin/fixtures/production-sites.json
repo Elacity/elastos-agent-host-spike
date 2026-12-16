@@ -543,7 +543,7 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs",
-      "function": "register_protected_content_decrypt_provider",
+      "function": "register_protected_content_decrypt_provider_checked",
       "label": "register_runtime_provider_target"
     },
     {
@@ -638,8 +638,38 @@
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/server_infra.rs",
-      "function": "start_did_provider",
+      "file": "elastos/crates/elastos-server/src/server_infra/did_start.rs",
+      "function": "register_did_provider",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/carrier.rs",
+      "function": "install_availability",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/carrier.rs",
+      "function": "serve_carrier",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
+      "function": "publish_chain",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/proxy.rs",
+      "function": "follow_chain",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/proxy.rs",
+      "function": "follow_did",
       "label": "register_sub_provider"
     },
     {

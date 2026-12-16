@@ -5,27 +5,61 @@ use elastos_server::managed::{CarrierEvent, CarrierOpen, CarrierStatus, Membersh
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+const STARTUP_WAIT: Duration = Duration::from_secs(10);
 
 async fn receive<T: serde::de::DeserializeOwned>(stream: &mut BufReader<UnixStream>) -> Result<T> {
     let mut frame = stream.take(512);
-    let bytes = tokio::time::timeout(Duration::from_secs(10), proxy::line(&mut frame)).await??;
+    let bytes = proxy::line(&mut frame).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+// The session owns the channel even after the follower publishes the route.
+type Route = (String, BufReader<UnixStream>);
+pub(in crate::server_infra) struct CarrierSession(watch::Receiver<Option<Route>>);
+
+impl CarrierSession {
+    pub(in crate::server_infra) fn did(&self) -> Option<String> {
+        self.0.borrow().as_ref().map(|(did, _)| did.clone())
+    }
+}
+
+async fn status(channel: &mut BufReader<UnixStream>, runtime: Peer) -> Result<CarrierStatus> {
+    let event: CarrierEvent = receive(channel).await?;
+    ensure!(event.runtime == runtime, "wrong Carrier response");
+    if let CarrierStatus::Online { did } | CarrierStatus::Community { did, .. } = &event.status {
+        elastos_identity::decode_did_key(did)?;
+    }
+    Ok(event.status)
+}
+
+async fn ready(mut channel: BufReader<UnixStream>, runtime: Peer) -> Result<Option<Route>> {
+    match status(&mut channel, runtime).await? {
+        CarrierStatus::Online { did } | CarrierStatus::Community { did, .. } => {
+            Ok(Some((did, channel)))
+        }
+        CarrierStatus::Unavailable => Ok(None),
+        CarrierStatus::Failed => anyhow::bail!("Configured Carrier listener could not start"),
+    }
+}
+
 impl Endpoint {
-    pub(super) async fn accept_carrier(&self) -> Result<BufReader<UnixStream>> {
+    pub(super) async fn accept_carrier(self) -> Result<BufReader<UnixStream>> {
+        let expected = self.peer;
         let mut channel = self.chain_stream()?;
-        let CarrierOpen::Carrier { home } = receive(&mut channel).await?;
-        ensure!(home == self.peer, "wrong Carrier peer");
+        let CarrierOpen::Carrier { home } = timeout(STARTUP_WAIT, receive(&mut channel)).await??;
+        ensure!(home == expected, "wrong Carrier peer");
         Ok(channel)
     }
 
-    /// Keep this endpoint open for the lifetime of the Home generation.
     pub(in crate::server_infra) async fn follow_carrier(
-        &self,
+        self,
         home: Peer,
-    ) -> Result<Option<String>> {
-        Peer::check_pair(self.peer, home)?;
+    ) -> Result<Option<CarrierSession>> {
+        let runtime = self.peer;
+        Peer::check_pair(runtime, home)?;
         #[cfg(test)]
         {
             use super::super::managed_tests::carrier::{LegacyHome, RESTORE};
@@ -35,32 +69,46 @@ impl Endpoint {
                 return LegacyHome::follow_carrier(self, home).await;
             }
         }
-        let (_, status) = self.open_carrier(home).await?;
-        match status {
-            CarrierStatus::Online { did } | CarrierStatus::Community { did, .. } => Ok(Some(did)),
-            CarrierStatus::Unavailable => Ok(None),
-            CarrierStatus::Failed => anyhow::bail!("Configured Carrier listener could not start"),
+        let channel = self.open_carrier(home).await?;
+        // Keep the same read across the deadline, including any partial frame.
+        let mut response = Box::pin(ready(channel, runtime));
+        let (publish, route) = watch::channel(None);
+        match timeout(STARTUP_WAIT, &mut response).await {
+            Ok(result) => {
+                let Some(online) = result? else {
+                    return Ok(None);
+                };
+                publish.send_replace(Some(online));
+            }
+            Err(_) => {
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = publish.closed() => (),
+                        result = response => match result {
+                            Ok(online) => { publish.send_replace(online); }
+                            Err(error) => tracing::warn!("Carrier startup failed: {error:#}"),
+                        }
+                    }
+                });
+            }
         }
+        Ok(Some(CarrierSession(route)))
     }
 
-    async fn open_carrier(&self, home: Peer) -> Result<(BufReader<UnixStream>, CarrierStatus)> {
-        Peer::check_pair(self.peer, home)?;
+    async fn open_carrier(self, home: Peer) -> Result<BufReader<UnixStream>> {
         let mut channel = self.chain_stream()?;
         proxy::send(channel.get_mut(), CarrierOpen::Carrier { home }).await?;
-        let event: CarrierEvent = receive(&mut channel).await?;
-        ensure!(event.runtime == self.peer, "wrong Carrier response");
-        if let CarrierStatus::Online { did } | CarrierStatus::Community { did, .. } = &event.status
-        {
-            elastos_identity::decode_did_key(did)?;
-        }
-        Ok((channel, event.status))
+        Ok(channel)
     }
 
     pub(in crate::server_infra) async fn follow_collaboration(
         self,
         home: Peer,
     ) -> Result<Subscription> {
-        let (channel, status) = self.open_carrier(home).await?;
+        let runtime = self.peer;
+        Peer::check_pair(runtime, home)?;
+        let mut channel = self.open_carrier(home).await?;
+        let status = timeout(STARTUP_WAIT, status(&mut channel, runtime)).await??;
         let CarrierStatus::Community {
             did,
             joined,
@@ -73,7 +121,7 @@ impl Endpoint {
         super::super::managed_tests::collaboration::restore_home_handoff().await;
         Ok(Subscription {
             channel: Some(channel),
-            runtime: self.peer,
+            runtime,
             did,
             joined,
             browser_exit,
@@ -96,7 +144,7 @@ impl Subscription {
         // An idle subscription has no deadline. Bound each started frame.
         let mut channel = self.channel.take().context("subscription closed")?;
         channel.fill_buf().await?;
-        let event: MembershipEvent = receive(&mut channel).await?;
+        let event: MembershipEvent = timeout(STARTUP_WAIT, receive(&mut channel)).await??;
         ensure!(event.runtime == self.runtime, "wrong membership generation");
         ensure!(event.joined != self.joined, "duplicate membership event");
         self.channel = Some(channel);
@@ -162,6 +210,43 @@ mod tests {
     use crate::server_infra::managed_tests::{HOME, RUNTIME};
     use serde_json::json;
 
+    #[tokio::test(start_paused = true)]
+    async fn offline_home_starts_before_carrier_is_ready() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = Endpoint { stream, peer: HOME };
+        let client = Endpoint {
+            stream: peer,
+            peer: RUNTIME,
+        };
+        let home = tokio::spawn(client.follow_carrier(HOME));
+        let mut channel = server.accept_carrier().await.unwrap();
+        // Relay contact and saved object restoration can outlast Home startup.
+        let mut reply =
+            serde_json::to_vec(&json!({"runtime":RUNTIME,"status":{"Online":{"did":did}}}))
+                .unwrap();
+        reply.push(b'\n');
+        channel.get_mut().write_all(&reply[..1]).await.unwrap();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let mut session = tokio::time::timeout(Duration::from_secs(1), home)
+            .await
+            .expect("offline Home startup stalled")
+            .unwrap()
+            .expect("offline Home startup failed")
+            .unwrap();
+        assert_eq!(session.did(), None);
+        channel.get_mut().write_all(&reply[1..]).await.unwrap();
+        timeout(Duration::from_secs(1), session.0.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.did(), Some(did));
+        drop(session);
+        assert_eq!(channel.read(&mut [0]).await.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn only_the_admitted_runtime_can_report_a_public_carrier_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -191,7 +276,7 @@ mod tests {
             };
             let ((), result) = tokio::join!(respond, client.follow_carrier(HOME));
             if accepted {
-                assert_eq!(result.unwrap().as_ref(), Some(&did));
+                assert_eq!(result.unwrap().unwrap().did(), Some(did.clone()));
             } else {
                 assert!(result.is_err());
             }

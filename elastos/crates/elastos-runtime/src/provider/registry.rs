@@ -10,9 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use tokio::sync::Mutex;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, MutexGuard, RwLock};
 
 use base64::Engine as _;
 use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
@@ -875,6 +873,8 @@ pub struct ProviderRegistry {
     sub_providers: Arc<RwLock<HashMap<String, SubProviderRegistration>>>,
     /// Model registration and accepted Init share one dispatch boundary.
     model_slot: Arc<RwLock<()>>,
+    /// One managed listener owns the registry through shutdown.
+    carrier_owner: Mutex<()>,
     /// Optional Carrier transport for Runtime-mediated provider invocation.
     carrier_invoker: RwLock<Option<Arc<dyn ProviderCarrierInvoker>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -941,6 +941,7 @@ impl ProviderRegistry {
             providers: RwLock::new(HashMap::new()),
             sub_providers: Arc::new(RwLock::new(HashMap::new())),
             model_slot: Arc::new(RwLock::new(())),
+            carrier_owner: Mutex::new(()),
             carrier_invoker: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_model_sockets: Arc::new(RwLock::new(None)),
@@ -1051,14 +1052,21 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// Hold from before binding until the listener and its routes are retired.
+    /// Calls through the live invoker do not take this lock.
+    pub fn try_claim_carrier(&self) -> Option<MutexGuard<'_, ()>> {
+        self.carrier_owner.try_lock().ok()
+    }
+
     /// Register the Runtime-owned Carrier provider-plane invoker.
     pub async fn set_carrier_invoker(&self, invoker: Arc<dyn ProviderCarrierInvoker>) {
         *self.carrier_invoker.write().await = Some(invoker);
     }
 
     /// Stop new Carrier calls before the owning Runtime closes its endpoint.
-    pub async fn clear_carrier_invoker(&self) {
-        *self.carrier_invoker.write().await = None;
+    pub async fn clear_carrier_invoker(&self, owner: &Arc<dyn ProviderCarrierInvoker>) {
+        let mut slot = self.carrier_invoker.write().await;
+        slot.take_if(|active| Arc::ptr_eq(active, owner));
     }
 
     pub async fn remember_carrier_peer_ticket(
