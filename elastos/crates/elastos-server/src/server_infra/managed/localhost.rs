@@ -494,15 +494,21 @@ async fn serve_helper(
         result = serving => result,
         Some(_) = bridge.exited() => Err(anyhow::anyhow!("localhost helper exited")),
     };
+    // Stop and reap even on channel loss. The exit watcher no longer
+    // competes with shutdown for the child's status.
     let shutdown = bridge.shutdown().await.map_err(anyhow::Error::from);
-    record_stop(root, result.and(shutdown))
+    let stopped = match result {
+        Ok(output) => super::proxy::reply_shutdown(output, runtime, shutdown).await,
+        Err(error) => Err(error),
+    };
+    record_stop(root, stopped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server_infra::managed_tests::{HOME, LIMIT, RUNTIME};
-    use tokio::io::{self, BufReader};
+    use tokio::io::{self, AsyncBufReadExt, BufReader};
 
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::SeqCst};
@@ -580,7 +586,47 @@ mod tests {
         assert!(WIPED.load(SeqCst), "file key released without wiping");
     }
 
-    async fn session(conflict: bool) -> (String, String) {
+    #[derive(PartialEq)]
+    enum Session {
+        Clean,
+        Conflict,
+        FileErrors,
+        ShutdownError,
+    }
+
+    async fn check_file_errors(registry: &ProviderRegistry) {
+        use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceRequest};
+
+        let claim = registry.get("localhost").await.unwrap();
+        let read = ResourceRequest {
+            uri: "localhost://Public/missing".into(),
+            _scheme: "localhost".into(),
+            path: "Public/missing".into(),
+            _capsule_id: "fixture".into(),
+            action: ResourceAction::Read,
+            content: None,
+            recursive: false,
+        };
+        let missing = claim.handle(read.clone()).await.unwrap_err();
+        assert!(
+            matches!(missing, ProviderError::NotFound(ref s) if s == "not found"),
+            "{missing:?}"
+        );
+        let denied = claim.handle(read.clone()).await.unwrap_err();
+        assert!(
+            matches!(denied, ProviderError::PermissionDenied(ref s) if s == "Permission denied"),
+            "{denied:?}"
+        );
+        let other = claim.handle(read).await.unwrap_err();
+        assert!(
+            matches!(other, ProviderError::Provider(ref s) if s == "[read_failed] Local file operation failed."),
+            "{other:?}"
+        );
+    }
+
+    async fn session(case: Session) -> (String, String) {
+        let conflict = case == Session::Conflict;
+        let failed = conflict || case == Session::ShutdownError;
         let home = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let registry = checking_registry(home.path()).await.unwrap();
@@ -605,9 +651,27 @@ mod tests {
         }
         .events()
         .unwrap();
-        // Only the helper's final shutdown reply is needed for this session.
-        let bridge =
-            ProviderBridge::from_io(BufReader::new(&b"{\"status\":\"ok\"}\n"[..]), io::sink());
+        let (transport, mut helper) = io::duplex(1024);
+        let (reader, writer) = io::split(transport);
+        let bridge = ProviderBridge::from_io(BufReader::new(reader), writer);
+        if case == Session::FileErrors {
+            for message in [
+                "No such file or directory",
+                "Permission denied",
+                "I/O error",
+            ] {
+                let reply = serde_json::json!({
+                    "status": "error", "code": "read_failed", "message": format!("{message}: /private/root")
+                });
+                helper
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+        if case != Session::ShutdownError {
+            helper.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+        }
         let follow = channel.follow_profile(
             HOME,
             home.path(),
@@ -621,21 +685,36 @@ mod tests {
                     local_apps::await_local_apps_decision(home.path()).await,
                     None
                 );
-                registry
-                    .get("localhost")
-                    .await
-                    .unwrap()
-                    .shutdown()
-                    .await
-                    .unwrap();
+                if case == Session::FileErrors {
+                    check_file_errors(&registry).await;
+                }
+                let claim = registry.get("localhost").await.unwrap();
+                let stop = claim.shutdown();
+                tokio::pin!(stop);
+                if case == Session::ShutdownError {
+                    let mut requests = BufReader::new(&mut helper).lines();
+                    let request = tokio::select! {
+                        result = &mut stop => panic!("Home finished before the helper replied: {result:?}"),
+                        line = requests.next_line() => line.unwrap().unwrap(),
+                    };
+                    assert_eq!(request, r#"{"op":"shutdown"}"#);
+                    let reply =
+                        b"{\"status\":\"error\",\"code\":\"stop\",\"message\":\"/private/root\"}\n";
+                    helper.write_all(reply).await.unwrap();
+                    let error = stop.await.unwrap_err().to_string();
+                    assert!(error.contains("shutdown_failed"), "{error}");
+                    assert!(!error.contains("/private/root"));
+                } else {
+                    stop.await.unwrap();
+                }
             }
         };
         let (published, served, ()) =
             tokio::time::timeout(LIMIT, async { tokio::join!(follow, serve, close) })
                 .await
                 .unwrap();
-        assert_eq!(published.is_err(), conflict, "{published:?}");
-        assert_eq!(served.is_err(), conflict, "{served:?}");
+        assert_eq!(published.is_err(), failed, "{published:?}");
+        assert_eq!(served.is_err(), failed, "{served:?}");
         assert_eq!(registry.get("localhost").await.is_some(), conflict);
         (
             local_apps::local_apps_refusal(home.path()).unwrap(),
@@ -644,15 +723,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn localhost_handle_preserves_path_free_file_errors() {
+        session(Session::FileErrors).await;
+    }
+
+    #[tokio::test]
+    async fn localhost_shutdown_waits_for_helper_and_reports_failure() {
+        let (home, runtime) = session(Session::ShutdownError).await;
+        assert_eq!(home, VERIFY_FAILED);
+        assert_eq!(runtime, home);
+    }
+
+    #[tokio::test]
     async fn localhost_shutdown_records_a_clean_stop() {
-        let (home, runtime) = session(false).await;
+        let (home, runtime) = session(Session::Clean).await;
         assert_eq!(home, "The local file service stopped normally.");
         assert_eq!(runtime, home);
     }
 
     #[tokio::test]
     async fn localhost_failed_publication_keeps_the_verification_failure() {
-        let (home, runtime) = session(true).await;
+        let (home, runtime) = session(Session::Conflict).await;
         assert_eq!(home, VERIFY_FAILED);
         assert_eq!(runtime, home);
     }
