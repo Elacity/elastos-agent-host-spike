@@ -2046,9 +2046,25 @@ fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<Mark
 pub(crate) fn prepare_managed_localhost_files(
     data_dir: &Path,
     device_key: &[u8; 32],
+    first: Option<&StartupMarker>,
     prepare_roots: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<StartupMarker> {
     set_migration_root(data_dir);
+    // Once this startup has seen a completed marker, the second check can
+    // only confirm it. A lost marker must not start a new migration.
+    if matches!(
+        first,
+        Some(StartupMarker::Published | StartupMarker::Checked(MarkerPlan::Keep))
+    ) {
+        let _lock = acquire_migration_lock(data_dir)?;
+        let plan = startup_marker(data_dir, device_key)?;
+        anyhow::ensure!(
+            matches!(plan, MarkerPlan::Keep),
+            "Local app files changed during startup. Restart Home."
+        );
+        return Ok(StartupMarker::Checked(plan));
+    }
+
     // Existing roots leave the walk to bringup. A deferred walk publishes
     // only the pending refusal. Neither case reports a completed marker.
     let result = match encrypted_roots_absent(data_dir) {

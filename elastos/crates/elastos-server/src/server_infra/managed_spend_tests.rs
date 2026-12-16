@@ -8,7 +8,7 @@ mod managed;
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod managed_tests {
-    use super::managed::{Endpoint, LocalRoots, ManagedStartup, VerifiedInstall};
+    use super::managed::{Endpoint, LocalRoots, ManagedStartup, PreparedStartup, VerifiedInstall};
     use crate::agents::{self, tests as fixture};
     use crate::managed::{Peer, Role, StartupRequest};
     use elastos_runtime::provider::ProviderRegistry;
@@ -23,7 +23,7 @@ mod managed_tests {
         None
     }
 
-    fn recheck(root: &Path) -> anyhow::Result<LocalRoots> {
+    fn prepare(root: &Path) -> (PreparedStartup, UnixStream) {
         let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
         let home = Peer {
             install: NonZeroU64::MIN,
@@ -46,8 +46,38 @@ mod managed_tests {
             .write_all(&serde_json::to_vec(&StartupRequest::Identity { home }).unwrap())
             .unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
-        let prepared = startup.prepare("fixture").unwrap();
+        (startup.prepare("fixture").unwrap(), client)
+    }
+
+    fn recheck(root: &Path) -> anyhow::Result<LocalRoots> {
+        let (prepared, _client) = prepare(root);
         Ok(prepared.serve_identity()?.1)
+    }
+
+    #[test]
+    fn matching_marker_keeps_spend_and_auth_closed_until_recheck() {
+        for remove_marker in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fixture::allow_dispatch_spend(&root);
+            // Publish the marker and roots without proceeding to Auth.
+            drop(prepare(&root));
+            let marker = root.join("identity/localhost-file-key-v1");
+            assert!(marker.is_file());
+            let auth = root.join("ElastOS/System/Auth");
+            crate::model_budget::take_spend_audit_loads();
+            let (prepared, _client) = prepare(&root);
+            assert!(!auth.try_exists().unwrap());
+            fs::remove_dir(root.join("Local")).unwrap();
+            if remove_marker {
+                fs::remove_file(&marker).unwrap();
+            }
+            assert!(prepared.serve_identity().is_err());
+            assert!(!root.join("Local").try_exists().unwrap());
+            assert!(!auth.try_exists().unwrap());
+            assert_eq!(crate::model_budget::take_spend_audit_loads(), 0);
+            assert_eq!(marker.try_exists().unwrap(), !remove_marker);
+        }
     }
 
     #[test]

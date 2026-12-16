@@ -40,7 +40,8 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let marker = prepare_managed_localhost_files(&self.root, &key, || self.ensure_roots())?;
+        let marker =
+            prepare_managed_localhost_files(&self.root, &key, first, || self.ensure_roots())?;
         if matches!(marker, StartupMarker::Checked(MarkerPlan::Keep)) {
             // A matching read confirms our own write but cannot grant a new one.
             if matches!(first, Some(StartupMarker::Published)) {
