@@ -1468,6 +1468,8 @@ mod recovery;
 #[cfg(unix)]
 mod remote_engine;
 mod remote_model;
+#[cfg(unix)]
+mod resident_launch;
 mod room;
 mod s5_fences;
 #[cfg(test)]

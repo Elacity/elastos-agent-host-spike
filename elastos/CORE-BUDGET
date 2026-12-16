@@ -314,4 +314,13 @@
 # #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
 # G1b: the Runtime count is unchanged (18,197) for this slice.
 # G1c: the Runtime count is unchanged (18,197) for this slice.
-18197
+# #2123: Home toggle and select handling stays outside elastos-runtime. scripts/core-size.py measured 18197 + 0 = 18197.
+# +11: CORE-3 admitted Load lets the Linux worker set only O_NONBLOCK on stdin. Measured 18197 -> 18208 with python3 scripts/core-size.py on the merged tree.
+# +28: macos_start selects stderr for the watcher and its child. Only the
+# opted-in model provider inherits Runtime stderr and receives
+# ELASTOS_MODEL_TIMING_DIAGNOSTICS. Measured 18197 -> 18225 with
+# python3 scripts/core-size.py --report, 15 Dec 2026.
+# #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
+# #2179 adds no Runtime lines. python3 scripts/core-size.py measured 18236 + 0 = 18236 on the merged tree.
+# #2231 adds no Runtime lines. python3 scripts/core-size.py measured 18236 + 0 = 18236 on the merged tree.
+18236

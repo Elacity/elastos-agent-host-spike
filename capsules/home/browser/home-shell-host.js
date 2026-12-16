@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -3277,7 +3277,7 @@ async function pressHomeV2Frame({ app, revision, action }) {
 }
 
 if (homeV2Frame) {
-  const submitFrame = (body) => fetchJson("/api/apps/home/frame/submit", {
+  const sendFrameInput = (kind, body) => fetchJson("/api/apps/home/frame/" + kind, {
     method: "POST",
     headers: { "x-elastos-home-token": getHomeAuthorityToken() },
     body: JSON.stringify(body),
@@ -3290,7 +3290,8 @@ if (homeV2Frame) {
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
     press: pressHomeV2Frame,
-    submit: submitFrame,
+    submit: (body) => sendFrameInput("submit", body),
+    change: (body) => sendFrameInput("change", body),
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {
       refreshV2Frame = repoll;

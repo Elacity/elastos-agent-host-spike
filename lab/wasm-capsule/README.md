@@ -2682,7 +2682,7 @@ canonical runner gives `cargo test` no time limit.
 - `engine_output_past_a_pipe_buffer_never_blocks_it` — a stand-in that writes
   128 KiB to stderr and then 128 KiB to stdout, with shell builtins only: its
   whole stdout comes back when it exits 0, and its whole stderr in
-  `EngineFailed` when it exits 3, under a 5 s budget and the watchdog.
+  `EngineFailed` when it exits 3, under a 30 s budget and the watchdog.
 
 Task 044, the refusal receipt (`tests/run.rs`; README "Run receipt
 (wc-005c)", "The refusal receipt"):
