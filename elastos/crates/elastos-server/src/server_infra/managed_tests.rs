@@ -84,7 +84,14 @@ fn start(
     let startup = admit(root, expected, runtime)?;
     let child = spawn_home(home_dir, home, probe);
     children.push(child.id());
-    let served = if probe == PREPARE_PROBE {
+    let served = if probe == DECRYPT_PROBE {
+        if home_dir.join("control").exists() {
+            LegacyDecrypt::serve_decrypt(startup)
+        } else {
+            startup.serve_decrypt()
+        }
+        .map(|()| None)
+    } else if probe == PREPARE_PROBE {
         // A legacy read on the readable install would produce the same marker.
         crate::localhost_file_migration::take_legacy_prepare_key_reads();
         startup
@@ -2250,7 +2257,6 @@ fn tick_child(mut command: Command) -> (std::process::Child, UnixStream) {
     (child, stream)
 }
 
-cli_only! {
 const OBJECT_PROBE: &str = "server_infra::managed_tests::home_object_probe";
 
 thread_local! {
@@ -2265,7 +2271,7 @@ pub(super) fn observe_object_key(_: &[u8; 32]) {
 // To falsify, restore this load and call inside managed::object_config.
 fn legacy_object_config(root: &Path) -> anyhow::Result<super::provider::BridgeProviderConfig> {
     let key = elastos_identity::load_or_create_device_key(root)?;
-    super::object_provider_bridge_config(root, &key)
+    super::object::object_provider_bridge_config(root, &key)
 }
 
 #[test]
@@ -2369,7 +2375,7 @@ fn object_init_needs_only_did() {
     assert_eq!(denied, expected);
     assert_eq!(readable, expected);
     for invalid in ["", "did:key:zbad", &format!(" {did}")] {
-        let error = super::object_config_for_did(root, invalid)
+        let error = super::object::object_config_for_did(root, invalid)
             .expect_err("invalid DID produced a launch configuration");
         assert_eq!(error.to_string(), "no public runtime DID");
     }
@@ -2458,16 +2464,22 @@ impl LegacyRegistration for Endpoint {
         self.request_identity(home)?;
         // Only the legacy control needs its own signed release in Home.
         sign_decrypt_probe(&super::default_data_dir());
-        // Exercise both S08:1717 and the verified registration at :2410.
-        let infra = super::setup_control_plane_infrastructure().await?;
-        if let Some(mut service) = infra.collaboration_service {
-            service.shutdown().await?;
-        }
-        if let Some(mut carrier) = infra.carrier_service {
-            carrier.shutdown().await?;
-        }
-        Ok(infra.provider_registry)
+        legacy_decrypt_registry().await
     }
+}
+
+cli_only! {
+// Exercise both S08:1717 and the verified registration at :2410.
+async fn legacy_decrypt_registry() -> anyhow::Result<Arc<ProviderRegistry>> {
+    let infra = super::setup_control_plane_infrastructure().await?;
+    if let Some(mut service) = infra.collaboration_service {
+        service.shutdown().await?;
+    }
+    if let Some(mut carrier) = infra.carrier_service {
+        carrier.shutdown().await?;
+    }
+    Ok(infra.provider_registry)
+}
 }
 
 #[tokio::test]
@@ -2545,23 +2557,11 @@ fn decrypt_trust_uses_runtime_issuer() {
                 fs::File::create_new(home.path().join(marker)).unwrap();
             }
         }
-        let (stream, peer) = UnixStream::pair().unwrap();
-        for socket in [&stream, &peer] {
-            socket.set_read_timeout(Some(LIMIT)).unwrap();
-            socket.set_write_timeout(Some(LIMIT)).unwrap();
-        }
-        let startup = admit(root, &did, stream).unwrap();
-        let child = spawn_home(home.path(), peer, DECRYPT_PROBE);
-        let home_pid = child.id();
-        if control {
-            LegacyDecrypt::serve_decrypt(startup)
-        } else {
-            startup.serve_decrypt()
-        }.unwrap();
-        wait_child(child);
+        let mut children = vec![];
+        start(root, &did, home.path(), &mut children, DECRYPT_PROBE).unwrap();
         let (pid, count, verifier, local): (u32, usize, Option<String>, String) =
             serde_json::from_slice(&fs::read(home.path().join("decrypt")).unwrap()).unwrap();
-        assert_eq!(home_pid, pid);
+        assert_eq!(children, [pid]);
         assert_ne!(pid, std::process::id());
         assert_ne!(expected, local);
         if control {
@@ -2674,8 +2674,6 @@ async fn decrypt_starts_on_controller_claimed_restart() {
     }
 }
 
-}
-
 thread_local! {
     static CHAIN_ISSUERS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -2731,6 +2729,19 @@ pub(super) mod chain_fixture {
 }
 
 cli_only! {
+// Home startup owns issuer selection, including the unreadable-custody fallback.
+#[cfg(feature = "product-bundle")]
+async fn legacy_chain_home() {
+    let infra = super::setup_control_plane_infrastructure().await.unwrap();
+    if let Some(mut service) = infra.collaboration_service {
+        service.shutdown().await.unwrap();
+    }
+    if let Some(mut carrier) = infra.carrier_service {
+        carrier.shutdown().await.unwrap();
+    }
+}
+}
+
 #[cfg(feature = "product-bundle")]
 mod chain {
     use super::*;
@@ -2772,16 +2783,7 @@ mod chain {
         let reply = receive(stream);
         if Path::new("legacy").exists() {
             reply.as_ref().unwrap();
-            // S09 server_infra.rs:2141-2169, including the inline fallback.
-            let infra = super::super::setup_control_plane_infrastructure()
-                .await
-                .unwrap();
-            if let Some(mut service) = infra.collaboration_service {
-                service.shutdown().await.unwrap();
-            }
-            if let Some(mut carrier) = infra.carrier_service {
-                carrier.shutdown().await.unwrap();
-            }
+            super::legacy_chain_home().await;
         }
         assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
         let seen = CHAIN_ISSUERS.take();
@@ -2869,8 +2871,6 @@ mod chain {
         run("provisioned", ManagedStartup::CHAIN_PROBE);
         run("absent", ManagedStartup::CHAIN_PROBE);
     }
-}
-
 }
 
 #[cfg(feature = "product-bundle")]
@@ -3175,6 +3175,22 @@ fn main() {
 }
 
 cli_only! {
+// The CLI observes the registry reply directly. The library also checks
+// the Wallet HTTP status and the custody consumer's failure classification.
+pub(super) async fn assert_mint_receipts(home: Arc<ProviderRegistry>, receipt: serde_json::Value) {
+    use elastos_runtime::provider::ProviderError;
+    for expected in ["chain_resolver_changed", "chain_resolver_changed", "chain_call_failed"] {
+        let error = home.send_raw("chain", &receipt).await.unwrap_err();
+        assert!(matches!(error, ProviderError::Provider(code) if code == expected));
+    }
+    let refused = home.send_raw("chain", &receipt).await.unwrap();
+    assert_eq!(refused["status"], "error");
+    assert_eq!(refused["code"], "invalid_receipt");
+    assert_eq!(refused["message"], "wrong creator");
+    let accepted = home.send_raw("chain", &receipt).await.unwrap();
+    assert_eq!(accepted["data"]["minted"], true);
+}
+
 pub(super) async fn launch_chain(
     helper: &CheckedExecutable,
     root: &Path,

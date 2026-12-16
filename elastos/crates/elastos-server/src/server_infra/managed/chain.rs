@@ -142,10 +142,7 @@ impl ManagedStartup {
         stopped?;
         result
     }
-}
 
-cli_only! {
-impl ManagedStartup {
     #[cfg(all(test, feature = "product-bundle"))]
     pub(in crate::server_infra) const CHAIN_PROBE: Option<fn(Self) -> Result<()>> =
         Some(Self::serve_chain_config);
@@ -167,7 +164,6 @@ impl ManagedStartup {
         );
         self.reply()
     }
-}
 }
 
 #[cfg(test)]

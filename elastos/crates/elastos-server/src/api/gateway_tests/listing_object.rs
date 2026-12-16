@@ -33,8 +33,7 @@ pub(super) const LISTING_PAYMENT_PROCESSOR: &str = "0x00000000000000000000000000
 pub(super) const LISTING_FINALIZED_BLOCK: u64 = 36_000_123;
 /// How far the stub's finalized block trails its head.
 pub(super) const LISTING_FINALITY_LAG_SECS: u64 = 900;
-/// The chain op only the listing read may ask.
-pub(super) const ITEM_FINALITY_OP: &str = "classify_protected_content_item_finality";
+include!("item_finality_tests.rs");
 pub(super) const LISTING_NATIVE_SELLER: &str = "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3";
 pub(super) const LISTING_NATIVE_PAY_TOKEN: &str = "0x0000000000000000000000000000000000000000";
 
@@ -2726,59 +2725,6 @@ fn pending_finality_ready_at_counts_the_finalized_lag_from_the_head() {
         now + 900
     );
     assert_eq!(market_pending_finality_ready_at(0, 0, now), now + usual);
-}
-
-/// The head read is classification only: no buy, open, release or rights
-/// read can reach it. Outside tests, its op is named in one place -- the
-/// listing read's classifier -- and that classifier has one caller, the
-/// `/listing` handler, which answers the page and decides nothing.
-#[test]
-fn item_finality_read_is_reachable_from_the_listing_handler_only() {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut naming = Vec::new();
-    let mut stack = vec![crates];
-    while let Some(path) = stack.pop() {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_string();
-        if path.is_dir() {
-            if matches!(name.as_str(), "target" | "tests" | "gateway_tests") {
-                continue;
-            }
-            for entry in std::fs::read_dir(&path).unwrap() {
-                stack.push(entry.unwrap().path());
-            }
-            continue;
-        }
-        if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        if text.contains(ITEM_FINALITY_OP) {
-            naming.push((name, text));
-        }
-    }
-    assert_eq!(
-        naming.len(),
-        1,
-        "{:?}",
-        naming.iter().map(|(name, _)| name).collect::<Vec<_>>()
-    );
-    let (name, text) = &naming[0];
-    assert_eq!(name, "gateway_marketplace_listing.rs");
-    assert_eq!(text.matches(ITEM_FINALITY_OP).count(), 1);
-    // Defined once, called once, from the private handler body. The public
-    // handler's tracing wrapper is that body's only caller.
-    assert_eq!(text.matches("classify_market_listing_finality(").count(), 2);
-    let handler = &text[text.find("async fn marketplace_listing(").unwrap()..];
-    let handler = &handler[..handler.find("\n}\n").unwrap()];
-    assert!(handler.contains("marketplace_listing_inner("));
-    assert_eq!(text.matches("marketplace_listing_inner(").count(), 2);
-    let inner = &text[text.find("\nasync fn marketplace_listing_inner(").unwrap()..];
-    let inner = &inner[..inner.find("\n}\n").unwrap()];
-    assert!(inner.contains("classify_market_listing_finality("));
 }
 
 /// R34 (PS-M5): any body that is not exactly one start is `400

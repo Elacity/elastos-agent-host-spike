@@ -1,4 +1,4 @@
-use super::managed::{Peer, Role, StartupRequest, StartupResult};
+use elastos_server::managed::{Peer, Role, StartupRequest, StartupResult};
 use std::num::NonZeroU64;
 
 fn peers() -> (Peer, Peer) {
@@ -77,7 +77,7 @@ fn startup_accepts_only_the_public_identity_operation() {
 
 #[test]
 fn chain_call_covers_provider_protocol() {
-    use super::managed::ChainCall;
+    use elastos_server::managed::ChainCall;
     use serde_json::{json, to_value};
 
     // Generate full and required-only frames from the provider's tagged enum.

@@ -14,6 +14,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod chain;
+mod issuer;
 mod localhost;
 pub(super) mod proxy;
 
@@ -61,18 +63,11 @@ pub(super) async fn session_registry(
     registry
 }
 
-mod chain;
-
-// The CLI fixture exercises the legacy object and decrypt startup paths.
-cli_only! {
-mod issuer;
-
 pub(super) fn object_config(
     root: &Path,
     identity: &AdmittedIdentity,
 ) -> Result<super::provider::BridgeProviderConfig> {
-    super::object_config_for_did(root, identity.did())
-}
+    super::object::object_config_for_did(root, identity.did())
 }
 
 pub(super) struct ManagedStartup {

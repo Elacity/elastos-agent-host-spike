@@ -15,7 +15,12 @@ mod init_cmd;
 #[cfg(test)]
 #[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
 mod isolated_test_subscriber;
+#[cfg(test)]
+#[path = "api/gateway_tests/item_finality_tests.rs"]
+mod item_finality_tests;
 mod localhost_file_migration;
+#[cfg(test)]
+mod managed_tests;
 mod node_cmd;
 #[cfg(all(test, unix))]
 mod own_runtime_fixture;

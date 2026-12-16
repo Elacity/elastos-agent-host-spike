@@ -1,8 +1,13 @@
-fn chain_provider_bridge_config_without_protected_network(
+//! Chain provider init config shared by server startup and both managed test targets.
+use std::path::Path;
+
+use elastos_runtime::provider;
+
+pub(super) fn chain_provider_bridge_config_without_protected_network(
     runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
 ) -> provider::BridgeProviderConfig {
     #[cfg(all(test, unix))]
-    managed_tests::observe_chain_issuer(runtime_operation_issuer);
+    super::managed_tests::observe_chain_issuer(runtime_operation_issuer);
     provider::BridgeProviderConfig {
         extra: serde_json::json!({
             "protected_content_runtime_issuer": format!(
@@ -14,7 +19,7 @@ fn chain_provider_bridge_config_without_protected_network(
     }
 }
 
-fn chain_provider_bridge_config(
+pub(super) fn chain_provider_bridge_config(
     data_dir: &Path,
     runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
@@ -31,7 +36,7 @@ fn chain_provider_bridge_config(
     Ok(config)
 }
 
-fn chain_provider_protected_startup_config(
+pub(super) fn chain_provider_protected_startup_config(
     data_dir: &Path,
     runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
 ) -> Option<provider::BridgeProviderConfig> {

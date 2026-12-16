@@ -1,14 +1,16 @@
 //! Library tests for managed startup and per-Home spend recovery.
 use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
-
+use managed_tests::derive_protected_content_runtime_issuer;
+#[cfg(feature = "product-bundle")]
 use std::path::Path;
 
-macro_rules! cli_only {
-    ($($item:item)*) => {};
-}
+mod chain_config;
 mod managed;
-include!("chain_config.rs");
+mod object;
+use chain_config::{
+    chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
+};
 
 // Replacement requires the real resolver and native launcher in both test targets.
 #[cfg(feature = "product-bundle")]
@@ -39,7 +41,44 @@ mod managed_tests {
     use crate::managed::StartupRequest;
     use std::io::Write;
 
+    macro_rules! cli_only {
+        ($($item:item)*) => {};
+    }
     include!("managed_tests.rs");
+
+    pub(super) async fn assert_mint_receipts(
+        home: Arc<ProviderRegistry>,
+        receipt: serde_json::Value,
+    ) {
+        use crate::protected_content_runtime::{
+            invoke_json_provider_classified, ProviderInvocationFailure,
+        };
+        use elastos_runtime::provider::ProviderInvocationTransport;
+
+        let op = receipt["op"].as_str().unwrap();
+        crate::api::gateway::seams::assert_mint_receipt_unavailable(home.clone(), receipt.clone())
+            .await;
+        let read = || {
+            invoke_json_provider_classified(
+                &home,
+                "chain",
+                op,
+                receipt.clone(),
+                ProviderInvocationTransport::Local,
+            )
+        };
+        for expected in ["chain_resolver_changed", "chain_call_failed"] {
+            let Err(ProviderInvocationFailure::NotCompleted { detail }) = read().await else {
+                panic!("expected an incomplete receipt read");
+            };
+            assert!(detail.contains(expected), "{detail}");
+            assert!(!detail.contains("private fixture detail"));
+        }
+        assert!(
+            matches!(read().await, Err(ProviderInvocationFailure::Refused {code, message}) if code == "invalid_receipt" && message == "wrong creator")
+        );
+        assert_eq!(read().await.unwrap()["minted"], true);
+    }
 
     // Like the localhost ownership test, exercise signed stdio and real PIDs
     // here. The CLI test runs this same probe under the OS path allow-list.
@@ -89,6 +128,54 @@ mod managed_tests {
         registration::observe(&registry).await;
         registry.unregister_sub_provider("chain").await?;
         Ok(())
+    }
+
+    // The library selects the same Chain issuer as server startup, without
+    // the rest of the control plane. Both config builders record that issuer.
+    #[cfg(feature = "product-bundle")]
+    async fn legacy_chain_home() {
+        let root = super::default_data_dir();
+        let admitted =
+            elastos_server::binaries::resolve_verified_native_provider_binary("chain-provider");
+        if admitted.ok().flatten().is_none() {
+            return;
+        }
+        let _ =
+            elastos_server::protected_content_config::ensure_default_chain_provider_config(&root);
+        let device_key = elastos_identity::load_existing_device_key(&root).unwrap();
+        let local =
+            elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer(
+                &device_key,
+            )
+            .unwrap();
+        drop(device_key);
+        let issuer = elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&root)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Chain plane trusts this Home's own issuer; its custody state is unreadable"
+                );
+                local
+            });
+        let _protected = super::chain_provider_protected_startup_config(&root, &issuer);
+        let _generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
+    }
+
+    // The library control uses the same local issuer and verified helper
+    // as CLI startup, without starting the rest of the control plane.
+    async fn legacy_decrypt_registry() -> anyhow::Result<Arc<ProviderRegistry>> {
+        let root = super::default_data_dir();
+        let key = elastos_identity::load_existing_device_key(&root)?;
+        let issuer = derive_protected_content_runtime_issuer(&key)?;
+        drop(key);
+        let path = root.join("bin").join(DECRYPT_HELPER);
+        crate::setup::verify_installed_component_binary(&root, DECRYPT_HELPER, &path)?;
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::protected_content_runtime::register_protected_content_decrypt_provider(
+            &registry, &path, issuer,
+        )
+        .await?;
+        Ok(registry)
     }
 
     // Exercise Init and child lifetime with the signed stdio fixture.
@@ -226,118 +313,4 @@ mod managed_tests {
     }
 }
 
-// Exercise both consumers of the same resolver failure. A mined creator
-// transaction needs another receipt read, never an automatic second mint.
-#[tokio::test]
-async fn chain_creator_mint_across_resolver_change() {
-    use crate::managed::ChainOpen;
-    use crate::protected_content_runtime::{
-        invoke_json_provider_classified, ProviderInvocationFailure,
-    };
-    use managed::Endpoint;
-    use managed_tests::{HOME, LIMIT, RUNTIME};
-    use provider::{
-        Provider, ProviderError, ProviderInvocationTransport, ProviderRegistry, ResourceRequest,
-        ResourceResponse,
-    };
-    use serde_json::{json, Value};
-    use std::os::unix::net::UnixStream;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-    use tokio::time::timeout;
-
-    struct Receipts(AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl Provider for Receipts {
-        fn schemes(&self) -> Vec<&'static str> {
-            vec!["chain"]
-        }
-        fn name(&self) -> &'static str {
-            "chain"
-        }
-        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-            unreachable!()
-        }
-        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            assert_eq!(request["op"], "resolve_protected_content_mint_receipt");
-            assert_eq!(request["hash"], "0x1234");
-            match self.0.fetch_add(1, Ordering::SeqCst) {
-                0 | 1 => Err(ProviderError::Provider("chain_resolver_changed".into())),
-                2 => Err(ProviderError::Provider("private fixture detail".into())),
-                3 => {
-                    Ok(json!({"status":"error","code":"invalid_receipt","message":"wrong creator"}))
-                }
-                4 => Ok(json!({"status":"ok","data":{"minted":true}})),
-                _ => panic!("request replayed"),
-            }
-        }
-    }
-    let (stream, peer) = UnixStream::pair().unwrap();
-    let close = stream.try_clone().unwrap();
-    let client = Endpoint {
-        peer: RUNTIME,
-        stream,
-    };
-    let mut wire = Endpoint {
-        peer: HOME,
-        stream: peer,
-    }
-    .chain_stream()
-    .unwrap();
-    let home = Arc::new(ProviderRegistry::new());
-    let runtime = ProviderRegistry::new();
-    let provider = Arc::new(Receipts(AtomicUsize::new(0)));
-    runtime
-        .register_sub_provider("chain", provider.clone())
-        .await
-        .unwrap();
-    let serve = async {
-        let ChainOpen::Chain { home } =
-            serde_json::from_slice(&managed::proxy::line(&mut wire).await.unwrap()).unwrap();
-        assert_eq!(home, HOME);
-        managed::proxy::relay_chain(&mut wire, HOME, RUNTIME, &runtime)
-            .await
-            .unwrap_err();
-    };
-    let caller = async {
-        while home.sub_provider_schemes().await.is_empty() {
-            tokio::task::yield_now().await;
-        }
-        let op = "resolve_protected_content_mint_receipt";
-        let receipt = json!({"op":op,"network":"base","hash":"0x1234","creator":"a","ledger":"b","token_uri":"ipfs://token","op_type_code":1});
-        crate::api::gateway::seams::assert_mint_receipt_unavailable(home.clone(), receipt.clone())
-            .await;
-        let read = || {
-            invoke_json_provider_classified(
-                &home,
-                "chain",
-                op,
-                receipt.clone(),
-                ProviderInvocationTransport::Local,
-            )
-        };
-        for expected in ["chain_resolver_changed", "chain_call_failed"] {
-            let Err(ProviderInvocationFailure::NotCompleted { detail }) = read().await else {
-                panic!("expected an incomplete receipt read");
-            };
-            assert!(detail.contains(expected), "{detail}");
-            assert!(!detail.contains("private fixture detail"));
-        }
-        assert!(
-            matches!(read().await, Err(ProviderInvocationFailure::Refused {code, message}) if code == "invalid_receipt" && message == "wrong creator")
-        );
-        assert_eq!(read().await.unwrap()["minted"], true);
-        assert_eq!(provider.0.load(Ordering::SeqCst), 5);
-        close.shutdown(std::net::Shutdown::Both).unwrap();
-    };
-    let ((), result, ()) = timeout(LIMIT, async {
-        tokio::join!(serve, client.follow_chain(HOME, &home), caller)
-    })
-    .await
-    .unwrap();
-    assert!(result.is_err());
-    assert!(home.sub_provider_schemes().await.is_empty());
-}
+include!("chain_receipt_tests.rs");
