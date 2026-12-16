@@ -568,6 +568,43 @@ pub(crate) fn configured_principal_roots_ready(
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn wrapped_archive_key_path(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
+    Ok(observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path))
+}
+
+/// Validate the Home key once per snapshot, including Homes with no objects.
+/// Only startup readiness can defer opening a root's recovery archive.
+fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode> {
+    #[cfg(unix)]
+    if let Some(path) = wrapped_archive_key_path(data_dir)? {
+        use crate::home_key_custody::{HomeKeyVault, WrappedHomeKeyEnvelopeV1};
+
+        ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
+        let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").map_err(|_| {
+            anyhow!("Home cannot read the wrapped recovery key. Check its format and permissions.")
+        })?;
+        // The v1 reader checks the schema, purpose and KDF. Check the two
+        // variable-length fields normally checked during decryption as well.
+        let fields = serde_json::to_value(envelope)?;
+        let ciphertext = fields["ciphertext"].as_str().unwrap_or_default();
+        let fingerprint = fields["key_fingerprint"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            b64_url_decode(ciphertext)?.len() == 48
+                && fingerprint.len() == 64
+                && fingerprint
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "invalid wrapped recovery key"
+        );
+        if !HomeKeyVault::is_unlocked(data_dir) {
+            return Ok(PrincipalRootScanMode::LockedReadiness);
+        }
+    }
+    Ok(PrincipalRootScanMode::Readiness)
+}
+
 fn readiness_from_snapshot(
     data_dir: &Path,
     declarations: &[PrincipalRootUpgradeDeclarationV1],
@@ -576,13 +613,70 @@ fn readiness_from_snapshot(
     let preflight = preflight_declared_principal_root_upgrade_with_state(
         data_dir,
         declarations,
-        PrincipalRootScanMode::Readiness,
+        readiness_scan_mode(data_dir)?,
         verified.state(),
     )?;
     if let Some(unencrypted) = preflight.unencrypted {
         return Err(unencrypted.into());
     }
     Ok(preflight.notices.iter().map(ToString::to_string).collect())
+}
+
+pub(super) fn recovery_kit_archive(
+    protection: &PrincipalRootProtectionV1,
+) -> anyhow::Result<&PrincipalRootRecoveryArchiveV1> {
+    protection
+        .protectors
+        .iter()
+        .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
+        .and_then(|protector| protector.archive.as_ref())
+        .ok_or_else(|| anyhow!("principal-root protection has no recoverable data key archive"))
+}
+
+pub(super) fn scan_principal_root_with_protection(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
+    protection: Option<&PrincipalRootProtectionV1>,
+    mode: PrincipalRootScanMode,
+) -> anyhow::Result<PrincipalRootScan> {
+    let declared_kind = match protection {
+        Some(stored) if stored_principal_record(data_dir, principal_id)?.is_none() => {
+            if stored.principal_id != principal_id
+                || stored.localhost_root != localhost_root
+                || !stored.localhost_root.starts_with("localhost://Users/")
+            {
+                anyhow::bail!(
+                    "record-less stored protection requires its own localhost://Users/ root"
+                );
+            }
+            Some(PrincipalKind::Human)
+        }
+        _ => None,
+    };
+    let scan = scan_declared_principal_root_objects(
+        data_dir,
+        principal_id,
+        localhost_root,
+        inventory,
+        protection.map(|protection| protection.data_key_id.as_str()),
+        mode,
+        declared_kind,
+    )?;
+    if let Some(protection) = protection.filter(|_| scan.encrypted > 0) {
+        if mode == PrincipalRootScanMode::LockedReadiness {
+            let archive = recovery_kit_archive(protection)?;
+            anyhow::ensure!(
+                b64_url_decode(&archive.nonce)?.len() == 12
+                    && b64_url_decode(&archive.encrypted_recovery_kit)?.len() > 16,
+                "invalid recovery kit archive"
+            );
+        } else {
+            principal_root_data_key_from_protection(data_dir, protection)?;
+        }
+    }
+    Ok(scan)
 }
 
 pub(super) fn preflight_declared_principal_root_upgrade_with_state(
@@ -623,7 +717,7 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
         let declaration = declared
             .get(&key)
             .ok_or_else(|| anyhow!("principal-root upgrade declaration disappeared"))?;
-        let scan = super::scan_principal_root_with_protection(
+        let scan = scan_principal_root_with_protection(
             data_dir,
             &declaration.principal_id,
             &declaration.localhost_root,
@@ -649,7 +743,7 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
                 &declaration.localhost_root,
                 &scan.plaintext,
             )
-            .filter(|_| mode == PrincipalRootScanMode::Readiness);
+            .filter(|_| mode != PrincipalRootScanMode::Plan);
         }
     }
     Ok(preflight)
@@ -691,4 +785,126 @@ fn device_object_binding_uses_one_verified_auth_snapshot() {
         .unwrap()
         .remove(&auth_state_cache_key(data_dir));
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+mod locked_startup {
+    use super::*;
+    use crate::gateway_cmd::verify_ready_after_prepare;
+    use crate::home_key_custody::HomeKeyVault;
+
+    fn locked_root(dir: &Path) -> anyhow::Result<(PrincipalRootUpgradeDeclarationV1, PathBuf)> {
+        let id = "person:local:locked-startup";
+        let root = store_test_principal_root_protection(dir, id).localhost_root;
+        let uri = format!("{root}/Documents/secret.md");
+        let path = rooted_localhost_fs_path(dir, &uri).unwrap();
+        write_principal_root_object(dir, id, &root, &uri, &path, b"protected")?;
+        HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new("test Home passphrase".into()))?;
+        HomeKeyVault::lock(dir);
+        let declaration = PrincipalRootUpgradeDeclarationV1 {
+            inventory: crate::api::auth_gateway::principal_root_protected_object_inventory(
+                dir, &root,
+            ),
+            principal_id: id.into(),
+            localhost_root: root,
+        };
+        Ok((declaration, path))
+    }
+
+    #[test]
+    fn locked_home_passes_configured_and_gateway_readiness() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (declaration, _) = locked_root(dir)?;
+        let ready = configured_principal_roots_ready(dir, |_| Ok(vec![declaration]));
+        let startup = verify_ready_after_prepare(dir);
+        assert!(
+            startup.is_ok() && ready.is_ok(),
+            "gateway {startup:?}, roots {ready:?}"
+        );
+        assert!(ready?.is_empty());
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        Ok(())
+    }
+
+    #[test]
+    fn locked_startup_checks_object_key_and_plaintext() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (declaration, path) = locked_root(dir)?;
+        let mut object: PrincipalRootObjectEnvelopeV1 =
+            serde_json::from_slice(&std::fs::read(&path)?)?;
+        object.data_key_id = principal_data_key_id(&[7; 32]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&object)?)?;
+        let notices = configured_principal_roots_ready(dir, |_| Ok(vec![declaration]))?;
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains(&object.data_key_id));
+        std::fs::write(&path, b"plaintext")?;
+        assert!(verify_ready_after_prepare(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rejects_invalid_wrapped_key_even_without_objects() -> anyhow::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (_, path) = locked_root(dir)?;
+        std::fs::remove_file(path)?;
+        verify_ready_after_prepare(dir)?;
+        let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+        let mut bytes = std::fs::read(&enc)?;
+        for (field, bad) in [
+            ("schema", "elastos.home.wrapped-key/v2"),
+            ("key_purpose", "different"),
+            ("ciphertext", "broken"),
+            ("key_fingerprint", "broken"),
+        ] {
+            let mut value: Value = serde_json::from_slice(&bytes)?;
+            value[field] = bad.into();
+            std::fs::write(&enc, serde_json::to_vec(&value)?)?;
+            assert!(verify_ready_after_prepare(dir).is_err(), "{field}");
+        }
+        std::fs::write(&enc, b"{")?;
+        assert!(verify_ready_after_prepare(dir).is_err());
+        let len = bytes.len();
+        bytes.resize(8193, b' ');
+        std::fs::write(&enc, &bytes)?;
+        assert!(verify_ready_after_prepare(dir).is_err());
+        std::fs::write(&enc, &bytes[..len])?;
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o640))?;
+        assert!(verify_ready_after_prepare(dir).is_err());
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        let target = dir.join("wrapped");
+        std::fs::rename(&enc, &target)?;
+        symlink(target, &enc)?;
+        assert!(verify_ready_after_prepare(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_and_unlocked_readiness_open_the_archive() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (declaration, _) = locked_root(dir)?;
+        let plan = preflight_declared_principal_root_upgrade(
+            dir,
+            &[declaration],
+            PrincipalRootScanMode::Plan,
+        );
+        assert!(plan
+            .unwrap_err()
+            .is::<crate::home_key_custody::HomeLockedError>());
+        mutate_auth_state(dir, |state| {
+            let protector = &mut state.principal_root_protections[0].protectors[0];
+            protector.archive.as_mut().unwrap().encrypted_recovery_kit = b64_url(&[1; 64]);
+            Ok(())
+        })?;
+        verify_ready_after_prepare(dir)?;
+        HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new("test Home passphrase".into()))?;
+        let ready = verify_ready_after_prepare(dir);
+        HomeKeyVault::lock(dir);
+        assert!(ready.is_err());
+        Ok(())
+    }
 }
