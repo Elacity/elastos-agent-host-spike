@@ -2998,6 +2998,16 @@ impl Runtime {
     ) -> std::result::Result<AcceptedSignature, BundleRefusal> {
         let verifier = self.trust_now().await;
         let accepted = bundle_admission::check_bundle_signature(file, cid, &verifier)?;
+        // No Home is configured, so there is no revocation set to load. The
+        // signature stands on the default verifier.
+        let configured = self
+            .trust_reload
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some();
+        if !configured {
+            return Ok(accepted);
+        }
         let set = load_revocations(&self.revocation_trust_dir(None)?)?;
         bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
         Ok(accepted)

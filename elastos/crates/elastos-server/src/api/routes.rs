@@ -10245,6 +10245,87 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty());
     }
 
+    /// A host with no requirements, installed from the signed release, still
+    /// launches. The same bytes copied outside that release path are refused.
+    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn a_third_party_host_without_requirements_launches_from_its_release() {
+        let home_files = install_probe_as_signed_agent_host();
+        let data_dir = home_files.data.clone();
+        let folder = data_dir.join("capsules/agent-host");
+        let walked = crate::agent_admission::walk_launch(&folder).unwrap();
+        assert!(
+            walked.manifest.requires.is_empty(),
+            "the third-party host declares no requirements"
+        );
+        let (owner, _token, context) = route_owner(&data_dir);
+        let caller = crate::agents::Caller {
+            principal_id: &owner,
+            proof_binding_id: context.proof_binding_id().unwrap(),
+            session_id: context.session_id(),
+        };
+        crate::agents::set_enabled(&data_dir, &caller, true, 1).unwrap();
+        let agent = crate::agents::create(
+            &data_dir,
+            &caller,
+            &crate::agents::CreateRequest {
+                display_name: "Probe".into(),
+                agent_host: "agent-host".into(),
+                request_id: "third-party-host".into(),
+            },
+            |name| crate::agent_admission::verify_agent_host(&data_dir, name),
+            1,
+        )
+        .unwrap()
+        .agent_id;
+        crate::agents::set_active(&data_dir, &caller, &agent, true, 1).unwrap();
+        let home = Arc::new(
+            ProbeLaunch::over_home(
+                data_dir.clone(),
+                &owner,
+                context.proof_binding_id().unwrap(),
+                context.session_id(),
+                &context,
+                &[],
+            )
+            .await,
+        );
+        let grants =
+            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &data_dir,
+            &agent,
+            "agent-host",
+            &context,
+        )
+        .unwrap();
+        let started = launch_installed(home.clone(), folder.clone(), grant, agent.clone())
+            .await
+            .expect("the stored release host launches");
+        assert_eq!(started.0.name, "agent-host");
+        assert_eq!(started.0.status, "starting");
+        let ended = home.wait_ended(&started.0.id).await;
+        assert_eq!(ended.cause.as_deref(), Some("completed"));
+        grants.abort();
+
+        let copy = data_dir.join("copied-agent-host");
+        crate::setup::copy_dir_recursive(&folder, &copy).unwrap();
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &data_dir,
+            &agent,
+            "agent-host",
+            &context,
+        )
+        .unwrap();
+        let refused = launch_installed(home, copy, grant, agent).await;
+        let (status, message) = match refused {
+            Err(error) => error,
+            Ok(_) => panic!("a copy outside the stored release must be refused"),
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(message, crate::agent_admission::NOT_THE_STORED_HOST);
+    }
+
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn http_agent_launch_refuses_a_missing_pinned_dependency() {

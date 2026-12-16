@@ -132,24 +132,27 @@ pub(crate) fn load_revocations(dir: &Path) -> Result<RevocationSet, BundleRefusa
 pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
     static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
+    // Admission reads the shared trust directory, including when `dir` is a
+    // managed child's own data directory.
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(dir);
     ensure!(envelopes.len() <= MAX_REVOCATIONS, "too many revocations");
     let verified = envelopes
         .iter()
         .map(verify_revocation_envelope)
         .collect::<Result<Vec<_>>>()?;
-    let _guard = custody::home_mutex(&LOCKS, dir)
+    let _guard = custody::home_mutex(&LOCKS, &dir)
         .lock()
         .map_err(|_| anyhow::anyhow!("revocation lock failed"))?;
     let path = dir.join(FILE);
     let lock_path = path.with_extension("json.lock");
     // Check the merged size before creating anything. Another process can
     // write in the meantime, so always merge again under the file lock.
-    merged_store(dir, &verified, envelopes)?;
-    fs::create_dir_all(dir)?;
-    custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
+    merged_store(&dir, &verified, envelopes)?;
+    fs::create_dir_all(&dir)?;
+    custody::ensure_regular_auth_parent(&dir, path.parent().unwrap())?;
     let lock = custody::open_regular_lock_file(&lock_path, "revocations")?;
     let _lock = FileLock::exclusive(lock)?;
-    custody::write_secret_json_atomic(&path, &merged_store(dir, &verified, envelopes)?)
+    custody::write_secret_json_atomic(&path, &merged_store(&dir, &verified, envelopes)?)
 }
 
 #[cfg(unix)]

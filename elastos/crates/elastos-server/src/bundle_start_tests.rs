@@ -9462,7 +9462,23 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
     {
         use crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV as parent_env;
         let revoked = [&folder_cid, &v2_cid].map(|cid| withdrawal(&publisher, cid));
-        record_revocations(parent.path(), &revoked).unwrap();
+        record_revocations(child.path(), &revoked).unwrap();
+        let written = parent
+            .path()
+            .join("ElastOS/System/Auth/bundle-revocations.json");
+        assert!(
+            written.is_file(),
+            "a write through the child data directory lands where admission reads"
+        );
+        assert!(
+            !child.path().join("ElastOS").exists(),
+            "the child data directory keeps no revocation store of its own"
+        );
+        let resident = runtime
+            .start_resident_by_bundle(child.path(), &v2_cid, person())
+            .await
+            .unwrap_err();
+        assert_eq!(resident.code(), "bundle_revoked", "{resident}");
         assert!(runtime.run_local(&signed_folder, Vec::new()).await.is_err());
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -10285,6 +10301,18 @@ async fn signed_revocation_blocks_resident() -> anyhow::Result<()> {
     let sig = bundle_signature_path(&data, &pin);
     record_revocations(dir, &[withdrawal(&other, &cid)])?;
     home.runtime.check_bundle_signature(&sig, &pin).await?;
+    let (handle, accepted) = home
+        .runtime
+        .start_resident_by_bundle(&data, &cid, person())
+        .await?;
+    assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await?
+        .expect("the resident started under another publisher's revocation");
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
 
     let path = dir.join("ElastOS/System/Auth/bundle-revocations.json");
     let store = serde_json::json!({
@@ -10309,4 +10337,102 @@ async fn signed_revocation_blocks_resident() -> anyhow::Result<()> {
     fs::write(path, "{")?;
     assert!(matches!(home.run(&root, None).await, Err(Store(_))));
     Ok(())
+}
+
+/// The revocation file is written by hand, with no revocation-store type.
+/// On the merge base this start is accepted, so the assertion fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn hand_written_revocation_store_refuses_the_resident_start() {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let cid = home
+        .staged(
+            "revoked-resident",
+            &v2_manifest("revoked-resident", serde_json::json!([])),
+            &bytes,
+            &publisher,
+        )
+        .await;
+    let payload = serde_json::json!({
+        "schema": "elastos.capsule.revocation/v1",
+        "publisher_did": did(&publisher.verifying_key()),
+        "revoked_cid": cid,
+        "sequence": 1,
+        "revoked_at": 123,
+        "reason": "Withdrawn"
+    });
+    let signed_notice = crate::signature_envelope::sign_envelope(
+        &publisher,
+        payload.to_string().as_bytes(),
+        "elastos.capsule.revocation.v1",
+    )
+    .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&signed_notice).unwrap();
+    let store = serde_json::json!({
+        "schema": "elastos.capsule.revocation-store/v1",
+        "revocations": [envelope]
+    });
+    let directory = home.dir.path().join("ElastOS/System/Auth");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("bundle-revocations.json"),
+        serde_json::to_vec(&store).unwrap(),
+    )
+    .unwrap();
+    let started = home
+        .runtime
+        .start_resident_by_bundle(
+            &home.data(),
+            &cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+        )
+        .await;
+    if let Ok((handle, _)) = &started {
+        let _ = home.runtime.stop_capsule_by_id(handle.id.as_str()).await;
+    }
+    let message = started.as_ref().err().map(ToString::to_string);
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|text| { text.contains("bundle_revoked") && text.contains(cid.as_str()) }),
+        "revoked resident start must be refused, got {message:?}"
+    );
+}
+
+/// A Runtime that was never given a Home checks the signature on the default
+/// verifier and does not refuse for a missing revocation store.
+#[tokio::test]
+async fn an_unconfigured_runtime_checks_the_default_verifier_and_no_revocation_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        LocalFSProvider::new(dir.path().join("storage"))
+            .await
+            .unwrap(),
+    );
+    let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
+    let publisher = key(7);
+    let folder = dir.path().join("plain");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), manifest("plain")).unwrap();
+    fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
+    let cid = bundle_cid(&folder).unwrap();
+    let file = dir.path().join("plain.sig.json");
+    fs::write(&file, signed(&cid, &publisher)).unwrap();
+    let pin = cid.parse().unwrap();
+    let store = dir.path().join("ElastOS/System/Auth");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("bundle-revocations.json"), b"{").unwrap();
+    let direct = crate::bundle_admission::check_bundle_signature(
+        &file,
+        &pin,
+        &elastos_runtime::signature::SignatureVerifier::new(),
+    );
+    let via = runtime.check_bundle_signature(&file, &pin).await;
+    assert_eq!(via, direct);
+    assert_eq!(via.unwrap_err(), BundleRefusal::TrustSetEmpty);
 }
