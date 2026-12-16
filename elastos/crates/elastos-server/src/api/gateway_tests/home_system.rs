@@ -5235,6 +5235,39 @@ pub(super) async fn select_local_browser_exit(app: &Router, token: &str, selecte
 
 #[cfg(unix)]
 #[tokio::test]
+async fn browser_exit_inbox_uses_latest_sharing_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let admin = passkey_authority_with_name(data, Some("owner"));
+    let guest = passkey_authority_with_name_role(
+        data,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app = gateway_router(test_state(data));
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    for (account, at, latest) in [(&guest, 20, 20), (&admin, 10, 20), (&admin, 30, 30)] {
+        let token = app_token_for_authority(data, SERVICES_CAPSULE_ID, account);
+        select_local_browser_exit(&app, &token, true).await;
+        let mut saved = services_contact_saved_state(data, account, "services-state.json");
+        saved["updated_at"] = json!(at);
+        write_home_principal_object_json_for_authority(data, account, "services-state.json", saved);
+        let (_, summary) =
+            home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+        let card = summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["action_ref"]["action_id"] == "browser-internet-turn-off:shared")
+            .expect("the owner sees sharing by any active account");
+        assert_eq!(card["created_at"], latest);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn browser_exit_unsharing_keeps_local_browser_working() {
     let dir = tempfile::tempdir().unwrap();
     let admin = passkey_authority_with_name(dir.path(), Some("alice"));

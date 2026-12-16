@@ -15,6 +15,7 @@ pub(super) const CONSENT_TEXT: &str =
 const RECORD: &str = "browser-internet.json";
 const TOKEN: &str = "browser-internet-token.json";
 const REQUEST_TTL: u64 = 1800;
+const SHARED_OFF: &str = "browser-internet-turn-off:shared";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -38,11 +39,29 @@ enum Consent {
         at: u64,
     },
     Revoked {
-        // A shared Exit can be stopped before any local grant exists.
+        // Older readers require a string even when there was no local grant.
+        #[serde(default, with = "revoked_token")]
         token_id: Option<String>,
         by_principal_id: String,
         at: u64,
     },
+}
+
+mod revoked_token {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        id: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(id.as_deref().unwrap_or_default())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.filter(|id| !id.is_empty()))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -409,40 +428,52 @@ pub(super) fn notification(
 ) -> Option<HomeNotificationEntrySummary> {
     ensure_admin_context(&state.data_dir, context).ok()?;
     let record = load(&state.data_dir).ok()?;
-    if matches!(record, None | Some(Consent::Refused { .. })) {
-        if let Ok(Some(at)) = shared_exit_settings_time(&state.data_dir, context) {
-            if crate::carrier::BrowserExitPermit::admit(&state.data_dir).is_ok() {
-                return Some(decision(
-                    at,
-                    "Approved contacts can use this Home to open websites. Sharing settings updated.",
-                    "browser-internet-turn-off:shared".into(),
-                ));
-            }
+    let browser = resolve_capsule_dir(&state.data_dir, BROWSER_CAPSULE_ID);
+    let shared_at = match &record {
+        None | Some(Consent::Refused { .. } | Consent::Requested { .. })
+            if crate::carrier::BrowserExitPermit::admit(&state.data_dir).is_ok() =>
+        {
+            shared_exit_settings_time(&state.data_dir).ok().flatten()
+        }
+        _ => None,
+    };
+    let pending =
+        matches!(&record, Some(Consent::Requested { expires_at, .. }) if *expires_at > now_ts());
+    if let Some(at) = shared_at {
+        if !pending || browser.is_none() {
+            return Some(decision(
+                at,
+                "Approved contacts can use this Home to open websites. Sharing settings updated.",
+                SHARED_OFF.into(),
+            ));
         }
     }
-    resolve_capsule_dir(&state.data_dir, BROWSER_CAPSULE_ID)?;
+    browser?;
     let record = record?;
     let (at, body, action_id) = match &record {
-        Consent::Requested { expires_at, at, .. } if *expires_at <= now_ts() => (
+        Consent::Requested { at, .. } if !pending => (
             *at,
             "This request expired. It was made.",
             "browser-internet-request".into(),
         ),
         Consent::Requested { request_id, at, .. } => {
-            let request = grant_request(&record).ok()?;
             return Some(HomeNotificationEntrySummary {
                 requesting_origin: None,
                 id: "browser-internet:permission".into(),
                 source_app: BROWSER_CAPSULE_ID.into(),
                 kind: "browser_internet_request".into(),
                 title: "Allow Browser to use the internet?".into(),
-                body: request["text"].as_str()?.into(),
+                body: CONSENT_TEXT.into(),
                 severity: "attention".into(),
                 read: false,
                 created_at: *at,
                 action_ref: Some(HomeNotificationActionSummary {
                     app: INBOX_CAPSULE_ID.into(),
                     action_id: format!("browser-internet-allow:{request_id}"),
+                }),
+                secondary_action_ref: shared_at.map(|_| HomeNotificationActionSummary {
+                    app: INBOX_CAPSULE_ID.into(),
+                    action_id: SHARED_OFF.into(),
                 }),
                 ..Default::default()
             });
@@ -484,7 +515,7 @@ fn decision(at: u64, body: &str, action_id: String) -> HomeNotificationEntrySumm
         id: "browser-internet:permission".into(),
         source_app: BROWSER_CAPSULE_ID.into(),
         kind: "browser_internet_decision".into(),
-        title: if action_id == "browser-internet-turn-off:shared" {
+        title: if action_id == SHARED_OFF {
             "Shared Browser Exit".into()
         } else {
             "Browser access".into()
@@ -907,4 +938,31 @@ async fn stop_browser(
     Ok(
         serde_json::json!({"status":"revoked","revoke_list":if persisted {"persisted"} else {"not_persisted"},"ended_launches":ended,"token_retired":token_retired}),
     )
+}
+
+#[test]
+fn browser_exit_revoked_token_round_trips_and_reads_older_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let path = data.join(RECORD);
+    for (raw, expected) in [
+        (serde_json::Value::Null, None),
+        (serde_json::json!(""), None),
+        (serde_json::json!("old-token"), Some("old-token")),
+    ] {
+        let record =
+            serde_json::json!({"status":"revoked","token_id":raw,"by_principal_id":"owner","at":1});
+        std::fs::write(&path, record.to_string()).unwrap();
+        let consent = load(data).unwrap().unwrap();
+        save(data, &consent).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["token_id"], expected.unwrap_or_default());
+        for value in [consent, load(data).unwrap().unwrap()] {
+            let Consent::Revoked { token_id, .. } = value else {
+                panic!("expected Off")
+            };
+            assert_eq!(token_id.as_deref(), expected);
+        }
+    }
 }

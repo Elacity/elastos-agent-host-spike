@@ -11935,6 +11935,71 @@ async fn browser_exit_legacy_off_survives_a_new_permission_request() {
 }
 
 #[tokio::test]
+async fn browser_exit_inbox_keeps_off_during_and_after_a_local_request() {
+    for expired in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let owner = passkey_authority(data);
+        let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+        let services = app_token_for_authority(data, SERVICES_CAPSULE_ID, &owner);
+        let app = gateway_router(internet_test_state(data));
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+        home_system::select_local_browser_exit(&app, &services, true).await;
+        let expires_at = if expired { 0 } else { now_ts() + 1800 };
+        std::fs::write(
+            data.join("browser-internet.json"),
+            json!({"status":"requested","request_id":"req","expires_at":expires_at,"at":1})
+                .to_string(),
+        )
+        .unwrap();
+        for enabled in [false, true] {
+            std::fs::write(data.join("browser-exit-enabled.json"), enabled.to_string()).unwrap();
+            let (_, summary) = internet_route(&app, &inbox, "/api/apps/inbox/summary", None).await;
+            let entry = summary["notifications"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == "browser-internet:permission")
+                .unwrap();
+            let off = if expired {
+                assert_eq!(entry["kind"], "browser_internet_decision");
+                if !enabled {
+                    assert_eq!(entry["action_ref"]["action_id"], "browser-internet-request");
+                    continue;
+                }
+                &entry["action_ref"]
+            } else {
+                assert_eq!(entry["kind"], "browser_internet_request");
+                assert_eq!(
+                    entry["action_ref"]["action_id"],
+                    "browser-internet-allow:req"
+                );
+                if !enabled {
+                    assert!(entry.get("secondary_action_ref").is_none());
+                    continue;
+                }
+                &entry["secondary_action_ref"]
+            };
+            assert_eq!(off["action_id"], "browser-internet-turn-off:shared");
+            let (status, body) = internet_route(
+                &app,
+                &inbox,
+                "/api/apps/inbox/actions",
+                Some(json!({"action_id":off["action_id"]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                std::fs::read(data.join("browser-exit-enabled.json")).unwrap(),
+                b"false"
+            );
+            assert!(crate::carrier::BrowserExitPermit::admit(data).is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn browser_exit_inbox_can_stop_sharing_without_a_local_grant() {
     use crate::carrier::BrowserExitPermit;
     const URL: &str = "/api/apps/browser/internet";

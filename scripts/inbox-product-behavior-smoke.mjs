@@ -418,6 +418,21 @@ async function runInboxHomeChromeSmoke() {
     assert.equal(Boolean(end), status === "pending" || status === "approved");
     if (end) assert.equal(end.type, "button");
   }
+  {
+    const request = { kind: "browser_internet_request", source_app: "browser",
+      action_ref: { app: "inbox", action_id: "browser-internet-allow:req" } };
+    const off = { app: "inbox", action_id: "browser-internet-turn-off:shared" };
+    const buttons = (entry) => {
+      const row = new FakeElement("div");
+      context.fillEntryActions(row, entry);
+      return row.children.map(button => button.textContent);
+    };
+    assert.deepEqual(buttons(request), ["Don't allow", "Allow"]);
+    assert.deepEqual(buttons({ ...request, secondary_action_ref: off }),
+      ["Don't allow", "Allow", "Turn off Browser Exit"]);
+    assert.deepEqual(buttons({ kind: "browser_internet_decision", action_ref: off }),
+      ["Turn off Browser Exit", "Allow local browsing"]);
+  }
   // Community presence: four answers, no Dismiss; the Runtime keeps the card
   // until the person decides.
   {
