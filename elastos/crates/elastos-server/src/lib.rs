@@ -55,6 +55,9 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
+pub mod managed;
+#[cfg(test)]
+mod managed_tests;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
@@ -79,6 +82,7 @@ pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
 pub mod documents;
+pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
