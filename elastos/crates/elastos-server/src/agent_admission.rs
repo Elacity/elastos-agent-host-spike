@@ -399,7 +399,7 @@ pub(crate) fn manifest_signed_by_release(
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
-    crate::bundle_admission::judge_release_closure(
+    let closure = crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
         &walked.manifest_bytes,
@@ -412,9 +412,8 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
                 .filter(|pins| pins.member(data_dir, &walked.directory)),
             false,
         ),
-    )
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    Ok(())
+    );
+    futures_lite::future::block_on(closure).map_err(|refusal| anyhow::anyhow!("{refusal}"))
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.

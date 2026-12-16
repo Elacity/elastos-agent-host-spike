@@ -1170,14 +1170,14 @@ pub(crate) async fn admit_capsule(
             (manifest, budget_after(budget, &walked.report))
         }
     };
-    close_release(
-        (&record.bundle_cid, name, &manifest),
+    judge_release_closure(
+        &record.bundle_cid,
+        name,
+        &manifest,
         &trust,
         left,
         store,
         RequirementRelease::Pins(pins),
-        None,
-        store,
     )
     .await?;
     Ok(AdmittedFolder {
@@ -1189,7 +1189,7 @@ pub(crate) async fn admit_capsule(
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
 #[cfg(unix)]
-pub(crate) fn judge_release_closure(
+pub(crate) async fn judge_release_closure(
     root_pin: &str,
     root_name: &str,
     manifest: &[u8],
@@ -1198,7 +1198,7 @@ pub(crate) fn judge_release_closure(
     store: &Path,
     release: RequirementRelease<'_>,
 ) -> Result<(), BundleRefusal> {
-    futures_lite::future::block_on(close_release(
+    close_release(
         (root_pin, root_name, manifest),
         trust,
         budget,
@@ -1206,7 +1206,8 @@ pub(crate) fn judge_release_closure(
         release,
         None,
         store,
-    ))
+    )
+    .await
 }
 
 /// Close the CID pins of a signed store bundle without release records.
