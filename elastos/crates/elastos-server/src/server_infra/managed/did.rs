@@ -54,10 +54,13 @@ async fn register_managed_did(
             reply["status"] == "ok" && reply["data"]["did"] == expected,
             "DID helper identity mismatch"
         );
-        Ok(())
+        Ok::<_, anyhow::Error>(())
     };
     if let Err(error) = verify.await {
-        bridge.shutdown().await?;
+        if let Err(stop) = bridge.shutdown().await {
+            let message = format!("{error}; shutdown failed: {stop}");
+            return Err(error.context(message));
+        }
         return Err(error);
     }
     register_did_provider(registry, provider).await
@@ -190,6 +193,32 @@ mod tests {
 
     #[tokio::test]
     async fn mismatched_did_helper_is_never_registered() {
+        let error = mismatched_helper(json!({"status":"ok"})).await;
+        assert_eq!(error.to_string(), "DID helper identity mismatch");
+    }
+
+    #[tokio::test]
+    async fn did_verification_error_survives_shutdown_failure() {
+        let error = mismatched_helper(json!({
+            "status":"error", "code":"busy", "message":"stop refused"
+        }))
+        .await;
+        let message = error.to_string();
+        assert!(
+            message.starts_with("DID helper identity mismatch"),
+            "{message}"
+        );
+        assert!(
+            message.contains("shutdown failed") && message.contains("stop refused"),
+            "{message}"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "DID helper identity mismatch"
+        );
+    }
+
+    async fn mismatched_helper(shutdown_reply: Value) -> anyhow::Error {
         let registry = ProviderRegistry::new();
         let (io, probe) = io::duplex(8192);
         let (input, output) = io::split(io);
@@ -213,9 +242,7 @@ mod tests {
             let stop: Value =
                 serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
             assert_eq!(stop["op"], "shutdown");
-            proxy::send(reader.get_mut(), json!({"status":"ok"}))
-                .await
-                .unwrap();
+            proxy::send(reader.get_mut(), shutdown_reply).await.unwrap();
             route
         };
         let (result, route) = timeout(LIMIT, async {
@@ -226,15 +253,12 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "DID helper identity mismatch"
-        );
         assert!(
             route.is_none(),
             "Runtime exposed the helper before GetDid replied"
         );
         assert!(registry.sub_provider_schemes().await.is_empty());
+        result.err().unwrap()
     }
 
     #[tokio::test]

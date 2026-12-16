@@ -63,7 +63,7 @@ mod managed_tests {
         let (signer, did) = elastos_identity::load_existing_did(&root)?;
         let config = load_and_accept_collaboration_startup_configuration(&root)?;
         let registry = Arc::new(ProviderRegistry::new());
-        let node = super::start_carrier_plane(
+        let (node, _) = super::start_carrier_plane(
             &registry,
             &signer,
             &did,

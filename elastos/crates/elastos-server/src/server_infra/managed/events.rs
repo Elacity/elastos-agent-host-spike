@@ -8,7 +8,7 @@ use tokio::net::UnixStream;
 
 async fn receive<T: serde::de::DeserializeOwned>(stream: &mut BufReader<UnixStream>) -> Result<T> {
     let mut frame = stream.take(512);
-    let bytes = tokio::time::timeout(Duration::from_secs(10), proxy::line(&mut frame)).await??;
+    let bytes = proxy::line(&mut frame).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -23,7 +23,10 @@ impl Endpoint {
     pub(super) async fn accept_carrier(self) -> Result<BufReader<UnixStream>> {
         let expected = self.peer;
         let mut channel = self.chain_stream()?;
-        let CarrierOpen::Carrier { home } = receive(&mut channel).await?;
+        // Only the initial request has an admission deadline. Runtime owns
+        // startup and closes the channel if it cannot report readiness.
+        let CarrierOpen::Carrier { home } =
+            tokio::time::timeout(Duration::from_secs(10), receive(&mut channel)).await??;
         ensure!(home == expected, "wrong Carrier peer");
         Ok(channel)
     }

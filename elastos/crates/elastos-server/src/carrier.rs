@@ -2489,36 +2489,12 @@ async fn start_carrier_node_with_network(
         .map(|s| s.port())
         .unwrap_or(0);
 
-    // Wait for relay connection (NAT traversal requires relay). An isolated
-    // node has no relay to come online with, so the wait would only ever
-    // burn its full timeout.
-    if network == CarrierNodeNetwork::Isolated {
-        info!("carrier: isolated {} (port {})", did, bound_port);
-    } else {
-        match tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await {
-            Ok(()) => {
-                let mut watcher = endpoint.watch_addr();
-                let addr = watcher.get();
-                let relay_count = addr
-                    .addrs
-                    .iter()
-                    .filter(|a| matches!(a, iroh::TransportAddr::Relay(_)))
-                    .count();
-                let ip_count = addr
-                    .addrs
-                    .iter()
-                    .filter(|a| matches!(a, iroh::TransportAddr::Ip(_)))
-                    .count();
-                info!(
-                    "carrier: online {} (port {}, {} relay, {} direct)",
-                    did, bound_port, relay_count, ip_count
-                );
-            }
-            Err(_) => {
-                info!("carrier: online {} (port {}, no relay)", did, bound_port);
-            }
-        }
-    }
+    // Iroh starts relay contact in the background at bind. Waiting for
+    // endpoint.online() here would delay local service on an offline Home.
+    info!(
+        "carrier: listening {} (port {}, {:?})",
+        did, bound_port, network
+    );
 
     if community_hub || is_trusted_source_runtime(&data_dir) {
         let mut state = gossip_state.lock().await;
@@ -14974,8 +14950,7 @@ pub(crate) mod tests {
     /// A freshly started endpoint publishes its direct socket addresses
     /// asynchronously, so a bare `watch_addr().get()` snapshot can race that
     /// publication under load and hand out an id with no dialable address.
-    /// Production waits for `endpoint.online()` before snapshotting; tests
-    /// only need a direct IP transport address, so wait for exactly that.
+    /// Tests need a direct IP transport address, so wait for exactly that.
     pub(crate) async fn wait_for_direct_endpoint_addr(endpoint: &Endpoint) -> iroh::EndpointAddr {
         let mut watcher = endpoint.watch_addr();
         for _ in 0..100 {

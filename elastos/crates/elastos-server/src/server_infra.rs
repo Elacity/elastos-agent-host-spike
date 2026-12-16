@@ -2344,7 +2344,7 @@ async fn setup_server_infrastructure_impl(
         )
         .await
         {
-            Ok(carrier_node) => {
+            Ok((carrier_node, _)) => {
                 let gossip_provider: Arc<dyn provider::Provider> =
                     Arc::new(elastos_server::carrier::CarrierGossipProvider::new(
                         carrier_node.gossip_state.clone(),

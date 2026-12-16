@@ -2,7 +2,7 @@
 use super::super::{carrier_peer_attestation_exchange_config_from_env, start_carrier_plane};
 use super::{proxy, ManagedStartup};
 use anyhow::{ensure, Context, Result};
-use elastos_runtime::provider::{Provider, ProviderRegistry};
+use elastos_runtime::provider::{Provider, ProviderCarrierInvoker, ProviderRegistry};
 use elastos_server::carrier::{
     configured_carrier_bind_addr, CarrierAvailabilityProvider, CarrierGossipProvider,
     CarrierRuntimeService,
@@ -17,22 +17,25 @@ use tokio::io::{AsyncReadExt, BufReader};
 // availability. Local objects need the built-in route to be ready first.
 async fn install_availability(
     registry: &ProviderRegistry,
-    holders: impl Future<Output = Arc<dyn Provider>>,
+    provider: Arc<dyn Provider>,
+    holders: impl Future<Output = ()>,
     objects: impl Future<Output = ()>,
-) -> Result<bool> {
+) -> Result<Option<impl Future<Output = ()>>> {
     if registry
         .sub_provider_schemes()
         .await
         .iter()
         .any(|s| s == "availability")
     {
-        return Ok(false);
+        return Ok(None);
     }
     registry
-        .register_sub_provider("availability", holders.await)
+        .register_sub_provider("availability", provider)
         .await?;
-    objects.await;
-    Ok(true)
+    Ok(Some(async move {
+        holders.await;
+        objects.await;
+    }))
 }
 
 impl ManagedStartup {
@@ -42,6 +45,9 @@ impl ManagedStartup {
         content: Option<&ContentProvider>,
     ) -> Result<()> {
         let mut channel = self.endpoint.accept_carrier().await?;
+        let _owner = registry
+            .try_claim_carrier()
+            .context("Carrier already started")?;
         let (signer, did) = elastos_identity::load_existing_did(&self.root)?;
         ensure!(did == self.did, "installed identity changed");
         let bind = configured_carrier_bind_addr(&self.root)?;
@@ -50,6 +56,11 @@ impl ManagedStartup {
             !registry.carrier_invoker_registered().await,
             "Carrier already started"
         );
+        #[cfg(test)]
+        if let Ok(gate) = tests::BIND_GATE.try_with(Arc::clone) {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         let started = start_carrier_plane(
             &registry,
             &signer,
@@ -64,8 +75,8 @@ impl ManagedStartup {
             runtime: self.runtime,
             status,
         };
-        let node = match started {
-            Ok(node) => node,
+        let (node, invoker) = match started {
+            Ok(started) => started,
             Err(e) if bind.is_some() => {
                 // Preserve the local bind cause even if Home already disconnected.
                 let _ = proxy::send(channel.get_mut(), event(CarrierStatus::Failed)).await;
@@ -82,55 +93,77 @@ impl ManagedStartup {
         let mut service = CarrierRuntimeService::new(node);
         let mut peer = false;
         let mut availability = false;
-        let ready = async {
+        let result = async {
             registry.register_sub_provider("peer", gossip).await?;
             peer = true;
-            let holders = async {
-                let provider = Arc::new(
-                    CarrierAvailabilityProvider::with_provider_registry_data_dir_and_peer_attestation_exchange_config(
-                        state,
-                        Arc::downgrade(&registry),
-                        self.root.clone(),
-                        carrier_peer_attestation_exchange_config_from_env(),
-                    ),
-                );
-                provider.restore_persisted_local_holder_announcements().await;
-                provider as Arc<dyn Provider>
-            };
-            let objects = async {
-                if let Some(content) = content {
-                    content.restore_complete_local_objects().await;
-                }
-            };
-            availability = install_availability(&registry, holders, objects).await?;
+            let provider = Arc::new(
+                CarrierAvailabilityProvider::with_provider_registry_data_dir_and_peer_attestation_exchange_config(
+                    state,
+                    Arc::downgrade(&registry),
+                    self.root.clone(),
+                    carrier_peer_attestation_exchange_config_from_env(),
+                ),
+            );
+            let restore = install_availability(
+                &registry,
+                provider.clone(),
+                provider.restore_persisted_local_holder_announcements(),
+                async {
+                    if let Some(content) = content {
+                        content.restore_complete_local_objects().await;
+                    }
+                },
+            ).await?;
+            availability = restore.is_some();
             #[cfg(test)]
             super::super::managed_tests::carrier::observe(&service, &registry).await;
-            proxy::send(channel.get_mut(), event(CarrierStatus::Online { did })).await?;
-            Ok(channel)
+            follow_session(channel, event(CarrierStatus::Online { did }), restore).await
         }.await;
-        finish_carrier(&registry, service.shutdown(), peer, availability, ready).await
+        finish_carrier(
+            &registry,
+            &invoker,
+            service.shutdown(),
+            peer,
+            availability,
+            result,
+        )
+        .await
     }
+}
+
+// Restore only while Home is connected. Dropping the losing future stops
+// the work before the registry or endpoint can be reused by a new session.
+async fn follow_session(
+    mut channel: BufReader<tokio::net::UnixStream>,
+    ready: CarrierEvent,
+    restore: Option<impl Future<Output = ()>>,
+) -> Result<()> {
+    proxy::send(channel.get_mut(), ready).await?;
+    let mut byte = [0];
+    let read = channel.read(&mut byte);
+    tokio::pin!(read);
+    let count = match restore {
+        Some(work) => tokio::select! {
+            biased;
+            result = &mut read => result?,
+            () = work => read.await?,
+        },
+        None => read.await?,
+    };
+    ensure!(count == 0, "unexpected Carrier request");
+    Ok(())
 }
 
 async fn finish_carrier(
     registry: &ProviderRegistry,
+    invoker: &Arc<dyn ProviderCarrierInvoker>,
     shutdown: impl Future<Output = Result<()>>,
     peer: bool,
     availability: bool,
-    ready: Result<BufReader<tokio::net::UnixStream>>,
+    mut result: Result<()>,
 ) -> Result<()> {
-    let mut result = async {
-        let mut channel = ready?;
-        ensure!(
-            channel.read(&mut [0]).await? == 0,
-            "unexpected Carrier request"
-        );
-        Ok(())
-    }
-    .await;
-    // start_carrier_plane installs the invoker as its last successful step.
     // Refuse new calls even if startup failed before claiming either route.
-    registry.clear_carrier_invoker().await;
+    registry.clear_carrier_invoker(invoker).await;
     let mut record = |cleanup: Result<()>| {
         if let Err(error) = cleanup {
             if result.is_ok() {
@@ -169,7 +202,13 @@ mod tests {
         carrier::CarrierProviderInvoker, documents::DocumentsProvider, managed::CarrierOpen,
     };
     use std::{cell::Cell, fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path};
-    use tokio::time::timeout;
+    use tokio::{sync::Notify, time::timeout};
+
+    // Pause only the first call between its registry check and binding.
+    // The competing call must be refused even before an invoker exists.
+    tokio::task_local! {
+        pub(super) static BIND_GATE: Arc<(Notify, Notify)>;
+    }
 
     fn pair(root: &Path) -> (ManagedStartup, Endpoint) {
         let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
@@ -181,6 +220,285 @@ mod tests {
                 stream: peer,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn concurrent_carrier_start_cannot_replace_the_owner() {
+        if !in_direct_runtime(
+            module_path!(),
+            "concurrent_carrier_start_cannot_replace_the_owner",
+        ) {
+            return;
+        }
+        race_carrier_starts(true).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_carrier_start_is_refused_even_before_a_failed_bind() {
+        if in_direct_runtime(
+            module_path!(),
+            "concurrent_carrier_start_is_refused_even_before_a_failed_bind",
+        ) {
+            race_carrier_starts(false).await;
+        }
+    }
+
+    async fn race_carrier_starts(bind: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = if bind {
+            "carrier_bind_addr = '127.0.0.1:0'"
+        } else {
+            // A relay with an ephemeral port fails locally before socket I/O.
+            "carrier_relay_bind_addr = '127.0.0.1:0'"
+        };
+        fs::write(root.join("config.toml"), config).unwrap();
+        let (owner, home) = pair(root);
+        let (retry, other) = pair(root);
+        let registry = Arc::new(ProviderRegistry::new());
+        let gate = Arc::new((Notify::new(), Notify::new()));
+        // Keep the two startup futures off the test thread's stack.
+        let first = BIND_GATE.scope(
+            gate.clone(),
+            Box::pin(owner.serve_carrier(registry.clone(), None)),
+        );
+        let race = async {
+            gate.0.notified().await;
+            let mut channel = other.chain_stream().unwrap();
+            proxy::send(channel.get_mut(), CarrierOpen::Carrier { home: HOME })
+                .await
+                .unwrap();
+            let error = Box::pin(retry.serve_carrier(registry.clone(), None))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Carrier already started");
+            gate.1.notify_one();
+        };
+        let inspect = async {
+            let session = home.follow_carrier(HOME).await?;
+            if !bind {
+                assert!(session.is_none());
+                return Ok::<_, anyhow::Error>(());
+            }
+            let session = session.unwrap();
+            assert!(registry.carrier_invoker_registered().await);
+            let status = registry
+                .send_raw("availability", &serde_json::json!({"op":"status"}))
+                .await
+                .unwrap();
+            assert_eq!(status["data"]["node_did"], session.did);
+            drop(session);
+            Ok(())
+        };
+        let (result, (), inspected) = timeout(LIMIT, async { tokio::join!(first, race, inspect) })
+            .await
+            .unwrap();
+        result.unwrap();
+        inspected.unwrap();
+        assert!(registry.try_claim_carrier().is_some());
+        assert!(!registry.carrier_invoker_registered().await);
+        assert!(registry.sub_provider_schemes().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_home_accepts_delayed_local_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let (startup, client) = pair(dir.path());
+        let respond = async {
+            let mut channel = startup.endpoint.accept_carrier().await.unwrap();
+            tokio::time::advance(LIMIT * 2).await;
+            tokio::task::yield_now().await;
+            proxy::send(
+                channel.get_mut(),
+                CarrierEvent {
+                    runtime: RUNTIME,
+                    status: CarrierStatus::Online {
+                        did: startup.did.clone(),
+                    },
+                },
+            )
+            .await
+        };
+        let (sent, session) = tokio::join!(respond, client.follow_carrier(HOME));
+        assert_eq!(session.unwrap().unwrap().did, startup.did);
+        sent.unwrap();
+    }
+
+    #[tokio::test]
+    async fn carrier_starts_without_a_relay_reply() {
+        const FIXTURE: &str = "ELASTOS_TEST_OFFLINE_CARRIER";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if std::env::var_os(FIXTURE).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("HOME", root)
+                .env("XDG_DATA_HOME", root)
+                .env("ELASTOS_CARRIER_MDNS", "0")
+                .env("ELASTOS_CARRIER_NETWORK", "relay")
+                .env("ELASTOS_RELAY_URL", "https://127.0.0.1:1")
+                .env("ELASTOS_RELAY_SPKI_SHA256", "00".repeat(32))
+                .args([
+                    "--exact",
+                    &format!("{module}::carrier_starts_without_a_relay_reply"),
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        fs::write(
+            root.join("config.toml"),
+            "carrier_bind_addr = '127.0.0.1:0'",
+        )
+        .unwrap();
+        let (startup, client) = pair(root);
+        let did = startup.did.clone();
+        let registry = Arc::new(ProviderRegistry::new());
+        let inspect = async {
+            let session = timeout(LIMIT / 2, client.follow_carrier(HOME))
+                .await??
+                .context("offline listener unavailable")?;
+            assert_eq!(session.did, did);
+            assert!(registry.carrier_invoker_registered().await);
+            drop(session);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (served, inspected) =
+            tokio::join!(startup.serve_carrier(registry.clone(), None), inspect);
+        served.unwrap();
+        inspected.unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn carrier_starts_with_a_saved_object_while_import_is_pending() {
+        use serde_json::Value;
+        if !in_direct_runtime(
+            module_path!(),
+            "carrier_starts_with_a_saved_object_while_import_is_pending",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("config.toml"),
+            "carrier_bind_addr = '127.0.0.1:0'",
+        )
+        .unwrap();
+        let (startup, client) = pair(root);
+        let registry = Arc::new(ProviderRegistry::new());
+        let content = register_content_plane(&registry, root).await.unwrap();
+        let probe = saved_object_with_pending_import(root, &registry).await;
+        let inspect = async {
+            let mut reader = BufReader::new(probe);
+            let session = client
+                .follow_carrier(HOME)
+                .await?
+                .context("listener unavailable")?;
+            let import: Value =
+                serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
+            assert_eq!(import["op"], "runtime_add_local_object");
+            assert!(registry.carrier_invoker_registered().await);
+            // Disconnect while the importer still has no reply.
+            drop(session);
+            Ok::<_, anyhow::Error>(reader)
+        };
+        let (served, inspected) = timeout(LIMIT, async {
+            tokio::join!(
+                startup.serve_carrier(registry.clone(), Some(&content)),
+                inspect
+            )
+        })
+        .await
+        .unwrap();
+        served.unwrap();
+        inspected.unwrap();
+        assert!(!registry.carrier_invoker_registered().await);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn saved_object_with_pending_import(
+        root: &Path,
+        registry: &ProviderRegistry,
+    ) -> tokio::io::DuplexStream {
+        use elastos_runtime::provider::{CapsuleProvider, ProviderBridge};
+        use serde_json::json;
+        use sha2::Digest;
+        let saved = root.join("held-object");
+        fs::create_dir(&saved).unwrap();
+        let body = b"saved";
+        let digest = format!("{:x}", sha2::Sha256::digest(body));
+        fs::write(saved.join("index.md"), body).unwrap();
+        fs::write(
+            saved.join(elastos_server::content::CONTENT_OBJECT_MANIFEST_PATH),
+            json!({
+                "schema":"elastos.content.object.manifest/v1", "kind":"directory",
+                "content_digest":format!("sha256:{digest}"),
+                "files":[{"path":"index.md", "sha256":digest, "size":body.len()}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (io, probe) = tokio::io::duplex(8192);
+        let (input, output) = tokio::io::split(io);
+        let bridge = ProviderBridge::from_io(BufReader::new(input), output);
+        registry
+            .register_sub_provider(
+                "ipfs",
+                Arc::new(CapsuleProvider::with_scheme(Arc::new(bridge), "ipfs")),
+            )
+            .await
+            .unwrap();
+        probe
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn home_can_disconnect_during_a_saved_object_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (startup, client) = pair(dir.path());
+        let registry = Arc::new(ProviderRegistry::new());
+        let content = register_content_plane(&registry, dir.path()).await.unwrap();
+        let mut reader =
+            BufReader::new(saved_object_with_pending_import(dir.path(), &registry).await);
+        let server = async {
+            let channel = startup.endpoint.accept_carrier().await?;
+            let restore = install_availability(
+                &registry,
+                content.clone(),
+                async {},
+                content.restore_complete_local_objects(),
+            )
+            .await?;
+            let ready = CarrierEvent {
+                runtime: RUNTIME,
+                status: CarrierStatus::Online {
+                    did: startup.did.clone(),
+                },
+            };
+            follow_session(channel, ready, restore).await
+        };
+        let home = async {
+            let session = client.follow_carrier(HOME).await.unwrap().unwrap();
+            assert_eq!(session.did, startup.did);
+            let import: serde_json::Value =
+                serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
+            assert_eq!(import["op"], "runtime_add_local_object");
+            drop(session);
+        };
+        let (served, ()) = timeout(LIMIT, async { tokio::join!(server, home) })
+            .await
+            .unwrap();
+        served.unwrap();
     }
 
     #[tokio::test]
@@ -286,20 +604,21 @@ mod tests {
             }
             let calls = Cell::new(0);
             let holders = async {
-                assert!(registry.sub_provider_schemes().await.is_empty());
+                assert_eq!(registry.sub_provider_schemes().await, ["availability"]);
                 assert_eq!(calls.replace(1), 0);
-                provider() as Arc<dyn Provider>
             };
             let objects = async {
                 assert_eq!(registry.sub_provider_schemes().await, ["availability"]);
                 assert_eq!(calls.replace(2), 1);
             };
-            assert_eq!(
-                install_availability(&registry, holders, objects)
-                    .await
-                    .unwrap(),
-                !external
-            );
+            let restore = install_availability(&registry, provider(), holders, objects)
+                .await
+                .unwrap();
+            assert_eq!(restore.is_some(), !external);
+            assert_eq!(calls.get(), 0, "registration must not wait for restore");
+            if let Some(restore) = restore {
+                restore.await;
+            }
             assert_eq!(calls.get(), if external { 0 } else { 2 });
             assert_eq!(registry.sub_provider_schemes().await, ["availability"]);
         }
@@ -337,16 +656,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (startup, client) = pair(dir.path());
         let registry = ProviderRegistry::new();
-        registry
-            .set_carrier_invoker(Arc::new(CarrierProviderInvoker::new()))
-            .await;
-        let ready = startup.endpoint.chain_stream();
+        let owner: Arc<dyn ProviderCarrierInvoker> = Arc::new(CarrierProviderInvoker::new());
+        registry.set_carrier_invoker(owner.clone()).await;
         assert!(registry.carrier_invoker_registered().await);
-        drop(client);
-        timeout(
-            LIMIT,
-            finish_carrier(&registry, async { Ok(()) }, false, false, ready),
-        )
+        timeout(LIMIT, async {
+            let ready = CarrierEvent {
+                runtime: RUNTIME,
+                status: CarrierStatus::Online {
+                    did: startup.did.clone(),
+                },
+            };
+            let serve = async {
+                let channel = startup.endpoint.accept_carrier().await?;
+                follow_session(channel, ready, Some(std::future::pending())).await
+            };
+            let close = async {
+                let session = client.follow_carrier(HOME).await.unwrap().unwrap();
+                assert_eq!(session.did, startup.did);
+                drop(session);
+            };
+            let (result, ()) = tokio::join!(serve, close);
+            finish_carrier(&registry, &owner, async { Ok(()) }, false, false, result).await
+        })
         .await
         .unwrap()
         .unwrap();
@@ -354,11 +685,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_carrier_cleanup_preserves_the_live_invoker() {
+        let registry = ProviderRegistry::new();
+        let stale: Arc<dyn ProviderCarrierInvoker> = Arc::new(CarrierProviderInvoker::new());
+        let live: Arc<dyn ProviderCarrierInvoker> = Arc::new(CarrierProviderInvoker::new());
+        registry.set_carrier_invoker(stale.clone()).await;
+        registry.set_carrier_invoker(live.clone()).await;
+        finish_carrier(&registry, &stale, async { Ok(()) }, false, false, Ok(()))
+            .await
+            .unwrap();
+        assert!(registry.carrier_invoker_registered().await);
+        registry.clear_carrier_invoker(&live).await;
+        assert!(!registry.carrier_invoker_registered().await);
+    }
+
+    #[tokio::test]
     async fn failed_carrier_start_retires_invoker_before_shutdown() {
         let registry = ProviderRegistry::new();
-        registry
-            .set_carrier_invoker(Arc::new(CarrierProviderInvoker::new()))
-            .await;
+        let owner: Arc<dyn ProviderCarrierInvoker> = Arc::new(CarrierProviderInvoker::new());
+        registry.set_carrier_invoker(owner.clone()).await;
         let dir = tempfile::tempdir().unwrap();
         let (_, did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
         let shutdown = async {
@@ -366,7 +711,7 @@ mod tests {
             anyhow::bail!("shutdown failed")
         };
         let result = Err(anyhow::anyhow!("startup failed"));
-        let error = finish_carrier(&registry, shutdown, false, false, result)
+        let error = finish_carrier(&registry, &owner, shutdown, false, false, result)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "startup failed");

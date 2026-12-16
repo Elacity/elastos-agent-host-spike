@@ -34,7 +34,10 @@ pub(crate) async fn start_carrier_plane(
     data_dir: &Path,
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
-) -> anyhow::Result<elastos_server::carrier::CarrierNode> {
+) -> anyhow::Result<(
+    elastos_server::carrier::CarrierNode,
+    Arc<dyn provider::ProviderCarrierInvoker>,
+)> {
     let carrier_node = elastos_server::carrier::start_carrier_node_with_registry_bound(
         signing_key,
         did,
@@ -44,15 +47,14 @@ pub(crate) async fn start_carrier_plane(
         community_bootstrap_node_ids,
     )
     .await?;
-    provider_registry
-        .set_carrier_invoker(Arc::new(
-            elastos_server::carrier::CarrierProviderInvoker::with_carrier_node_and_registry(
-                &carrier_node,
-                Arc::downgrade(provider_registry),
-            ),
-        ))
-        .await;
-    Ok(carrier_node)
+    let invoker: Arc<dyn provider::ProviderCarrierInvoker> = Arc::new(
+        elastos_server::carrier::CarrierProviderInvoker::with_carrier_node_and_registry(
+            &carrier_node,
+            Arc::downgrade(provider_registry),
+        ),
+    );
+    provider_registry.set_carrier_invoker(invoker.clone()).await;
+    Ok((carrier_node, invoker))
 }
 
 pub(super) fn carrier_peer_attestation_exchange_config_from_env() -> Option<serde_json::Value> {
