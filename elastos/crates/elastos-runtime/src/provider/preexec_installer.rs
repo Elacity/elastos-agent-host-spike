@@ -438,14 +438,15 @@ mod tests {
 
     #[test]
     fn installed_child_closes_fds_and_denies_outside_file_and_socket() {
-        // A reused descriptor number can be lower than an earlier open.
-        // F_DUPFD's floor places the kept report above stdio and one
-        // inherited marker above that report. Close still has to reach it.
+        // The inherited marker is the first duplicate at or above 3, so it
+        // sits in [3, report). close_except has to start at 3 to close it.
+        // The upper marker sits above the kept report. Each duplicate keeps
+        // FD_CLOEXEC, which install requires of the report.
         fn duplicate_at_least(source: i32, floor: i32) -> OwnedFd {
-            let duplicated = unsafe { libc::fcntl(source, libc::F_DUPFD, floor) };
+            let duplicated = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, floor) };
             assert!(
                 duplicated >= floor,
-                "fcntl F_DUPFD floor {floor} returned {duplicated}, errno {}",
+                "fcntl F_DUPFD_CLOEXEC floor {floor} returned {duplicated}, errno {}",
                 unsafe { *libc::__errno_location() }
             );
             unsafe { OwnedFd::from_raw_fd(duplicated) }
@@ -457,14 +458,24 @@ mod tests {
         std::fs::write(&allowed_path, b"ok").unwrap();
         let allowed_path = CString::new(allowed_path.as_os_str().as_bytes()).unwrap();
         let source = std::fs::File::open("/dev/null").unwrap();
-        let report = duplicate_at_least(source.as_raw_fd(), 4);
-        let upper_marker = duplicate_at_least(source.as_raw_fd(), report.as_raw_fd() + 1);
         let marker = duplicate_at_least(source.as_raw_fd(), 3);
+        let report = duplicate_at_least(source.as_raw_fd(), marker.as_raw_fd() + 1);
+        let upper_marker = duplicate_at_least(source.as_raw_fd(), report.as_raw_fd() + 1);
         drop(source);
-        assert!(report.as_raw_fd() > 3);
+        assert!(marker.as_raw_fd() >= 3);
+        assert!(report.as_raw_fd() > marker.as_raw_fd());
         assert!(upper_marker.as_raw_fd() > report.as_raw_fd());
-        assert_ne!(marker.as_raw_fd(), report.as_raw_fd());
-        assert_ne!(marker.as_raw_fd(), upper_marker.as_raw_fd());
+        for copied in [
+            marker.as_raw_fd(),
+            report.as_raw_fd(),
+            upper_marker.as_raw_fd(),
+        ] {
+            let flags = unsafe { libc::fcntl(copied, libc::F_GETFD) };
+            assert!(
+                flags >= 0 && (flags & libc::FD_CLOEXEC) != 0,
+                "descriptor {copied} is missing FD_CLOEXEC, flags {flags}"
+            );
+        }
         let admitted = super::super::super::rights::admit_runtime_grant(RuntimeProviderId::Did);
         let prepared = prepare(
             RuntimeProviderId::Did,
