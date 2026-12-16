@@ -10301,6 +10301,13 @@ async fn signed_revocation_blocks_resident() -> anyhow::Result<()> {
     let sig = bundle_signature_path(&data, &pin);
     record_revocations(dir, &[withdrawal(&other, &cid)])?;
     home.runtime.check_bundle_signature(&sig, &pin).await?;
+    // The merged resident start reads this file and refuses when it is absent.
+    // An empty inventory is present, and this resident's name is not in it.
+    fs::create_dir_all(&data)?;
+    fs::write(
+        data.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )?;
     let (handle, accepted) = home
         .runtime
         .start_resident_by_bundle(&data, &cid, person())
