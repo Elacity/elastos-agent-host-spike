@@ -2117,25 +2117,45 @@ pub(crate) fn verify_installed_release_capsule(
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        let pins = installed_launch_release_pins(data_dir)?
-            .context("The installed release has no signed capsule records or launch pins")?;
-        let row = pins.resolve(name, false)?;
-        let signed = data_dir.join(row.info().install_path.as_ref().unwrap());
-        let signed = crate::capsule_record::canonical_install_path(&signed).map_err(|error| {
-            anyhow::anyhow!("capsule is outside its signed destination: {error}")
-        })?;
-        let asked = crate::capsule_record::canonical_install_path(dir).map_err(|error| {
-            anyhow::anyhow!("capsule is outside its signed destination: {error}")
-        })?;
-        anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
-        futures_lite::future::block_on(judge_installed_closure(data_dir, &row, &pins))?;
-        Ok(())
+        futures_lite::future::block_on(admit_installed_release_capsule(data_dir, name, dir))
     }
     #[cfg(not(unix))]
     {
         let _ = (data_dir, name, dir);
         anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
     }
+}
+
+/// Verify the signed release folder and its pinned closure before a launch.
+#[cfg(unix)]
+pub(crate) async fn admit_installed_release_capsule(
+    data_dir: &Path,
+    name: &str,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    let pins = installed_launch_release_pins(data_dir)
+        .map_err(|error| {
+            if error.is::<crate::capsule_record::UpdateRequired>() {
+                let sentence = error.to_string();
+                error.context(format!("capsule '{name}': {sentence}"))
+            } else {
+                error
+            }
+        })?
+        .ok_or(crate::bundle_admission::BundleRefusal::Unsigned)?;
+    let row = pins.resolve(name, false)?;
+    let signed = data_dir.join(
+        row.info()
+            .install_path
+            .as_deref()
+            .context("signed capsule has no install path")?,
+    );
+    let signed = crate::capsule_record::canonical_install_path(&signed)
+        .context("capsule is outside its signed destination")?;
+    let asked = crate::capsule_record::canonical_install_path(dir)
+        .context("capsule is outside its signed destination")?;
+    anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
+    judge_installed_closure(data_dir, &row, &pins).await
 }
 
 fn package_identity_is_present(entry: Option<&CapsuleEntry>, platform_info: &PlatformInfo) -> bool {
@@ -3333,18 +3353,33 @@ fn record_installed_component_folders(
 /// record.
 #[cfg(unix)]
 pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> anyhow::Result<()> {
-    use crate::bundle_admission::BUNDLE_WALK_BUDGET;
-    let record = install_cid_record(dir)?;
-    let bundle = match elastos_bundle_identity::checked_bundle_within(walked, BUNDLE_WALK_BUDGET) {
-        Ok(bundle) => bundle,
-        Err(_) => {
-            match fs::remove_file(&record) {
+    let cid = match write_install_record(walked, dir) {
+        Ok(cid) => Some(cid),
+        // An individual component may use its signed archive when the folder walk refuses it.
+        Err(error) if error.is::<elastos_bundle_identity::Refusal>() => {
+            match fs::remove_file(install_cid_record(dir)?) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
                 _ => {}
             }
-            return write_install_cid_ledger(data_dir, dir, None);
+            None
         }
+        Err(error) => return Err(error),
     };
+    write_install_cid_ledger(data_dir, dir, cid.as_deref())
+}
+
+#[cfg(unix)]
+pub(crate) fn walk_install_bundle(
+    folder: &Path,
+) -> Result<elastos_bundle_identity::CheckedBundle, elastos_bundle_identity::Refusal> {
+    use crate::bundle_admission::BUNDLE_WALK_BUDGET;
+    elastos_bundle_identity::checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+}
+
+#[cfg(unix)]
+pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<String> {
+    let bundle = walk_install_bundle(walked)?;
+    let record = install_cid_record(dir)?;
     let parent = record
         .parent()
         .context("install CID record has no parent")?;
@@ -3357,7 +3392,7 @@ pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> a
     scratch.as_file().sync_all()?;
     scratch.persist(&record).map_err(|err| err.error)?;
     sync_path(parent)?;
-    write_install_cid_ledger(data_dir, dir, Some(&bundle.cid().to_string()))
+    Ok(bundle.cid().to_string())
 }
 
 #[cfg(windows)]
@@ -4149,6 +4184,7 @@ pub(crate) async fn repair_installed_support(
 
 /// The target release's catalogue joins its staged support, so Undo restores the
 /// previous file. A target without a pin removes a present file.
+#[cfg(unix)]
 pub(crate) async fn stage_model_catalog(
     data_dir: &Path,
     new: &ComponentsManifest,
@@ -4893,6 +4929,7 @@ pub(crate) async fn refresh_installed_components_for_update(
     .await
 }
 
+#[cfg(all(test, unix))]
 pub(crate) async fn refresh_installed_components_for_update_in_context(
     data_dir: &Path,
     old_components: Option<&[u8]>,
@@ -5481,6 +5518,7 @@ pub(crate) fn plan_update_support_stage(
     let old: ComponentsManifest = serde_json::from_slice(old_bytes)?;
     let new: ComponentsManifest = serde_json::from_slice(new_bytes)?;
     let plan = plan_update_support(data_dir, &old, &new, platform, true, records)?;
+    refuse_unwritable_plan(&plan, platform)?;
     admit_planned_records(&plan, platform, records)?;
     let artifacts = plan
         .iter()
@@ -5585,7 +5623,20 @@ pub(crate) fn plan_update_support_stage(
     })
 }
 
-#[cfg(all(test, unix))]
+pub(crate) trait StageProgress: Send {
+    #[cfg(unix)]
+    fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+impl<T: crate::update::RestartOwner + ?Sized> StageProgress for T {
+    #[cfg(unix)]
+    fn progress(&self, phase: &str, message: &str) -> anyhow::Result<()> {
+        crate::update::RestartOwner::progress(self, phase, message)
+    }
+}
+impl StageProgress for () {}
+
 pub(crate) async fn stage_update_support(
     data_dir: &Path,
     old_bytes: &[u8],
@@ -5593,7 +5644,7 @@ pub(crate) async fn stage_update_support(
     platform: &str,
     records: &crate::capsule_record::UpdateRecords,
     fetch: &crate::update::FetchFn,
-    owner: &mut dyn crate::update::RestartOwner,
+    owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
     let plan = plan_update_support_stage(data_dir, old_bytes, new_bytes, platform, records)?;
     stage_planned_update_support(data_dir, plan, platform, records, fetch, owner).await
@@ -5607,7 +5658,7 @@ pub(crate) async fn stage_planned_update_support(
     platform: &str,
     records: &crate::capsule_record::UpdateRecords,
     fetch: &crate::update::FetchFn,
-    owner: &mut dyn crate::update::RestartOwner,
+    owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
     let stage = tempfile::tempdir_in(data_dir)?;
     let mut paths: std::collections::BTreeMap<_, _> = plan
@@ -5769,7 +5820,7 @@ pub(crate) async fn stage_planned_update_support(
     _platform: &str,
     _records: &crate::capsule_record::UpdateRecords,
     _fetch: &crate::update::FetchFn,
-    _owner: &mut dyn crate::update::RestartOwner,
+    _owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
     match plan {}
 }
@@ -5780,7 +5831,7 @@ pub(crate) async fn stage_planned_update_support(
 async fn fetch_admitted_row(
     fetch: &crate::update::FetchFn,
     row: &crate::capsule_record::AdmittedRow,
-    owner: &mut dyn crate::update::RestartOwner,
+    owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<Vec<u8>> {
     let (name, asset) = (row.name(), row.info());
     required_release_artifact_checksum(name, asset)?
@@ -6538,7 +6589,7 @@ pub(crate) async fn verify_installed_launch_closure(
 /// publishes nothing. `store` is the data directory whose `capsules/` tree and
 /// archive cache the check reads.
 #[cfg(unix)]
-async fn judge_installed_closure(
+pub(crate) async fn judge_installed_closure(
     store: &Path,
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -86,6 +87,7 @@ pub struct ThrowawayHome {
     removed: bool,
     keep: Cell<bool>,
     captures: RefCell<Vec<u64>>,
+    serve_stdout: RefCell<Option<File>>,
     run_starts: Cell<usize>,
 }
 
@@ -116,13 +118,17 @@ impl ThrowawayHome {
         if !directories_only(&target, Path::new(env!("CARGO_MANIFEST_DIR"))) {
             return Err("lane target must be a directory without symlinks");
         }
-        fs::create_dir(root).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                "throwaway root is not fresh"
-            } else {
-                "could not create the throwaway root"
-            }
-        })?;
+        // The signed operator executable lives directly in this fresh root.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    "throwaway root is not fresh"
+                } else {
+                    "could not create the throwaway root"
+                }
+            })?;
         let identity =
             fs::symlink_metadata(root).map_err(|_| "could not inspect the fresh root")?;
         let mut owned = Self {
@@ -134,6 +140,7 @@ impl ThrowawayHome {
             removed: false,
             keep: Cell::new(false),
             captures: RefCell::new(Vec::new()),
+            serve_stdout: RefCell::new(None),
             run_starts: Cell::new(0),
         };
         match include_str!("../fixtures/home-source.txt").trim() {
@@ -223,6 +230,13 @@ impl ThrowawayHome {
             .map_err(|_| "could not create child stdout capture")?;
         let stderr = File::create_new(self.root.join(format!("stderr-{serial}")))
             .map_err(|_| "could not create child stderr capture")?;
+        if args.first() == Some(&"serve") {
+            self.serve_stdout.replace(Some(
+                stdout
+                    .try_clone()
+                    .map_err(|_| "could not keep serve stdout")?,
+            ));
+        }
         self.captures.borrow_mut().push(serial);
         let mut command = Command::new(program);
         command
@@ -338,6 +352,11 @@ impl ThrowawayHome {
             }
             _ => Err("could not inspect child process group"),
         }
+    }
+
+    /// A capture that failed the credential check stays in the private Home.
+    pub fn withhold_serve_stdout(&self) {
+        self.serve_stdout.take();
     }
 
     /// Exact harness-owned pairs, including helper commands. Runtime files are
@@ -663,6 +682,18 @@ fn capture(file: &mut File) -> Result<Vec<u8>> {
 impl Drop for ThrowawayHome {
     fn drop(&mut self) {
         if !self.removed {
+            // A failed seed can unwind before finish_check. The Home outlives
+            // the operator and owns the original capture even after it stops.
+            if std::thread::panicking() {
+                if let Some(mut stdout) = self.serve_stdout.take() {
+                    match capture(&mut stdout) {
+                        Ok(bytes) => {
+                            eprintln!("serve stdout:\n{}", String::from_utf8_lossy(&bytes))
+                        }
+                        Err(reason) => eprintln!("serve stdout: {reason}"),
+                    }
+                }
+            }
             if let Ok(relative) = self.root.strip_prefix(env!("CARGO_MANIFEST_DIR")) {
                 eprintln!(
                     "retained throwaway root: lab/agent-conformance/{}",

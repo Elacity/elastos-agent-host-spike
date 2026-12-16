@@ -2513,6 +2513,55 @@ async fn object_helper_uses_the_runtime_did_and_names_an_unknown_principal() {
     bridge.shutdown().await.unwrap();
 }
 
+/// A root with a signed chain and activation stays listable in the object
+/// helper, and `identity/device.key` keeps its exact bytes.
+///
+/// Falsifier: delete the `object_helper_process()` branch in
+/// `load_authority_did` (elastos-identity store.rs, lines 297-299).
+/// The test fails with "the object helper does not open identity/".
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn object_helper_list_keeps_the_device_key_bytes() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (_hold, data) = helper_data_root();
+    let ada = "person:local:ada";
+    crate::auth::store_test_human_principal(&data, ada);
+    let (auth_path, activation_path) = auth_record_paths(&data);
+    assert!(auth_path.is_file(), "the root has a signed auth chain");
+    assert!(
+        activation_path.is_file(),
+        "the root has an audit activation"
+    );
+    let key = data.join("identity/device.key");
+    let key_before = std::fs::read(&key).unwrap();
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let object = spawn_object(
+        &heavy,
+        &_hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let answer = exchange_ok(
+        object.bridge(),
+        serde_json::json!({"op": "list", "principal_id": ada}),
+    )
+    .await;
+    assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(std::fs::read(&key).unwrap(), key_before);
+    object.bridge().shutdown().await.unwrap();
+}
+
 /// A capsule storage root under `Users/self/<dir>` is a start-walk root. The
 /// helper holds no grant list; its depth bound covers every folder below a
 /// person's root. mkdir, move, copy, and archive

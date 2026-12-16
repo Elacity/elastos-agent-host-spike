@@ -28,7 +28,9 @@ const JOURNAL: &str = ".elastos.update-journal.json";
 const JOURNAL_TMP: &str = ".elastos.update-journal.tmp";
 const STAGE: &str = ".elastos.update-stage";
 const ROLLBACK: &str = ".elastos.update-rollback";
-const MAX_JOURNAL: u64 = 16 * 1024;
+// A full CLI rollback with optional components and cached archives needs
+// about 24 KiB. Leave room for longer paths and additional components.
+const MAX_JOURNAL: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +104,10 @@ struct Journal {
     restart: Option<RestartRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     support: Vec<support::Entry>,
+    // Older CLI writers deny unknown fields. Keep them from retiring the
+    // journal until a writer that records individual capsule CIDs finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_capsule_records: bool,
 }
 
 /// A restart controller keeps this record and the verified rollback until Home is ready.
@@ -368,6 +374,7 @@ impl SupportActivation<'_> {
             bail!("principal-root migration requires its own pending CLI activation");
         }
         transaction.validate_scratch(&journal)?;
+        support::require_installed(transaction, &journal.support, false)?;
         for entry in &journal.entries {
             transaction.check_metadata_custody(entry.id)?;
             let activated = matches!(
@@ -668,6 +675,7 @@ impl InstallTransaction {
                     );
                 }
             }
+            support::require_installed(self, &journal.support, false)?;
         } else {
             // Validate the complete restore plan before changing a release file.
             for entry in &journal.entries {
@@ -700,6 +708,7 @@ impl InstallTransaction {
             }
             support::validate_restore(self, &journal.support)?;
             journal.phase = Phase::Recovering;
+            journal.pending_capsule_records = false;
             if let Some(restart) = &mut journal.restart {
                 restart.phase = RestartPhase::Restoring;
                 restart.generation.clear();
@@ -832,6 +841,7 @@ impl InstallTransaction {
             entries,
             restart: None,
             support: Vec::new(),
+            pending_capsule_records: false,
         };
         self.write_journal(&journal)?;
         let result = (|| {
@@ -882,8 +892,22 @@ impl InstallTransaction {
         self.restore_on_error(result)
     }
 
-    pub(crate) fn prepare_support(&self, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
-        support::prepare(self, paths)
+    pub(crate) fn prepare_release_support(
+        &self,
+        paths: &[(PathBuf, PathBuf)],
+        admission: Option<&crate::capsule_record::Admission>,
+    ) -> anyhow::Result<()> {
+        // A new root is walked when staging its ledger. Apply the same
+        // admission check to individual folders before allocating scratch.
+        #[cfg(unix)]
+        for (relative, source) in paths {
+            if support::is_capsule_folder(relative, source) {
+                if let Err(error) = crate::setup::walk_install_bundle(source) {
+                    support::verify_archive(source, admission, error.into())?;
+                }
+            }
+        }
+        support::prepare(self, paths, admission)
     }
 
     pub(crate) fn verify_support(&self, previous: bool) -> anyhow::Result<()> {
@@ -1137,7 +1161,6 @@ impl InstallTransaction {
         // The release is final here: support verification is done and no
         // rollback can follow, so each support folder that is a component
         // capsule keeps this release's walk CID.
-        support::record_capsule_folders(self, &journal.support);
         self.cleanup(&journal)
     }
 
@@ -1154,6 +1177,7 @@ impl InstallTransaction {
             bail!("support activation requires a prepared consumed CLI release");
         }
         self.validate_scratch(&journal)?;
+        support::require_original(self, &journal.support)?;
         for entry in &journal.entries {
             self.require_state(
                 entry.id,
@@ -1174,7 +1198,7 @@ impl InstallTransaction {
                 sync_directory(self.destinations[&id].parent().unwrap())?;
                 self.require_state(id, Some(&entry.staged_sha256), Some(entry.staged_mode))?;
             }
-            Ok(())
+            support::activate(self, &journal.support)
         })();
         self.restore_on_error(result)?;
         Ok(SupportActivation {
@@ -1221,7 +1245,8 @@ impl InstallTransaction {
                 require_hash(&self.scratch(entry.id, ROLLBACK), original)?;
             }
         }
-        support::require_original(self, &journal.support)?;
+        let cli_activated = journal.phase == Phase::Committing && journal.restart.is_none();
+        support::require_installed(self, &journal.support, !cli_activated)?;
         let result = (|| {
             journal.phase = Phase::Committing;
             self.write_journal(&journal)?;
@@ -1248,9 +1273,17 @@ impl InstallTransaction {
                     Some(entry.staged_mode),
                 )?;
             }
-            support::activate(self, &journal.support)?;
+            if cli_activated {
+                support::require_installed(self, &journal.support, false)?;
+            } else {
+                support::activate(self, &journal.support)?;
+            }
             after_activation()?;
             journal.phase = Phase::Committed;
+            journal.pending_capsule_records = journal.restart.is_none()
+                && journal.support.iter().any(|entry| {
+                    support::is_capsule_folder(&entry.path, &self.data_dir.join(&entry.path))
+                });
             self.write_journal(&journal)
         })();
         self.restore_on_error(result)?;
@@ -1354,7 +1387,8 @@ impl InstallTransaction {
             check_file(&file, &temporary, true)?;
             fs::remove_file(&temporary)?;
         }
-        let bytes = serde_json::to_vec_pretty(journal)?;
+        // Keep the recovery list compact and enforce the same bound as the reader.
+        let bytes = serde_json::to_vec(journal)?;
         if bytes.len() as u64 > MAX_JOURNAL {
             bail!("installation journal exceeds size limit");
         }

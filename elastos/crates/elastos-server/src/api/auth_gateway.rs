@@ -44,7 +44,7 @@ use super::gateway::{
     WALLET_WALLETCONNECT_CAPSULE_ID,
 };
 
-use crate::auth::AUTH_SESSION_TTL_SECS;
+use crate::auth::{reads::PrincipalView, AUTH_SESSION_TTL_SECS};
 const RECOVERY_DESCRIPTOR_SCHEMA: &str = "elastos.principal.root-descriptor/v1";
 const FULL_RECOVERY_BUNDLE_SCHEMA: &str = "elastos.full-recovery-bundle/v1";
 const FULL_RECOVERY_PEOPLE_IDENTITY_SCHEMA: &str = "elastos.people.recovery-identity/v1";
@@ -1051,7 +1051,11 @@ async fn owner_recovery_complete_inner(
     )?;
     // Recovery revokes every session of the records it replaces; their
     // people's cached frame shells go with them.
-    let replaced = principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?;
+    let replaced = principals_of_root(
+        PrincipalView::read(&state.data_dir)?,
+        &kit.principal_id,
+        &kit.localhost_root,
+    );
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     let grant = crate::auth::complete_owner_recovery(
@@ -1993,8 +1997,9 @@ pub fn verify_configured_principal_roots_ready(
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         return Ok(Vec::new());
     }
-    let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
-    crate::auth::verify_declared_principal_roots_ready(data_dir, &declarations)
+    crate::auth::reads::configured_principal_roots_ready(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
 }
 
 const MAX_RECOVERY_STATUS_ATTENTION_OBJECTS: usize = 20;
@@ -2057,7 +2062,15 @@ pub(crate) fn migrate_configured_principal_roots_for_update(
 fn configured_principal_root_upgrade_declarations(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
-    let mut protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    let protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    configured_principal_root_upgrade_declarations_from_view(data_dir, &protections)
+}
+
+fn configured_principal_root_upgrade_declarations_from_view(
+    data_dir: &std::path::Path,
+    protections: &[PrincipalRootProtectionV1],
+) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
+    let mut protections = protections.to_vec();
     protections.sort_by(|left, right| {
         (&left.principal_id, &left.localhost_root)
             .cmp(&(&right.principal_id, &right.localhost_root))
@@ -3815,7 +3828,11 @@ pub(crate) async fn recovery_kit_import_inner(
     // A reassignment revokes the importer's sessions and every session of the
     // records it replaces; their people's cached frame shells go with them.
     let replaced = if input.reassign_to_current_principal {
-        principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?
+        principals_of_root(
+            PrincipalView::read(&state.data_dir)?,
+            &kit.principal_id,
+            &kit.localhost_root,
+        )
     } else {
         Vec::new()
     };
@@ -4019,12 +4036,12 @@ pub(crate) async fn recovery_kit_import_inner(
 /// Every principal recorded under `principal_id` or `localhost_root`: the
 /// records a recovery of that root replaces.
 fn principals_of_root(
-    data_dir: &std::path::Path,
+    principals: PrincipalView,
     principal_id: &str,
     localhost_root: &str,
-) -> anyhow::Result<Vec<String>> {
-    let mut replaced: Vec<String> = crate::auth::load_auth_state(data_dir)?
-        .principals
+) -> Vec<String> {
+    let mut replaced: Vec<String> = principals
+        .into_principals()
         .into_iter()
         .filter(|p| p.principal_id == principal_id || p.localhost_root == localhost_root)
         .map(|p| p.principal_id)
@@ -4032,7 +4049,7 @@ fn principals_of_root(
     replaced.push(principal_id.to_string());
     replaced.sort();
     replaced.dedup();
-    Ok(replaced)
+    replaced
 }
 
 #[cfg(test)]
@@ -6811,12 +6828,14 @@ mod tests {
     #[cfg(unix)]
     fn copy_test_auth_root(source: &std::path::Path, destination: &std::path::Path) {
         let state = crate::auth::load_auth_state(source).unwrap();
-        std::fs::create_dir_all(destination.join("identity")).unwrap();
-        std::fs::copy(
-            source.join("identity/device.key"),
-            destination.join("identity/device.key"),
-        )
-        .unwrap();
+        let identity = destination.join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        let key = identity.join("device.key");
+        std::fs::copy(source.join("identity/device.key"), &key).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        elastos_identity::load_or_create_did(destination).unwrap();
         crate::auth::save_auth_state(destination, &state, None).unwrap();
     }
 
