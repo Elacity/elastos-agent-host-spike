@@ -10391,10 +10391,17 @@ async fn hand_written_revocation_store_refuses_the_resident_start() {
         serde_json::to_vec(&store).unwrap(),
     )
     .unwrap();
+    let data = home.data();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
     let started = home
         .runtime
         .start_resident_by_bundle(
-            &home.data(),
+            &data,
             &cid,
             Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
         )
