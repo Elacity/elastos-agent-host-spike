@@ -124,9 +124,10 @@ use elastos_server::protected_content_runtime::derive_protected_content_runtime_
 use managed_tests::derive_protected_content_runtime_issuer;
 
 mod chain_config;
+#[cfg(unix)]
+use chain_config::chain_provider_bridge_config;
 use chain_config::{
-    chain_provider_bridge_config, chain_provider_bridge_config_without_protected_network,
-    chain_provider_protected_startup_config,
+    chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
 };
 
 #[cfg(all(test, unix))]
