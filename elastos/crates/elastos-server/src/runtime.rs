@@ -6250,6 +6250,7 @@ impl Runtime {
                         _ => (CAPSULE_FAILED, message),
                     }
                 }
+                Ok(ActivationOutcome::Driver(cause)) => (CAPSULE_FAILED, cause.to_string()),
                 Ok(ActivationOutcome::Stopped) => (
                     CAPSULE_STOPPED,
                     held.requested_stop()
@@ -13071,10 +13072,126 @@ pub(crate) mod tests {
         assert_eq!(info.cause.as_deref(), Some(CAUSE_COMPLETED));
     }
 
+    // The fixture delegates to the ordinary provider. The direct worker
+    // adapter in worker_load_home_tests supplies only load_admitted. Without
+    // that adapter the same call compiles the guest locally.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) struct ResidentFixture<'a> {
+        pub(super) provider: &'a ComponentProvider,
+        pub(super) expected_child:
+            Arc<std::sync::OnceLock<(u32, elastos_compute::providers::ActivationOutcome)>>,
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    impl std::ops::Deref for ResidentFixture<'_> {
+        type Target = ComponentProvider;
+
+        fn deref(&self) -> &Self::Target {
+            self.provider
+        }
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
+        let name = "runtime::tests::provider_owns_the_resident_child";
+        if !crate::binaries::run_isolated(name) {
+            return Ok(());
+        }
+
+        // WNOWAIT leaves the sole wait word for the worker's own reaper.
+        fn live_child(pid: Option<u32>) -> bool {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let kind = if pid.is_some() {
+                libc::P_PID
+            } else {
+                libc::P_ALL
+            };
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            // SAFETY: waitid writes to one aligned siginfo_t. No pointers escape.
+            if unsafe { libc::waitid(kind, pid.unwrap_or_default(), info.as_mut_ptr(), flags) } == 0
+            {
+                // A successful wait with an exit status means the child is
+                // still waiting for reap. Only ECHILD proves absence.
+                assert_eq!(unsafe { info.assume_init().si_pid() }, 0, "unreaped child");
+                return true;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            false
+        }
+
+        let provider = ComponentProvider::new();
+        let mut counts = Vec::new();
+        for v2 in [false, true] {
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&component_manifest_json("app"))?;
+            let bytes = if v2 {
+                manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+                manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+                wat::parse_str(include_str!(
+                    "../../../tests/fixtures/components/v2-resident.wat"
+                ))?
+            } else {
+                spin_component()
+            };
+            let fixture = ResidentFixture {
+                provider: &provider,
+                expected_child: Arc::default(),
+            };
+            let handle = fixture.load_admitted(bytes, manifest).await?;
+            assert!(!live_child(None));
+            provider
+                .set_activation_order(&handle.id, Arc::default())
+                .await;
+            let mut activation = provider.start_resident(&handle).await?;
+            let owned = fixture.expected_child.get();
+            let live = live_child(owned.map(|(pid, _)| *pid));
+            assert_eq!(live, owned.is_some(), "live child must match its owner");
+            counts.push(usize::from(live));
+            let stop = provider.stop_resident(&handle).await;
+            let end = activation.ended().await;
+            assert_eq!(activation.outcome(), Some(end.clone()));
+            assert!(!live_child(None));
+            if let Some((pid, expected)) = owned {
+                assert!(stop.is_err());
+                assert_eq!(&end, expected);
+                let (words, targets) = worker_load_home::take_evidence();
+                assert_eq!(words, [libc::SIGKILL]);
+                assert!(targets.contains(&(*pid as i32)));
+                eprintln!("v2={v2} worker {pid} reaped with one retained failure");
+            } else {
+                stop?;
+            }
+        }
+        assert_eq!(counts, [1, 1], "one live child per v1 and v2 handle");
+        Ok(())
+    }
+
     /// A component whose `run` loops until a stop interrupts it.
     #[cfg(unix)]
     fn spin_component() -> Vec<u8> {
-        wat::parse_str(
+        spinning_guest(false)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn spinning_guest(start: bool) -> Vec<u8> {
+        let init = if start { "(start $spin)" } else { "" };
+        wat::parse_str(format!(
             r#"(component
               (import "elastos:bus/types@1.0.0" (instance $types
                 (type $error (variant
@@ -13085,13 +13202,13 @@ pub(crate) mod tests {
               (core module $m
                 (memory (export "memory") 1)
                 (func $spin (loop $again (br $again)))
-                (func (export "run") (result i32) (call $spin) (i32.const 0)))
+                (func (export "run") (result i32) (call $spin) (i32.const 0)) {init})
               (core instance $i (instantiate $m))
               (func $run (result (result (error $bus-error)))
                 (canon lift (core func $i "run") (memory $i "memory")))
               (instance $lifecycle (export "run" (func $run)))
               (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
-        )
+        ))
         .expect("component text")
     }
 

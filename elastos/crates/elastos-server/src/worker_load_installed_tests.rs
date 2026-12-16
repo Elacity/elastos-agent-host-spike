@@ -2,40 +2,67 @@ use super::*;
 use elastos_runtime::signature::{sign_capsule, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, process::Command, sync::OnceLock};
+use std::{
+    fs,
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
 
 const WORKER: &str = "elastos-component-worker";
 
 // A server-only test run also needs the worker from this checkout.
+// The shared bytes match a release build. `stop-target-fuel` stays off.
 pub(super) fn worker_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let build = Command::new(env!("CARGO"))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "--message-format=json",
-                "-p",
-                WORKER,
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let path = build
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find_map(|row| row["executable"].as_str().map(PathBuf::from))
-            .unwrap();
-        assert_eq!(path.file_name().unwrap(), WORKER);
-        fs::read(path).unwrap()
-    })
+    BYTES.get_or_init(|| build_worker(None)).as_slice()
+}
+
+/// v1 fuel raised to the stop-test ceiling. Only tests that stop a spinning
+/// v1 guest install this build. See the component-worker README.
+pub(super) fn stop_target_worker_binary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| build_worker(Some("stop-target-fuel")))
+        .as_slice()
+}
+
+fn build_worker(feature: Option<&str>) -> Vec<u8> {
+    // Both builds write one executable path. Hold it until the bytes are read.
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().unwrap_or_else(|err| err.into_inner());
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["build", "--locked", "--offline"]);
+    if let Some(feature) = feature {
+        command.args(["--features", feature]);
+    }
+    let build = command
+        .args(["--message-format=json", "-p", WORKER])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let path = build
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|row| row["executable"].as_str().map(PathBuf::from))
+        .unwrap();
+    assert_eq!(path.file_name().unwrap(), WORKER);
+    fs::read(path).unwrap()
+}
+
+#[test]
+fn stop_target_worker_is_not_the_release_worker() {
+    assert_ne!(
+        worker_binary(),
+        stop_target_worker_binary(),
+        "stop-target-fuel must stay off the shared worker"
+    );
 }
 
 fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
@@ -75,6 +102,13 @@ async fn installed() -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
 }
 
 async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
+    launch_fixture(parked, worker_binary()).await
+}
+
+async fn launch_fixture(
+    parked: bool,
+    worker: &'static [u8],
+) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
     let (runtime, home) = tests::test_runtime().await;
     let data = home.path().canonicalize().unwrap();
     let key = SigningKey::from_bytes(&rand::random());
@@ -101,13 +135,34 @@ async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>)
     )
     .unwrap();
     fs::write(folder.join(manifest.entrypoint), &bytes).unwrap();
-    install_worker(&data, worker_binary(), key);
+    install_worker(&data, worker, key);
     crate::setup::record_install_cid(&data, &folder, &folder);
     runtime
         .configure_capsule_admission(&data, &[], true)
         .await
         .unwrap();
     (runtime, home, folder, bytes)
+}
+
+#[tokio::test]
+async fn resident_stop_before_spawn_is_a_start_error() -> anyhow::Result<()> {
+    use crate::worker_resident::{StartFailure, TestStop};
+    use elastos_common::worker_load::Outcome;
+
+    let (_, home, folder, bytes) = fixture(true).await;
+    let json = fs::read(folder.join("capsule.json"))?;
+    let (request, started, stop) = worker_load_home::request(&json, TestStop::Cooperate)?;
+    stop.send(tokio::time::Instant::now()).unwrap();
+    let error = worker_load_home::spawn(home.path().canonicalize()?, bytes, Some(request))
+        .await
+        .unwrap_err();
+    assert!(started.await.is_err());
+    assert_eq!(error.to_string(), STOPPED_DURING_START);
+    assert_eq!(
+        error.downcast_ref::<StartFailure>().unwrap().0,
+        Outcome::Stopped
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -331,6 +386,94 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
             Stall => assert!(matches!(result?, Right(StopDeadline))),
         }
         assert_eq!(children(), before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
+    use crate::worker_resident::TestStop::{Cooperate, LoseWorker};
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    let name = "runtime::worker_load_installed_tests::installed_provider_owns_the_resident_child";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    use elastos_common::CapsuleStatus;
+    use elastos_compute::providers::ActivationOutcome;
+    let (_, home, folder, parked) = launch_fixture(true, stop_target_worker_binary()).await;
+    let provider = ComponentProvider::new();
+    let before = children();
+    let v1: CapsuleManifest = serde_json::from_str(&tests::component_manifest_json("spin"))?;
+    let v2: CapsuleManifest = serde_json::from_slice(&fs::read(folder.join("capsule.json"))?)?;
+    for case in ["v1", "v2", "v1-loss", "v2-loss", "start"] {
+        let (kill, starting) = (case.ends_with("loss"), case == "start");
+        let (manifest, bytes) = if case.starts_with("v2") {
+            (v2.clone(), parked.clone())
+        } else {
+            (v1.clone(), tests::spinning_guest(starting))
+        };
+        let path = home.path().canonicalize()?;
+        let (sent, run) = tokio::sync::oneshot::channel();
+        let handle = provider
+            .register_worker(manifest.clone(), move |ready, stop, order| async move {
+                let request = crate::worker_resident::Resident {
+                    manifest,
+                    ready,
+                    stop,
+                    order,
+                    mode: if kill { LoseWorker } else { Cooperate },
+                    run_sent: Some(sent),
+                };
+                worker_load_home::resident_result(
+                    worker_load_home::spawn(path, bytes, Some(request)).await,
+                )
+            })
+            .await?;
+        assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
+        assert!(take_worker_transfers().is_empty());
+        provider
+            .set_activation_order(&handle.id, Arc::default())
+            .await;
+        let start = provider.start_resident(&handle);
+        if starting {
+            let (result, stopped) = tokio::join!(start, async {
+                run.await.unwrap();
+                let status = provider.status(&handle).await.unwrap();
+                assert_eq!(status, CapsuleStatus::Loading);
+                provider.stop(&handle).await
+            });
+            stopped?;
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(STOPPED_BEFORE_RUN));
+            assert_eq!(take_worker_transfers().len(), 1);
+        } else {
+            let mut activation = start.await?;
+            let live: Vec<_> = children().difference(&before).copied().collect();
+            assert_eq!(live.len(), 1);
+            assert_eq!(take_worker_transfers(), live);
+            assert_eq!(provider.status(&handle).await?, CapsuleStatus::Running);
+            let result = provider.stop_resident(&handle).await;
+            let end = activation.ended().await;
+            assert_eq!(activation.outcome(), Some(end.clone()));
+            if kill {
+                assert!(
+                    result.is_err()
+                        && matches!(
+                            end,
+                            ActivationOutcome::Driver(
+                                elastos_compute::providers::DriverCause::AbnormalExit
+                            )
+                        )
+                );
+            } else {
+                result?;
+                assert_eq!(end, ActivationOutcome::Stopped);
+            }
+        }
+        let word = if kill { libc::SIGKILL } else { 0 };
+        assert_eq!(worker_load_home::take_evidence().0, [word]);
+        assert_eq!(children(), before);
+        assert!(provider.status(&handle).await.is_err());
     }
     Ok(())
 }

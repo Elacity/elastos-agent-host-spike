@@ -72,6 +72,20 @@ impl WorkerStop {
     }
 }
 
+/// Shipped v1 fuel matches a local activation. `stop-target-fuel` is a
+/// test-only build: the separate stop-target worker uses the same ceiling
+/// `prepare_stop_target_for_test` sets on a local entry. A release worker
+/// leaves the feature off. See the component-worker README.
+#[cfg(not(feature = "stop-target-fuel"))]
+fn v1_fuel() -> u64 {
+    super::COMPONENT_FUEL
+}
+
+#[cfg(feature = "stop-target-fuel")]
+fn v1_fuel() -> u64 {
+    u64::MAX
+}
+
 fn sealed_state(stop: &WorkerStop) -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
@@ -100,7 +114,8 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Re
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let state = sealed_state(stop);
+    let mut state = sealed_state(stop);
+    state.fuel = v1_fuel();
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {
         return Ok(Outcome::Trapped);

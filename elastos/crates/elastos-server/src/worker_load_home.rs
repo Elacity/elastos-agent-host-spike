@@ -1,9 +1,9 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::{path::PathBuf, time::Duration};
 
-#[cfg(test)]
-use crate::worker_resident::TestStop;
 use crate::worker_resident::{drive, Resident};
+#[cfg(test)]
+use crate::worker_resident::{StartFailure, TestStop};
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::Outcome;
 use elastos_common::worker_load::{
@@ -32,6 +32,26 @@ fn load_only(reply: Either<Loaded, Outcome>) -> Result<Loaded> {
 
 type Completion = Result<Either<Loaded, Outcome>>;
 type Exit = watch::Receiver<Option<i32>>;
+
+#[cfg(test)]
+pub(super) fn resident_result(
+    result: Completion,
+) -> std::result::Result<Outcome, elastos_compute::providers::DriverCause> {
+    use elastos_compute::providers::DriverCause;
+    match result {
+        Ok(Either::Right(outcome)) => Ok(outcome),
+        Ok(Either::Left(_)) => Err(DriverCause::LostChild),
+        Err(err) => {
+            if let Some(StartFailure(outcome)) = err.downcast_ref() {
+                return Ok(*outcome);
+            }
+            Err(err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<DriverCause>().cloned())
+                .unwrap_or_else(|| DriverCause::Failed(err.to_string())))
+        }
+    }
+}
 
 pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Resident>) -> Completion {
     use crate::{binaries::AdmittedProvider, setup};
@@ -70,6 +90,9 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Ok::<_, anyhow::Error>((home, worker, executable))
     })
     .await??;
+    if let Some(request) = resident.as_ref().filter(|r| !r.stop.is_empty()) {
+        return Err(request.stopped_before_run());
+    }
     let confined = ProviderBridge::spawn_path_allow(
         WORKER,
         worker.authority(),
@@ -79,13 +102,19 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
     )
     .await?;
     let exit = confined.bridge().clone_exit_watch().await;
+    let supervised = resident.is_some();
+    if exit.is_none() {
+        if let Some(request) = &resident {
+            request.order.observe_exit();
+        }
+    }
     let (done, result) = oneshot::channel();
     // A refused transfer can wait for reap in Drop. Complete it on the blocking
     // pool and hand a successful transfer directly to its independent owner.
-    tokio::task::spawn_blocking(move || {
+    let cleanup = tokio::task::spawn_blocking(move || {
         let exit = exit.context("missing worker reaper")?;
         let channel = confined.into_worker_channel()?;
-        tokio::spawn(exchange_load(
+        let owner = tokio::spawn(exchange_load(
             channel,
             exit,
             bytes,
@@ -93,9 +122,12 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
             done,
             WorkerChannel::signal_kill,
         ));
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(owner)
     })
     .await??;
+    if supervised {
+        cleanup.await?;
+    }
     result.await?
 }
 
@@ -128,13 +160,19 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         signal_kill(channel);
         SIGKILLS.lock().unwrap().extend(take_sigkills());
     };
+    let order = resident.as_ref().map(|r| r.order.clone());
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
-        let receipt = transfer(&mut channel, bytes, end).await?;
-        if let Some(request) = resident {
+        if let Some(mut request) = resident {
+            let receipt = tokio::select! {
+                biased;
+                _ = &mut request.stop => return Err(request.stopped_before_run()),
+                receipt = transfer(&mut channel, bytes, end) => receipt?,
+            };
             let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
+            let receipt = transfer(&mut channel, bytes, end).await?;
             close_worker(&mut channel, &mut exit, end).await?;
             Ok(Either::Left(receipt))
         }
@@ -144,14 +182,21 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         _ = done.closed() => Err(anyhow::anyhow!("worker caller left")),
         result = exchange => result,
     };
-    let cleanup = tokio::task::spawn_blocking(move || drop(channel));
-    #[cfg(test)]
-    if let Some(word) = *exit.borrow() {
-        REAPED.lock().unwrap().push(word);
+    if let Some(order) = order {
+        // `drive` already froze a validated limit bit. This records an exit
+        // the driver left open, and it cannot turn that bit on.
+        order.observe_exit();
     }
+    let cleanup = tokio::task::spawn_blocking(move || drop(channel));
+    // A load-only caller can inspect the wait word as soon as it receives the result.
+    let reaped = *exit.borrow();
+    #[cfg(test)]
+    REAPED.lock().unwrap().extend(reaped);
     let _ = done.send(result);
-    if exit.borrow().is_none() {
+    if reaped.is_none() {
         let _ = exit.wait_for(Option::is_some).await;
+        #[cfg(test)]
+        REAPED.lock().unwrap().extend(*exit.borrow());
     }
     let _ = cleanup.await;
 }
@@ -257,6 +302,8 @@ pub(super) fn request(
         ready,
         stop,
         mode,
+        order: Default::default(),
+        run_sent: None,
     };
     Ok((run, start, control))
 }
