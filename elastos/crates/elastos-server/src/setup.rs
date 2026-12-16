@@ -6624,6 +6624,7 @@ pub(crate) async fn verify_installed_launch_closure(
         let name = name.to_owned();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
+            let data = fs::canonicalize(data)?;
             // A source Home keeps its separate development trust path.
             let Some(pins) = installed_launch_release_pins(&data)? else {
                 anyhow::ensure!(source_home_dev_mode(&data), missing_trusted_source_error());
