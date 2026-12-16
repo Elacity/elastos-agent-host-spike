@@ -2258,7 +2258,7 @@ pub(super) fn observe_object_key(_: &[u8; 32]) {
 // To falsify, restore this load and call inside managed::object_config.
 fn legacy_object_config(root: &Path) -> anyhow::Result<super::provider::BridgeProviderConfig> {
     let key = elastos_identity::load_or_create_device_key(root)?;
-    super::object_provider_bridge_config(root, &key)
+    super::object::object_provider_bridge_config(root, &key)
 }
 
 #[test]
@@ -2362,7 +2362,7 @@ fn object_init_needs_only_did() {
     assert_eq!(denied, expected);
     assert_eq!(readable, expected);
     for invalid in ["", "did:key:zbad", &format!(" {did}")] {
-        let error = super::object_config_for_did(root, invalid)
+        let error = super::object::object_config_for_did(root, invalid)
             .expect_err("invalid DID produced a launch configuration");
         assert_eq!(error.to_string(), "no public runtime DID");
     }
