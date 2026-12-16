@@ -3169,7 +3169,7 @@ class CliFixtureTests(unittest.TestCase):
                                                                                  "update": {"from": new, "to": following}}}}}}
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
-        result = self.hop_result("2.0.2", "3.0.0", "3.0.1")
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
         result["target_version"] = "3.0.0"
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
         for change in (None, {"exit": 0}, {"exit": True}, {"timed_out": True}, {"version": "3.0.0"},
