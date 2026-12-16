@@ -1,23 +1,58 @@
-//! Use the real managed recheck with the library's per-Home agent fixture.
-#[expect(
-    dead_code,
-    reason = "the identity check uses only the startup half of the channel"
-)]
+//! Library tests for managed startup and per-Home spend recovery.
+use crate::sources::{default_data_dir, local_session_owner};
+use elastos_runtime::{primitives, provider, session};
+
 mod managed;
 
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod managed_tests {
-    use super::managed::{Endpoint, LocalRoots, ManagedStartup, PreparedStartup, VerifiedInstall};
+    use super::managed::PreparedStartup;
     use crate::agents::{self, tests as fixture};
-    use crate::managed::{Peer, Role, StartupRequest};
-    use elastos_runtime::provider::ProviderRegistry;
-    use std::fs;
+    use crate::managed::StartupRequest;
     use std::io::Write;
-    use std::num::NonZeroU64;
-    use std::os::unix::net::UnixStream;
-    use std::path::Path;
-    use std::sync::Arc;
+
+    macro_rules! cli_only {
+        ($($item:item)*) => {};
+    }
+    include!("managed_tests.rs");
+
+    // Exercise Init and child lifetime with the signed stdio fixture.
+    // The binary target also runs this suite through the OS launcher.
+    pub(super) async fn launch_probe(
+        helper: &super::provider::CheckedExecutable,
+        root: &Path,
+        config: super::provider::BridgeProviderConfig,
+    ) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
+        let admitted = crate::binaries::AdmittedProvider::admit_path(
+            root,
+            "localhost-provider",
+            helper.path(),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture provider"))?;
+        assert_eq!(admitted.path(), root.join("bin/localhost-provider"));
+        Ok(Arc::new(
+            super::provider::ProviderBridge::spawn(helper, config).await?,
+        ))
+    }
+
+    // The Home control loads its own key and starts the same signed probe.
+    async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
+        let helper = crate::binaries::resolve_verified_native_provider_binary("localhost-provider")
+            .unwrap()
+            .unwrap();
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        let config =
+            crate::localhost_file_migration::localhost_provider_bridge_config(root, &key).unwrap();
+        drop(key);
+        let bridge = launch_probe(&helper, root, config).await.unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let claim = super::provider::CapsuleProvider::new(bridge);
+        crate::provider_claims::register_builtin(&registry, "localhost", Arc::new(claim))
+            .await
+            .unwrap();
+        registry
+    }
 
     pub(super) async fn restore_check() -> Option<Arc<ProviderRegistry>> {
         None
@@ -25,25 +60,10 @@ mod managed_tests {
 
     fn prepare(root: &Path) -> (PreparedStartup, UnixStream) {
         let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
-        let home = Peer {
-            install: NonZeroU64::MIN,
-            generation: NonZeroU64::MIN,
-            role: Role::Home,
-        };
         let (stream, mut client) = UnixStream::pair().unwrap();
-        let startup = ManagedStartup::admit(
-            VerifiedInstall {
-                id: home.install,
-                root,
-                did: &did,
-            },
-            home.generation,
-            Role::Runtime,
-            Endpoint { peer: home, stream },
-        )
-        .unwrap();
+        let startup = admit(root, &did, stream).unwrap();
         client
-            .write_all(&serde_json::to_vec(&StartupRequest::Identity { home }).unwrap())
+            .write_all(&serde_json::to_vec(&StartupRequest::Identity { home: HOME }).unwrap())
             .unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         (startup.prepare("fixture").unwrap(), client)

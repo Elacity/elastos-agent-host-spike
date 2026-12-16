@@ -102,6 +102,27 @@ pub use super::bridge_protocol::{
 
 // === ProviderBridge ===
 
+// A growing Vec can release a partial Init (including the file key) before
+// the final buffer is wiped. Wipe the old storage on each growth as well.
+struct RequestBuffer(zeroize::Zeroizing<Vec<u8>>);
+
+impl std::io::Write for RequestBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut next = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            next.extend_from_slice(&self.0);
+            self.0 = next.into();
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Internal I/O state for the bridge
 struct ProviderIo {
     writer: Box<dyn AsyncWrite + Unpin + Send>,
@@ -2799,17 +2820,18 @@ impl ProviderBridge {
         #[cfg(target_os = "macos")]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
-            // Serialize first so the op can be named in the trace even when
-            // the request is an untyped JSON value.
-            let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let op = serde_json::from_str::<serde_json::Value>(&json)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("op")
-                        .and_then(|op| op.as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "?".to_string());
+            // The Init key travels in both the request and its wire buffer.
+            // Read only the operation for tracing, without copying the key.
+            #[derive(serde::Deserialize)]
+            struct Operation {
+                op: String,
+            }
+            let mut json = RequestBuffer(Vec::with_capacity(128).into());
+            serde_json::to_writer(&mut json, &request).map_err(BridgeError::Serde)?;
+            drop(request);
+            let op = serde_json::from_slice::<Operation>(&json.0)
+                .map(|value| value.op)
+                .unwrap_or_else(|_| "?".to_string());
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
             // rounds legitimately run long) and holds this bridge's I/O
@@ -2884,9 +2906,10 @@ impl ProviderBridge {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
                 io.writer
-                    .write_all(json.as_bytes())
+                    .write_all(&json.0)
                     .await
                     .map_err(BridgeError::Io)?;
+                drop(json);
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);
@@ -4086,7 +4109,6 @@ mod tests {
                 base_path: "/tmp".into(),
                 allowed_paths: vec!["*".into()],
                 read_only: false,
-                encryption_key: String::new(),
                 ..Default::default()
             },
         };
@@ -4429,6 +4451,139 @@ mod tests {
                 .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
             "background and playback calls must not gain per-call INFO noise"
         );
+    }
+
+    mod request_buffer {
+        use super::*;
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::io::Write;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+        use std::task::{Context, Poll};
+
+        struct Probe;
+        #[global_allocator]
+        static ALLOCATOR: Probe = Probe;
+        static WATCHED: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static LENGTH: AtomicUsize = AtomicUsize::new(0);
+        static WIPED: AtomicBool = AtomicBool::new(false);
+
+        // SAFETY: System owns every allocation. Only the test below registers
+        // a live buffer. Inspect its initialized prefix before freeing it,
+        // without allocating or panicking inside the allocator.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                if WATCHED.load(SeqCst) == ptr {
+                    WATCHED.store(std::ptr::null_mut(), SeqCst);
+                    let len = LENGTH.load(SeqCst);
+                    let wiped = len <= layout.size()
+                        && unsafe { std::slice::from_raw_parts(ptr, len) }
+                            .iter()
+                            .all(|&b| b == 0);
+                    WIPED.store(wiped, SeqCst);
+                }
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        fn watch(bytes: &[u8]) {
+            assert!(bytes.windows(64).any(|w| w == [b'a'; 64]));
+            LENGTH.store(bytes.len(), SeqCst);
+            WATCHED.store(bytes.as_ptr().cast_mut(), SeqCst);
+        }
+
+        fn assert_wiped(stage: &str) {
+            assert!(WATCHED.load(SeqCst).is_null(), "{stage}: buffer retained");
+            assert!(
+                WIPED.swap(false, SeqCst),
+                "{stage}: buffer released without wiping"
+            );
+        }
+
+        // Watch the actual Init write too, so bypassing RequestBuffer in
+        // send_json_line fails even if the buffer still works in isolation.
+        impl AsyncWrite for Probe {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if bytes != b"\n" {
+                    // Serializing Init consumes the original key. Its allocation
+                    // must be wiped before the bridge writes the wire copy.
+                    assert_wiped("Init key");
+                    watch(bytes);
+                }
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[tokio::test]
+        async fn wipes_each_growth_and_final_allocation_before_free() {
+            let mut buffer = RequestBuffer(vec![b'a'; 64].into());
+            for _ in 0..2 {
+                let padding = vec![b'b'; buffer.0.capacity()];
+                watch(&buffer.0);
+                buffer.write_all(&padding).unwrap();
+                assert_wiped("growth");
+            }
+            watch(&buffer.0);
+            drop(buffer);
+            assert_wiped("drop");
+
+            let bridge = ProviderBridge::from_io(&b"{\"status\":\"ok\"}\n"[..], Probe);
+            let config = ProviderConfig {
+                encryption_key: "a".repeat(64).into(),
+                extra: serde_json::json!({"padding": "b".repeat(512)}),
+                ..Default::default()
+            };
+            watch(config.encryption_key.as_bytes());
+            bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+            assert_wiped("Init wire");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_init_preserves_the_file_key_on_the_wire() {
+        let replies = b"{\"status\":\"error\",\"code\":\"fixture\",\"message\":\"refused\"}\n{\"status\":\"ok\"}\n";
+        let (reader, writer) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(&replies[..], writer);
+        let config = ProviderConfig {
+            encryption_key: "a".repeat(64).into(),
+            // Force buffer growth after the key has been serialized.
+            extra: serde_json::json!({"file_key": true, "padding": "b".repeat(512)}),
+            ..Default::default()
+        };
+        let err = bridge
+            .init_provider(config, INIT_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::InitFailed(message) if message.contains("fixture: refused"))
+        );
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let ProviderRequest::Init { config } = serde_json::from_str(&line).unwrap() else {
+            panic!("missing Init")
+        };
+        assert_eq!(config.encryption_key.len(), 64);
+        assert!(config.encryption_key.bytes().all(|byte| byte == b'a'));
+        assert_eq!(config.extra["file_key"], true);
     }
 
     #[tokio::test]

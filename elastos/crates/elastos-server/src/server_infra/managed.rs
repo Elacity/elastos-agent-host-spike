@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod localhost;
+mod proxy;
 
 pub(super) struct VerifiedInstall<'a> {
     pub id: NonZeroU64,
@@ -154,4 +155,81 @@ impl PreparedStartup {
         self.startup.reply()?;
         Ok((self.host, roots))
     }
+}
+
+// Bind the portable full-server fixture to the managed operation. S06
+// uses the fixture's LegacyStart implementation on the same channel.
+impl Endpoint {
+    pub(super) async fn start_full(self, startup: ManagedStartup) -> Result<FileLock> {
+        startup
+            .start_check(
+                "fixture",
+                elastos_server::managed::LocalhostProfile::CheckedHelper,
+            )
+            .await?
+            .serve_localhost(self)
+            .await
+    }
+
+    pub(super) async fn follow_full(
+        self,
+        root: &Path,
+        registry: Arc<elastos_runtime::provider::ProviderRegistry>,
+    ) {
+        use super::managed_tests::{observe_full, profile, HOME};
+        let follow = self.follow_profile(HOME, root, &registry, profile(true));
+        observe_full(root, &registry, follow).await;
+    }
+}
+
+#[tokio::test]
+async fn localhost_rechecks_the_selected_release_before_spawn() {
+    use super::managed_tests::{
+        admit, observe_tick, profile, provider_digest, sign_probe, start_install, HOME, LIMIT,
+        RUNTIME,
+    };
+    use std::fs;
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let did = start_install(root);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let startup = admit(root, &did, stream).unwrap();
+    let client = Endpoint {
+        peer: RUNTIME,
+        stream: peer,
+    };
+    let (check, response) = tokio::join!(
+        startup.start_check("fixture", profile(true)),
+        client.request_check(HOME, profile(true), home.path())
+    );
+    let check = check.unwrap();
+    assert_eq!(check.owner_did(), did);
+    let (_, registry, cid) = response.unwrap();
+    let binary = root.join("bin/localhost-provider");
+    assert_eq!(cid, Some(provider_digest(&fs::read(&binary).unwrap())));
+    // Both manifests now admit a different executable. The selection
+    // reported to Home still binds this check.
+    let mut bytes = fs::read(&binary).unwrap();
+    bytes.push(0);
+    fs::write(&binary, &bytes).unwrap();
+    sign_probe(root, &binary);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let channel = Endpoint {
+        peer: RUNTIME,
+        stream: peer,
+    };
+    let (result, followed) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(
+            check.serve_localhost(Endpoint { peer: HOME, stream }),
+            channel.follow_profile(HOME, home.path(), &registry, profile(true))
+        )
+    })
+    .await
+    .unwrap();
+    followed.unwrap();
+    let err = result.expect_err("a changed selection must stop");
+    assert!(err.to_string().contains("selection changed"), "{err:#}");
+    assert!(!root.join("Public/spawn").exists());
+    assert!(observe_tick(home.path(), &registry, false).await);
 }

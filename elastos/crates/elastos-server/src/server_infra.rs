@@ -476,7 +476,7 @@ fn object_provider_bridge_config(
         base_path: data_dir.to_string_lossy().to_string(),
         allowed_paths: file_backed_prefixes(),
         read_only: false,
-        encryption_key: String::new(),
+        encryption_key: Default::default(),
         extra: elastos_server::library::object_helper_init_extra(&did),
     })
 }
@@ -495,7 +495,7 @@ fn wallet_provider_bridge_config(data_dir: &Path) -> provider::BridgeProviderCon
         base_path: data_dir.to_string_lossy().to_string(),
         allowed_paths: file_backed_prefixes(),
         read_only: false,
-        encryption_key: device_key_hex,
+        encryption_key: device_key_hex.into(),
         ..Default::default()
     }
 }
@@ -1018,6 +1018,12 @@ fn startup_data_dir() -> PathBuf {
 // Only the fixture supplies a verified endpoint until the installer handoff exists.
 #[cfg(all(test, unix))]
 mod managed;
+
+// Only the CLI test target has the legacy server startup entry points.
+#[cfg(all(test, unix))]
+macro_rules! cli_only {
+    ($($item:item)*) => { $($item)* };
+}
 #[cfg(all(test, unix))]
 mod managed_tests;
 
@@ -1500,7 +1506,7 @@ pub(crate) fn did_provider_bridge_config(
         base_path: data_dir.to_string_lossy().to_string(),
         allowed_paths: file_backed_prefixes(),
         read_only: false,
-        encryption_key: device_key_hex,
+        encryption_key: device_key_hex.into(),
         extra: serde_json::json!({
             "signing_seed": hex::encode(signing_seed),
         }),
@@ -6787,8 +6793,8 @@ fn main() {
             fs::read(temp.path().join("identity/device.key")).unwrap(),
             device_key
         );
-        assert_eq!(config.encryption_key, hex::encode(file_key));
-        assert_ne!(config.encryption_key, hex::encode(device_key));
+        assert_eq!(config.encryption_key.as_str(), hex::encode(file_key));
+        assert_ne!(config.encryption_key.as_str(), hex::encode(device_key));
         assert_eq!(config.extra["file_key"], serde_json::json!(true));
         let init =
             serde_json::to_value(provider::bridge::ProviderRequest::Init { config }).unwrap();
@@ -6844,7 +6850,7 @@ fn main() {
         fs::write(root.join("MyWebSite/index.bin"), &original).unwrap();
 
         let config = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(config.encryption_key, hex::encode(file_key));
+        assert_eq!(config.encryption_key.as_str(), hex::encode(file_key));
 
         for dir in [
             "AppCapsules",
@@ -6889,7 +6895,7 @@ fn main() {
 
         let sealed = fs::read(root.join("Users/person/note.bin")).unwrap();
         let again = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(again.encryption_key, hex::encode(file_key));
+        assert_eq!(again.encryption_key.as_str(), hex::encode(file_key));
         assert_eq!(
             fs::read(root.join("Users/person/note.bin")).unwrap(),
             sealed
@@ -8574,7 +8580,7 @@ fn main() {
         fs::write(root.join("Users/bulk/plain.txt"), b"leave-me").unwrap();
 
         let config = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(config.encryption_key, hex::encode(file_key));
+        assert_eq!(config.encryption_key.as_str(), hex::encode(file_key));
         for index in [0, 1, count - 1] {
             let plaintext = format!("bulk-{index}");
             let path = root.join(format!("Users/bulk/f{index:04}.bin"));
@@ -8599,7 +8605,7 @@ fn main() {
         let tail =
             fs::read(root.join(format!("Users/bulk/f{index:04}.bin", index = count - 1))).unwrap();
         let again = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(again.encryption_key, hex::encode(file_key));
+        assert_eq!(again.encryption_key.as_str(), hex::encode(file_key));
         assert_eq!(fs::read(root.join("Users/bulk/f0000.bin")).unwrap(), sample);
         assert_eq!(
             fs::read(root.join(format!("Users/bulk/f{index:04}.bin", index = count - 1))).unwrap(),
@@ -8719,7 +8725,7 @@ fn main() {
             "the old reader rejected an escaped version key"
         );
         let config = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(config.encryption_key, hex::encode(file_key));
+        assert_eq!(config.encryption_key.as_str(), hex::encode(file_key));
         let migrated = fs::read(&note).unwrap();
         assert!(
             localhost_provider::decrypt_bytes(&device_key, &migrated).is_err(),
@@ -8732,7 +8738,7 @@ fn main() {
         );
         assert_current_marker(root, &device_key);
         let again = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(again.encryption_key, hex::encode(file_key));
+        assert_eq!(again.encryption_key.as_str(), hex::encode(file_key));
         assert_eq!(fs::read(&note).unwrap(), migrated);
         assert_no_localhost_rewrite_temps(root);
     }
@@ -8746,8 +8752,8 @@ fn main() {
         let note = root.join("Users/note.bin");
         plant_device_envelope(&note, &device_key, b"already-moved");
         let config = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(config.encryption_key, hex::encode(file_key));
-        assert_ne!(config.encryption_key, hex::encode(device_key));
+        assert_eq!(config.encryption_key.as_str(), hex::encode(file_key));
+        assert_ne!(config.encryption_key.as_str(), hex::encode(device_key));
         let migrated = fs::read(&note).unwrap();
         assert!(localhost_provider::decrypt_bytes(&device_key, &migrated).is_err());
         assert_eq!(
@@ -8760,7 +8766,7 @@ fn main() {
         fs::write(root.join("Local/later.bin"), &later).unwrap();
         fs::remove_file(root.join("identity/localhost-file-key-v1")).unwrap();
         let again = localhost_provider_bridge_config(root, &device_key).unwrap();
-        assert_eq!(again.encryption_key, hex::encode(file_key));
+        assert_eq!(again.encryption_key.as_str(), hex::encode(file_key));
         assert_ne!(fs::read(root.join("Local/later.bin")).unwrap(), later);
         assert_eq!(
             localhost_provider::decrypt_bytes(
@@ -9044,7 +9050,7 @@ fn main() {
         assert_eq!(fs::read(&secret).unwrap(), original);
         match localhost_bringup(unread.path(), &device_key) {
             LocalhostBringup::Start(config) => {
-                assert_eq!(config.encryption_key, hex::encode(file_key));
+                assert_eq!(config.encryption_key.as_str(), hex::encode(file_key));
                 elastos_server::local_apps::set_local_apps_refusal(unread.path(), None);
             }
             LocalhostBringup::Refuse(got) => panic!("{got}"),
@@ -16146,7 +16152,7 @@ fn main() {
                     base_path: root.path().to_string_lossy().to_string(),
                     allowed_paths: vec!["*".to_string()],
                     read_only: false,
-                    encryption_key: hex::encode(&key),
+                    encryption_key: hex::encode(&key).into(),
                     extra: serde_json::json!({ "file_key": true }),
                 },
             ))
