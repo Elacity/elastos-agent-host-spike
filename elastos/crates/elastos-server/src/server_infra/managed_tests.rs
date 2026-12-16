@@ -142,7 +142,7 @@ fn home_command(home_dir: &Path, home: UnixStream, probe: &str) -> Command {
     command
 }
 
-fn wait_child(mut child: std::process::Child) {
+pub(super) fn wait_child(mut child: std::process::Child) {
     let deadline = Instant::now() + LIMIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
