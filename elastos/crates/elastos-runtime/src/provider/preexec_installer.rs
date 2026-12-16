@@ -398,7 +398,7 @@ pub(super) fn prepare_path_allow(
 mod tests {
     use super::super::super::{path_allow, root_pin};
     use super::*;
-    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -438,16 +438,33 @@ mod tests {
 
     #[test]
     fn installed_child_closes_fds_and_denies_outside_file_and_socket() {
+        // A reused descriptor number can be lower than an earlier open.
+        // F_DUPFD's floor places the kept report above stdio and one
+        // inherited marker above that report. Close still has to reach it.
+        fn duplicate_at_least(source: i32, floor: i32) -> OwnedFd {
+            let duplicated = unsafe { libc::fcntl(source, libc::F_DUPFD, floor) };
+            assert!(
+                duplicated >= floor,
+                "fcntl F_DUPFD floor {floor} returned {duplicated}, errno {}",
+                unsafe { *libc::__errno_location() }
+            );
+            unsafe { OwnedFd::from_raw_fd(duplicated) }
+        }
+
         landlock_plan::kernel_abi().expect("this kernel has no Landlock");
         let root = tempfile::tempdir().unwrap();
         let allowed_path = root.path().join("allowed");
         std::fs::write(&allowed_path, b"ok").unwrap();
         let allowed_path = CString::new(allowed_path.as_os_str().as_bytes()).unwrap();
-        let marker = std::fs::File::open("/dev/null").unwrap();
-        let report = std::fs::File::open("/dev/null").unwrap();
-        let upper_marker = std::fs::File::open("/dev/null").unwrap();
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let report = duplicate_at_least(source.as_raw_fd(), 4);
+        let upper_marker = duplicate_at_least(source.as_raw_fd(), report.as_raw_fd() + 1);
+        let marker = duplicate_at_least(source.as_raw_fd(), 3);
+        drop(source);
         assert!(report.as_raw_fd() > 3);
         assert!(upper_marker.as_raw_fd() > report.as_raw_fd());
+        assert_ne!(marker.as_raw_fd(), report.as_raw_fd());
+        assert_ne!(marker.as_raw_fd(), upper_marker.as_raw_fd());
         let admitted = super::super::super::rights::admit_runtime_grant(RuntimeProviderId::Did);
         let prepared = prepare(
             RuntimeProviderId::Did,
