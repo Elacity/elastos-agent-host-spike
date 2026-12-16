@@ -163,6 +163,47 @@ async fn approval_requires_a_fresh_passkey_step() {
     assert_eq!(status, StatusCode::OK, "{result}");
 }
 #[tokio::test]
+async fn revoking_through_a_home_alias_updates_the_original_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&home).unwrap();
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let owner = passkey_authority(&home);
+    let app = gateway_router(test_state(&home));
+    let record = register(&app).await;
+    let token = proof(&home, &owner.home_token, &record);
+    let (status, body) = post(
+        &app,
+        "approve",
+        Some(&owner.home_token),
+        json!({"request_id": record["request_id"], "step_up_token": token}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        config(&home)["trusted_publishers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (status, body) = post(
+        &gateway_router(test_state(&alias.join("."))),
+        "revoke",
+        Some(&owner.home_token),
+        json!({"did": record["did"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(config(&home)["trusted_publishers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn approving_writes_exactly_one_trust_row_and_undo_removes_it() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());

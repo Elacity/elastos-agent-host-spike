@@ -148,6 +148,7 @@ fn rows() -> Vec<Row> {
             "B3 S10",
             0,
         ),
+        // Keep the former direct launch at zero after the wrapper was removed.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
@@ -346,6 +347,15 @@ fn rows() -> Vec<Row> {
             "spawn()",
             "host process",
             "checksum",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/carrier_service.rs",
+            "spawn",
+            "release capsule",
+            "host process",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -549,7 +559,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -558,7 +568,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -665,6 +675,15 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
             "component.load_admitted_sealed",
+            "WASM component",
+            "CID+DID+closure",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            "component.load_admitted",
             "WASM component",
             "CID+DID+closure",
             "P2-8",
@@ -1071,8 +1090,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "handle_request",
             "launch_capsule",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "VM capsule; signed release closure",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1080,8 +1099,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "launch_capsule",
             "vm.start",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "VM capsule; signed release closure",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1141,7 +1160,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/main.rs",
-            "run",
+            "run_cli",
             "release install",
             "release executable",
             "CID+DID",
@@ -1460,6 +1479,11 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-runtime/src/provider/os_entry.rs",
             "start_path_allow",
             "failure_record::with_launch_fd(verified.fd(), ||",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "worker_launcher",
+            "failure_record::with_launch_fd(request.verified.fd(), ||",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
@@ -1785,7 +1809,15 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if row.function == "verify_capsule_signature" {
+            let needle = if row.file == "elastos-server/src/supervisor.rs" {
+                if row.function == "handle_request" {
+                    ".launch_capsule("
+                } else {
+                    "admit_installed_release_capsule("
+                }
+            } else if row.function == "verify_capsule_signature"
+                || (row.file == "elastos-server/src/carrier_service.rs" && row.function == "spawn")
+            {
                 "verify_installed_release_capsule("
             } else if row.function == "stage_bundle" {
                 "close_staged_bundle("
@@ -1812,7 +1844,7 @@ fn binds() -> Vec<Bind> {
     });
     for (function, needle) in [
         (
-            "verify_installed_release_capsule",
+            "admit_installed_release_capsule",
             "judge_installed_closure(",
         ),
         (
@@ -1828,6 +1860,20 @@ fn binds() -> Vec<Bind> {
             function,
             call: String::new(),
             needle: needle.to_string(),
+        });
+    }
+    for (file, function) in [
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_release_capsule",
+        ),
+        ("elastos-server/src/supervisor.rs", "launch_carrier_service"),
+    ] {
+        binds.push(Bind {
+            file,
+            function,
+            call: String::new(),
+            needle: "admit_installed_release_capsule(".to_string(),
         });
     }
     // Explicit Undo uses the release gate and the same capsule closure
@@ -1977,6 +2023,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             "verify_installed_release_capsule("
                 | "judge_installed_closure("
                 | "admit_capsule("
+                | "admit_installed_release_capsule("
+                | ".launch_capsule("
                 | "admit_pinned_closure("
         ) || bind.needle == start_pin
             || bind.needle == install_pin
@@ -1985,7 +2033,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 22, "a closure row was added or dropped");
+    assert_eq!(closure, 28, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1993,7 +2041,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        22,
+        28,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2053,7 +2101,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        37,
+        43,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

@@ -281,9 +281,32 @@ fn object_helper_runtime_did() -> anyhow::Result<(ed25519_dalek::SigningKey, Str
 /// recovery own creation and durability; this path only validates current files.
 pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
     let files = IdentityFiles::open_existing(data_dir)?;
-    let key = read_device_key(&files)?
-        .ok_or_else(|| anyhow::anyhow!("identity device.key is missing"))?;
+    let key = require_device_key(&files)?;
     Ok(derive_did(&key))
+}
+
+/// Open the installed key under the existing identity lock and verify any
+/// credentials. Only bootstrap may create missing identity files.
+pub fn load_existing_device_key(data_dir: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    require_device_key(&IdentityFiles::open_existing(data_dir)?)
+}
+
+fn require_device_key(files: &IdentityFiles) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    read_device_key(files)?.ok_or_else(|| anyhow::anyhow!("identity device.key is missing"))
+}
+
+/// Read the Runtime DID for a verified authority check.
+///
+/// The object helper returns the installed public DID and a signing key that
+/// is not the device key, and it does not open `identity/`. Every other
+/// process reads the device key that is already there. A missing key is an
+/// error, and this function does not create one.
+pub fn load_authority_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
+    #[cfg(unix)]
+    if object_helper_process() {
+        return object_helper_runtime_did();
+    }
+    load_existing_did(data_dir)
 }
 
 /// Read a public device DID through the checked identity descriptors. A launch

@@ -256,10 +256,9 @@ fn runtime_data_dir_is_under_throwaway_home() {
 #[test]
 fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     common::admit_operator_platform();
-    let runtime = runtime_under_test().expect("build the checkout Runtime offline");
     let home = ThrowawayHome::new().unwrap();
-    let installed =
-        common::write_operator_home(&home, &runtime.binary).expect("install the operator fixture");
+    let (runtime, installed) =
+        common::write_operator_home(&home).expect("install the operator fixture");
     let provider = localhost_provider_under_test().unwrap();
     assert!(provider.binary.is_absolute());
     assert!(std::ptr::eq(
@@ -278,7 +277,7 @@ fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(home.data().join("components.json")).unwrap()).unwrap();
-    assert_eq!(manifest.as_object().unwrap().len(), 2);
+    assert_eq!(manifest["capsules"], serde_json::json!({}));
     assert_eq!(manifest["external"].as_object().unwrap().len(), 1);
     assert_eq!(manifest["profiles"], serde_json::json!({}));
     let info =
@@ -301,7 +300,7 @@ fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     let storage = home.root().join("storage");
     let output = home
         .launch(
-            &runtime.binary,
+            &runtime,
             &[
                 "serve",
                 "--addr",

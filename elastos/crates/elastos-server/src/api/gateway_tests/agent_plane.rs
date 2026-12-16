@@ -2171,6 +2171,28 @@ async fn two_inbox_approvals_mint_one_grant() {
 }
 
 #[tokio::test]
+async fn failed_stop_retry_reports_an_invalid_audit_chain() {
+    let home = Home::open();
+    let failed = audit_row(
+        &home.owner,
+        Some("session-failed"),
+        "agent.stopped",
+        "failed",
+        json!({ "agent_id": "agent-failed", "cause": "agent off" }).to_string(),
+    );
+    crate::auth::append_audit_event(&home.data, failed).unwrap();
+    let path = crate::auth::auth_state_path(&home.data).unwrap();
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["audit"][0]["reason"] = json!("tampered");
+    std::fs::write(path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    let error = super::super::gateway_agents::confirm_stopping_rows(&home.data)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("audit event signature is invalid"));
+}
+
+#[tokio::test]
 async fn a_restart_settles_an_approved_grant_that_was_never_minted() {
     let home = Home::open();
     crate::auth::append_audit_event(
@@ -4209,6 +4231,7 @@ fn owe_failed_agent_off(home: &Home, agent: &str) {
     .unwrap();
     assert!(
         crate::agent_record_audit::latest_failed_agent_stops(&home.data)
+            .unwrap()
             .iter()
             .any(|stop| stop.agent_id == agent),
         "the failed agent off is owed"
