@@ -458,13 +458,13 @@ enum NodeLifecycleAction {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ChainNetwork {
+struct ChainNetwork {
     network: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ChainTransaction {
+struct ChainTransaction {
     network: String,
     hash: String,
 }
