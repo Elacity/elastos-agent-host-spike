@@ -84,9 +84,20 @@ impl ReleaseKey {
     }
 
     pub(super) fn is_current(&self) -> bool {
-        self.inputs
-            .iter()
-            .all(|(path, state)| file_state(path).as_ref() == Some(state))
+        self.inputs.iter().all(|(path, state)| {
+            let Some(current) = file_state(path) else {
+                return false;
+            };
+            // Runtime creates its start lock and coordinates in the Home root
+            // while the shell loads. Bind that directory by identity and access
+            // mode. Each release input below it keeps its full stamp.
+            if path == &self.data {
+                return matches!((state, current), (Some(old), Some(now))
+                    if old.dev == now.dev && old.ino == now.ino
+                        && old.uid == now.uid && old.mode == now.mode);
+            }
+            current == *state
+        })
     }
 }
 

@@ -1428,6 +1428,63 @@ mod tests {
         assert_browser_admission_refusal(&home.data).await;
     }
 
+    /// Home starts Runtime as soon as it sets the shell iframe's URL. Publish
+    /// its coordinates between the two checks of the same script request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_home_gui_serves_shell_script_while_runtime_publishes_coordinates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home-gui");
+        let archive = crate::setup::tests::pack_tree(&source, "pkg");
+        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "home-gui", archive,
+        );
+        let data = &home.data;
+        fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        crate::setup::wait_until_browser_stamps_are_stable(data);
+        let headers = test_request_headers();
+        let page = serve_browser_capsule_path(data, &headers, "home-gui", None).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let script = "home-gui-shell.js";
+        let path = data.join("capsules/home-gui/browser").join(script);
+        let expected = fs::read(source.join("browser").join(script)).unwrap();
+        let admission = crate::setup::admit_browser_capsule_folder(data, "home-gui")
+            .await
+            .unwrap();
+        fs::write(crate::runtime_control::home_runtime_coord_path(data), b"{}").unwrap();
+        let bytes = admission
+            .read_asset(path.clone())
+            .await
+            .expect("GET /apps/home-gui/home-gui-shell.js must survive Runtime startup");
+        assert_eq!(bytes, expected);
+
+        // A change to the root's own permissions still invalidates the read.
+        let admission = crate::setup::admit_browser_capsule_folder(data, "home-gui")
+            .await
+            .unwrap();
+        let original = fs::metadata(data).unwrap().permissions();
+        fs::set_permissions(data, fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = admission.read_asset(path.clone()).await;
+        fs::set_permissions(data, original).unwrap();
+        assert!(refused.is_err());
+
+        fs::write(path, b"changed").unwrap();
+        let response = serve_browser_capsule_asset(
+            data,
+            &headers,
+            "home-gui",
+            Some(script),
+            Some("v=home-20261110a"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     /// Asset reads of an unchanged signed app reuse its signed closure judgment.
     /// The snapshot is cached once stamps leave the current coarse tick.
     #[cfg(unix)]

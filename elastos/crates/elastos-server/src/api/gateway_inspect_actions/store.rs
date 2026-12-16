@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::binding::inspect_action_request_binding;
+use crate::auth::reads::AuditChainView;
 use crate::esp_binding::EspRequestBinding;
 
 pub(super) const INSPECT_ACTION_SCHEMA: &str = "elastos.inspect.action-request/v1";
@@ -532,7 +533,7 @@ pub(super) fn settle_agent_plans_lost_before_start(
         .lock()
         .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let records = load_inspect_action_records_skipping_unreadable(data_dir)?;
-    settle_records_in_place(data_dir, records, updated_at);
+    settle_records_in_place(data_dir, records, updated_at)?;
     Ok(())
 }
 
@@ -540,7 +541,7 @@ fn settle_records_in_place(
     data_dir: &Path,
     records: Vec<(PathBuf, InspectActionRequestRecord)>,
     updated_at: u64,
-) {
+) -> anyhow::Result<()> {
     let reason = "a dispatch cannot survive a restart";
     for (path, mut record) in records {
         if record.kind == AGENT_PLAN_KIND
@@ -571,7 +572,7 @@ fn settle_records_in_place(
                     continue;
                 }
             }
-            if instance_end_audit_landed(data_dir, &record.request_id, record.updated_at) {
+            if instance_end_audit_landed(data_dir, &record.request_id, record.updated_at)? {
                 record.audit_recorded = true;
                 let _ = write_inspect_action_at_path(&path, &record);
                 continue;
@@ -597,7 +598,7 @@ fn settle_records_in_place(
             continue;
         }
         if owed_terminal && !lost && !owed {
-            record_terminal_audit(data_dir, &path, &mut record);
+            record_terminal_audit(data_dir, &path, &mut record)?;
             continue;
         }
         if lost {
@@ -614,7 +615,7 @@ fn settle_records_in_place(
                 continue;
             }
         }
-        if unresolved_audit_landed(data_dir, &record.request_id, record.updated_at) {
+        if unresolved_audit_landed(data_dir, &record.request_id, record.updated_at)? {
             record.audit_recorded = true;
             let _ = write_inspect_action_at_path(&path, &record);
             continue;
@@ -634,6 +635,7 @@ fn settle_records_in_place(
         record.audit_recorded = true;
         let _ = write_inspect_action_at_path(&path, &record);
     }
+    Ok(())
 }
 
 fn is_terminal_plan(status: &str) -> bool {
@@ -655,7 +657,11 @@ fn is_terminal_plan(status: &str) -> bool {
     )
 }
 
-fn record_terminal_audit(data_dir: &Path, path: &Path, record: &mut InspectActionRequestRecord) {
+fn record_terminal_audit(
+    data_dir: &Path,
+    path: &Path,
+    record: &mut InspectActionRequestRecord,
+) -> anyhow::Result<()> {
     let status = record.status.clone();
     let dispatch = matches!(
         status.as_str(),
@@ -674,10 +680,10 @@ fn record_terminal_audit(data_dir: &Path, path: &Path, record: &mut InspectActio
         "agent.plan.closed"
     };
     let at = record.updated_at;
-    if plan_row_landed(data_dir, event_type, &status, &record.request_id, at) {
+    if plan_row_landed(data_dir, event_type, &status, &record.request_id, at)? {
         record.audit_recorded = true;
         let _ = write_inspect_action_at_path(path, record);
-        return;
+        return Ok(());
     }
     let appended = if dispatch {
         super::append_agent_plan_dispatch_audit(data_dir, record, &status)
@@ -685,15 +691,11 @@ fn record_terminal_audit(data_dir: &Path, path: &Path, record: &mut InspectActio
         super::append_agent_plan_decision_audit(data_dir, record, "agent.plan.closed", &status)
     };
     if appended.is_err() {
-        return;
+        return Ok(());
     }
     record.audit_recorded = true;
     let _ = write_inspect_action_at_path(path, record);
-}
-
-fn row_rolled_off(state: &crate::auth::AuthState, at: u64) -> bool {
-    let oldest = state.audit.first().map(|event| event.occurred_at);
-    !(state.audit_chain_anchor.is_none() || oldest.is_some_and(|oldest| oldest < at))
+    Ok(())
 }
 
 fn plan_row_landed(
@@ -702,39 +704,29 @@ fn plan_row_landed(
     result: &str,
     request_id: &str,
     at: u64,
-) -> bool {
-    crate::auth::load_auth_state(data_dir)
-        .map(|state| {
-            state.audit.iter().any(|event| {
-                event.event_type == event_type
-                    && event.result == result
-                    && event.challenge_id.as_deref() == Some(request_id)
-            }) || row_rolled_off(&state, at)
-        })
-        .unwrap_or(false)
+) -> anyhow::Result<bool> {
+    Ok(AuditChainView::read(data_dir)?.landed(at, |event| {
+        event.event_type == event_type
+            && event.result == result
+            && event.challenge_id.as_deref() == Some(request_id)
+    }))
 }
 
-fn instance_end_audit_landed(data_dir: &Path, request_id: &str, at: u64) -> bool {
-    crate::auth::load_auth_state(data_dir)
-        .map(|state| {
-            state.audit.iter().any(|event| {
-                event.event_type == "agent.plan.closed"
-                    && event.result == "instance ended"
-                    && event.challenge_id.as_deref() == Some(request_id)
-            }) || row_rolled_off(&state, at)
-        })
-        .unwrap_or(false)
+fn instance_end_audit_landed(data_dir: &Path, request_id: &str, at: u64) -> anyhow::Result<bool> {
+    plan_row_landed(
+        data_dir,
+        "agent.plan.closed",
+        "instance ended",
+        request_id,
+        at,
+    )
 }
 
-fn unresolved_audit_landed(data_dir: &Path, request_id: &str, at: u64) -> bool {
-    crate::auth::load_auth_state(data_dir)
-        .map(|state| {
-            state.audit.iter().any(|event| {
-                event.event_type == "agent_plan.dispatch.unresolved"
-                    && event.challenge_id.as_deref() == Some(request_id)
-            }) || row_rolled_off(&state, at)
-        })
-        .unwrap_or(false)
+fn unresolved_audit_landed(data_dir: &Path, request_id: &str, at: u64) -> anyhow::Result<bool> {
+    Ok(AuditChainView::read(data_dir)?.landed(at, |event| {
+        event.event_type == "agent_plan.dispatch.unresolved"
+            && event.challenge_id.as_deref() == Some(request_id)
+    }))
 }
 
 #[cfg(test)]
@@ -996,13 +988,45 @@ mod tests {
             .path()
             .join("no-such-dir")
             .join("agent-plan-missing-dir.json");
-        settle_records_in_place(dir.path(), vec![(missing, stuck), (good_path, good)], 9);
+        settle_records_in_place(dir.path(), vec![(missing, stuck), (good_path, good)], 9).unwrap();
         assert_eq!(
             read_inspect_action_record(dir.path(), "agent-plan-good")
                 .unwrap()
                 .status,
             "unresolved"
         );
+    }
+
+    #[test]
+    fn unresolved_dispatch_reports_an_invalid_audit_chain() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let owner = "person:owner";
+        let (id, binding) = planted_pending(dir);
+        claim_pending_agent_plan_for_owner(dir, &id, owner, true, &binding, 2, |record, audit| {
+            assert!(audit);
+            super::super::append_agent_plan_decision_audit(
+                dir,
+                record,
+                "agent.plan.approved",
+                "approved",
+            )
+        })
+        .unwrap();
+        let claimed = claim_approved_agent_plan_for_dispatch(dir, &id, owner, 3).unwrap();
+        assert_eq!(claimed.status, "dispatching");
+        let path = crate::auth::auth_state_path(dir).unwrap();
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["audit"][0]["reason"] = serde_json::json!("tampered");
+        std::fs::write(path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+        let result = settle_agent_plans_lost_before_start(dir, 4);
+        let record = read_inspect_action_record(dir, &id).unwrap();
+        assert_eq!(record.status, "unresolved");
+        assert!(!record.audit_recorded);
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("audit event signature is invalid"));
     }
 
     /// The startup pass sees a record the real claim moved to `dispatching`,

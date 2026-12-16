@@ -9,6 +9,10 @@ DATA="${CI_HOME}/.local/share/elastos"
 [[ "$(uname -s)" != Darwin ]] || DATA="${CI_HOME}/Library/Application Support/elastos"
 export CI_MODEL_INPUTS="${CI_HOME}/model-inputs/inputs"
 mkdir -p "$EVIDENCE"
+# A journey can fail before it writes its first receipt.
+case "${1:-}" in
+    documents|home|home-repeat|model-repair|two-home-messages) touch "$EVIDENCE/.started" ;;
+esac
 
 case "${1:-}" in
     prepare)
@@ -117,6 +121,8 @@ from runpy import run_path
 journey = run_path("scripts/ci-installed-journeys.py")
 digest = journey["digest"]
 root, data = map(Path, sys.argv[1:])
+# The summary runs even when setup failed. Ignore its own output on a rerun.
+journeys_started = any(path.name != "core-summary.json" for path in root.iterdir())
 commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
 runtime = data / "bin/elastos"
@@ -236,6 +242,10 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
     summary.write("| Journey | Result |\n| --- | --- |\n")
     for name, result in results.items():
         summary.write(f"| {name} | {result} |\n")
+    if not journeys_started:
+        reason = "Installed journeys did not run: setup failed before they started. See the earlier setup error."
+        summary.write(f"\n{reason}\n")
+        raise SystemExit(reason)
     summary.write("\nEach run uses fresh Home state and a new engine process on the same host. OS file cache can warm between runs.\n")
     if carrier:
         summary.write("\nThe reply package lives only in a separate holder Home's Kubo. The consumer Home knows that holder as one Carrier peer and holds no package, so Get reads every piece over Carrier.\n")

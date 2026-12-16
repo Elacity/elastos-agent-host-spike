@@ -1,0 +1,14 @@
+[package]
+name = "elastos-module-record"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+description = "Canonical elastos.module.v1 record verifier"
+
+[dependencies]
+curve25519-dalek = { version = "5.1", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11", default-features = false }
