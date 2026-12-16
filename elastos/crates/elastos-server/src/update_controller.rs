@@ -934,9 +934,12 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     let data = crate::sources::default_data_dir();
     #[cfg(unix)]
     require_legacy_home_launch(&data)?;
-    if std::env::var(HOST_ENV).as_deref() == Ok("1") {
-        return Ok(());
-    }
+    // The update controller already owns restart. This process is still the Home
+    // it opened, so it repairs the installed release before admission. An updater
+    // from before signed archives leaves the provider folders and omits the
+    // archives those providers must match; skipping the repair refuses them and
+    // the Home cannot read the user's data.
+    let opened_by_controller = std::env::var(HOST_ENV).as_deref() == Ok("1");
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
@@ -946,6 +949,9 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     let data = fs::canonicalize(data)?;
     if !crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
         repair_installed_support(&data, &binary, &source).await?;
+    }
+    if opened_by_controller {
+        return Ok(());
     }
     enter_browser_home_controller(
         no_open,
