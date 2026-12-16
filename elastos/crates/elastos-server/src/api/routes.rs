@@ -10161,9 +10161,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn launch_refuses_a_revoked_admitted_agent() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
         let home = ProbeLaunch::new(&["a"]).await;
         let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
         let publisher = crate::bundle_admission::tests::key(0x44);
@@ -10180,9 +10183,12 @@ pub(crate) mod tests {
         assert!(home.runtime.list_capsules().await.is_empty());
     }
 
-    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn http_agent_launch_refuses_a_revoked_host_without_requirements() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
         let home = install_probe_as_signed_agent_host();
         let folder = home.data.join("capsules/agent-host");
         let walked = crate::agent_admission::walk_launch(&folder).unwrap();
@@ -10247,9 +10253,12 @@ pub(crate) mod tests {
 
     /// A host with no requirements, installed from the signed release, still
     /// launches. The same bytes copied outside that release path are refused.
-    #[cfg(all(unix, not(elastos_unsupported_os_check), feature = "prototype-agents"))]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn a_third_party_host_without_requirements_launches_from_its_release() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
         let home_files = install_probe_as_signed_agent_host();
         let data_dir = home_files.data.clone();
         let folder = data_dir.join("capsules/agent-host");
