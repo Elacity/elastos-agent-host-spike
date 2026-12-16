@@ -1,22 +1,18 @@
 //! One inherited stream per claim. Home keeps the normal resource and raw
 //! interfaces. Runtime decodes the closed operation set before dispatch.
-use super::Endpoint;
 use anyhow::{ensure, Result};
 use elastos_common::localhost::rooted_localhost_fs_path;
 use elastos_runtime::provider::{
     bridge::ProviderResponse, CapsuleProvider, ProviderBridge, ProviderRegistry,
 };
-use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
 use elastos_server::{
     local_apps,
-    managed::{ChainCall, ChainOpen, LocalhostCall, Peer},
+    managed::{LocalhostCall, Peer},
     provider_claims,
 };
-use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::{unix::OwnedWriteHalf, UnixStream};
 
 pub(super) async fn publish(
     mut channel: UnixStream,
@@ -39,54 +35,65 @@ pub(super) async fn publish(
         let mut remote = BufReader::new(channel);
         loop {
             let bytes = tokio::select! {
-                result = line(&mut local) => result?,
+                result = read_frame(&mut local, "localhost") => result?,
                 _ = remote.fill_buf() => anyhow::bail!("lost or unsolicited localhost reply"),
             };
-            let Ok(call) = serde_json::from_slice::<LocalhostCall>(&bytes) else {
-                send(local.get_mut(), refused()).await?;
-                continue;
+            let call = match serde_json::from_slice::<LocalhostCall>(&bytes) {
+                Ok(call) => call,
+                Err(error) => {
+                    write_frame(local.get_mut(), schema_mismatch(error), "localhost").await?;
+                    continue;
+                }
             };
             let closing = matches!(call, LocalhostCall::Shutdown {});
-            send(remote.get_mut(), (home, call)).await?;
+            write_frame(remote.get_mut(), (home, call), "localhost").await?;
             let (sender, reply): (Peer, ProviderResponse) =
-                serde_json::from_slice(&line(&mut remote).await?)?;
+                serde_json::from_slice(&read_frame(&mut remote, "localhost").await?)?;
             ensure!(sender == runtime, "wrong localhost reply");
-            send(local.get_mut(), reply).await?;
+            let success = matches!(reply, ProviderResponse::Ok { .. });
+            write_frame(local.get_mut(), reply, "localhost").await?;
             if closing {
+                ensure!(success, "localhost shutdown failed");
                 return Ok(());
             }
         }
     }
     .await;
     let owner = provider_claims::ClaimOwner::Builtin("localhost");
-    provider_claims::unregister(registry, &owner, "localhost").await?;
+    if let Err(error) = provider_claims::unregister(registry, &owner, "localhost").await {
+        tracing::warn!(%error, "Failed to withdraw localhost claim");
+    }
     result
 }
 
 // A 32 MiB file occupies up to four JSON bytes per byte plus framing.
 const FRAME: u64 = 129 << 20;
 
-pub(super) async fn line(input: &mut (impl io::AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+async fn read_frame(input: &mut (impl io::AsyncBufRead + Unpin), service: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     input.take(FRAME).read_until(b'\n', &mut bytes).await?;
-    ensure!(bytes.last() == Some(&b'\n'), "incomplete provider frame");
+    ensure!(bytes.last() == Some(&b'\n'), "incomplete {service} frame");
     Ok(bytes)
 }
 
-pub(super) async fn send(
+async fn write_frame(
     out: &mut (impl io::AsyncWrite + Unpin),
     value: impl serde::Serialize,
+    service: &str,
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(&value)?;
     bytes.push(b'\n');
-    ensure!(bytes.len() as u64 <= FRAME, "oversized provider frame");
+    ensure!(bytes.len() as u64 <= FRAME, "oversized {service} frame");
     Ok(out.write_all(&bytes).await?)
 }
 
-fn refused() -> ProviderResponse {
+fn schema_mismatch(error: serde_json::Error) -> ProviderResponse {
+    // Serde's error text can include request values and field names.
+    const MESSAGE: &str = "LocalhostCall schema mismatch.";
+    tracing::warn!(kind = ?error.classify(), line = error.line(), column = error.column(), "{MESSAGE}");
     ProviderResponse::Error {
-        code: "localhost_refused".into(),
-        message: "Local file request refused.".into(),
+        code: "localhost_schema_mismatch".into(),
+        message: MESSAGE.into(),
     }
 }
 
@@ -94,13 +101,24 @@ async fn dispatch(bridge: &ProviderBridge, call: LocalhostCall) -> Result<Provid
     let request = serde_json::to_value(call)?;
     let path = request["path"].as_str().unwrap_or_default();
     if path.starts_with('/') || rooted_localhost_fs_path(Path::new(""), path).is_none() {
-        return Ok(refused());
+        return Ok(ProviderResponse::Error {
+            code: "localhost_refused".into(),
+            message: "Local file request refused.".into(),
+        });
     }
     let reply = bridge.send_raw(&request).await?;
     let mut response: ProviderResponse = serde_json::from_value(reply)?;
-    // A helper's OS error can name its private storage root.
+    // Preserve the classes CapsuleProvider reads from OS errors while
+    // keeping the helper's private storage root inside Runtime.
     if let ProviderResponse::Error { message, .. } = &mut response {
-        *message = "Local file operation failed.".into();
+        *message = if message.contains("not found") || message.contains("No such file") {
+            "not found"
+        } else if message.contains("Permission denied") || message.contains("escapes") {
+            "Permission denied"
+        } else {
+            "Local file operation failed."
+        }
+        .into();
     }
     Ok(response)
 }
@@ -111,7 +129,7 @@ pub(super) async fn serve(
     runtime: Peer,
     root: &Path,
     bridge: &ProviderBridge,
-) -> Result<()> {
+) -> Result<OwnedWriteHalf> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut ack = vec![0; channel.read_u8().await? as usize];
         channel.read_exact(&mut ack).await?;
@@ -123,21 +141,66 @@ pub(super) async fn serve(
     })
     .await??;
     local_apps::set_local_apps_refusal(root, None);
-    let (input, mut output) = channel.split();
+    let (input, mut output) = channel.into_split();
     let mut input = BufReader::new(input);
     loop {
-        let (sender, call): (Peer, LocalhostCall) =
-            serde_json::from_slice(&line(&mut input).await?)?;
+        let bytes = read_frame(&mut input, "localhost").await?;
+        let (sender, call) = match serde_json::from_slice::<(Peer, LocalhostCall)>(&bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Only a valid envelope from this Home can receive a refusal.
+                let (sender, _): (Peer, serde::de::IgnoredAny) = serde_json::from_slice(&bytes)?;
+                ensure!(sender == home, "wrong localhost request");
+                write_frame(&mut output, (runtime, schema_mismatch(error)), "localhost").await?;
+                continue;
+            }
+        };
+        drop(bytes);
         ensure!(sender == home, "wrong localhost request");
         if matches!(call, LocalhostCall::Shutdown {}) {
-            return send(&mut output, (runtime, ProviderResponse::Ok { data: None })).await;
+            return Ok(output);
         }
         let reply = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(30), dispatch(bridge, call)) => result??,
             _ = input.fill_buf() => anyhow::bail!("lost channel or overlapping localhost calls"),
         };
-        send(&mut output, (runtime, reply)).await?;
+        write_frame(&mut output, (runtime, reply), "localhost").await?;
     }
+}
+
+pub(super) async fn reply_shutdown(
+    mut output: OwnedWriteHalf,
+    runtime: Peer,
+    shutdown: Result<()>,
+) -> Result<()> {
+    let reply = match &shutdown {
+        Ok(()) => ProviderResponse::Ok { data: None },
+        Err(_) => ProviderResponse::Error {
+            code: "shutdown_failed".into(),
+            message: "Local file service failed to stop.".into(),
+        },
+    };
+    write_frame(&mut output, (runtime, reply), "localhost").await?;
+    shutdown
+}
+
+// Only the full server fixture has the Chain launcher and the Home registration probe.
+super::super::managed_tests::with_localhost_helper! {
+use super::Endpoint;
+use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
+use elastos_server::managed::{ChainCall, ChainOpen};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+pub(super) async fn line(input: &mut (impl io::AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+    read_frame(input, "provider").await
+}
+
+pub(super) async fn send(
+    out: &mut (impl io::AsyncWrite + Unpin),
+    value: impl serde::Serialize,
+) -> Result<()> {
+    write_frame(out, value, "provider").await
 }
 
 struct ChainProxy(mpsc::Sender<(ChainCall, oneshot::Sender<ProviderResponse>)>);
@@ -238,4 +301,5 @@ pub(super) async fn relay_chain(
         }
         send(stream.get_mut(), (runtime, reply)).await?;
     }
+}
 }
