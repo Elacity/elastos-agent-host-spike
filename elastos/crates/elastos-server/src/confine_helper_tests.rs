@@ -312,7 +312,7 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
         &object_data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: object_data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&object_data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -516,7 +516,7 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         &data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -1023,7 +1023,7 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
         &data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -1356,7 +1356,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         &data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -1674,6 +1674,15 @@ async fn spawn_object(
     data: &Path,
     did: &str,
 ) -> elastos_runtime::provider::Confined {
+    let extra = crate::library::object_helper_init_extra(data, did).unwrap();
+    let key = recovery_key_path(data);
+    if key.exists() {
+        assert_eq!(
+            file_mode(&key),
+            0o600,
+            "Runtime prepares the key before launch"
+        );
+    }
     spawn_confined_for_test(
         heavy,
         std::slice::from_ref(hold),
@@ -1683,7 +1692,7 @@ async fn spawn_object(
         data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(did),
+            extra,
             ..Default::default()
         },
     )
@@ -1869,7 +1878,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
         .await;
         assert_eq!(wrote["status"], "ok", "{name}: {wrote}");
         if name == "rename.txt" {
-            assert_eq!(file_mode(&key), 0o644, "the helper does not write Auth");
+            assert_eq!(file_mode(&key), 0o600, "the helper does not write Auth");
         }
         let published = runtime(&data, &registry, principal, "publish", &uri).await;
         assert_eq!(published["status"], "ok", "{name}: {published}");
@@ -1991,8 +2000,8 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     again.shutdown().await.unwrap();
 }
 
-/// One write and one read with a Recovery Kit already on disk. The key is
-/// widened to 0644 first. The helper reads it and leaves that mode.
+/// Runtime repairs the Recovery Kit key from 0644 to 0600 before launch.
+/// The helper leaves it at 0600 through one write and one read.
 #[cfg(any(
     all(not(elastos_unsupported_os_check), target_os = "macos"),
     all(
@@ -2035,14 +2044,14 @@ async fn recovery_kit_touch(heavy: &crate::test_support::HeavyTestPermit, binary
     assert_eq!(read["data"]["data"], payload);
     assert_eq!(
         file_mode(&key),
-        0o644,
+        0o600,
         "the helper does not write the recovery key"
     );
     assert_eq!(std::fs::read(&key).unwrap().len(), 32);
     bridge.shutdown().await.unwrap();
 }
 
-/// Protected root, key present and then created by the helper. List, read,
+/// Protected root, key present and then restored by Runtime. List, read,
 /// write, rename, delete, archive preview, and the desktop list the summary
 /// sends all go through the fenced object helper.
 #[cfg(any(
@@ -2087,7 +2096,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     )
     .await;
     assert_eq!(wrote["status"], "ok", "{wrote}");
-    assert_eq!(file_mode(&key), 0o644, "the helper does not write Auth");
+    assert_eq!(file_mode(&key), 0o600, "the helper does not write Auth");
     assert_eq!(std::fs::read(&key).unwrap(), key_before);
     let read = exchange_ok(
         bridge,
@@ -2214,6 +2223,18 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     assert!(!key.exists(), "the helper created the recovery key");
     std::fs::write(&key, &key_before).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = exchange_ok(
+        bridge,
+        serde_json::json!({"op": "write", "principal_id": principal, "uri": format!("{root}/after-key.txt"), "data": payload}),
+    ).await;
+    assert_ne!(refused["status"], "ok", "{refused}");
+    assert_eq!(
+        file_mode(&key),
+        0o644,
+        "the helper leaves repair to Runtime"
+    );
+    crate::auth::load_or_create_recovery_archive_key(&data).unwrap();
+    assert_eq!(file_mode(&key), 0o600);
     let created = exchange_ok(
         bridge,
         serde_json::json!({
@@ -2225,7 +2246,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     )
     .await;
     assert_eq!(created["status"], "ok", "{created}");
-    assert_eq!(file_mode(&key), 0o644, "the helper does not write Auth");
+    assert_eq!(file_mode(&key), 0o600, "the helper does not write Auth");
     assert_eq!(std::fs::read(&key).unwrap(), key_before);
     let created_read = exchange_ok(
         bridge,

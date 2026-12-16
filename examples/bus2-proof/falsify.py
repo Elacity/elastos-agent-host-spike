@@ -227,7 +227,7 @@ CASES = [
     (
         "the guest uses the bytes without waiting for the trailing future",
         KIT_V2,
-        [("    trailer.await.map_err(ReadFailure::Trailer)?;\n", "    let _ = trailer;\n")],
+        [("    trailer.await?;\n", "    let _ = trailer;\n")],
         [("streaming", "an_object_that_grows_past_the_cap_is_refused_and_nothing_partial_is_used")],
     ),
     (

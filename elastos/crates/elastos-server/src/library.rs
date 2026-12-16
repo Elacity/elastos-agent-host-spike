@@ -5068,8 +5068,10 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
     Ok(uri)
 }
 
-pub fn object_helper_init_extra(did: &str) -> Value {
-    json!({ "runtime_did": did })
+pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
+    Ok(json!({ "runtime_did": did }))
 }
 
 /// The start walk's folder-depth rule for Library writes (#449). Home does

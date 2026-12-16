@@ -291,18 +291,45 @@ class TwoHomeReceiptTests(unittest.TestCase):
     def test_missing_matrix_summary_reports_the_journey_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            env = {**os.environ, 'RUNNER_TEMP':str(root), 'CI_SOURCE_HOME':str(root/'home'),
+            # Fail the real journey at preflight, before it can write a receipt.
+            unshare = root/'unshare'
+            unshare.write_text('#!/bin/sh\nexit 1\n')
+            unshare.chmod(0o755)
+            env = {**os.environ, 'PATH':directory+os.pathsep+os.environ['PATH'],
+                   'RUNNER_TEMP':str(root), 'CI_SOURCE_HOME':str(root/'home'),
                    'GITHUB_STEP_SUMMARY':str(root/'summary.md'), 'CI_TWO_HOME_MESSAGES':'true',
                    'CI_TWO_HOME_NETWORK_MATRIX':'true'}
+            journey = subprocess.run(['bash', 'scripts/ci-installed-journeys.sh', 'two-home-messages'],
+                                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(journey.returncode, 1, journey.stderr)
+            self.assertIn('runner refused the preflight', journey.stderr)
+            self.assertEqual({p.name for p in (root/'source-home-journeys').iterdir()}, {'.started'})
             result = subprocess.run(['bash', 'scripts/ci-installed-journeys.sh', 'summary'],
                                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 1)
             self.assertIn('installed journey acceptance is incomplete', result.stderr)
+            self.assertNotIn('journeys did not run', (root/'summary.md').read_text())
             self.assertNotIn('Traceback', result.stderr)
             summary = json.loads((root/'source-home-journeys/core-summary.json').read_text())
             self.assertEqual(summary['two_home_messages'], {})
             for name in ('community_post', 'direct_received', 'sender_delivered', 'offline_pending', 'restart_delivery'):
                 self.assertEqual(summary['results']['two_home_'+name], 'failed or not run')
+
+    def test_summary_rerun_still_reports_setup_failure_before_any_journey(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {**os.environ, 'RUNNER_TEMP':str(root), 'CI_SOURCE_HOME':str(root/'home'),
+                   'CI_CORE_JOURNEYS':'true'}
+            for attempt in (1, 2):
+                step = root/f'summary-{attempt}.md'
+                result = subprocess.run(['bash', 'scripts/ci-installed-journeys.sh', 'summary'],
+                                        cwd=ROOT, env={**env, 'GITHUB_STEP_SUMMARY':str(step)},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                for output in (result.stderr, step.read_text()):
+                    self.assertIn('journeys did not run: setup failed', output)
+                    self.assertNotIn('acceptance is incomplete', output)
+                self.assertTrue((root/'source-home-journeys/core-summary.json').is_file())
 
     def test_namespace_preflight_checks_the_exact_combination_and_explains_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
