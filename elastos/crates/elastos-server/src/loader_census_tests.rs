@@ -148,6 +148,7 @@ fn rows() -> Vec<Row> {
             "B3 S10",
             0,
         ),
+        // Keep the former direct launch at zero after the wrapper was removed.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
@@ -558,7 +559,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -567,7 +568,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -692,6 +693,15 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
             "component.load_admitted_sealed",
+            "WASM component",
+            "CID+DID+closure",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            "component.load_admitted",
             "WASM component",
             "CID+DID+closure",
             "P2-8",
@@ -1168,7 +1178,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/main.rs",
-            "run",
+            "run_cli",
             "release install",
             "release executable",
             "CID+DID",
@@ -1838,10 +1848,11 @@ fn binds() -> Vec<Bind> {
                 "verify_installed_release_capsule("
             } else if row.function == "run_admitted_wasm_folder" {
                 "FolderLaunchPolicy::ServeWasm("
+            } else if row.function == "run_local_admitted_mode" {
+                "verify_capsule_signature("
             } else if matches!(
                 row.function,
                 "run_signed_folder"
-                    | "run_local_admitted_mode"
                     | "run_local_with_signer"
                     | "start_local_with_signer"
                     | "run_signer"
@@ -2088,7 +2099,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 29, "a closure row was added or dropped");
+    // Slice 2 has 29 closure binds. G2a adds run_signer's shared admission call.
+    assert_eq!(closure, 30, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2096,7 +2108,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        29,
+        30,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2154,9 +2166,10 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
+    // Slice 2 has 56 binds. G2a adds the shared component and archive check.
     assert_eq!(
         binds.len(),
-        56,
+        57,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

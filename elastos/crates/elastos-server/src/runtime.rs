@@ -92,6 +92,17 @@ pub const BOUNDED_V2_REFUSAL: &str =
 pub(crate) const ACCESS_NOT_ENFORCED: &str =
     "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
 
+fn is_human_principal_id(principal_id: &str) -> bool {
+    principal_id
+        .strip_prefix("person:local:")
+        .is_some_and(|id| {
+            !id.is_empty()
+                && !id
+                    .chars()
+                    .any(|ch| ch == ':' || ch.is_whitespace() || ch.is_control())
+        })
+}
+
 /// How long an ended activation stays listed, so its session, status and cause
 /// can still be read after the response that started it has long gone. The end
 /// hands the entry's removal at this instant to the [`RETENTION_SWEEPER`]; a
@@ -260,9 +271,106 @@ enum UnsignedCapsules {
     Refused(Option<PathBuf>),
 }
 
+/// Inputs for reloading `[[trusted_publishers]]` from `trust_dir/config.toml`
+/// without losing the base trusted keys configured for this Runtime.
+#[derive(Clone)]
+struct TrustReload {
+    generation: u64,
+    base_keys: Vec<ed25519_dalek::VerifyingKey>,
+    trust_dir: PathBuf,
+}
+
+/// The verified closure a start by CID admitted before anything is loaded.
+struct AdmittedClosure {
+    starts: VerifiedBundle,
+    accepted: AcceptedSignature,
+    launch: Option<Arc<LaunchContent>>,
+    page: Option<crate::page_launch::Page>,
+    content_name: Option<String>,
+}
+
+/// The Home data directory that owns staged bundles (`capsules/by-cid`) and
+/// approved publisher rows (`config.toml`). On a two-process Home the managed
+/// Runtime's own `data_dir` is the child directory while the gateway owns the
+/// parent directory named by `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`.
+pub(crate) fn shared_home_bundle_and_trust_dir(data_dir: &Path) -> PathBuf {
+    crate::api::gateway::home_launch_auth_data_dir(data_dir)
+}
+
+fn reserved_resident_name(name: &str) -> bool {
+    name.starts_with("home")
+        || name.starts_with("wallet")
+        || matches!(
+            name,
+            "system"
+                | "inbox"
+                | "shell"
+                | "people"
+                | "library"
+                | "documents"
+                | "browser"
+                | "marketplace"
+                | "services"
+                | "chat-room"
+                | "assistant"
+                | "archive-manager"
+                | "gba-emulator"
+        )
+}
+
+fn read_trusted_publishers_bounded(
+    trust_dir: &Path,
+) -> Vec<elastos_runtime::bootstrap::TrustedPublisher> {
+    let table = match crate::config_file::read(trust_dir) {
+        Ok(table) => table,
+        Err(error) => {
+            tracing::warn!(
+                path = %trust_dir.join("config.toml").display(),
+                %error,
+                "refusing approved publishers because config.toml could not be read"
+            );
+            return Vec::new();
+        }
+    };
+    let Some(value) = table.get("trusted_publishers") else {
+        return Vec::new();
+    };
+    match value
+        .clone()
+        .try_into::<Vec<elastos_runtime::bootstrap::TrustedPublisher>>()
+    {
+        Ok(publishers) => publishers,
+        Err(error) => {
+            tracing::warn!(
+                path = %trust_dir.join("config.toml").display(),
+                %error,
+                "refusing approved publishers because trusted_publishers is invalid"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn rebuild_verifier(
+    base_keys: &[ed25519_dalek::VerifyingKey],
+    approved: Vec<elastos_runtime::bootstrap::TrustedPublisher>,
+) -> SignatureVerifier {
+    let mut verifier = SignatureVerifier::new();
+    for key in base_keys {
+        if let Err(error) = verifier.add_trusted_key(*key) {
+            tracing::error!(%error, "validated base trusted key refused on reload");
+        }
+    }
+    for publisher in approved {
+        verifier.add_approved_publisher(publisher);
+    }
+    verifier
+}
+
 /// A folder start of a component refuses a requirement: that closure is the
-/// by-CID start's and the install's. An admitted launch already walked its
-/// closure, so the loader does not refuse the requirement again.
+/// by-CID start's and the install's. An admitted launch, including a WASM
+/// folder the CLI already admitted, already walked its closure, so the loader
+/// does not refuse the requirement again.
 pub(crate) fn component_folder_requires_refusal(
     admitted_launch: bool,
     manifest: &CapsuleManifest,
@@ -293,7 +401,10 @@ struct FolderStart {
 }
 
 enum FolderIdentity {
-    Walk(Box<bundle_admission::WalkedBundle>),
+    Walk {
+        cid: LabCid,
+        walked: Box<bundle_admission::WalkedBundle>,
+    },
     #[cfg(unix)]
     Archive(Box<crate::release_closure::VerifiedArchiveComponent>),
 }
@@ -307,7 +418,7 @@ pub(crate) enum FolderProof {
 impl FolderIdentity {
     fn archive_verified(&self) -> bool {
         match self {
-            Self::Walk(_) => false,
+            Self::Walk { .. } => false,
             #[cfg(unix)]
             Self::Archive(_) => true,
         }
@@ -315,7 +426,7 @@ impl FolderIdentity {
 
     fn cid_text(&self) -> String {
         match self {
-            Self::Walk(walked) => walked.bundle.cid().to_string(),
+            Self::Walk { cid, .. } => cid.to_string(),
             #[cfg(unix)]
             Self::Archive(archive) => archive.cid.clone(),
         }
@@ -498,6 +609,9 @@ pub struct Runtime {
     compute_providers: Vec<Arc<dyn ComputeProvider>>,
     /// Signature verifier for capsule integrity
     signature_verifier: RwLock<SignatureVerifier>,
+    /// Inputs for reloading `[[trusted_publishers]]` on each admission check.
+    /// Lock order: never held while acquiring `signature_verifier`.
+    trust_reload: StdRwLock<Option<TrustReload>>,
     pub(crate) running_bundle_providers: crate::provider_install::RunningBundleProviders,
     /// Unsigned capsule admission; signed capsules always use the verifier.
     unsigned_capsules: RwLock<UnsignedCapsules>,
@@ -2336,6 +2450,10 @@ mod verified_bundle {
             &self.admitted.manifest
         }
 
+        pub(crate) fn bus_contract(&self) -> Option<&str> {
+            self.admitted.manifest.bus_contract.as_deref()
+        }
+
         pub(crate) fn pins(&self) -> &[(String, String)] {
             &self.admitted.pins
         }
@@ -2401,6 +2519,7 @@ impl Runtime {
             _storage: storage,
             compute_providers: vec![compute],
             signature_verifier: RwLock::new(SignatureVerifier::new()),
+            trust_reload: StdRwLock::new(None),
             running_bundle_providers: Default::default(),
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
@@ -2439,6 +2558,7 @@ impl Runtime {
             _storage: storage,
             compute_providers,
             signature_verifier: RwLock::new(SignatureVerifier::new()),
+            trust_reload: StdRwLock::new(None),
             running_bundle_providers: Default::default(),
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
@@ -2798,24 +2918,30 @@ impl Runtime {
                 "managed Home child lost its projected release".into(),
             ));
         }
-        let mut verifier = SignatureVerifier::new();
+        let trust_dir = shared_home_bundle_and_trust_dir(data_dir);
+        let mut base_keys = Vec::new();
+        let mut check_verifier = SignatureVerifier::new();
         for key in trusted_keys {
-            verifier.add_trusted_key_hex(key)?;
+            check_verifier.add_trusted_key_hex(key)?;
+            let bytes: [u8; 32] = hex::decode(key.trim())
+                .map_err(|e| ElastosError::InvalidManifest(format!("Invalid hex key: {e}")))?
+                .try_into()
+                .map_err(|_| ElastosError::InvalidManifest("Key must be 32 bytes".into()))?;
+            let parsed = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                .map_err(|e| ElastosError::InvalidManifest(format!("Invalid public key: {e}")))?;
+            if !base_keys.contains(&parsed) {
+                base_keys.push(parsed);
+            }
         }
         for did in installed.iter().flat_map(|source| &source.publisher_dids) {
             let key = crate::crypto::decode_did_key(did)
                 .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
-            verifier.add_trusted_key(key)?;
+            check_verifier.add_trusted_key(key)?;
+            if !base_keys.contains(&key) {
+                base_keys.push(key);
+            }
         }
-        for publisher in
-            elastos_runtime::bootstrap::RuntimeConfig::read_trusted_publishers(data_dir)
-        {
-            verifier.add_approved_publisher(publisher);
-        }
-        if !verifier.approved_publishers().is_empty() {
-            tracing::info!("{}", crate::bundle_admission::TRUST_INPUT_LINE);
-        }
-        let trusted_key_count = verifier.trusted_key_count();
+        let trusted_key_count = check_verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
             (Some(_), _) => UnsignedCapsules::InstalledRelease(
                 verified_parent.unwrap_or(data_dir).to_path_buf(),
@@ -2837,16 +2963,82 @@ impl Runtime {
                 trusted_key_count
             ),
         }
-        *self.signature_verifier.write().await = verifier;
+        let has_approved = {
+            let mut guard = self.signature_verifier.write().await;
+            let approved = read_trusted_publishers_bounded(&trust_dir);
+            let has_approved = !approved.is_empty();
+            *guard = rebuild_verifier(&base_keys, approved);
+            let mut reload = self
+                .trust_reload
+                .write()
+                .unwrap_or_else(|err| err.into_inner());
+            let generation = reload
+                .as_ref()
+                .map_or(1, |prev| prev.generation.saturating_add(1));
+            *reload = Some(TrustReload {
+                generation,
+                base_keys,
+                trust_dir,
+            });
+            has_approved
+        };
+        if has_approved {
+            tracing::info!("{}", crate::bundle_admission::TRUST_INPUT_LINE);
+        }
         *self.unsigned_capsules.write().await = unsigned;
         Ok(())
+    }
+
+    /// Read the current signature verifier, refreshing `[[trusted_publishers]]`
+    /// from `trust_dir/config.toml` only when the approved rows on disk changed.
+    ///
+    /// Returns a read guard held for the full check or closure walk, so trust
+    /// cannot change mid-walk. Revoke boundary: revoking a publisher applies to
+    /// every admission that starts after the atomic `config.toml` replace; an
+    /// admission already in flight with an earlier reading may complete, and
+    /// stopping already-running residents of a revoked publisher is the tracked
+    /// KT3 follow-up.
+    async fn trust_now(&self) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
+        let reload = self
+            .trust_reload
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let Some(reload) = reload else {
+            return self.signature_verifier.read().await;
+        };
+        let approved = read_trusted_publishers_bounded(&reload.trust_dir);
+        let guard = self.signature_verifier.read().await;
+        let same_generation = self
+            .trust_reload
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .is_some_and(|current| current.generation == reload.generation);
+        if same_generation && guard.approved_publishers() == approved.as_slice() {
+            return guard;
+        }
+        drop(guard);
+        let mut write = self.signature_verifier.write().await;
+        let current = self
+            .trust_reload
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(current) = current {
+            let approved = read_trusted_publishers_bounded(&current.trust_dir);
+            if write.approved_publishers() != approved.as_slice() {
+                *write = rebuild_verifier(&current.base_keys, approved);
+            }
+        }
+        write.downgrade()
     }
 
     /// Keep one publisher trust view across the root and its dependencies.
     pub(crate) async fn signature_verifier(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
-        self.signature_verifier.read().await
+        self.trust_now().await
     }
 
     /// Check a bundle's signature file against the keys this Home trusts:
@@ -2856,7 +3048,7 @@ impl Runtime {
         file: &Path,
         cid: &LabCid,
     ) -> std::result::Result<AcceptedSignature, BundleRefusal> {
-        let verifier = self.signature_verifier.read().await;
+        let verifier = self.trust_now().await;
         bundle_admission::check_bundle_signature(file, cid, &verifier)
     }
 
@@ -2915,11 +3107,14 @@ impl Runtime {
             }));
         }
         let store = store.ok_or_else(|| map_error(BundleRefusal::Unsigned))?;
-        let pins = crate::setup::installed_launch_release_pins(store)
+        // A two-process managed Home keeps detached signatures and pins in the
+        // parent directory. The child Runtime's own directory is not that store.
+        let bundle_store = shared_home_bundle_and_trust_dir(store);
+        let pins = crate::setup::installed_launch_release_pins(&bundle_store)
             .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
         let installed = pins.is_some();
         let outside = || ElastosError::InvalidManifest("bundle_not_release_row".into());
-        if let Some(pins) = pins.filter(|pins| pins.member(store, path)) {
+        if let Some(pins) = pins.filter(|pins| pins.member(&bundle_store, path)) {
             let name = std::fs::canonicalize(path)?
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -2946,7 +3141,7 @@ impl Runtime {
                     row: &row,
                 },
                 bundle_admission::BUNDLE_WALK_BUDGET,
-                store,
+                &bundle_store,
             )
             .await
             .map_err(map_error)?;
@@ -2963,15 +3158,21 @@ impl Runtime {
                 release_publisher: admitted.publisher,
             });
         }
-        let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
-            .map_err(map_error)?;
+        let walked = bundle_admission::walk_folder(
+            path,
+            crate::stage_cmd::folder_walk_budget(
+                bundle_admission::BUNDLE_WALK_BUDGET,
+                expected_cid.is_some(),
+            ),
+        )
+        .map_err(map_error)?;
         if installed
             && bundle_admission::read_manifest(&walked.bundle)
                 .is_some_and(|m| m.is_component_capsule())
         {
             return Err(outside());
         }
-        let trust = self.signature_verifier.read().await;
+        let trust = self.trust_now().await;
         let admitted = admit_capsule(
             CapsuleSource::HeldWalk(path, Box::new(walked)),
             AdmissionPolicy::Trusted {
@@ -2979,7 +3180,7 @@ impl Runtime {
                 expected_cid,
             },
             bundle_admission::BUNDLE_WALK_BUDGET,
-            store,
+            &bundle_store,
         )
         .await
         .map_err(map_error)?;
@@ -3007,7 +3208,7 @@ impl Runtime {
         (AcceptedSignature, Option<bundle_admission::AdmittedBundle>),
         BundleRefusal,
     > {
-        let trust = self.signature_verifier.read().await;
+        let trust = self.trust_now().await;
         let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
         let provider = bundle_admission::admit_staged_provider(bundle)?;
         bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
@@ -4570,7 +4771,7 @@ impl Runtime {
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(
                 path,
-                serve_wasm.is_some(),
+                serve_wasm.map(FolderAdmission::cid),
                 before_folder_walk,
                 after_folder_walk,
             )
@@ -4655,7 +4856,11 @@ impl Runtime {
                 .filter(|admission| {
                     manifest.signature.is_none()
                         && manifest.agent.is_none()
-                        && (source_home || admission.signer == Signer::InstalledRelease)
+                        && (source_home
+                            || matches!(
+                                admission.signer,
+                                Signer::Key { .. } | Signer::InstalledRelease
+                            ))
                 })
                 .map(|admission| admission.signer.clone())
         };
@@ -4727,8 +4932,8 @@ impl Runtime {
         let cid_text = folder_cid.as_ref().map(FolderIdentity::cid_text);
         let served = serve_wasm.and_then(|a| a.release_publisher.clone());
         let check_install = match &folder_cid {
-            Some(FolderIdentity::Walk(w)) if !source_home || serve_wasm.is_none() => {
-                Some(w.bundle.cid())
+            Some(FolderIdentity::Walk { cid, .. }) if !source_home || serve_wasm.is_none() => {
+                Some(*cid)
             }
             _ => None,
         };
@@ -4742,7 +4947,7 @@ impl Runtime {
             let invalid = |e: BundleRefusal| ElastosError::InvalidManifest(e.to_string());
             let (pins, row, archive);
             let (source, policy) = match identity {
-                FolderIdentity::Walk(walked) => {
+                FolderIdentity::Walk { cid, walked } => {
                     pins = crate::setup::installed_launch_release_pins(data)
                         .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
                     let policy = if let Some(pins) = &pins {
@@ -4758,7 +4963,7 @@ impl Runtime {
                             return Err(invalid(BundleRefusal::Unsigned));
                         };
                         let proof = self
-                            .accept_folder_start(path, &manifest, &walked.bundle.cid(), Some(data))
+                            .accept_folder_start(path, &manifest, &cid, Some(data))
                             .await?;
                         AdmissionPolicy::Local(did, proof)
                     };
@@ -4806,9 +5011,10 @@ impl Runtime {
                 ))
             }
         };
-        if let Some(text) =
-            component_folder_requires_refusal(admitted_launch || closed_release, &manifest)
-        {
+        if let Some(text) = component_folder_requires_refusal(
+            admitted_launch || closed_release || serve_wasm.is_some(),
+            &manifest,
+        ) {
             return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
@@ -4932,10 +5138,11 @@ impl Runtime {
     async fn walk_folder_start(
         &self,
         path: &Path,
-        signed_cli: bool,
+        expected_cid: Option<&str>,
         before_walk: impl FnOnce(&Path),
         after_walk: impl FnOnce(&CheckedBundle),
     ) -> Result<Option<FolderStart>> {
+        let signed_cli = expected_cid.is_some();
         let data_dir = {
             let admission = self.unsigned_capsules.read().await;
             match &*admission {
@@ -4947,8 +5154,10 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let walked = match bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
-        {
+        let mut walked = match bundle_admission::walk_folder(
+            path,
+            crate::stage_cmd::folder_walk_budget(bundle_admission::BUNDLE_WALK_BUDGET, signed_cli),
+        ) {
             Ok(walked) => walked,
             #[cfg(unix)]
             Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
@@ -4976,6 +5185,12 @@ impl Runtime {
                     refusal
                 )));
             }
+        };
+        let cid = match expected_cid {
+            Some(expected) => walked
+                .admitted_cid(expected)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+            None => walked.bundle.cid(),
         };
         let bundle = &walked.bundle;
         after_walk(bundle);
@@ -5009,7 +5224,10 @@ impl Runtime {
             #[cfg(unix)]
             budget: bundle_admission::BUNDLE_WALK_BUDGET,
             entrypoint: entrypoint.to_vec(),
-            cid: FolderIdentity::Walk(Box::new(walked)),
+            cid: FolderIdentity::Walk {
+                cid,
+                walked: Box::new(walked),
+            },
             data_dir,
         }))
     }
@@ -5045,16 +5263,17 @@ impl Runtime {
     /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
     /// bytes recompute to it and whose signature passes this Home's check.
     async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> bool {
-        let slot = bundle_admission::bundle_slot(data_dir, cid);
+        let store_dir = shared_home_bundle_and_trust_dir(data_dir);
+        let slot = bundle_admission::bundle_slot(&store_dir, cid);
         let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
             return false;
         };
         if bundle.cid() != *cid {
             return false;
         }
-        let verifier = self.signature_verifier.read().await;
+        let verifier = self.trust_now().await;
         bundle_admission::check_bundle_signature(
-            &bundle_admission::bundle_signature_path(data_dir, cid),
+            &bundle_admission::bundle_signature_path(&store_dir, cid),
             cid,
             &verifier,
         )
@@ -5134,26 +5353,22 @@ impl Runtime {
             .map(|started| (started.handle, started.accepted))
     }
 
-    /// The start by CID itself. Besides what [`Runtime::run_by_bundle_observed`]
-    /// returns, a start of content gives back its launch (the content's files,
-    /// their listing and what the program wrote) and the name of the page the
-    /// content pins, for a caller that keeps the launch for that page.
-    pub(crate) async fn start_by_bundle(
+    /// Walk and admit `cid` and every bundle it pins, under one reading of
+    /// trust and one shared walk budget. When `allow_content` is false, only a
+    /// `BundleKind::Program` root is admitted.
+    async fn admit_bundle_closure(
         &self,
         data_dir: &Path,
         cid: &str,
-        args: Vec<String>,
-        principal_id: Option<String>,
         budget: Budget,
+        allow_content: bool,
         mut after_walk: impl FnMut(&LabCid),
-    ) -> std::result::Result<crate::page_launch::Started, BundleRefusal> {
-        // A start by CID names no stored agent, so an agent's own principal
-        // is refused here before the walk begins.
-        crate::agent_admission::refuse_unadmitted_agent_principal(principal_id.as_deref())
-            .map_err(|err| BundleRefusal::StartFailed(err.to_string()))?;
+    ) -> std::result::Result<AdmittedClosure, BundleRefusal> {
         let asked: LabCid = cid
             .parse()
             .map_err(|_| BundleRefusal::CidFormInvalid(cid.to_string()))?;
+        let store_dir = shared_home_bundle_and_trust_dir(data_dir);
+        let data_dir = store_dir.as_path();
         // One start spends one budget over its whole closure. Every listed
         // entry, a file or a folder, and the file bytes come off what the
         // next bundle may take.
@@ -5162,7 +5377,12 @@ impl Runtime {
         // bundle asked for and every bundle pinned below it, and it is held
         // until the last of them is judged: trust cannot change between two
         // bundles of one start. It is let go before anything is loaded.
-        let trust = self.signature_verifier.read().await;
+        // Revoke boundary: revoking a publisher applies to every admission
+        // that starts after the atomic `config.toml` replace; an in-flight
+        // start that already took its reading here may complete, and stopping
+        // already-running residents of a revoked publisher is the tracked KT3
+        // follow-up.
+        let trust = self.trust_now().await;
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
             self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
@@ -5171,8 +5391,13 @@ impl Runtime {
         // content that pins it and is not started by its own CID.
         let below_root = match (admitted.kind(), admitted.pins().len()) {
             (BundleKind::Program, _) => BundleKind::Program,
-            (BundleKind::Content, 1) => BundleKind::Page,
-            (BundleKind::Content, pins) => return Err(BundleRefusal::ContentRequiresInvalid(pins)),
+            (BundleKind::Content, 1) if allow_content => BundleKind::Page,
+            (BundleKind::Content, pins) if allow_content => {
+                return Err(BundleRefusal::ContentRequiresInvalid(pins))
+            }
+            (BundleKind::Content, _) => {
+                return Err(bundle_admission::misplaced(BundleKind::Content, None))
+            }
             (BundleKind::Provider, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Provider, None))
             }
@@ -5263,6 +5488,47 @@ impl Runtime {
         )?;
         drop(trust);
 
+        let Some(starts) = starts else {
+            return Err(BundleRefusal::ViewerCoreInvalid(
+                "no program was found under the viewer".to_string(),
+            ));
+        };
+        Ok(AdmittedClosure {
+            starts,
+            accepted,
+            launch,
+            page: kept_page,
+            content_name,
+        })
+    }
+
+    /// The start by CID itself. Besides what [`Runtime::run_by_bundle_observed`]
+    /// returns, a start of content gives back its launch (the content's files,
+    /// their listing and what the program wrote) and the name of the page the
+    /// content pins, for a caller that keeps the launch for that page.
+    pub(crate) async fn start_by_bundle(
+        &self,
+        data_dir: &Path,
+        cid: &str,
+        args: Vec<String>,
+        principal_id: Option<String>,
+        budget: Budget,
+        after_walk: impl FnMut(&LabCid),
+    ) -> std::result::Result<crate::page_launch::Started, BundleRefusal> {
+        // A start by CID names no stored agent, so an agent's own principal
+        // is refused here before the walk begins.
+        crate::agent_admission::refuse_unadmitted_agent_principal(principal_id.as_deref())
+            .map_err(|err| BundleRefusal::StartFailed(err.to_string()))?;
+        let AdmittedClosure {
+            starts,
+            accepted,
+            launch,
+            page: kept_page,
+            content_name,
+        } = self
+            .admit_bundle_closure(data_dir, cid, budget, true, after_walk)
+            .await?;
+
         let failed = |error: ElastosError| BundleRefusal::StartFailed(error.to_string());
         let Some(component) = self.component_provider.clone() else {
             return Err(BundleRefusal::StartFailed(
@@ -5277,14 +5543,9 @@ impl Runtime {
         // below from the one bounds function; for a manifest this start
         // admits that is the asks and nothing else, because `asks` is the
         // one field on the key list that function reads.
-        let Some(starts) = starts else {
-            return Err(BundleRefusal::ViewerCoreInvalid(
-                "no program was found under the viewer".to_string(),
-            ));
-        };
         // A v2 component is a Home resident: it stays up after its start
-        // returns, and a start by CID gives a resident no lifecycle yet. So
-        // it is refused here, by name, before anything is loaded: asked for
+        // returns, and a bounded start by CID gives a resident no lifecycle.
+        // So it is refused here, by name, before anything is loaded: asked for
         // by its own CID or as the core under a page alike.
         let resident = |it: &VerifiedBundle| {
             it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
@@ -5324,6 +5585,101 @@ impl Runtime {
             page: kept_page,
             content_name,
         })
+    }
+
+    /// Start a staged Bus v2 resident program by its CID for a verified human
+    /// principal.
+    ///
+    /// Admits only a signed `BundleKind::Program` declaring
+    /// `elastos:bus@2.0.0`, checks its full pinned closure under one reading of
+    /// trust and the shared walk budget, refuses names reserved by the Home's
+    /// first-party and installed components, and loads it unsealed so `ui::present`
+    /// works while `hold_launch_context` enforces `manifest.asks`, and runs it
+    /// detached.
+    pub async fn start_resident_by_bundle(
+        &self,
+        data_dir: &Path,
+        cid: &str,
+        principal: Option<BridgePrincipal>,
+    ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+        let budget = bundle_admission::BUNDLE_WALK_BUDGET;
+        self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {})
+            .await
+    }
+
+    pub(crate) async fn start_resident_by_bundle_observed(
+        &self,
+        data_dir: &Path,
+        cid: &str,
+        principal: Option<BridgePrincipal>,
+        budget: Budget,
+        after_walk: impl FnMut(&LabCid),
+    ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+        let Some(principal) = principal else {
+            return Err(BundleRefusal::StartFailed(
+                "a resident bundle start requires a verified human principal".to_string(),
+            ));
+        };
+        let principal_id = principal.principal_str();
+        if crate::auth::validate_agent_id(principal_id).is_ok() {
+            return Err(BundleRefusal::StartFailed(format!(
+                "{}: {principal_id}",
+                crate::agent_admission::UNADMITTED_AGENT_PRINCIPAL
+            )));
+        }
+        if !is_human_principal_id(principal_id) {
+            return Err(BundleRefusal::StartFailed(
+                "a resident bundle start requires a verified human principal".to_string(),
+            ));
+        }
+        let AdmittedClosure {
+            starts, accepted, ..
+        } = self
+            .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
+            .await?;
+        // Judge the same admitted manifest that will be loaded, after the
+        // closure has spent its one shared walk budget and passed trust.
+        let shared_dir = shared_home_bundle_and_trust_dir(data_dir);
+        let installed =
+            crate::api::capsule_inventory::installed_external_component_names(&shared_dir)
+                .ok_or_else(|| {
+                    BundleRefusal::StartFailed("installed component inventory unavailable".into())
+                })?;
+        let name = &starts.manifest().name;
+        if reserved_resident_name(name) || installed.contains(name) {
+            return Err(BundleRefusal::ResidentNameReserved);
+        }
+        let bus_contract = starts.bus_contract();
+        if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+            return Err(BundleRefusal::NotAComponent(format!(
+                "a resident bundle start requires {}, got {:?}",
+                elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                bus_contract
+            )));
+        }
+        let failed = |error: ElastosError| BundleRefusal::StartFailed(error.to_string());
+        let Some(component) = self.component_provider.clone() else {
+            return Err(BundleRefusal::StartFailed(
+                "No component compute provider is configured".to_string(),
+            ));
+        };
+        let capsule_cid = starts.cid().to_string();
+        let (manifest, bytes) = starts.into_component();
+        let loaded = component.load_admitted(bytes, manifest).await;
+        let mut handle = loaded.map_err(failed)?;
+        self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
+            .await
+            .map_err(failed)?;
+        let started = self.start_loaded(
+            component,
+            &mut handle,
+            Vec::new(),
+            Some(principal.into_bridge_principal_string()),
+            None,
+            LaunchMode::Detached,
+        );
+        started.await.map_err(failed)?;
+        Ok((handle, accepted))
     }
 
     /// The checks every bundle of a start by CID passes, the one asked for
@@ -6289,7 +6645,7 @@ impl Runtime {
         #[cfg(test)]
         self.live_run_await("signature").await;
         let pinned_keys = self.publisher_keys().await;
-        let verifier = self.signature_verifier.read().await;
+        let verifier = self.trust_now().await;
 
         if verifier.trusted_key_count() == 0 {
             return Err(ElastosError::InvalidManifest(
@@ -9170,6 +9526,85 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty());
     }
 
+    /// A non-dev Home already admitted this folder: detached signature, trusted
+    /// publisher, and a pinned requirement whose bundle is staged. The WASM
+    /// start must reach the component load.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_detached_wasm_with_a_pinned_requirement_reaches_load_admitted() {
+        use crate::bundle_admission::tests::{key, signed};
+        use crate::stage_cmd::{bundle_cid, stage_bundle};
+
+        let (runtime, temp) = component_runtime().await;
+        let publisher = key(29);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(publisher.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let store = shared_home_bundle_and_trust_dir(temp.path());
+        let wasm = quiet_component();
+        let prepare = |name: &str, manifest: &serde_json::Value| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(folder.join("app.component.wasm"), &wasm).unwrap();
+            let cid = bundle_cid(&folder).unwrap();
+            let signature = temp.path().join(format!("{name}.sig.json"));
+            std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+            (folder, cid, signature)
+        };
+
+        let dep_manifest: serde_json::Value =
+            serde_json::from_str(&component_manifest_json("needed")).unwrap();
+        let (dep_folder, dep_cid, dep_signature) = prepare("needed", &dep_manifest);
+        stage_bundle(&runtime, &store, &dep_folder, &dep_signature)
+            .await
+            .unwrap();
+
+        let mut root_manifest: serde_json::Value =
+            serde_json::from_str(&component_manifest_json("served-wasm")).unwrap();
+        root_manifest["requires"] = serde_json::json!([{
+            "name": "needed",
+            "kind": "capsule",
+            "cid": dep_cid,
+        }]);
+        let (folder, root_cid, root_signature) = prepare("served-wasm", &root_manifest);
+        stage_bundle(&runtime, &store, &folder, &root_signature)
+            .await
+            .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap()).unwrap();
+        assert!(raw.get("signature").is_none());
+        assert!(raw["requires"][0].get("cid").is_some());
+
+        let asked: elastos_bundle_identity::LabCid = root_cid.parse().unwrap();
+        let admission = runtime
+            .admit_folder_with_signer(&folder, Some(&asked))
+            .await
+            .unwrap();
+        let did = elastos_identity::encode_did_key(&publisher.verifying_key()).unwrap();
+        assert_eq!(admission.signer, Signer::Key { did });
+
+        let handle = runtime
+            .run_admitted_wasm_folder(&folder, &admission)
+            .await
+            .expect("a detached-signed pinned WASM folder loads");
+        assert_eq!(handle.manifest.name, "served-wasm");
+        assert!(
+            handle.id.as_str().starts_with("component-"),
+            "{}",
+            handle.id.as_str()
+        );
+    }
+
     /// The dev-only component load refuses unless the owner turned dev mode
     /// on: a Runtime never configured and a Home with `dev_mode = false`
     /// both refuse it, so a normal start cannot reach unchecked bytes.
@@ -11607,6 +12042,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// Compile the shipped guest once per test process. Each caller reads its
+    /// own manifest and admits a private copy of the bytes into its Runtime.
+    #[cfg(unix)]
+    fn documents_fixture() -> (CapsuleManifest, Vec<u8>) {
+        static WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        let source_wasm = source.join("documents.component.wasm");
+        let before = std::fs::read(&source_wasm).ok();
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let bytes = WASM.get_or_init(|| {
+            let built = tempfile::tempdir().unwrap();
+            build_documents_component(&source, built.path());
+            std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
+        });
+        assert_eq!(
+            std::fs::read(&source_wasm).ok(),
+            before,
+            "cargo test rewrote the source component"
+        );
+        (manifest, bytes.clone())
+    }
+
     /// Exercise the shipped guest against the real bridge and protected object
     /// storage, with the same per-document launch binding as Home.
     #[cfg(unix)]
@@ -11668,24 +12126,8 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        // The component is generated, so a clean checkout has only its source.
-        // Build the real guest into this test's directory. The source tree stays
-        // as it was, including when the wasm file is absent.
-        let source_wasm = source.join("documents.component.wasm");
-        let before = std::fs::read(&source_wasm).ok();
-        let built = temp.path().join("component-build");
-        std::fs::create_dir_all(&built).unwrap();
-        build_documents_component(&source, &built);
-        assert_eq!(
-            std::fs::read(&source_wasm).ok(),
-            before,
-            "cargo test rewrote the source component"
-        );
-        let manifest: CapsuleManifest =
-            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let (manifest, bytes) = documents_fixture();
         assert!(manifest.resource_authority_bounds().is_empty());
-        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
         let probe = component
             .load_admitted(bytes.clone(), manifest.clone())
             .await
@@ -12118,20 +12560,7 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        let source_wasm = source.join("documents.component.wasm");
-        let before = std::fs::read(&source_wasm).ok();
-        let built = temp.path().join("component-build");
-        std::fs::create_dir_all(&built).unwrap();
-        build_documents_component(&source, &built);
-        assert_eq!(
-            std::fs::read(&source_wasm).ok(),
-            before,
-            "cargo test rewrote the source component"
-        );
-        let manifest: CapsuleManifest =
-            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
-        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
+        let (manifest, bytes) = documents_fixture();
         let write_doc = |name: &str, body: &str| {
             let object = format!("{root}/Documents/{name}");
             let path = elastos_common::localhost::rooted_localhost_fs_path(

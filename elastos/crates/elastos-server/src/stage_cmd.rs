@@ -46,10 +46,12 @@ pub struct Staged {
 /// The name a publisher signs: the CID of the bundle in `folder`, from the
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
+pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
+}
+
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
-        .map(|bundle| bundle.cid().to_string())
-        .map_err(walk_refusal)
+    staged_bundle(folder).map(|bundle| bundle.cid().to_string())
 }
 
 /// A legacy Component folder selects a staged bundle by its walked CID.
@@ -71,14 +73,112 @@ pub async fn run_staged_folder_expected(
     args: Vec<String>,
     expected_cid: Option<&LabCid>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
-    let cid = bundle_cid(folder)?;
-    if let Some(asked) = expected_cid.filter(|asked| cid != asked.to_string()) {
-        return Err(BundleRefusal::CidMismatch {
-            asked: asked.to_string(),
-            computed: cid,
-        });
-    }
+    let cid = match expected_cid {
+        Some(asked) => bundle_named_by_asked(folder, asked)?.to_string(),
+        None => bundle_cid(folder)?,
+    };
     runtime.run_by_bundle(data_dir, &cid, args, None).await
+}
+
+/// A CID lookup has room for one extra `_elastos_object.json`. The signed payload
+/// is still judged against `budget`.
+pub(crate) const fn folder_walk_budget(budget: Budget, by_cid: bool) -> Budget {
+    if !by_cid {
+        return budget;
+    }
+    Budget {
+        max_entries: budget.max_entries.saturating_add(1),
+        max_total_bytes: budget
+            .max_total_bytes
+            .saturating_add(crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES),
+        max_depth: budget.max_depth,
+        max_path_bytes: budget.max_path_bytes,
+    }
+}
+
+const NAMING_BUNDLE_WALK_BUDGET: Budget = folder_walk_budget(STAGING_BUNDLE_WALK_BUDGET, true);
+
+/// The CID a start may use for `folder` when the caller asked for `asked`.
+///
+/// Publication prints the directory CID of the signed files plus a generated
+/// `_elastos_object.json`. The signature and the staged slot name the signed
+/// files alone. The folder is read once and not changed.
+pub(crate) fn bundle_named_by_asked(
+    folder: &Path,
+    asked: &LabCid,
+) -> Result<LabCid, BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle = checked_bundle_within_reported(folder, NAMING_BUNDLE_WALK_BUDGET, &mut report)
+        .map_err(walk_refusal)?;
+    identity_for_asked(&bundle, &mut report, asked, STAGING_BUNDLE_WALK_BUDGET)
+}
+
+/// Charge the closure for exactly the files named by the returned CID.
+pub(crate) fn identity_for_asked(
+    bundle: &CheckedBundle,
+    report: &mut WalkReport,
+    asked: &LabCid,
+    limit: Budget,
+) -> Result<LabCid, BundleRefusal> {
+    let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+    let transport_bytes = bundle.entry(transport);
+    let small = transport_bytes
+        .is_none_or(|bytes| bytes.len() as u64 <= crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES);
+    let omit = transport_bytes.is_some() && small;
+    let payload_entries = report.entries.saturating_sub(usize::from(omit));
+    let payload_bytes = report.bytes.saturating_sub(match transport_bytes {
+        Some(bytes) if omit => bytes.len() as u64,
+        _ => 0,
+    });
+    let full_fits = report.entries <= limit.max_entries && report.bytes <= limit.max_total_bytes;
+    let payload_fits =
+        payload_entries <= limit.max_entries && payload_bytes <= limit.max_total_bytes;
+    if !full_fits && !payload_fits {
+        return Err(walk_over(report.entries, limit));
+    }
+    let full = bundle.cid();
+    let payload = if omit {
+        bundle
+            .cid_replacing(transport, None)
+            .map_err(walk_refusal)?
+    } else {
+        full
+    };
+    // A real publication also matches the full folder CID. Prefer the
+    // signed payload, and reuse its counts for the remaining closure.
+    let staging = STAGING_BUNDLE_WALK_BUDGET;
+    if payload_fits
+        && (payload == *asked
+            || (small
+                && payload_entries <= staging.max_entries
+                && payload_bytes <= staging.max_total_bytes
+                && crate::content::publication_cid(bundle).ok() == Some(*asked)))
+    {
+        report.entries = payload_entries;
+        report.bytes = payload_bytes;
+        return Ok(payload);
+    }
+    if full_fits && full == *asked {
+        return Ok(full);
+    }
+    if !full_fits {
+        return Err(walk_over(report.entries, limit));
+    }
+    Err(BundleRefusal::CidMismatch {
+        asked: asked.to_string(),
+        computed: full.to_string(),
+    })
+}
+
+fn walk_over(entries: usize, limit: Budget) -> BundleRefusal {
+    walk_refusal(elastos_bundle_identity::Refusal::OverBudget {
+        limit: if entries > limit.max_entries {
+            "entries"
+        } else {
+            "total bytes"
+        },
+        path: ".".into(),
+    })
 }
 
 /// Stage the bundle in `folder`, signed by the file at `signature`, into the
@@ -547,6 +647,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unpublishable_bundle_still_matches_only_its_full_or_payload_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        copy_of(&fixture("web-app"), folder);
+        // A backslash is valid in a Unix filename but not in a publication path.
+        fs::write(folder.join(r"a\b"), b"data").unwrap();
+        let payload = staged_bundle(folder).unwrap().cid();
+        let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+        fs::write(folder.join(transport), b"{}").unwrap();
+        let bundle = staged_bundle(folder).unwrap();
+        let full = bundle.cid();
+        assert_ne!(full, payload);
+        assert!(matches!(
+            crate::content::publication_cid(&bundle),
+            Err(BundleRefusal::ManifestInvalid(_))
+        ));
+        assert_eq!(bundle_named_by_asked(folder, &full), Ok(full));
+        assert_eq!(bundle_named_by_asked(folder, &payload), Ok(payload));
+        assert_eq!(
+            bundle_named_by_asked(folder, &CID_A.parse().unwrap()),
+            Err(BundleRefusal::CidMismatch {
+                asked: CID_A.into(),
+                computed: full.to_string(),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn the_name_a_publisher_signs_is_the_recorded_cid_under_the_same_limits() {
         let home = Home::trusting(&[], false).await;
@@ -990,7 +1118,8 @@ mod tests {
         // and new authority surfaces.
         // The CLI share regression fixture also computes the CID to sign.
         // That bounded walk is test setup, not a second walk at launch.
-        assert_eq!(walks, 10, "the walks the server makes");
+        // Publication naming walks once, with room for the transport file.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
         // The same budget binds all twenty-one calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
