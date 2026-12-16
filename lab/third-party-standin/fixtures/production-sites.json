@@ -644,6 +644,18 @@
     },
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/carrier.rs",
+      "function": "install_availability",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/carrier.rs",
+      "function": "serve_carrier",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
       "function": "publish_chain",
       "label": "register_sub_provider"

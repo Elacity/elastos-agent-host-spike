@@ -3699,6 +3699,9 @@ pub(super) mod carrier {
                     control,
                     "Home attempted the configured bind"
                 );
+                if !control {
+                    assert_eq!(home_error, "Configured Carrier listener could not start");
+                }
                 assert_eq!(runtime_error.contains(&bind), !control);
                 assert!(actual.is_none() && observed.is_none());
                 continue;
