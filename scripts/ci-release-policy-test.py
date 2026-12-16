@@ -768,8 +768,72 @@ def validate_rust_cache_keys(source):
                 raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
 
 
+def run_script(step):
+    """The shell text of a step's run key, inline or as a block scalar."""
+    match = re.search(r"(?m)^        run:([^\n]*)$", step)
+    if not match or not match.group(1).strip():
+        raise AssertionError("verify step has no run script")
+    value = match.group(1).strip()
+    if value != "|":
+        return value
+    lines = []
+    for line in step[match.end() + 1:].splitlines():
+        if re.match(r"^        \S", line):
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+def shell_commands(script):
+    """Logical commands, with backslash continuations joined and comments omitted."""
+    commands = []
+    pending = ""
+    for raw in script.splitlines():
+        stripped = raw.strip()
+        if pending and (not stripped or stripped.startswith("#")):
+            raise AssertionError("a continued command is split by a comment")
+        if not pending and (not stripped or stripped.startswith("#")):
+            continue
+        continued = stripped.endswith("\\")
+        piece = stripped[:-1].rstrip() if continued else stripped
+        pending = f"{pending} {piece}".strip() if pending else piece
+        if continued:
+            continue
+        commands.append(pending)
+        pending = ""
+    if pending:
+        commands.append(pending)
+    return commands
+
+
+def assert_verifier_is_first_command(step, verifier):
+    """The pinned-hash command is the first command in the verify step.
+
+    The published-release fetch already starts with exactly ``set -euo pipefail``.
+    That line sets shell options and reads no restored input. No other command
+    may precede the verifier. The verifier command may begin with ``bash`` and
+    directory fragments of its own path.
+    """
+    commands = shell_commands(run_script(step))
+    if commands and commands[0] == "set -euo pipefail":
+        commands.pop(0)
+    if not commands:
+        raise AssertionError("verify step runs no command")
+    first = commands[0]
+    at = first.find(verifier)
+    if at < 0:
+        raise AssertionError(f"command before verifier: {first}")
+    prefix = first[:at]
+    if not re.fullmatch(r"(?:bash\s+)?(?:[\w.+-]+/)*", prefix):
+        raise AssertionError(f"command before verifier: {prefix!r}")
+
+
 def validate_restores_are_verified(source):
-    """Every restored non-Rust input passes its pinned-hash check before any use."""
+    """Every restored non-Rust input passes its pinned-hash check before any use.
+
+    That check is the first command in its own step. Nothing in the step reads
+    the restored input before the verifier runs.
+    """
     workflow_jobs = jobs(source)
     for job in workflow_jobs:
         job_steps = steps(job, workflow_jobs)
@@ -784,6 +848,7 @@ def validate_restores_are_verified(source):
                 if RESTORE_VERIFIERS[name] in later:
                     if re.search(r"(?m)^        if:", later):
                         raise AssertionError(f"{job} may skip verifying {name}")
+                    assert_verifier_is_first_command(later, RESTORE_VERIFIERS[name])
                     break
                 # Only a cache-miss build or a save may run before the check.
                 miss = step_id and field(later, "if").startswith(f"steps.{step_id}.outputs.cache-hit != 'true'") \
@@ -2681,6 +2746,21 @@ class ReleasePolicyTests(unittest.TestCase):
                 "      - name: verify accepted ARM64 engine archive\n",
                 "      - name: use engine\n        run: tar -tf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz\n"
                 "      - name: verify accepted ARM64 engine archive\n", 1),
+            "engine archive read before its check": SOURCE.replace(
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: |\n"
+                "          tar -xOf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz >/dev/null\n"
+                "          bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                1),
+            "engine archive read on the verifier line": SOURCE.replace(
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: tar -xOf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz >/dev/null && "
+                "bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                1),
             "unknown restore": SOURCE.replace(
                 "      - name: restore the pinned published release\n",
                 "      - name: restore browser bundle\n        if: env.CI_USE_CACHE == 'true'\n"
@@ -7366,7 +7446,8 @@ class SourceHomeShardTests(unittest.TestCase):
             status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
             # Empty evidence: every shard fails rather than passing vacuously.
             self.assertEqual(status, 1, stderr)
-            self.assertIn("installed journey acceptance is incomplete", stderr)
+            self.assertIn("journeys did not run: setup failed", stderr)
+            self.assertNotIn("acceptance is incomplete", stderr)
             shards[shard] = names
         self.assertEqual(shards["core"] | shards["two-home"], before)
         self.assertFalse(shards["core"] & shards["two-home"])

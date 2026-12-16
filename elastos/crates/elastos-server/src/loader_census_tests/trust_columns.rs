@@ -1413,7 +1413,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
-            function: "run",
+            function: "run_cli",
             call: "release install",
             class: "n/a",
             checks: "CID+DID",

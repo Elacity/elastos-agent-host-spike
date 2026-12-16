@@ -1160,7 +1160,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/main.rs",
-            "run",
+            "run_cli",
             "release install",
             "release executable",
             "CID+DID",
