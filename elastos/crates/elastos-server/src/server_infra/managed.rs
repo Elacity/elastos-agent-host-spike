@@ -14,7 +14,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-mod issuer;
 mod localhost;
 mod proxy;
 
@@ -62,8 +61,10 @@ pub(super) async fn session_registry(
     registry
 }
 
-// Only the full server fixture supplies the object provider builder.
+// Only the full server fixture supplies the decrypt peer and object provider builder.
 super::managed_tests::with_localhost_helper! {
+mod issuer;
+
 pub(super) fn object_config(
     root: &Path,
     identity: &AdmittedIdentity,
