@@ -63,6 +63,15 @@ struct Home {
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
+fn empty_installed_inventory(data_dir: &Path) {
+    fs::create_dir_all(data_dir).unwrap();
+    fs::write(
+        data_dir.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
+}
+
 impl Home {
     async fn trusting(keys: &[&SigningKey]) -> Home {
         let dir = Arc::new(tempfile::tempdir().unwrap());
@@ -2003,7 +2012,10 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert!(!start.contains("starts.component"));
     assert!(!start.contains("starts.manifest"));
     assert!(!resident.contains("starts.component"));
-    assert!(!resident.contains("starts.manifest"));
+    assert!(!resident.contains("starts.manifest."));
+    let name_gate = "if reserved_resident_name(name) || installed.contains(name)";
+    assert!(resident.find("starts.manifest().name").unwrap() < resident.find(name_gate).unwrap());
+    assert!(resident.find(name_gate).unwrap() < resident.find(".load_admitted(").unwrap());
     let load = "let (manifest, bytes) = starts.into_component();\n        \
                 let loaded = match manifest.asks.is_empty() {\n            \
                 true => component.load_admitted_sealed(bytes, manifest).await,\n            \
@@ -9076,7 +9088,7 @@ async fn provider_install_stage_names_operation_count_limit() {
     assert!(home.calls().is_empty());
 }
 
-fn v2_manifest(name: &str, asks: serde_json::Value) -> String {
+pub(crate) fn v2_manifest(name: &str, asks: serde_json::Value) -> String {
     let mut json: serde_json::Value = serde_json::from_str(&manifest(name)).unwrap();
     json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
     json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
@@ -9122,7 +9134,7 @@ async fn wait_capsule_running(runtime: &Runtime, id: &str) {
 /// A small Bus v2 resident derived from `v2-present-loop.wat` that presents one
 /// plain paragraph (`Block::text("v2-resident!")`) and then waits on its events
 /// stream until stop.
-fn v2_present_text_component() -> Vec<u8> {
+pub(crate) fn v2_present_text_component() -> Vec<u8> {
     let source = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
         .replace("\r\n", "\n");
     let source = source.replace("(import \"host\" ", "(import \"elastos:bus/ui@2.0.0\" ");
@@ -9222,6 +9234,7 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
     let anchor = key(131);
     let publisher = key(132);
     let parent = tempfile::tempdir().unwrap();
+    empty_installed_inventory(parent.path());
     let child = tempfile::tempdir().unwrap();
     let sources = tempfile::tempdir().unwrap();
 
@@ -9543,6 +9556,7 @@ async fn resident_bundle_start_holds_one_trust_reading_across_closure_walk() {
     let anchor = key(133);
     let publisher = key(134);
     let home = Home::trusting(&[&anchor, &publisher]).await;
+    empty_installed_inventory(&home.data());
 
     let v2_bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
@@ -9649,6 +9663,7 @@ async fn resident_bundle_start_holds_one_trust_reading_across_closure_walk() {
 async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_principals() {
     let publisher = key(135);
     let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
     let v2_bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
     ))
@@ -9843,6 +9858,7 @@ async fn start_resident_by_bundle_binds_guest_context() {
 
     let publisher = key(137);
     let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
     let bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-context.wat"
     ))
@@ -9914,6 +9930,7 @@ async fn start_resident_by_bundle_binds_guest_context() {
 async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied() {
     let publisher = key(136);
     let bridge = RealBridge::trusting(&[&publisher]).await;
+    empty_installed_inventory(&bridge.data());
     let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
 
     // Part 1: `asks: []` v2 resident presents a text frame via `ui::present`.
@@ -10090,6 +10107,7 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
     let anchor = key(137);
     let publisher = key(138);
     let home = Home::trusting(&[&anchor, &publisher]).await;
+    empty_installed_inventory(&home.data());
 
     let v2_bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"

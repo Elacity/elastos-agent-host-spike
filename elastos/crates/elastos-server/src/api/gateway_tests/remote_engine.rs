@@ -661,18 +661,37 @@ pub(super) async fn exercise_consumer_http_remote_engine(
     let consumer_root = &gateway.data_dir;
     // Only the consumer Runtime owns the public TURN ingress. The serving
     // Engine retains its loopback native TURN authority and exact cleanup owner.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Let Runtime bind directly below the usual ephemeral port range. A port
+    // probed and released here can be taken by a parallel test before open.
+    let viewer_ports = 28100u16..=28115;
     std::fs::create_dir_all(consumer_root.join("config")).unwrap();
     std::fs::write(
         consumer_root.join("config/browser-viewer-ingress.json"),
         json!({"schema":"elastos.browser.viewer-ingress-config/v1",
             "listen_host":"127.0.0.1","advertised_host":"127.0.0.1",
-            "port_start":address.port(),"port_end":address.port()})
+            "port_start":viewer_ports.start(),"port_end":viewer_ports.end()})
         .to_string(),
     )
     .unwrap();
+    let ingress_address = |opened: &Value| {
+        let page = &opened["engine_page"];
+        let turn = &page["display_session"]["runtime_turn"];
+        assert_eq!(
+            turn["viewer_ingress"]["page_id"], page["page_id"],
+            "{opened}"
+        );
+        assert_eq!(turn["viewer_ingress"]["turn_url"], turn["turn_url"]);
+        let port = viewer_ports
+            .clone()
+            .find(|port| turn["turn_url"] == format!("turn:127.0.0.1:{port}?transport=tcp"))
+            .expect("TURN URL must use a configured viewer port");
+        let address = (std::net::Ipv4Addr::LOCALHOST, port);
+        assert_eq!(
+            std::net::TcpListener::bind(address).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        address
+    };
     let request = |method: &str, path: String, body: Value| {
         let app = app.clone();
         let token = token.to_owned();
@@ -728,14 +747,7 @@ pub(super) async fn exercise_consumer_http_remote_engine(
     assert_eq!(retained["service_selection"]["engine_id"], *adapter);
     assert_eq!(retained["service_selection"]["exit_id"], "");
     assert_eq!(retained["engine_page"]["page_id"], page);
-    let display = &opened["engine_page"]["display_session"];
-    let turn = &display["runtime_turn"];
-    assert_eq!(turn["viewer_ingress"]["page_id"], page, "{opened}");
-    assert_eq!(
-        turn["turn_url"],
-        format!("turn:127.0.0.1:{}?transport=tcp", address.port())
-    );
-    assert_eq!(turn["viewer_ingress"]["turn_url"], turn["turn_url"]);
+    let address = ingress_address(&opened);
     let profile_key = elastos_common::browser_profile_key_from_value(principal).unwrap();
     assert_eq!(
         summary["sessions"]["lifecycle"]["sessions"][0]["profile_key_hash"],
@@ -811,6 +823,7 @@ pub(super) async fn exercise_consumer_http_remote_engine(
     )
     .await;
     let page = opened["engine_page"]["page_id"].as_str().unwrap();
+    let address = ingress_address(&opened);
     let cleanup_id = opened["runtime_cleanup"]["id"].as_str().unwrap();
     let path = consumer_root
         .join("Runtime/BrowserLifecycle/remote-engine")

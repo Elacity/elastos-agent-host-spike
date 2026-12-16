@@ -316,4 +316,11 @@
 # #2103: The macOS provider watcher in elastos-runtime (child_macos.rs) now
 # recognizes both server test executables. scripts/core-size.py measured 18197 -> 18196 (-1).
 # #2103 merged with #2123: python3 scripts/core-size.py measured 18196 after the watcher change.
-18196
+# +11: CORE-3 admitted Load lets the Linux worker set only O_NONBLOCK on stdin. Measured 18197 -> 18208 with python3 scripts/core-size.py on the merged tree.
+# +28: macos_start selects stderr for the watcher and its child. Only the
+# opted-in model provider inherits Runtime stderr and receives
+# ELASTOS_MODEL_TIMING_DIAGNOSTICS. Measured 18197 -> 18225 with
+# python3 scripts/core-size.py --report, 15 Dec 2026.
+# #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
+# The #2103 macOS watcher change removes one line from main's 18236. python3 scripts/core-size.py measured 18235 on the merged tree.
+18235
