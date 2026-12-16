@@ -1089,6 +1089,13 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "recovery audit check", "Home", "Home checks a recovery audit event with this device"),
     ),
     row(
+        "elastos-server/src/auth/recovery_archive_custody.rs",
+        "unlock",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home binds the wrapped recovery archive key to this device's DID"),
+    ),
+    row(
         "elastos-server/src/carrier_exit.rs",
         "sign_service_message",
         "load_existing_device_signing_key",
