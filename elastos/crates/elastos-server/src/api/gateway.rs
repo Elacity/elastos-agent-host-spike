@@ -337,6 +337,8 @@ pub(crate) use gateway_room::{
     cookie_value_from_headers, request_uses_tls, set_browser_session_cookie_header,
 };
 pub(crate) use gateway_server::advertised_gateway_urls;
+#[cfg(all(unix, any(test, debug_assertions)))]
+pub(crate) use gateway_server::shutdown_signal;
 pub use gateway_server::start_gateway_server;
 #[cfg(unix)]
 pub(crate) use gateway_server::start_gateway_server_with_collaboration_context;

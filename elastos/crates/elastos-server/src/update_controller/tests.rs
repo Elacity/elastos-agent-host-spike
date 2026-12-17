@@ -10130,6 +10130,127 @@ async fn signed_archive_repair_queued_before_arming_signals_home() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn a_cutover_with_every_archive_already_in_place_does_not_restart() {
+    check_cutover_restart(false).await;
+}
+
+#[tokio::test]
+async fn a_cutover_that_repairs_one_archive_restarts_once_through_the_armed_sigterm_drain() {
+    check_cutover_restart(true).await;
+}
+
+async fn check_cutover_restart(missing: bool) {
+    use crate::installed_release::tests::{install_signed_localhost_provider, Fixture};
+    use crate::setup::release_closure_tests::transport::FILES;
+    use tokio::time::timeout;
+
+    // Isolate the installation lock, SIGTERM and exec from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_RESTART";
+    let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+        let mut fixture = Fixture::bound_to(&runtime);
+        install_signed_localhost_provider(&mut fixture);
+        let mut child = std::process::Command::new(&runtime)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &fixture.data)
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let boots = fs::read_to_string(fixture.data.join("boots")).unwrap();
+        assert_eq!(
+            boots,
+            format!("{}\n", child.id()).repeat(if missing { 2 } else { 1 })
+        );
+        return;
+    };
+
+    let mut boots = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join("boots"))
+        .unwrap();
+    writeln!(boots, "{}", std::process::id()).unwrap();
+    let provider = data.join("bin/localhost-provider");
+    if std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() == Ok("1") {
+        assert!(missing);
+        assert!(crate::binaries::AdmittedProvider::admit_path(
+            &data,
+            "localhost-provider",
+            &provider
+        )
+        .unwrap()
+        .is_some());
+        return;
+    }
+
+    let sources = load_trusted_sources(&data).unwrap();
+    let source = sources.default_source().unwrap();
+    let binary = Path::new(&source.install_path);
+    let cached = fs::read_dir(data.join("capsules/.archives"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive = fs::read(&cached).unwrap();
+    let bytes = fs::read(provider).unwrap();
+    if missing {
+        fs::remove_file(&cached).unwrap();
+    }
+    let files = std::collections::HashMap::from([
+        (raw_cid(&archive), archive.clone()),
+        (raw_cid(&bytes), bytes),
+    ]);
+    let journal = binary
+        .parent()
+        .unwrap()
+        .join(".elastos.update-journal.json");
+    fs::write(&journal, b"{}").unwrap();
+    let repair = || repair_signed_archives_when_journal_clears(&data, binary, source);
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+    let first = FILES.scope(files, repair());
+    tokio::pin!(first);
+    assert!(timeout(SIGNED_ARCHIVE_REPAIR_POLL, &mut first)
+        .await
+        .is_err());
+    fs::remove_file(journal).unwrap();
+    timeout(Duration::from_secs(60), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(cached).unwrap(), archive);
+    let take_plan = || home_restart().restart.take();
+    if missing {
+        timeout(Duration::from_secs(2), &mut shutdown)
+            .await
+            .expect("repair did not signal the armed gateway");
+        let plan = take_plan().unwrap();
+        assert_eq!(plan.binary, binary);
+        // A repeat check before exec must not queue a second restart.
+        repair().await.unwrap();
+        assert!(
+            take_plan().is_none(),
+            "an intact installation queued another Home restart"
+        );
+        restart_home_host_after_archive_repair(&plan.binary, &plan.checksum).unwrap();
+        panic!("restart returned without replacing the image");
+    }
+    assert!(
+        take_plan().is_none(),
+        "an intact installation queued another Home restart"
+    );
+    assert!(timeout(Duration::from_millis(100), shutdown).await.is_err());
+}
+
 #[test]
 fn signed_archive_repair_budget_covers_home_ready_and_the_lock_wait() {
     assert_eq!(READY_TIMEOUT, std::time::Duration::from_secs(120));

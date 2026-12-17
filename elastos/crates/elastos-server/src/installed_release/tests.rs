@@ -444,7 +444,7 @@ const V2_PROVIDER_REPAIR_TEST: &str =
     "installed_release::tests::a_controller_opened_home_repairs_a_v2_provider_and_keeps_user_data";
 const V2_JOURNAL_REPAIR_TEST: &str = "installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears";
 
-fn install_signed_localhost_provider(
+pub(crate) fn install_signed_localhost_provider(
     fixture: &mut Fixture,
 ) -> (std::path::PathBuf, Vec<u8>, String, String) {
     let key = "localhost-provider";

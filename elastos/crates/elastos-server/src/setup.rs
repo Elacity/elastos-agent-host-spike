@@ -4129,7 +4129,8 @@ pub(crate) async fn retry_model_catalog(data_dir: &Path) -> anyhow::Result<()> {
 /// left out its pinned catalogue or kept the previous one, or an interrupted Undo or
 /// replacement left another release's component, or none. Only the signed components
 /// name what is fetched, by CID from the trusted source. The caller holds the
-/// installation writer.
+/// installation writer. Returns whether repair refreshed a signed capsule
+/// archive. A catalogue or standalone host file does not require a Home restart.
 pub(crate) async fn repair_installed_support(
     data_dir: &Path,
     binary: &Path,
@@ -4137,7 +4138,7 @@ pub(crate) async fn repair_installed_support(
     repair_version: bool,
     catalogue: CatalogueRepair<'_>,
     carrier_context: FirstPartyCarrierContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let (release, components) = crate::installed_release::read_signed_release(
         data_dir,
         binary,
@@ -4202,7 +4203,12 @@ pub(crate) async fn repair_installed_support(
             repaired.join(", ")
         );
     }
-    Ok(())
+    #[cfg(unix)]
+    return Ok(repaired
+        .iter()
+        .any(|name| installed_archived_row(&records.next, data_dir, name).is_some()));
+    #[cfg(not(unix))]
+    Ok(false)
 }
 
 /// The target release's catalogue joins its staged support, so Undo restores the
@@ -6700,6 +6706,11 @@ pub(crate) fn admit_installed_native_component(
                 data_dir
             };
             return futures_lite::future::block_on(judge_installed_closure(store, &row, &pins))
+                .inspect_err(|_| {
+                    if component.provider_runtime.is_some() {
+                        crate::update_controller::native_provider_refused_at_boot(data_dir);
+                    }
+                })
                 .map(Some);
         }
         // Check both the supplied path and its destination through aliases such as /var on macOS.

@@ -83,8 +83,6 @@ pub(crate) async fn start_gateway_server_with_ready(
     on_ready: Option<fn(&str)>,
 ) -> anyhow::Result<()> {
     let shutdown = shutdown_signal()?;
-    #[cfg(unix)]
-    crate::update_controller::arm_home_restart_signal()?;
     start_gateway_server_with_shutdown(
         addr,
         provider_registry,
@@ -414,13 +412,15 @@ fn another_live_gateway_owner(data_dir: &std::path::Path) -> bool {
     }
 }
 
-fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+pub(crate) fn shutdown_signal(
+) -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         // Register synchronously so TERM during startup remains queued for drain.
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
+        crate::update_controller::arm_home_restart_signal()?;
         Ok(async move {
             tokio::select! {
                 _ = interrupt.recv() => {},

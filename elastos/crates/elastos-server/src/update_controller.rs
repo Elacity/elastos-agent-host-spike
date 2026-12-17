@@ -1099,9 +1099,15 @@ struct SignedArchiveRepairRestart {
     checksum: String,
 }
 
+struct CutoverBoot {
+    data: PathBuf,
+    native_refused: bool,
+}
+
 struct HomeRestart {
     #[cfg(unix)]
     armed: bool,
+    boot: Option<CutoverBoot>,
     restart: Option<SignedArchiveRepairRestart>,
 }
 
@@ -1109,10 +1115,28 @@ static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
     std::sync::Mutex::new(HomeRestart {
         #[cfg(unix)]
         armed: false,
+        boot: None,
         restart: None,
     });
 
-static SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
+    SIGNED_ARCHIVE_REPAIR_RESTART
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+// The updater can restore the archive before clearing its journal. The
+// provider that failed admission on this boot still needs a fresh registry.
+#[cfg(unix)]
+pub(crate) fn native_provider_refused_at_boot(data: &Path) {
+    let mut state = home_restart();
+    if state.armed {
+        return;
+    }
+    if let Some(boot) = state.boot.as_mut().filter(|boot| boot.data == data) {
+        boot.native_refused = true;
+    }
+}
 
 #[cfg(unix)]
 impl HomeRestart {
@@ -1131,9 +1155,7 @@ impl HomeRestart {
 /// The gateway has registered its SIGTERM handler. Repair may ask it to stop.
 #[cfg(unix)]
 pub(crate) fn arm_home_restart_signal() -> Result<()> {
-    let mut state = SIGNED_ARCHIVE_REPAIR_RESTART
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut state = home_restart();
     state.armed = true;
     state.signal_if_ready()
 }
@@ -1146,6 +1168,7 @@ fn signed_archive_repair_budget() -> Duration {
 }
 
 /// Repairs signed capsule archives once the update journal is gone.
+/// Returns true when an archive changed or a provider missed admission at boot.
 ///
 /// The controller-opened Home calls this after `finish_restart` clears the
 /// journal. The gateway cutover calls this same function before a managed
@@ -1156,11 +1179,13 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-) -> Result<()> {
+) -> Result<bool> {
     if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
         return Err(SignedArchiveJournalPending.into());
     }
-    repair_installed_support(data, binary, source).await
+    let repaired = repair_installed_support(data, binary, source).await?;
+    let boot = home_restart().boot.take_if(|boot| boot.data == data);
+    Ok(repaired || boot.is_some_and(|boot| boot.native_refused))
 }
 
 fn schedule_signed_archive_repair_after_cutover(
@@ -1168,10 +1193,15 @@ fn schedule_signed_archive_repair_after_cutover(
     binary: PathBuf,
     source: TrustedSource,
 ) {
+    home_restart().boot = Some(CutoverBoot {
+        data: data.clone(),
+        native_refused: false,
+    });
     tokio::spawn(async move {
         if let Err(error) =
             repair_signed_archives_when_journal_clears(&data, &binary, &source).await
         {
+            home_restart().boot.take_if(|boot| boot.data == data);
             eprintln!("Home could not repair signed archives after the update: {error:#}");
         }
     });
@@ -1208,10 +1238,8 @@ async fn repair_signed_archives_until(
             continue;
         }
         match repair_signed_archives_after_cutover(data, binary, source).await {
-            Ok(()) => {
-                request_home_restart_after_archive_repair(data, binary, source)?;
-                return Ok(());
-            }
+            Ok(false) => return Ok(()),
+            Ok(true) => return request_home_restart_after_archive_repair(data, binary, source),
             Err(error) if signed_archive_repair_should_wait(&error) => {
                 if !crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
                     lock_attempts = lock_attempts.saturating_add(1);
@@ -1245,9 +1273,7 @@ fn request_home_restart_after_archive_repair(
     let installed = crate::installed_release::read_without_migration(data, binary, source)?;
     let checksum = format!("sha256:{}", installed.binary_sha256);
     {
-        let mut slot = SIGNED_ARCHIVE_REPAIR_RESTART
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut slot = home_restart();
         slot.restart = Some(SignedArchiveRepairRestart {
             binary: binary.to_path_buf(),
             checksum,
@@ -1255,7 +1281,6 @@ fn request_home_restart_after_archive_repair(
         #[cfg(unix)]
         slot.signal_if_ready()?;
     }
-    SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY.notify_waiters();
     Ok(())
 }
 
@@ -1265,12 +1290,7 @@ fn request_home_restart_after_archive_repair(
 /// The same pid keeps the v2 controller from treating the hop as a stop.
 /// Returns only when no restart is pending or exec fails.
 pub fn restart_home_after_signed_archive_repair() -> Result<()> {
-    let plan = {
-        let mut slot = SIGNED_ARCHIVE_REPAIR_RESTART
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        slot.restart.take()
-    };
+    let plan = home_restart().restart.take();
     let Some(plan) = plan else {
         return Ok(());
     };
@@ -1311,23 +1331,6 @@ fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Resu
     ))
 }
 
-#[cfg(all(debug_assertions, unix))]
-pub(crate) async fn wait_for_signed_archive_repair_restart() {
-    loop {
-        let notified = SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY.notified();
-        tokio::pin!(notified);
-        if SIGNED_ARCHIVE_REPAIR_RESTART
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .restart
-            .is_some()
-        {
-            return;
-        }
-        notified.await;
-    }
-}
-
 /// Debug builds record whether this boot registered object-provider, then
 /// return before the listen socket. Release builds omit the probe.
 #[cfg(all(debug_assertions, unix))]
@@ -1349,7 +1352,11 @@ pub(crate) async fn cutover_object_probe_handled(
     fs::write(&marker, b"1")
         .with_context(|| format!("record object provider probe {}", marker.display()))?;
     if !present {
-        wait_for_signed_archive_repair_restart().await;
+        anyhow::ensure!(
+            std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() != Ok("1"),
+            "object-provider was absent after archive repair"
+        );
+        crate::api::gateway::shutdown_signal()?.await;
     }
     Ok(true)
 }
@@ -1362,7 +1369,7 @@ async fn repair_installed_support(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-) -> Result<()> {
+) -> Result<bool> {
     let _writer = crate::install_transaction::InstallationGuard::acquire(
         binary
             .parent()
