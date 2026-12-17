@@ -338,8 +338,12 @@ fn installed_component_start_admits_claimed_update_restart_only_with_signed_byte
         .contains("claimed generation"));
     assert!(!marker.exists());
 
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let launch_closure = || {
-        futures_lite::future::block_on(crate::setup::verify_installed_launch_closure(
+        tokio.block_on(crate::setup::verify_installed_launch_closure(
             &fixture.data,
             "home",
         ))

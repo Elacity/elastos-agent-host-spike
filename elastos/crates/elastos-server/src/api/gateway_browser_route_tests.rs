@@ -4608,7 +4608,7 @@ async fn browser_wallet_read_timeout_test_state(
     wallet_provider: Arc<dyn Provider>,
     chain_provider: Arc<dyn Provider>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("wallet", wallet_provider)
@@ -8661,7 +8661,7 @@ async fn test_browser_net_provider_fails_closed_without_adapter_provider() {
     let authority = passkey_authority(dir.path());
     let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let system_token = app_token_for_authority(dir.path(), SYSTEM_CAPSULE_ID, &authority);
-    seed_test_browser_capsules(dir.path());
+    seed_source_browser_capsules(dir.path());
     let app = gateway_router(GatewayState {
         provider_registry: Some(Arc::new(ProviderRegistry::new())),
         collaboration_chat_product_port: None,
@@ -11251,6 +11251,10 @@ async fn browser_internet_end_accepts_only_its_home_launched_browser_frame() {
         std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     }
     let app = gateway_router(state.clone());
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        dir.path(),
+        &[BROWSER_CAPSULE_ID, SYSTEM_CAPSULE_ID, "assistant"],
+    );
     let browser =
         internet_home_launch_token(&state, &home, BROWSER_CAPSULE_ID, "darwin-arm64").await;
     let second = internet_home_launch_token(&state, &home, BROWSER_CAPSULE_ID, "linux-arm64").await;
@@ -11507,7 +11511,7 @@ async fn internet_stop_barrier(before: bool) {
     let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
     let inbox_revoke = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
     let mut state = internet_test_state(dir.path());
-    seed_test_browser_capsules(dir.path());
+    seed_source_browser_capsules(dir.path());
     install_browser_home_fixture(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -11676,6 +11680,51 @@ async fn browser_internet_stop_cancels_copies_and_refuses_racing_registration() 
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn browser_internet_allow_and_turn_off_through_symlinked_home() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("elastos");
+    let real = root.path().join("volume");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &data).unwrap();
+    let owner = passkey_authority(&real);
+    let browser = app_token_for_authority(&real, BROWSER_CAPSULE_ID, &owner);
+    let inbox = app_token_for_authority(&real, INBOX_CAPSULE_ID, &owner);
+    let revoke = app_token_for_authority(&real, INBOX_CAPSULE_ID, &owner);
+    let state = internet_test_state(&real);
+    let authority = runtime_wallet_authority_for_app_token(&real, BROWSER_CAPSULE_ID, &browser);
+    // The identity fixture signs in the original Home. Both Inbox actions
+    // go through the gateway opened with the linked data directory.
+    for alias in [data.join("."), data] {
+        let mut linked = state.clone();
+        linked.data_dir = alias;
+        let app = gateway_router(linked);
+        internet_allow(&app, &real, &browser, &inbox).await;
+        let effect = gateway_browser_internet::effect_for_authority(&state, &authority, false)
+            .await
+            .unwrap();
+        let (dispatch, copy) = effect.register_copy().await.unwrap();
+        drop(dispatch);
+        let mut cancelled = effect.cancelled.clone();
+        let drain = async move {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                cancelled.wait_for(|stopped| *stopped),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(copy);
+        };
+        tokio::join!(internet_stop(&app, &real, &revoke), drain);
+        assert!(effect.register_copy().await.is_err());
+        assert_eq!(
+            std::fs::read(real.join("browser-internet-token.json")).unwrap(),
+            b"null"
+        );
+    }
 }
 
 #[tokio::test]
@@ -12425,6 +12474,10 @@ async fn browser_home_renewal_keeps_launch_page_and_close_binding() {
     manifest["execution"] = json!("web-projection");
     manifest["projections"] = json!(["web"]);
     std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        dir.path(),
+        &[BROWSER_CAPSULE_ID],
+    );
     let home = app_token_for_authority(dir.path(), HOME_CAPSULE_ID, &authority);
     let browser_instance = "browser:0123456789abcdef0123456789abcdef";
     // Browser launches use a supported host explicitly; this test runs on Linux x86-64 too.

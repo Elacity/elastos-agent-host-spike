@@ -1381,7 +1381,10 @@ fn supervisor_launch_preserves_typed_resources_in_use_failure() {
 
     let stream = stream_receipt("adapter_ipc");
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
-        verified_rootfs: Some(json!({"fixture": "process-admitted-seed"})),
+        verified_rootfs: Some((
+            json!({"fixture": "process-admitted-seed"}),
+            ["a".repeat(64), "b".repeat(64)],
+        )),
         url: "https://glidefinance.io/",
         stream_session: &stream,
         profile: test_browser_profile(),
@@ -3883,6 +3886,98 @@ fn native_adapter_rejects_supervisor_claiming_direct_network() {
         )),
         "invalid_supervisor_result"
     );
+}
+
+fn vm_launch_request(vz: bool) -> Value {
+    let stream = stream_receipt("adapter_ipc");
+    let generation = format!("sha256:{}", "7".repeat(64));
+    let mut launch = json!({
+        "op":"launch", "url":"https://glidefinance.io/", "profile":test_browser_profile(),
+        "lifecycle_generation":generation, "principal_id":"person:local:test",
+        "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm",
+        "stream_session":{"schema":stream.schema, "stream_id":stream.stream_id,
+            "target":stream.target, "byte_transport":stream.byte_transport,
+            "adapter_ipc":stream.adapter_ipc}
+    });
+    if vz {
+        let transport = test_vz_transport_launch(&generation);
+        launch["page_id"] = json!(transport.page_id);
+        launch["vm_id"] = json!(transport.vm_id);
+        launch["transport_authority"] = transport.authority;
+        launch["transport_secret"] = transport.secret;
+    }
+    launch
+}
+
+#[test]
+fn omitted_boot_hashes_decode_as_absent() {
+    let request = decode_request(&vm_launch_request(true).to_string()).unwrap();
+    let result = BrowserEngineAdapter::new().handle(request);
+    assert_eq!(
+        serde_json::to_value(result).unwrap()["message"],
+        "Missing verified_rootfs, kernel_sha256, initrd_sha256"
+    );
+}
+
+#[test]
+fn non_vm_launch_still_reaches_adapter_selection_without_boot_hashes() {
+    let mut launch = vm_launch_request(false);
+    for level in ["mechanism_microvm", "operator_rbi"] {
+        launch["guarantee_level"] = json!(level);
+        let decoded = decode_request(&launch.to_string()).unwrap();
+        assert_eq!(
+            error_code(BrowserEngineAdapter::new().handle(decoded)),
+            "engine_unavailable"
+        );
+    }
+}
+
+#[test]
+fn admitted_boot_image_decodes() {
+    use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
+    let mut launch = vm_launch_request(true);
+    let mut adapter = BrowserEngineAdapter::new();
+    let keys = ["verified_rootfs", "kernel_sha256", "initrd_sha256"];
+    decode_request(&launch.to_string()).unwrap();
+    launch[keys[0]] =
+        json!(BrowserVmSeedIdentity::read(&std::env::current_exe().unwrap()).unwrap());
+    launch[keys[1]] = json!(hex::encode(Sha256::digest(b"kernel")));
+    launch[keys[2]] = json!(hex::encode(Sha256::digest(b"initrd")));
+    assert!(decode_request(&launch.to_string()).is_ok());
+    let check = r#"test -z "$ELASTOS_BROWSER_ENGINE_REQUEST" && IFS= read -r line || exit 1
+for field in "$@"; do printf '%s' "$line" | grep -Fq "$field" || exit 2; done
+echo '{"schema":"elastos.browser.engine.launch-error/v1","code":"resources_in_use","message":"fixture"}' >&2
+exit 3"#;
+    let fields = keys.map(|key| format!(r#""{key}":{}"#, launch[key]));
+    adapter.init(
+        json!({"adapters":[{"id":"browser-vm-product","kind":"chromium_microvm",
+        "display_modes":["webrtc_remote_display"],"supervisor":{"program":"/bin/sh",
+        "args":["-c",check,"check",fields[0],fields[1],fields[2]]}}]}),
+    );
+    let mut send = |body: &Value| adapter.handle(decode_request(&body.to_string()).unwrap());
+    assert_eq!(error_code(send(&launch)), "resources_in_use");
+    for mask in 1..8 {
+        let fields: Vec<_> = (0..3)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| keys[i])
+            .collect();
+        for value in [None, Some(Value::Null), Some(json!("B".repeat(64)))] {
+            let mut bad = launch.clone();
+            for &key in &fields {
+                bad.as_object_mut().unwrap().remove(key);
+                if let Some(v) = &value {
+                    bad[key] = v.clone();
+                }
+            }
+            let error = serde_json::to_value(send(&bad)).unwrap();
+            assert_eq!(error["code"], "invalid_request", "{fields:?}");
+            if value.as_ref().is_none_or(Value::is_null) {
+                assert_eq!(error["message"], format!("Missing {}", fields.join(", ")));
+            } else {
+                assert_eq!(error["message"], format!("Invalid {}", fields[0]));
+            }
+        }
+    }
 }
 
 #[test]
