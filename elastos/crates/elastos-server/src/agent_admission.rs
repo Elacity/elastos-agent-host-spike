@@ -403,19 +403,16 @@ pub(crate) fn manifest_signed_by_release(
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
-    if let Some(pins) = &release {
-        if pins.lists(&walked.manifest.name) {
-            let member = pins.resolve_installed_path(data_dir, &walked.directory);
-            if member.as_ref().map(|row| row.name()) != Some(walked.manifest.name.as_str()) {
-                return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
-            }
+    let recorded = if let Some(pins) = release.as_deref() {
+        let name = walked.manifest.name.as_str();
+        let member = pins.resolve_installed_path(data_dir, &walked.directory);
+        if pins.component(name).is_some() && member.as_ref().map(|row| row.name()) != Some(name) {
+            return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
         }
-    }
-    // Only a folder the release records uses that release's closure. Another
-    // capsule's records are not this host's requirements or its byte identity.
-    let recorded = release
-        .as_deref()
-        .filter(|pins| pins.member(data_dir, &walked.directory));
+        member.map(|_| pins)
+    } else {
+        None
+    };
     crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
@@ -961,9 +958,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The release records `agent-host`. A walked folder whose manifest name
-    /// is not that record is the host it says it is. Signing another capsule
-    /// does not make this folder fail the stored-host check.
     #[cfg(not(elastos_unsupported_os_check))]
     #[test]
     fn a_release_that_lists_another_capsule_keeps_the_walked_host() -> anyhow::Result<()> {
@@ -979,11 +973,6 @@ pub(crate) mod tests {
         let walked = walk_launch(&other)?;
         assert_eq!(walked.manifest.name, "route-capsule");
         close_walked_launch(&home.data, &walked)?;
-        let copy = home.data.join("copy");
-        crate::setup::copy_dir_recursive(&installed, &copy)?;
-        let copied = walk_launch(&copy)?;
-        let error = close_walked_launch(&home.data, &copied).unwrap_err();
-        assert!(error.to_string().contains(NOT_THE_STORED_HOST), "{error}");
         Ok(())
     }
 

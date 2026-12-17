@@ -10862,22 +10862,11 @@ async fn hand_written_revocation_store_refuses_the_resident_start() {
 /// verifier and does not refuse for a missing revocation store.
 #[tokio::test]
 async fn an_unconfigured_runtime_checks_the_default_verifier_and_no_revocation_set() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = Arc::new(
-        LocalFSProvider::new(dir.path().join("storage"))
-            .await
-            .unwrap(),
-    );
-    let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
-    let publisher = key(7);
-    let folder = dir.path().join("plain");
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("capsule.json"), manifest("plain")).unwrap();
-    fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
-    let cid = bundle_cid(&folder).unwrap();
+    use crate::bundle_admission::tests::CID_A;
+    let (runtime, dir) = crate::runtime::tests::test_runtime().await;
     let file = dir.path().join("plain.sig.json");
-    fs::write(&file, signed(&cid, &publisher)).unwrap();
-    let pin = cid.parse().unwrap();
+    fs::write(&file, signed(CID_A, &key(7))).unwrap();
+    let pin = CID_A.parse().unwrap();
     let store = dir.path().join("ElastOS/System/Auth");
     fs::create_dir_all(&store).unwrap();
     fs::write(store.join("bundle-revocations.json"), b"{").unwrap();

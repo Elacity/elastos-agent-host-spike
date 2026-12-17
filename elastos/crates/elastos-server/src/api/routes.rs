@@ -10452,6 +10452,34 @@ pub(crate) mod tests {
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    fn active_release_agent(
+        data: &std::path::Path,
+        context: &gateway::HomeLaunchTokenContext,
+    ) -> String {
+        let caller = crate::agents::Caller {
+            principal_id: context.principal_id(),
+            proof_binding_id: context.proof_binding_id().unwrap(),
+            session_id: context.session_id(),
+        };
+        crate::agents::set_enabled(data, &caller, true, 1).unwrap();
+        let agent = crate::agents::create(
+            data,
+            &caller,
+            &crate::agents::CreateRequest {
+                display_name: "Probe".into(),
+                agent_host: "agent-host".into(),
+                request_id: "probe-create".into(),
+            },
+            |name| crate::agent_admission::verify_agent_host(data, name),
+            1,
+        )
+        .unwrap()
+        .agent_id;
+        crate::agents::set_active(data, &caller, &agent, true, 1).unwrap();
+        agent
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn http_agent_launch_refuses_a_revoked_host_without_requirements() {
         if crate::agents::require_build().is_err() {
@@ -10462,27 +10490,8 @@ pub(crate) mod tests {
         let walked = crate::agent_admission::walk_launch(&folder).unwrap();
         assert!(walked.manifest.requires.is_empty());
         crate::agent_admission::close_walked_launch(&home.data, &walked).unwrap();
-        let (owner, token, context) = route_owner(&home.data);
-        let caller = crate::agents::Caller {
-            principal_id: &owner,
-            proof_binding_id: context.proof_binding_id().unwrap(),
-            session_id: context.session_id(),
-        };
-        crate::agents::set_enabled(&home.data, &caller, true, 1).unwrap();
-        let agent = crate::agents::create(
-            &home.data,
-            &caller,
-            &crate::agents::CreateRequest {
-                display_name: "Probe".into(),
-                agent_host: "agent-host".into(),
-                request_id: "probe-create".into(),
-            },
-            |name| crate::agent_admission::verify_agent_host(&home.data, name),
-            1,
-        )
-        .unwrap()
-        .agent_id;
-        crate::agents::set_active(&home.data, &caller, &agent, true, 1).unwrap();
+        let (_, token, context) = route_owner(&home.data);
+        let agent = active_release_agent(&home.data, &context);
         let grant = gateway::issue_home_agent_launch_token_with_context(
             &home.data,
             &agent,
@@ -10535,27 +10544,8 @@ pub(crate) mod tests {
             walked.manifest.requires.is_empty(),
             "the third-party host declares no requirements"
         );
-        let (owner, _token, context) = route_owner(&data_dir);
-        let caller = crate::agents::Caller {
-            principal_id: &owner,
-            proof_binding_id: context.proof_binding_id().unwrap(),
-            session_id: context.session_id(),
-        };
-        crate::agents::set_enabled(&data_dir, &caller, true, 1).unwrap();
-        let agent = crate::agents::create(
-            &data_dir,
-            &caller,
-            &crate::agents::CreateRequest {
-                display_name: "Probe".into(),
-                agent_host: "agent-host".into(),
-                request_id: "third-party-host".into(),
-            },
-            |name| crate::agent_admission::verify_agent_host(&data_dir, name),
-            1,
-        )
-        .unwrap()
-        .agent_id;
-        crate::agents::set_active(&data_dir, &caller, &agent, true, 1).unwrap();
+        let (owner, _, context) = route_owner(&data_dir);
+        let agent = active_release_agent(&data_dir, &context);
         let home = Arc::new(
             ProbeLaunch::over_home(
                 data_dir.clone(),

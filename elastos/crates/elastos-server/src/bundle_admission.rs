@@ -815,17 +815,19 @@ pub(crate) fn verify_bundle_closure(
     ))
 }
 
+/// Home supplies the pinned slots and revocations. During an update,
+/// `destination` is the stage where fetched dependencies will be published.
 pub(crate) async fn verify_bundle_closure_async(
     folder: &Path,
     trust: &SignatureVerifier,
     budget: Budget,
-    store: Option<&Path>,
+    home: Option<&Path>,
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: Option<&Path>,
 ) -> Result<WalkedBundle, BundleRefusal> {
     let walked = walk_folder(folder, budget)?;
-    if let Some(store) = store {
+    if let Some(home) = home {
         close_release(
             (
                 &walked.bundle.cid().to_string(),
@@ -835,12 +837,12 @@ pub(crate) async fn verify_bundle_closure_async(
                     .entry(MANIFEST_FILE)
                     .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
             ),
-            (trust, &store_revocations(store)?),
+            (trust, &store_revocations(home)?),
             budget_after(budget, &walked.report),
-            store,
+            home,
             release,
             fetch,
-            destination.unwrap_or(store),
+            destination.unwrap_or(home),
         )
         .await?;
     }
@@ -856,7 +858,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
     folder: &Path,
     trust: &SignatureVerifier,
     budget: Budget,
-    store: &Path,
+    home: &Path,
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: Option<&Path>,
@@ -895,12 +897,12 @@ pub(crate) async fn verify_release_artifact_closure_async(
     let root_pin = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
     close_release(
         (&root_pin, &name, &manifest_bytes),
-        (trust, &store_revocations(store)?),
+        (trust, &store_revocations(home)?),
         budget,
-        store,
+        home,
         release,
         fetch,
-        destination.unwrap_or(store),
+        destination.unwrap_or(home),
     )
     .await
 }

@@ -7355,9 +7355,9 @@ pub(crate) fn verify_acquired_capsule_closure(
 }
 
 /// The one closure check an install makes before it publishes a folder. The
-/// legacy registry unpack uses it too. `store` holds the pinned slots. With
-/// `fetch`, a missing slot is fetched and published for `data_dir`. The
-/// artifact's own payload bytes are admitted by its signed record. Its tree
+/// legacy registry unpack uses it too. Home's `store` holds the pinned slots
+/// and revocations. Fetched dependencies go to `data_dir`, which can be a
+/// stage. The signed record admits the artifact's payload bytes. Its tree
 /// metadata, manifest and dependencies share the caller's remaining budget.
 #[cfg(unix)]
 async fn verify_release_folder(

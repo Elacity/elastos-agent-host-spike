@@ -2926,6 +2926,58 @@ async fn kept_overlay_refuses_a_revoked_release_member() {
 }
 
 #[tokio::test]
+async fn staged_install_refuses_an_app_revoked_only_in_home() -> anyhow::Result<()> {
+    use crate::bundle_admission::{
+        verify_bundle_closure_async, RequirementRelease, BUNDLE_WALK_BUDGET,
+    };
+
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("root".into(), root.clone()), ("dep".into(), dep)],
+        &[],
+        &[],
+    );
+    let pins = admission.pins.as_deref().unwrap();
+    let row = admission.row("root", pins.resolve("root", false)?.info())?;
+    let stage = tempfile::tempdir_in(&home.data)?;
+    let dest = stage.path().join("capsules/root");
+    let fetch = fixture_fetch(served);
+    let cid = revoke_release_member(&home.data, &admission, "root");
+    let before = tree_snapshot(&home.data);
+
+    let error = extract_release_tarball(stage.path(), &home.data, &root, &dest, &row, Some(&fetch))
+        .await
+        .expect_err("staged archive accepted a revoked app");
+    let text = error.to_string();
+    assert!(
+        text.contains("bundle_revoked") && text.contains(&cid),
+        "{text}"
+    );
+
+    // Legacy archives walk the unpacked bundle with the same Home and stage.
+    let (_temp, folder) = crate::release_closure::unpack(&root, &row)?;
+    let refusal = verify_bundle_closure_async(
+        &folder,
+        &pins.trust()?,
+        BUNDLE_WALK_BUDGET,
+        Some(&home.data),
+        RequirementRelease::Pins(pins),
+        Some(&fetch),
+        Some(stage.path()),
+    )
+    .await
+    .expect_err("staged bundle accepted a revoked app");
+    assert_eq!(refusal.code(), "bundle_revoked", "{refusal}");
+    assert!(refusal.to_string().contains(&cid), "{refusal}");
+    assert_eq!(tree_snapshot(&home.data), before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn staged_update_refuses_a_revoked_release_member() {
     let (home, admission, _) = installed_root_and_dep().await;
     let stage = tempfile::tempdir_in(&home.data).unwrap();
