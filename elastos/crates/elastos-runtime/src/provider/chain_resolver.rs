@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(super) const CHAIN_RESOLVER_CHANGED: &str = "chain_resolver_changed";
-pub(super) const CHAIN_IS_OFF: &str = "chain is off";
+pub(crate) const CHAIN_IS_OFF: &str = "chain is off";
 
 /// Raw follow-up Inits a restart replays after the saved config, in order.
 /// One more than this and the next restart fails closed: chain is off.
@@ -353,7 +353,6 @@ impl ProviderBridge {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
 impl ProviderBridge {
     /// A resolver restart reaps the previous child under the restart lock.
     /// Wait outside that lock, then check which generation owns the exit.

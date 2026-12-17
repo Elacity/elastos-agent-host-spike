@@ -772,6 +772,11 @@ pub trait Provider: Send + Sync {
         self.send_raw(request).await
     }
 
+    /// Only a native Chain provider has a helper exit to observe.
+    async fn chain_stopped(&self) -> Option<()> {
+        None
+    }
+
     /// Shut down the provider and settle any owned lifecycle resources.
     async fn shutdown(&self) -> Result<(), ProviderError> {
         Ok(())
@@ -889,6 +894,8 @@ pub struct ProviderRegistry {
 
 enum SubProviderRegistration {
     Ready {
+        // Dropping this registration cancels its observer, including on registry drop.
+        _chain_watch: Option<tokio::sync::oneshot::Receiver<()>>,
         provider: Arc<dyn Provider>,
         visibility: ProviderTargetVisibility,
     },
@@ -924,6 +931,7 @@ impl SubProviderRegistration {
             Self::Ready {
                 provider,
                 visibility: ProviderTargetVisibility::CapsuleResource,
+                ..
             } => Some(provider.clone()),
             Self::Ready {
                 visibility: ProviderTargetVisibility::RuntimeOnly,
@@ -1218,14 +1226,53 @@ impl ProviderRegistry {
                 name
             ),
         }
+        let watch = (name == "chain").then(|| self.watch_chain(provider.clone()));
         sub_providers.insert(
             name,
             SubProviderRegistration::Ready {
+                _chain_watch: watch,
                 provider,
                 visibility,
             },
         );
         Ok(())
+    }
+
+    fn watch_chain(&self, provider: Arc<dyn Provider>) -> tokio::sync::oneshot::Receiver<()> {
+        let (mut cancelled, cancel) = tokio::sync::oneshot::channel();
+        let routes = Arc::downgrade(&self.sub_providers);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled.closed() => return,
+                stopped = provider.chain_stopped() => if stopped.is_none() { return },
+            }
+            // A dead pipe can fail the first Shutdown even after the child
+            // was reaped. Confirm settlement before releasing the name.
+            let settled = provider.shutdown().await.is_ok() || provider.shutdown().await.is_ok();
+            if let Some(routes) = routes.upgrade() {
+                let mut routes = routes.write().await;
+                // Only this Ready entry owns the receiver. An explicit stop or
+                // a new registration (even of the same Arc) supersedes us.
+                if cancelled.is_closed() {
+                    return;
+                }
+                if settled {
+                    routes.remove("chain");
+                } else {
+                    // Keep the name reserved for a shutdown retry, off the dispatch path.
+                    routes.insert(
+                        "chain".into(),
+                        SubProviderRegistration::Settling {
+                            provider,
+                            visibility: ProviderTargetVisibility::CapsuleResource,
+                            shutdown_in_progress: false,
+                        },
+                    );
+                }
+            }
+        });
+        cancel
     }
 
     /// Unregister a sub-provider from `elastos://` hierarchical dispatch.
@@ -1273,6 +1320,7 @@ impl ProviderRegistry {
                 SubProviderRegistration::Ready {
                     provider,
                     visibility,
+                    ..
                 } => {
                     let provider = provider.clone();
                     let visibility = *visibility;
@@ -2135,6 +2183,7 @@ impl ProviderRegistry {
                 SubProviderRegistration::Ready {
                     provider,
                     visibility: ProviderTargetVisibility::RuntimeOnly,
+                    ..
                 } => Some(provider.clone()),
                 _ => None,
             })
@@ -2175,6 +2224,7 @@ impl ProviderRegistry {
                 SubProviderRegistration::Ready {
                     provider,
                     visibility: ProviderTargetVisibility::RuntimeOnly,
+                    ..
                 } => Some(provider.clone()),
                 SubProviderRegistration::Ready {
                     visibility: ProviderTargetVisibility::CapsuleResource,
@@ -3241,6 +3291,7 @@ impl ProviderRegistry {
         self.sub_providers.write().await.insert(
             name.to_lowercase(),
             SubProviderRegistration::Ready {
+                _chain_watch: None,
                 provider,
                 visibility: ProviderTargetVisibility::CapsuleResource,
             },

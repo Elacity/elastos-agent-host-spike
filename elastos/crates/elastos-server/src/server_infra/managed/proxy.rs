@@ -461,10 +461,14 @@ pub(in crate::server_infra) async fn relay_chain(
             result = registry.send_raw("chain", &request) => result,
             _ = stream.fill_buf() => anyhow::bail!("lost channel or overlapping Chain calls"),
         };
-        // A complete failed call consumes one reply. Only a dead pipe
-        // ends this registration. Never replay a call that may have run.
+        // Withdraw a lost provider. A failed call on a live provider gets
+        // one reply and is never replayed.
         let reply: ChainReply = match result {
-            Err(error) if elastos_runtime::provider::is_bridge_transport_failure(&error) => {
+            Err(error)
+                if matches!(&error, ProviderError::NoProvider(_))
+                    || elastos_runtime::provider::is_chain_off(&error)
+                    || elastos_runtime::provider::is_bridge_transport_failure(&error) =>
+            {
                 return Err(error.into());
             }
             Err(ProviderError::Provider(code)) if code == "chain_resolver_changed" => {

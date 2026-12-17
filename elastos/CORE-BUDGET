@@ -312,4 +312,7 @@
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # +18: wipe the provider Init key and wire buffer, including old buffers
 # released during growth. Measured 17766 -> 17784 with scripts/core-size.py.
-17784
+# +55: the Chain registration watches its helper across resolver restarts,
+# releases the observer with the route and reserves an unsettled name for retry.
+# Other providers keep their shutdown sequence. Measured 17 Dec 2026.
+17839
