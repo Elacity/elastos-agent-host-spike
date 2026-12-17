@@ -238,6 +238,83 @@ async fn owner_lock_and_expired_status_zeroize_the_vault() {
 }
 
 #[tokio::test]
+async fn idle_lock_then_owner_unlock_starts_a_fresh_idle_window() {
+    use crate::home_key_custody::{check_sessions, watch_sessions};
+    use std::time::Duration;
+    if !crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
+        return;
+    }
+    let _idle = super::home_system::EnvRestore::set("ELASTOS_HOME_LOCK_IDLE_SECS", "5".into());
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let load = || {
+        crate::auth::load_active_session_grant(dir, &owner.session_id, crate::auth::now_ts())
+            .unwrap()
+    };
+    let mut grant = load();
+    grant.issued_at -= 60;
+    grant.expires_at -= 60;
+    let expiry = grant.expires_at;
+    crate::auth::store_session_grant(dir, grant).unwrap();
+
+    let watcher = tokio::spawn(watch_sessions(dir.to_owned()));
+    let wait_for_lock = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::HomeKeyVault::is_unlocked(dir) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the idle watcher locks Home");
+    };
+    wait_for_lock().await;
+    let (status, text) = send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(GOOD)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    check_sessions(dir, None);
+    assert!(
+        crate::HomeKeyVault::is_unlocked(dir),
+        "unlock counts as owner activity"
+    );
+    assert_eq!(load().expires_at, expiry);
+    wait_for_lock().await;
+    watcher.abort();
+}
+
+#[test]
+fn wrap_refuses_an_owner_revoked_during_derivation() {
+    use crate::home_key_custody::{wrap, HomeKekBackend, Key};
+    struct Revoke<'a>(&'a Path, &'a str);
+    impl HomeKekBackend for Revoke<'_> {
+        fn derive_passphrase_kek(self, _: &[u8; 16]) -> anyhow::Result<Key> {
+            crate::auth::revoke_session_grant(self.0, self.1, crate::auth::now_ts())?;
+            Ok(Key::new([3; 32]))
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let token = super::owner_cli_home_launch_grant(dir, &owner);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-elastos-home-token", token.parse().unwrap());
+    let plain = plain_key(dir);
+    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    let authorize = || {
+        crate::api::home_lock_gateway::owner_session(dir, &headers, true)
+            .map(|session| session.principal_id().to_owned())
+    };
+    assert!(authorize().is_ok());
+    let result = wrap(dir, Revoke(dir, &owner.session_id), authorize);
+    assert!(authorize().is_err());
+    assert!(result.is_err(), "wrap must recheck the signing session");
+    assert!(!plain.with_extension("key.enc").exists());
+    assert_eq!(std::fs::read(plain).unwrap(), [9; 32]);
+}
+
+#[tokio::test]
 async fn agent_key_open_uses_the_unlocked_vault_without_a_plaintext_file() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();

@@ -63,7 +63,11 @@ pub(crate) async fn lock_status(State(state): State<GatewayState>) -> Response {
 
 // Called before counting attempts or reading the body, then again under the
 // vault guard before a slow unlock can commit.
-pub(crate) fn owner_session(dir: &Path, headers: &HeaderMap, wrap: bool) -> Result<String> {
+pub(in crate::api) fn owner_session(
+    dir: &Path,
+    headers: &HeaderMap,
+    wrap: bool,
+) -> Result<gateway::HomeLaunchTokenContext> {
     let context = gateway::require_home_page_or_cli_launch_context(dir, headers)?;
     let auth_dir = gateway::home_launch_auth_data_dir(dir);
     let proof = context.proof_binding_id().context(OWNER_REQUIRED)?;
@@ -80,7 +84,7 @@ pub(crate) fn owner_session(dir: &Path, headers: &HeaderMap, wrap: bool) -> Resu
                 || (!cli && proof.starts_with("proof:signin-wallet:"))),
         OWNER_REQUIRED
     );
-    Ok(principal.principal_id)
+    Ok(context)
 }
 
 pub(crate) async fn unlock(
@@ -108,7 +112,13 @@ pub(crate) async fn lock(State(state): State<GatewayState>, headers: HeaderMap) 
     let Ok(owner) = owner_session(&state.data_dir, &headers, false) else {
         return (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response();
     };
-    if custody::lock_and_record(&state.data_dir, Some(&owner), "owner locked home").is_err() {
+    if custody::lock_and_record(
+        &state.data_dir,
+        Some(owner.principal_id()),
+        "owner locked home",
+    )
+    .is_err()
+    {
         return (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response();
     }
     status_response(&state.data_dir)
@@ -130,8 +140,11 @@ fn change_keys(
     let key = Zeroizing::new(phrase.to_owned());
     if wrap {
         anyhow::ensure!(regular_file_present(&plain)?, NO_PLAINTEXT);
-        let owner = owner_session(dir, headers, true).map_err(|_| anyhow!(OWNER_REQUIRED))?;
-        return custody::wrap(dir, key, &owner);
+        return custody::wrap(dir, key, || {
+            owner_session(dir, headers, true)
+                .map(|session| session.principal_id().to_owned())
+                .map_err(|_| anyhow!(OWNER_REQUIRED))
+        });
     }
     if !regular_file_present(&enc)? {
         anyhow::bail!(if regular_file_present(&plain)? {
@@ -144,15 +157,15 @@ fn change_keys(
         dir,
         key,
         Some(&|| {
-            let principal =
-                owner_session(dir, headers, false).map_err(|_| anyhow!(OWNER_REQUIRED))?;
+            let owner = owner_session(dir, headers, false).map_err(|_| anyhow!(OWNER_REQUIRED))?;
             custody::record_home_audit(
                 &gateway::home_launch_auth_data_dir(dir),
                 "auth.home.unlocked",
-                Some(&principal),
+                Some(owner.principal_id()),
                 "home unlocked",
             )
-            .map_err(|_| anyhow!(CHECK_FAILED))
+            .map_err(|_| anyhow!(CHECK_FAILED))?;
+            Ok(owner.session_id)
         }),
     )
 }

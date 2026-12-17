@@ -53,9 +53,16 @@ that the original and wrapped keys match.
 
 This build uses a passphrase of 12 to 128 characters. Passkey sign-in
 authorizes the owner. Automatic unlock with the macOS Keychain depends on
-the platform key backend and is deferred. Home locks when the last owner
-session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS` on the gateway to shorten
-the default session window.
+the platform key backend and is deferred.
+
+Home locks when the last owner session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS`
+on the gateway to lock Home sooner when all owners are idle. A successful
+unlock restarts the idle timer for the approving session. The session keeps
+its original expiry time.
+
+All devices share one limit for `unlock` and `wrap-keys` on the same Home.
+The gateway accepts up to four attempts in one minute and eight in five
+minutes. If you reach either limit, wait for the time shown before you retry.
 
 ## Local administration and release
 

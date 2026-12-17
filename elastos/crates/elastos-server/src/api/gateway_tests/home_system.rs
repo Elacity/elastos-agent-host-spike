@@ -2191,6 +2191,19 @@ fn frame_runtime_router(
 #[cfg(unix)]
 #[tokio::test]
 async fn signed_in_owner_reads_documents_with_cookie_or_header() {
+    check_owner_frame(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_frame_uses_the_parent_owner_and_signer() {
+    if crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
+        check_owner_frame(true).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_owner_frame(child: bool) {
     use elastos_compute::ComputeProvider;
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
@@ -2213,7 +2226,24 @@ async fn signed_in_owner_reads_documents_with_cookie_or_header() {
         Some(provider.clone()),
     ));
     register_documents_resident(&runtime, &handle.id.0, &owner.principal_id).await;
-    let (app, _, _, _) = frame_runtime_router(dir.path(), runtime, "frame-secret");
+    let child_dir = dir.path().join("child");
+    let _trust = child.then(|| {
+        std::fs::create_dir(&child_dir).unwrap();
+        let signer = load_existing_gateway_runtime_did(dir.path()).unwrap();
+        (
+            EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, signer),
+            EnvRestore::set(
+                HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+                dir.path().to_str().unwrap().into(),
+            ),
+        )
+    });
+    let runtime_dir = if child {
+        child_dir.as_path()
+    } else {
+        dir.path()
+    };
+    let (app, _, _, _) = frame_runtime_router(runtime_dir, runtime, "frame-secret");
     for cookie in [false, true] {
         let mut request = test_browser_request("localhost:61180", "http://localhost:61180")
             .body(Body::empty())
@@ -10321,6 +10351,8 @@ async fn test_system_guest_registration_requires_admin_passkey() {
 #[tokio::test]
 async fn system_community_membership_is_home_wide_and_requires_current_owner_authority() {
     let dir = tempfile::tempdir().unwrap();
+    let local_context = local_home_launch_token_context(dir.path()).unwrap();
+    let local_token = sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context);
     let authority = passkey_authority_with_profile(dir.path(), "owner");
     let port = crate::collaboration_product::test_chat_product_port(
         dir.path(),
@@ -10357,9 +10389,8 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
-    let local_context = local_home_launch_token_context(dir.path()).unwrap();
     let mut denied_tokens = vec![
-        sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context),
+        local_token,
         projection_launch_token_for_authority_context(dir.path(), PEOPLE_CAPSULE_ID, &authority),
     ];
     for index in 0..3 {
@@ -17333,19 +17364,18 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
     ] {
         let dir = tempfile::tempdir().unwrap();
         let app = gateway_router(test_state(dir.path()));
+        // Only an unowned Home issues a proofless device grant.
+        #[cfg(unix)]
+        let local_token = (kind == "local").then(|| {
+            let context = local_home_launch_token_context(dir.path()).unwrap();
+            sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &context)
+        });
         let authority = passkey_authority(dir.path());
         let token = match kind {
-            // The host's proofless local token, as upstream's row means it.
-            // The fork's `issue_home_launch_token` binds a test proof for any
-            // app but Home, which is not this host token. Its signer is
-            // unix-only, so only this arm is skipped elsewhere.
             #[cfg(not(unix))]
             "local" => continue,
             #[cfg(unix)]
-            "local" => {
-                let local_context = local_home_launch_token_context(dir.path()).unwrap();
-                sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
-            }
+            "local" => local_token.unwrap(),
             "guest" => {
                 passkey_authority_with_name_role(
                     dir.path(),

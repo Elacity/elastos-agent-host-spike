@@ -173,6 +173,7 @@ impl std::fmt::Display for HomeVaultPoisonedError {
 pub struct HomeKeyVault {
     pub(crate) _kek: Key,
     pub(crate) archive: Key,
+    pub(crate) unlocked_by: Option<(String, u64)>,
 }
 static LOCKS: HomeMutexes = OnceLock::new();
 static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
@@ -229,13 +230,14 @@ impl HomeKeyVault {
     pub(crate) fn open(
         dir: &Path,
         backend: impl HomeKekBackend,
-        check: Option<&dyn Fn() -> Result<()>>,
+        check: Option<&dyn Fn() -> Result<String>>,
     ) -> Result<()> {
         let dir = dir.canonicalize()?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
-        let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        let (mut vault, directory) =
+            crate::auth::recovery_archive_custody::unlock(&dir, backend, None)?;
         let held = if let Some(check) = check {
             // Root reads take the directory lock themselves. The lifecycle
             // guard still serializes this operation with lock and startup.
@@ -245,7 +247,8 @@ impl HomeKeyVault {
                     crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir)
                 })
                 .context("Home could not finish the key check")?;
-            check()?;
+            let session = check()?;
+            vault.unlocked_by = Some((session, crate::auth::now_ts()));
             None
         } else {
             Some(directory)
@@ -317,15 +320,21 @@ pub(crate) fn idle_secs(configured: Option<&str>) -> u64 {
     }
 }
 
-pub(crate) fn session_within_idle(expires_at: u64, revoked: bool, now: u64, idle: u64) -> bool {
+fn session_within_idle(
+    expires_at: u64,
+    revoked: bool,
+    now: u64,
+    idle: u64,
+    unlocked_at: u64,
+) -> bool {
     if revoked || expires_at <= now {
         return false;
     }
     let last_activity = expires_at.saturating_sub(crate::auth::AUTH_SESSION_TTL_SECS);
-    now.saturating_sub(last_activity) < idle
+    now.saturating_sub(last_activity.max(unlocked_at)) < idle
 }
 
-fn active_owner(dir: &Path) -> Result<bool> {
+fn active_owner(dir: &Path, unlocked_by: Option<(String, u64)>) -> Result<bool> {
     use crate::auth::{self, PrincipalKind};
     let now = auth::now_ts();
     let idle = idle_secs(std::env::var("ELASTOS_HOME_LOCK_IDLE_SECS").ok().as_deref());
@@ -334,8 +343,19 @@ fn active_owner(dir: &Path) -> Result<bool> {
     let wallet = auth::wallet_signin::sessions(dir, state)?;
     for session in state.sessions.iter().chain(&wallet) {
         let grant = &session.grant;
-        if session_within_idle(grant.expires_at, session.revoked_at.is_some(), now, idle)
-            && grant.apps.iter().any(|app| app == "home")
+        // An unlock counts only for the session that authorized it. An old
+        // session cannot keep the vault open when that owner signs out.
+        let unlocked_at = unlocked_by
+            .as_ref()
+            .filter(|(id, _)| id == &grant.session_id)
+            .map_or(0, |(_, time)| *time);
+        if session_within_idle(
+            grant.expires_at,
+            session.revoked_at.is_some(),
+            now,
+            idle,
+            unlocked_at,
+        ) && grant.apps.iter().any(|app| app == "home")
         {
             let Ok(person) = auth::load_principal_for_proof_binding(dir, &grant.proof_binding_id)
             else {
@@ -386,13 +406,18 @@ pub(crate) fn check_sessions(dir: &Path, principal: Option<&str>) {
     let _guard = home_mutex(&LOCKS, dir)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !HomeKeyVault::is_unlocked(dir) {
+    let home = home_key(dir);
+    let unlocked_by = {
+        let vaults = VAULTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(vault) = vaults.get(&home) else {
+            return;
+        };
+        vault.unlocked_by.clone()
+    };
+    if matches!(active_owner(&auth, unlocked_by), Ok(true)) {
         return;
     }
-    if matches!(active_owner(&auth), Ok(true)) {
-        return;
-    }
-    HomeKeyVault::remove(&home_key(dir));
+    HomeKeyVault::remove(&home);
     if record_home_audit(
         &auth,
         "auth.home.locked",
@@ -405,27 +430,40 @@ pub(crate) fn check_sessions(dir: &Path, principal: Option<&str>) {
     }
 }
 
-pub(crate) fn wrap(dir: &Path, backend: impl HomeKekBackend, owner: &str) -> Result<()> {
+pub(crate) fn wrap(
+    dir: &Path,
+    backend: impl HomeKekBackend,
+    authorize: impl Fn() -> Result<String>,
+) -> Result<()> {
     let _guard = home_mutex(&LOCKS, dir)
         .lock()
         .map_err(|_| HomeVaultPoisonedError)?;
     // The fenced object provider still opens the original. Custody verifies
     // both keys on each retry and keeps the newly wrapped Home locked.
-    drop(crate::auth::recovery_archive_custody::unlock(dir, backend)?);
+    let owner = authorize()?;
+    let check = || {
+        ensure!(authorize()? == owner, "Home owner changed");
+        Ok(())
+    };
+    drop(crate::auth::recovery_archive_custody::unlock(
+        dir,
+        backend,
+        Some(&check),
+    )?);
     let was_open = HomeKeyVault::remove(&home_key(dir));
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
     if was_open {
         record_home_audit(
             &auth,
             "auth.home.locked",
-            Some(owner),
+            Some(&owner),
             "owner wrapped home keys",
         )?;
     }
     record_home_audit(
         &auth,
         "auth.home.keys_wrapped",
-        Some(owner),
+        Some(&owner),
         "owner wrapped home keys",
     )
 }
@@ -498,8 +536,22 @@ fn idle_window_follows_the_session_ttl_unless_a_shorter_value_is_configured() {
     assert_eq!(idle_secs(Some("999999999")), ttl);
     let expires_at = 500_000u64;
     let activity = expires_at - ttl;
-    assert!(session_within_idle(expires_at, false, activity + 30, 60));
-    assert!(!session_within_idle(expires_at, false, activity + 60, 60));
-    assert!(!session_within_idle(expires_at, false, expires_at, ttl));
-    assert!(!session_within_idle(expires_at, true, activity + 1, ttl));
+    assert!(session_within_idle(expires_at, false, activity + 30, 60, 0));
+    assert!(!session_within_idle(
+        expires_at,
+        false,
+        activity + 60,
+        60,
+        0
+    ));
+    assert!(!session_within_idle(
+        expires_at, false, expires_at, ttl, expires_at
+    ));
+    assert!(!session_within_idle(
+        expires_at,
+        true,
+        activity + 1,
+        ttl,
+        activity + 1
+    ));
 }

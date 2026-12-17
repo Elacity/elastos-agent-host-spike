@@ -14,18 +14,23 @@ const PURPOSE: &str = "recovery-archive";
 #[cfg(test)]
 mod tests;
 
-fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
+fn read_legacy(path: &Path) -> Result<Key> {
+    let mut file = open_secret_key(path)?;
+    ensure!(file.metadata()?.len() == 32, "invalid recovery archive key");
     let mut key = Key::default();
+    file.read_exact(&mut *key)?;
+    Ok(key)
+}
+
+fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
     if observe_optional_regular_file_identity(path, PURPOSE)?.is_some() {
-        let mut file = open_secret_key(path)?;
-        ensure!(file.metadata()?.len() == 32, "invalid recovery archive key");
-        file.read_exact(&mut *key)?;
-    } else {
-        ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
-        if persist {
-            write_secret_bytes_atomic(path, key.as_ref())?.context("archive key changed")?;
-        }
+        return read_legacy(path);
+    }
+    ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    let mut key = Key::default();
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
+    if persist {
+        write_secret_bytes_atomic(path, key.as_ref())?.context("archive key changed")?;
     }
     Ok(key)
 }
@@ -60,6 +65,16 @@ fn envelope_present(dir: &Path, enc: &Path) -> Result<bool> {
     Ok(present)
 }
 
+/// Opening a stored archive can only use the key that sealed it.
+pub(crate) fn existing_archive_key(dir: &Path) -> Result<Key> {
+    let path = recovery_archive_key_path(dir)?;
+    let _guard = lock_directory(dir, &path)?;
+    if envelope_present(dir, &path.with_extension("key.enc"))? && !object_helper_process() {
+        return HomeKeyVault::archive_key(dir);
+    }
+    read_legacy(&path)
+}
+
 pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     let path = recovery_archive_key_path(dir)?;
     let _guard = lock_directory(dir, &path)?;
@@ -73,7 +88,11 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     legacy_or_new(&path, true)
 }
 
-pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
+pub(crate) fn unlock(
+    dir: &Path,
+    backend: impl HomeKekBackend,
+    wrap_check: Option<&dyn Fn() -> Result<()>>,
+) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     ensure!(
         cfg!(feature = "passphrase-unlock"),
@@ -81,29 +100,56 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     );
     let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
-    let guard = lock_directory(dir, &path)?;
+    let mut guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
-    let (kek, archive) = if envelope_present(dir, &enc)? {
-        let envelope = Envelope::read(&enc, PURPOSE)?;
-        let kek = backend.derive_passphrase_kek(&envelope.salt)?;
-        let key = envelope.open(&did, &kek)?;
-        (kek, key)
+    let read_envelope = || -> Result<Option<Envelope>> {
+        envelope_present(dir, &enc)?
+            .then(|| Envelope::read(&enc, PURPOSE))
+            .transpose()
+    };
+    let mut envelope = read_envelope()?;
+    let salt = envelope.as_ref().map_or_else(rand::random, |e| e.salt);
+    let kek = backend.derive_passphrase_kek(&salt)?;
+    if let Some(check) = wrap_check {
+        // Auth reads run outside the directory lock. Re-read the files under
+        // that lock before committing a migration or verifying a retry.
+        drop(guard);
+        check()?;
+        guard = lock_directory(dir, &path)?;
+        let current = read_envelope()?;
+        ensure!(
+            current.as_ref().map(|e| e.salt) == envelope.as_ref().map(|e| e.salt),
+            "the wrapped recovery key changed"
+        );
+        envelope = current;
+    }
+    let archive = if let Some(envelope) = envelope {
+        envelope.open(&did, &kek)?
     } else {
-        let salt = rand::random();
-        let kek = backend.derive_passphrase_kek(&salt)?;
-        let key = legacy_or_new(&path, false)?;
+        let key = if wrap_check.is_some() {
+            read_legacy(&path)?
+        } else {
+            legacy_or_new(&path, false)?
+        };
         write_secret_json_atomic(&enc, &Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?)?;
         let verified = Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?;
         ensure!(
             bool::from(key.ct_eq(&*verified)),
             "the saved key differs from the recovery archive key"
         );
-        (kek, key)
+        key
     };
-    if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
+    if wrap_check.is_some() || observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
         verify_retained_archive_key(&path, &archive)?;
     }
-    Ok((HomeKeyVault { _kek: kek, archive }, guard))
+    Ok((
+        HomeKeyVault {
+            _kek: kek,
+            archive,
+            unlocked_by: None,
+        },
+        guard,
+    ))
 }
 
 #[cfg(test)]
@@ -207,7 +253,11 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let pending = unlock(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
+    let pending = unlock(
+        dir,
+        zeroize::Zeroizing::new(String::from("twelve chars")),
+        None,
+    )?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(
         reader.try_lock(),

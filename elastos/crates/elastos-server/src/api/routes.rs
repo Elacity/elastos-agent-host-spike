@@ -8589,11 +8589,7 @@ pub(crate) mod tests {
         // The real strict parser accepts the older shape.
         crate::agents::parse_strict(&bytes)
             .expect("an older record parses as this Runtime writes it");
-        let owner = gateway::local_home_launch_token_context(&home.data_dir)
-            .unwrap()
-            .principal_id()
-            .to_string();
-        let loaded = crate::agents::stored_agent(&home.data_dir, &owner, &agent)
+        let loaded = crate::agents::stored_agent(&home.data_dir, &home.owner, &agent)
             .expect("the older record still loads");
         assert!(loaded
             .record
@@ -8655,12 +8651,11 @@ pub(crate) mod tests {
         // A Home whose owner has a stored agent, so the launch reaches the
         // manifest rule instead of stopping at the lookup.
         let home = ProbeLaunch::new(&["a"]).await;
-        let context = gateway::local_home_launch_token_context(&home.data_dir).unwrap();
         let agent = home.agents.first().expect("one agent").clone();
         let error = admit_agent_launch(
             Some(home.data_dir.as_path()),
             walked,
-            Some(context.principal_id()),
+            Some(&home.owner),
             &agent,
         )
         .unwrap_err();
