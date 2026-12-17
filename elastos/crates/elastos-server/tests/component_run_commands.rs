@@ -67,6 +67,93 @@ fn folder(home: &Path, manifest: &str) -> std::path::PathBuf {
     folder
 }
 
+#[cfg(unix)]
+mod app_catalog {
+    use super::*;
+    use elastos_common::localhost::{publisher_artifacts_path, publisher_root_path};
+    use elastos_server::app_catalog::{
+        publish_catalog_app, publish_catalog_revocation, verify_catalog_envelope, AppCatalogPayload,
+    };
+    use elastos_server::stage_cmd::bundle_cid;
+
+    #[test]
+    fn publish_rejects_older_or_replaced_versions() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        assert_isolated_home(home);
+        let app = folder(home, MANIFEST);
+        let publish = || command(home, &["catalog", "publish", app.to_str().unwrap()]);
+        let out = publish();
+        assert!(out.status.success(), "{}", text(&out));
+        let catalog: AppCatalogPayload = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(catalog.sequence, 1);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].bundle_cid, bundle_cid(&app)?);
+
+        fs::write(app.join("changed.txt"), "new content")?;
+        for version in ["0.0.9", "0.1.0"] {
+            fs::write(app.join("capsule.json"), MANIFEST.replace("0.1.0", version))?;
+            let out = publish();
+            assert!(!out.status.success(), "{version}: {}", text(&out));
+            assert!(
+                text(&out).contains("Publish a newer app version"),
+                "{}",
+                text(&out)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revoke_requires_reason_and_withdraws_the_bundle() -> anyhow::Result<()> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        assert_isolated_home(home);
+        let app = folder(home, MANIFEST);
+        let cid = bundle_cid(&app)?;
+        let published = command(home, &["catalog", "publish", app.to_str().unwrap()]);
+        assert!(published.status.success(), "{}", text(&published));
+        let missing = command(home, &["catalog", "revoke", &cid]);
+        assert_eq!(missing.status.code(), Some(2), "{}", text(&missing));
+        assert!(text(&missing).contains("--reason"));
+        let invalid = command(home, &["catalog", "revoke", "bad-cid", "--reason", "test"]);
+        assert!(!invalid.status.success(), "{}", text(&invalid));
+        let out = command(
+            home,
+            &["catalog", "revoke", &cid, "--reason", "old release"],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let catalog: AppCatalogPayload = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(catalog.sequence, 2);
+        assert!(catalog.entries.is_empty());
+        assert_eq!(catalog.revocations.len(), 1);
+        let payload = URL_SAFE_NO_PAD.decode(&catalog.revocations[0].payload_b64)?;
+        let notice: serde_json::Value = serde_json::from_slice(&payload)?;
+        assert_eq!(notice["revoked_cid"], cid);
+        assert_eq!(notice["reason"], "old release");
+        Ok(())
+    }
+
+    #[test]
+    fn refused_publish_leaves_no_archive() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let app = folder(data, MANIFEST);
+        let cid = bundle_cid(&app)?;
+        // Withdraw before the first publish so this archive has never existed.
+        publish_catalog_revocation(data, &cid, "Withdrawn")?;
+        let artifacts = publisher_artifacts_path(data);
+        fs::create_dir_all(&artifacts)?;
+        let err = publish_catalog_app(data, &app).unwrap_err();
+        assert_eq!(err.to_string(), "This app version was revoked");
+        assert!(fs::read_dir(artifacts)?.next().is_none());
+        let public = publisher_root_path(data).join("app-catalog.json");
+        assert_eq!(verify_catalog_envelope(&fs::read(public)?)?.sequence, 1);
+        Ok(())
+    }
+}
+
 #[test]
 fn documented_stage_then_run_and_explicit_development_commands() {
     // Read at run time: Rust sources outside lab/ must not embed notes (scripts/ci-installed-app-paths-test.py).

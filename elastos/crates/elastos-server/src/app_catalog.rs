@@ -165,9 +165,14 @@ struct CatalogState {
     envelope: EnvelopeV1,
 }
 
+struct PendingArchive {
+    name: String,
+    bytes: Vec<u8>,
+}
+
 fn publish(
     data: &Path,
-    edit: impl FnOnce(&PublisherKey, &mut AppCatalogPayload) -> Result<()>,
+    edit: impl FnOnce(&PublisherKey, &mut AppCatalogPayload) -> Result<Option<PendingArchive>>,
 ) -> Result<AppCatalogPayload> {
     static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
     let _guard = custody::home_mutex(&LOCKS, data)
@@ -217,13 +222,20 @@ fn publish(
     catalog.published_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    edit(&key, &mut catalog)?;
+    let archive = edit(&key, &mut catalog)?;
     let bytes = sign_envelope(key.signing_key(), &serde_json::to_vec(&catalog)?, DOMAIN)?;
     verify_catalog_envelope(&bytes)?;
     let saved = CatalogState {
         sequence: catalog.sequence,
         envelope: serde_json::from_slice(&bytes)?,
     };
+    // Only a validated catalog can stage an archive. Both state files can
+    // refer to it as soon as their respective renames succeed.
+    if let Some(archive) = archive {
+        let artifacts = publisher_artifacts_path(data);
+        custody::ensure_regular_auth_parent(data, &artifacts)?;
+        custody::write_secret_bytes_atomic(&artifacts.join(archive.name), &archive.bytes)?;
+    }
     custody::write_secret_json_atomic(&state, &saved)?;
     custody::write_secret_bytes_atomic(&root.join(FILE), &bytes)?;
     Ok(catalog)
@@ -267,21 +279,21 @@ pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPaylo
         let bytes = archive(&bundle)?;
         let archive_sha256 = hex::encode(Sha256::digest(&bytes));
         let archive_path = format!("app-{archive_sha256}.tar.gz");
-        let artifacts = publisher_artifacts_path(data);
-        custody::ensure_regular_auth_parent(data, &artifacts)?;
-        custody::write_secret_bytes_atomic(&artifacts.join(&archive_path), &bytes)?;
         catalog.entries.retain(|e| e.name != manifest.name);
         catalog.entries.push(CatalogAppEntry {
             name: manifest.name,
             version: manifest.version,
             bundle_cid: signed.cid,
             bundle_signature_json: fs::read_to_string(signed.signature_file)?,
-            archive_path,
+            archive_path: archive_path.clone(),
             archive_sha256,
             archive_size: bytes.len() as u64,
             requires_cids: app.pins.into_iter().map(|(_, cid)| cid).collect(),
         });
-        Ok(())
+        Ok(Some(PendingArchive {
+            name: archive_path,
+            bytes,
+        }))
     })
 }
 
@@ -303,15 +315,81 @@ pub fn publish_catalog_revocation(
             .revocations
             .push(sign_revocation(key.signing_key(), &payload)?);
         catalog.entries.retain(|e| e.bundle_cid != cid);
-        Ok(())
+        Ok(None)
     })
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::bundle_admission::tests::{signed, CID_A};
+    use crate::bundle_admission::tests::{signed, CID_A, CID_B};
     use crate::signature_envelope::MAX_ENVELOPE_BYTES;
+
+    #[test]
+    fn recovers_withdrawal_between_catalog_writes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish(data, |_, _| Ok(None))?;
+        let public = publisher_root_path(data).join(FILE);
+        let before = fs::read(&public)?;
+        // Stop immediately after the private rename and directory sync.
+        custody::AUTH_STATE_WRITE_HOOKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(
+                data.join("publisher/catalog-state.json"),
+                Box::new(|_| anyhow::bail!("interrupted after private write")),
+            );
+        let err = publish_catalog_revocation(data, CID_A, "Withdrawn").unwrap_err();
+        assert_eq!(err.to_string(), "interrupted after private write");
+        assert_eq!(fs::read(&public)?, before);
+        publish_catalog_revocation(data, CID_B, "Another withdrawal")?;
+        let recovered = verify_catalog_envelope(&fs::read(public)?)?;
+        assert_eq!(recovered.sequence, 3);
+        assert_eq!(recovered.revocations.len(), 2);
+        let retained = verify_revocation_envelope(&recovered.revocations[0])?;
+        assert_eq!(retained.revoked_cid, CID_A);
+        assert_eq!(retained.sequence, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_conflicting_public_sequence() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let mut other = publish_catalog_revocation(data, CID_A, "Withdrawn")?;
+        let key = open_publisher_key(data)?;
+        let public = publisher_root_path(data).join(FILE);
+        let state = data.join("publisher/catalog-state.json");
+        let saved = fs::read(&state)?;
+        other.revocations.clear();
+        for sequence in [2, 1] {
+            other.sequence = sequence;
+            let bytes = sign_envelope(key.signing_key(), &serde_json::to_vec(&other)?, DOMAIN)?;
+            fs::write(&public, &bytes)?;
+            let err = publish_catalog_revocation(data, CID_B, "Retry").unwrap_err();
+            assert_eq!(err.to_string(), "Published catalog conflicts with state");
+            assert_eq!(fs::read(&public)?, bytes);
+            assert_eq!(fs::read(&state)?, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_missing_private_state() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish_catalog_revocation(data, CID_A, "Withdrawn")?;
+        let before = catalog_bytes(data)?.unwrap();
+        let state = data.join("publisher/catalog-state.json");
+        fs::remove_file(&state)?;
+        let err = publish_catalog_revocation(data, CID_B, "Retry").unwrap_err();
+        assert_eq!(err.to_string(), "Publisher catalog state is missing");
+        assert!(!state.try_exists()?);
+        assert_eq!(catalog_bytes(data)?.unwrap(), before);
+        Ok(())
+    }
 
     #[test]
     fn full_catalog_round_trips_through_private_state() -> Result<()> {
@@ -337,7 +415,7 @@ mod tests {
             catalog.entries[0]
                 .bundle_signature_json
                 .push_str(&" ".repeat(remaining));
-            Ok(())
+            Ok(None)
         })?;
         let mut bytes = catalog_bytes(data)?.unwrap();
         assert_eq!(bytes.len(), MAX_ENVELOPE_BYTES);
@@ -353,7 +431,7 @@ mod tests {
             extra.name = "extra".into();
             catalog.entries[0].bundle_signature_json = extra.bundle_signature_json.clone();
             catalog.entries.push(extra);
-            Ok(())
+            Ok(None)
         })
         .unwrap_err();
         assert_eq!(err.to_string(), "Too many apps");
@@ -384,7 +462,7 @@ mod tests {
                         &cid(i),
                     ));
             }
-            Ok(())
+            Ok(None)
         })?;
         assert_eq!(catalog.revocations.len(), 64);
         let err = publish_catalog_revocation(data, &cid(64), "Withdrawn").unwrap_err();
