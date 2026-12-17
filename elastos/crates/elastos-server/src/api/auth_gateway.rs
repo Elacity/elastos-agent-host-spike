@@ -44,7 +44,7 @@ use super::gateway::{
     WALLET_WALLETCONNECT_CAPSULE_ID,
 };
 
-use crate::auth::AUTH_SESSION_TTL_SECS;
+use crate::auth::{reads::PrincipalView, AUTH_SESSION_TTL_SECS};
 const RECOVERY_DESCRIPTOR_SCHEMA: &str = "elastos.principal.root-descriptor/v1";
 const FULL_RECOVERY_BUNDLE_SCHEMA: &str = "elastos.full-recovery-bundle/v1";
 const FULL_RECOVERY_PEOPLE_IDENTITY_SCHEMA: &str = "elastos.people.recovery-identity/v1";
@@ -1051,7 +1051,11 @@ async fn owner_recovery_complete_inner(
     )?;
     // Recovery revokes every session of the records it replaces; their
     // people's cached frame shells go with them.
-    let replaced = principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?;
+    let replaced = principals_of_root(
+        PrincipalView::read(&state.data_dir)?,
+        &kit.principal_id,
+        &kit.localhost_root,
+    );
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     let grant = crate::auth::complete_owner_recovery(
@@ -3824,7 +3828,11 @@ pub(crate) async fn recovery_kit_import_inner(
     // A reassignment revokes the importer's sessions and every session of the
     // records it replaces; their people's cached frame shells go with them.
     let replaced = if input.reassign_to_current_principal {
-        principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?
+        principals_of_root(
+            PrincipalView::read(&state.data_dir)?,
+            &kit.principal_id,
+            &kit.localhost_root,
+        )
     } else {
         Vec::new()
     };
@@ -4028,12 +4036,12 @@ pub(crate) async fn recovery_kit_import_inner(
 /// Every principal recorded under `principal_id` or `localhost_root`: the
 /// records a recovery of that root replaces.
 fn principals_of_root(
-    data_dir: &std::path::Path,
+    principals: PrincipalView,
     principal_id: &str,
     localhost_root: &str,
-) -> anyhow::Result<Vec<String>> {
-    let mut replaced: Vec<String> = crate::auth::load_auth_state(data_dir)?
-        .principals
+) -> Vec<String> {
+    let mut replaced: Vec<String> = principals
+        .into_principals()
         .into_iter()
         .filter(|p| p.principal_id == principal_id || p.localhost_root == localhost_root)
         .map(|p| p.principal_id)
@@ -4041,7 +4049,7 @@ fn principals_of_root(
     replaced.push(principal_id.to_string());
     replaced.sort();
     replaced.dedup();
-    Ok(replaced)
+    replaced
 }
 
 #[cfg(test)]

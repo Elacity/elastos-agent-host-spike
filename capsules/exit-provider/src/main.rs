@@ -206,7 +206,7 @@ impl ExitProvider {
     }
 
     fn init(&mut self, config: Value) -> Response {
-        let config = match parse_config(config) {
+        let config = match parse_provider_config(config) {
             Ok(config) => config,
             Err(err) => return Response::error("invalid_config", err),
         };
@@ -1113,6 +1113,44 @@ mod tests {
         let mut config = services_exit_config_for_test();
         config["remote_carrier_exits"][0]["connect_ticket"] = json!("");
         assert!(parse_config(config).is_err());
+    }
+
+    #[test]
+    fn numbered_exit_receipt_and_refresh_keep_the_live_binding() {
+        let mut provider = ExitProvider::new();
+        let mut config = services_exit_config_for_test();
+        let service = "elastos://exit:01-02/open_stream";
+        config["remote_carrier_exits"][0]["carrier_service"] = json!(service);
+        let bound = json!({"browser_exit_number":"01-02", "exit_config":config});
+        let send = |provider: &mut ExitProvider, request| {
+            serde_json::to_value(provider.handle(serde_json::from_value(request).unwrap())).unwrap()
+        };
+        let init = send(&mut provider, json!({"op":"init","config":{"extra":bound}}));
+        assert_eq!(init["data"]["remote_carrier_exit_count"], 1, "{init}");
+        let opened = send(
+            &mut provider,
+            json!({"op":"open_stream","target":"tls://example.com:443",
+            "principal_id":"person:alice","remote_exit_id":"services-bob"}),
+        );
+        assert_eq!(
+            opened["data"]["carrier"]["carrier_service"], service,
+            "{opened}"
+        );
+        for changed in [
+            config.clone(),
+            json!({"browser_exit_number":"1-2","exit_config":config}),
+        ] {
+            let reply = send(
+                &mut provider,
+                json!({"op":"refresh_config","request_id":"edit","config":changed}),
+            );
+            assert_eq!(reply["code"], "exit_config_busy");
+        }
+        let ack = send(
+            &mut provider,
+            json!({"op":"refresh_config","request_id":"same","config":bound}),
+        );
+        assert_eq!(ack["data"]["state"], "applied");
     }
 
     #[test]

@@ -6440,6 +6440,17 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
 }
 
 #[cfg(unix)]
+fn bind_test_exit(left: &std::path::Path, right: &std::path::Path) {
+    for home in [left, right] {
+        crate::config_file::update(home, |table| {
+            table.insert("browser_exit_number".into(), "01-02".into());
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_services_carrier_exit_admission_requires_current_issued_contact_grant() {
     use crate::api::gateway::gateway_browser::{
@@ -6486,6 +6497,8 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Keep the peer/browser-exit grant issued before either Home chose a number.
+    bind_test_exit(left.path(), right.path());
     let grant = authorize(&request, &source).unwrap();
     assert_eq!(grant.provider_principal_id, bob.authority.principal_id);
     assert_eq!(grant.requester_principal_id, alice.authority.principal_id);
@@ -6628,6 +6641,8 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
         socket.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
     });
+    let mut receipt = receipt;
+    receipt["carrier"]["carrier_service"] = json!("elastos://exit:01-02/open_stream");
     let attached = browser_attach_runtime_stream_path(
         left.path(),
         receipt,
@@ -7484,6 +7499,7 @@ async fn service_decision_gossip_recv_does_not_reveal_a_socket_address() {
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network).await;
     accept_services_contact_pair(&alice, &bob);
+    bind_test_exit(left.path(), right.path());
     let ticket = services_direct_route_ticket(&bob.peer_id);
     assert!(
         ticket_has_socket_address(&ticket),
@@ -7563,6 +7579,11 @@ async fn service_decision_gossip_recv_does_not_reveal_a_socket_address() {
         .iter()
         .find(|payload| payload.get("remote_engine_grant").is_some())
         .expect("engine decision");
+    let service = "elastos://exit:01-02/open_stream";
+    assert_eq!(
+        exit_decision["remote_exit_grant"]["carrier_service"],
+        service
+    );
     assert_eq!(exit_decision["remote_exit_grant"]["peer_did"], bob.peer_id);
     assert!(exit_decision["remote_exit_grant"]
         .get("connect_ticket")
@@ -7615,6 +7636,15 @@ async fn service_decision_gossip_recv_does_not_reveal_a_socket_address() {
         .unwrap()
         .iter()
         .any(|exit| exit.get("connect_ticket").is_none() && exit["peer_did"] == bob.peer_id));
+    assert_eq!(
+        exit_config["remote_carrier_exits"][0]["carrier_service"],
+        service
+    );
+    assert!(exit_config.get("browser_exit_number").is_none());
+    let applied = alice.exit_provider.applied.lock().await;
+    assert_eq!(applied["browser_exit_number"], "01-02");
+    assert_eq!(applied["exit_config"], exit_config);
+    drop(applied);
     let saved = services_contact_saved_state(left.path(), &alice.authority, "services-state.json");
     let engine_grant =
         &saved["remote_offer_requests"][services_engine_offer(&bob)]["remote_engine_grant"];

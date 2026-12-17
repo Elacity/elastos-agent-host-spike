@@ -1,4 +1,4 @@
-//! Runtime-owned hosted effects for the confined macOS model provider.
+//! Runtime-owned hosted effects for the confined model provider on macOS and Linux.
 //! The provider names an offer and effect; Runtime selects the destination,
 //! checks current owner authority, and adds the stored credential.
 
@@ -26,13 +26,15 @@ use super::model_provider_config::{
     read_hosted_job_bindings, read_hosted_secret, write_hosted_egress_grants,
     write_hosted_job_bindings,
 };
+#[cfg(any(test, target_os = "macos"))]
+use super::model_provider_egress_decision::configuration_id_with_fixture_ca;
 use super::model_provider_egress_decision::{
-    self, chat_url_for_offer, configuration_id_with_fixture_ca, configuration_identity,
-    offer_run_matches, ActiveDecision, ConnectionScope, EgressScope,
+    self, chat_url_for_offer, configuration_identity, offer_run_matches, ActiveDecision,
+    ConnectionScope, EgressScope,
 };
 
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Copy)]
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) enum ValidationEndpoint {
     OpenRouterKey,
     OpenRouterModels,
@@ -40,6 +42,7 @@ pub(crate) enum ValidationEndpoint {
     VeniceModels,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 impl ValidationEndpoint {
     fn grant_binding(self) -> (&'static str, &'static str) {
         match self {
@@ -183,7 +186,7 @@ pub(crate) async fn fetch_validation(
     .await?
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 pub(crate) async fn fetch_validation_for_connection(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -204,6 +207,7 @@ pub(crate) async fn fetch_validation_for_connection(
     .await?
 }
 
+#[cfg(any(test, target_os = "macos"))]
 async fn fetch_validation_inner(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -384,7 +388,7 @@ pub fn start(
     bridge: Arc<ProviderBridge>,
     data_dir: PathBuf,
 ) -> io::Result<()> {
-    let (provider_pid, _) = bridge
+    let identity = bridge
         .confined_model_identity()
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "model identity changed"))?;
     tokio::spawn(async move {
@@ -402,12 +406,12 @@ pub fn start(
                         let _permit = permit;
                         let _ = tokio::time::timeout(
                             STREAM_TIMEOUT,
-                            handle(stream, &bridge, provider_pid, &data_dir),
+                            handle(stream, &bridge, identity, &data_dir),
                         ).await;
                     });
                 }
                 _ = monitor.tick() => {
-                    if bridge.confined_model_identity().map(|(pid, _)| pid) != Some(provider_pid) {
+                    if bridge.confined_model_identity() != Some(identity) {
                         break;
                     }
                 }
@@ -420,15 +424,21 @@ pub fn start(
     Ok(())
 }
 
+fn model_client_matches(peer: u32, identity: (u32, u64), current: Option<(u32, u64)>) -> bool {
+    peer == identity.0 && current == Some(identity)
+}
+
 async fn handle(
     mut stream: UnixStream,
     bridge: &ProviderBridge,
-    provider_pid: u32,
+    identity: (u32, u64),
     data_dir: &Path,
 ) -> io::Result<()> {
-    if peer_pid(&stream)? != provider_pid
-        || bridge.confined_model_identity().map(|(pid, _)| pid) != Some(provider_pid)
-    {
+    if !model_client_matches(
+        peer_pid(&stream)?,
+        identity,
+        bridge.confined_model_identity(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "wrong model client",
@@ -498,22 +508,23 @@ async fn handle(
     {
         return deny(&mut stream).await;
     }
-    let result = drive_forward(
-        forward(&mut stream, data_dir, &request, &destination, || {
-            bridge.confined_model_run_matches(
+    let run_still_ours = || {
+        bridge.confined_model_identity() == Some(identity)
+            && bridge.confined_model_run_matches(
                 &request.offer_id,
                 &request.run_id,
                 &request.request_id,
             )
-        }),
-        || {
-            bridge.confined_model_identity().map(|(pid, _)| pid) == Some(provider_pid)
-                && bridge.confined_model_run_matches(
-                    &request.offer_id,
-                    &request.run_id,
-                    &request.request_id,
-                )
-        },
+    };
+    let result = drive_forward(
+        forward(
+            &mut stream,
+            data_dir,
+            &request,
+            &destination,
+            run_still_ours,
+        ),
+        run_still_ours,
         || current_grant(data_dir, &request, &destination).is_ok(),
     )
     .await;
@@ -841,6 +852,7 @@ fn connection_scope(
     })
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn saved_connection_state(
     data_dir: &Path,
     offer_id: &str,
@@ -1700,6 +1712,7 @@ fn public_destination_allowed(url: &Url, grant_url: &str) -> bool {
         )
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn public_validation_destination_allowed(
     endpoint: ValidationEndpoint,
     destination: &Destination,
@@ -1793,6 +1806,7 @@ fn valid_job_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control)
 }
 
+#[cfg(target_os = "macos")]
 fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     let mut pid: libc::pid_t = 0;
     let mut size = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
@@ -1807,6 +1821,45 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     };
     if status != 0 || pid <= 1 || size as usize != std::mem::size_of::<libc::pid_t>() {
         return Err(io::Error::last_os_error());
+    }
+    Ok(pid as u32)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // The stream owns the descriptor and the buffer holds one complete ucred.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid peer credentials",
+        ));
+    }
+    // SO_PEERCRED returned the full structure.
+    let cred = unsafe { credentials.assume_init() };
+    checked_peer_pid(cred.pid, cred.uid)
+}
+
+#[cfg(target_os = "linux")]
+fn checked_peer_pid(pid: libc::pid_t, uid: libc::uid_t) -> io::Result<u32> {
+    if pid <= 1 || uid != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid model peer",
+        ));
     }
     Ok(pid as u32)
 }
@@ -1835,6 +1888,16 @@ async fn unavailable(stream: &mut UnixStream) -> io::Result<()> {
     stream
         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .await
+}
+
+#[cfg(test)]
+fn probe_authority() -> elastos_common::ProviderAuthority {
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../capsules/model-provider/capsule.json"
+    )))
+    .unwrap();
+    manifest.authority.unwrap()
 }
 
 #[cfg(test)]
@@ -2046,6 +2109,143 @@ mod tests {
             )),
             fixture_ca_pem: None,
         }
+    }
+
+    #[test]
+    fn expired_authority_moves_to_history_and_a_retry_needs_a_new_decision() {
+        use super::super::model_provider_config as config;
+        use model_provider_egress_decision as decisions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        config::seed_model_provider_operator_offers_for_test(home, vec![]).unwrap();
+        let proof = admin_proof(home);
+        let destination = validation_fixture(
+            OPENROUTER_MODELS_URL,
+            "fixture-key",
+            ValidationEndpoint::OpenRouterModels,
+        );
+        let scope = egress_scope(
+            "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "validate_models",
+            "GET",
+            &destination,
+        )
+        .unwrap();
+        let connection = connection_scope(&scope, &destination).unwrap();
+        let state = || decisions::connection_state(home, &scope, &connection).unwrap();
+        let refusal = || refusal_state(home, &scope, &destination).unwrap();
+        let request = || request_decision(home, &scope, &destination, Some(&proof));
+        let stored = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &config::read_hosted_egress_decisions(home).unwrap().unwrap(),
+            )
+            .unwrap()
+        };
+
+        let id = request().unwrap();
+        assert_eq!(request().unwrap(), id);
+        assert_eq!((state(), refusal()), ("pending", Some("pending")));
+        assert!(decisions::approved_ids(home).unwrap().is_empty());
+        decisions::approve(home, &id, &proof).unwrap();
+        let active = active_decision(home, &scope, &destination, Some(&proof)).unwrap();
+        assert_eq!(active.id, id);
+        assert_eq!(active.owner_proof_binding_id, proof);
+        assert_eq!(active.expires_at_ms, u64::MAX);
+        assert_eq!((state(), refusal()), ("approved", None));
+        assert_eq!(
+            decisions::approved_ids(home).unwrap(),
+            HashSet::from([id.clone()])
+        );
+
+        let expire = || {
+            let mut file = stored();
+            file["decisions"][0]["expires_at_ms"] = json!(1);
+            config::write_hosted_egress_decisions(home, &serde_json::to_vec(&file).unwrap())
+                .unwrap();
+            file["decisions"][0].clone()
+        };
+        let archived = expire();
+        assert_eq!((state(), refusal()), ("none", None));
+        assert!(decisions::approved_ids(home).unwrap().is_empty());
+        assert!(active_decision(home, &scope, &destination, Some(&proof)).is_err());
+        let retry = request().unwrap();
+        assert_ne!(retry, id);
+        let live = stored();
+        assert_eq!(live["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(live["decisions"][0]["id"], retry);
+        let history = serde_json::to_value(decisions::inbox_history(home).unwrap()).unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        let expired = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(expired["status"], "expired");
+        let name = format!(
+            "{:020}-{id}.json",
+            archived["requested_at_ms"].as_u64().unwrap()
+        );
+        config::archive_hosted_egress_decision(
+            home,
+            &name,
+            &serde_json::to_vec(&archived).unwrap(),
+        )
+        .unwrap();
+        assert!(config::archive_hosted_egress_decision(home, &name, b"{}").is_err());
+        decisions::deny(home, &retry, &proof).unwrap();
+        assert_eq!((state(), refusal()), ("none", Some("denied")));
+        assert!(request().is_err());
+        expire();
+        assert_eq!(refusal(), None);
+        assert_ne!(request().unwrap(), retry);
+        assert_eq!((state(), refusal()), ("pending", Some("pending")));
+        expire();
+        assert_eq!((state(), refusal()), ("none", None));
+    }
+
+    #[test]
+    fn grant_and_job_files_enforce_private_modes_limits_and_schemas() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            home,
+            vec![],
+        )
+        .unwrap();
+        let root = home.join("providers/model-provider");
+        let grants = root.join("egress-grants.json");
+        let jobs = root.join("egress-job-bindings.json");
+        assert!(read_hosted_egress_grants(home).unwrap().is_none());
+        assert!(read_hosted_job_bindings(home).unwrap().is_none());
+        let grant_data = br#"{"schema":"elastos.model.egress-grants/v2","grants":[]}"#;
+        let job_data = br#"{"schema":"elastos.model.egress-job-bindings/v1","bindings":[]}"#;
+        write_hosted_egress_grants(home, grant_data).unwrap();
+        write_hosted_job_bindings(home, job_data).unwrap();
+        assert!(write_hosted_egress_grants(home, &vec![0; 1024 * 1024 + 1]).is_err());
+        assert!(write_hosted_job_bindings(home, &vec![0; 4 * 1024 * 1024 + 1]).is_err());
+        assert_eq!(
+            read_hosted_egress_grants(home).unwrap().unwrap(),
+            grant_data
+        );
+        assert_eq!(read_hosted_job_bindings(home).unwrap().unwrap(), job_data);
+        assert!(grant_file(home).unwrap().grants.is_empty());
+        assert!(job_bindings(home).unwrap().bindings.is_empty());
+        fs::write(&grants, br#"{"schema":"other","grants":[]}"#).unwrap();
+        fs::write(&jobs, br#"{"schema":"other","bindings":[]}"#).unwrap();
+        assert!(grant_file(home).is_err());
+        assert!(job_bindings(home).is_err());
+        for path in [&grants, &jobs] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(read_hosted_egress_grants(home).is_err());
+        assert!(read_hosted_job_bindings(home).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_hosted_egress_grants(home, grant_data).is_err());
+        assert!(write_hosted_job_bindings(home, job_data).is_err());
     }
 
     #[test]
@@ -2979,6 +3179,79 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_peer_requires_a_process_of_the_runtime_user() {
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(checked_peer_pid(2, uid).unwrap(), 2);
+        for (pid, user) in [(-1, uid), (0, uid), (1, uid), (2, uid ^ 1)] {
+            assert_eq!(
+                checked_peer_pid(pid, user).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[test]
+    fn caller_needs_both_the_peer_pid_and_the_original_process_birth() {
+        let identity = (42, 500);
+        assert!(model_client_matches(42, identity, Some(identity)));
+        assert!(!model_client_matches(43, identity, Some(identity)));
+        assert!(!model_client_matches(42, identity, Some((42, 501))));
+        assert!(!model_client_matches(42, identity, None));
+    }
+
+    #[tokio::test]
+    async fn broker_identifies_the_connecting_child_and_refuses_an_unbound_caller() {
+        const SOCKET: &str = "ELASTOS_TEST_HOSTED_PEER_SOCKET";
+        if let Some(path) = std::env::var_os(SOCKET) {
+            for _ in 0..2 {
+                let mut stream = UnixStream::connect(PathBuf::from(&path)).await.unwrap();
+                // Send nothing. Admission must finish before the first request byte.
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+            return;
+        }
+        let fixture = streamed_reply_fixture().await;
+        let home = fixture.dir.path();
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        ));
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = UnixListener::bind(sockets.path().join("start")).unwrap();
+        let err = start(listener, bridge.clone(), home.to_owned()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "model identity changed");
+
+        let path = sockets.path().join("peer");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("broker_identifies_the_connecting_child_and_refuses_an_unbound_caller")
+            .env(SOCKET, &path)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().unwrap();
+        assert_ne!(child_pid, std::process::id());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for expected in [std::process::id(), child_pid] {
+                let (stream, _) = listener.accept().await.unwrap();
+                assert_eq!(peer_pid(&stream).unwrap(), child_pid);
+                let err = handle(stream, &bridge, (expected, 1), home)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "wrong model client");
+            }
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
+        let sink = fixture.sink.into_std().unwrap();
+        assert_eq!(sink.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
     async fn read_upstream_request(socket: &mut tokio::net::TcpStream) {
         let mut bytes = vec![0u8; 4096];
         let _ = socket.read(&mut bytes).await.unwrap();
@@ -3431,20 +3704,38 @@ mod tests {
         assert!(current_grant(dir.path(), &other, &destination).is_err());
     }
 
+    enum BrokerCase {
+        TextV1,
+        TextV2,
+        #[cfg(target_os = "linux")]
+        OtherPid,
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn confined_broker_rejects_changed_prompt_for_active_run() {
-        confined_broker_text_fixture(false).await;
+        confined_broker_text_fixture(BrokerCase::TextV1).await;
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn confined_broker_text_v2_preserves_exact_conversation() {
-        confined_broker_text_fixture(true).await;
+        confined_broker_text_fixture(BrokerCase::TextV2).await;
     }
 
-    #[cfg(target_os = "macos")]
-    async fn confined_broker_text_fixture(v2: bool) {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_broker_refuses_a_different_pid_before_reading() {
+        confined_broker_text_fixture(BrokerCase::OtherPid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_broker_admits_the_provider_and_stops_after_shutdown() {
+        confined_broker_text_fixture(BrokerCase::TextV1).await;
+    }
+
+    async fn confined_broker_text_fixture(case: BrokerCase) {
+        let v2 = matches!(case, BrokerCase::TextV2);
         let heavy = crate::test_support::enter_heavy_test().await;
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
@@ -3550,7 +3841,12 @@ mod tests {
         )
         .unwrap();
         let script = base.join("hosted-effect-probe");
-        assert!(std::process::Command::new("/usr/bin/clang")
+        let compiler = if cfg!(target_os = "macos") {
+            "/usr/bin/clang"
+        } else {
+            "cc"
+        };
+        assert!(std::process::Command::new(compiler)
             .args(["-O2", "-Wall", "-Wextra", "-o"])
             .arg(&script)
             .arg(&source)
@@ -3560,9 +3856,10 @@ mod tests {
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
             extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
+                "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
+        #[cfg(target_os = "macos")]
         let (bridge, _, _, confined_config, hosted_listener) =
             crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
                 &crate::test_support::fixture_executable(&script),
@@ -3570,6 +3867,20 @@ mod tests {
             ))
             .await
             .unwrap();
+        #[cfg(target_os = "linux")]
+        let (bridge, hosted_listener, hosted_socket) = {
+            let (bridge, _, _, _) = crate::test_support::on_provider_runtime(
+                ProviderBridge::spawn_confined_model_linux(
+                    &crate::test_support::fixture_executable(&script),
+                    config,
+                ),
+            )
+            .await
+            .unwrap();
+            let path = base.join("hosted.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            (bridge, listener, path.to_str().unwrap().to_owned())
+        };
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         let dir_hold = dir.clone();
@@ -3577,6 +3888,26 @@ mod tests {
         heavy.on_release(async move {
             settling.shutdown().await.expect("test provider cleanup");
         });
+        #[cfg(target_os = "linux")]
+        if matches!(case, BrokerCase::OtherPid) {
+            let identity = bridge.confined_model_identity().unwrap();
+            let _client = UnixStream::connect(&hosted_socket).await.unwrap();
+            let (stream, _) = hosted_listener.accept().await.unwrap();
+            assert_eq!(peer_pid(&stream).unwrap(), std::process::id());
+            assert_ne!(identity.0, std::process::id());
+            let result = handle(stream, &bridge, identity, dir.path());
+            let error = tokio::time::timeout(Duration::from_secs(2), result)
+                .await
+                .expect("the broker waited for request bytes")
+                .unwrap_err();
+            assert_eq!(bridge.confined_model_identity(), Some(identity));
+            bridge.shutdown().await.unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "wrong model client");
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let owners_before_start = Arc::strong_count(&bridge);
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
         bridge
             .send_raw(&json!({"op":"runs_create","offer_id":offer_id,
@@ -3615,6 +3946,7 @@ mod tests {
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
             }
         });
+        #[cfg(target_os = "macos")]
         let hosted_socket = confined_config.extra["runtime_hosted_socket"]
             .as_str()
             .unwrap();
@@ -3697,7 +4029,24 @@ mod tests {
             serde_json::from_str(captured.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["messages"], messages);
         sink_task.abort();
+        #[cfg(target_os = "linux")]
+        assert!(Arc::strong_count(&bridge) > owners_before_start);
         bridge.shutdown().await.unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(bridge.confined_model_identity(), None);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&bridge) > owners_before_start {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("broker still holds the bridge after shutdown");
+            assert_eq!(
+                UnixStream::connect(hosted_socket).await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3806,7 +4155,7 @@ mod tests {
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
             extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
+                "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =

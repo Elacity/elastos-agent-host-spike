@@ -39,7 +39,14 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
         return Ok(());
     }
     crate::auth::verify_auth_audit_chain_ready(data_dir)?;
-    verify_principal_roots_ready_and_report(data_dir)
+    verify_principal_roots_ready_and_report(data_dir)?;
+    #[cfg(unix)]
+    if cfg!(feature = "passphrase-unlock")
+        && crate::auth::reads::archive_key_state(data_dir)?.locked
+    {
+        eprintln!("[gateway] Home is locked. Unlock Home to open protected files.");
+    }
+    Ok(())
 }
 
 pub fn verify_auth_audit_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -294,6 +301,7 @@ where
                 &sup,
                 supervisor::SupervisorRequest::LaunchCapsule {
                     name: cap.clone(),
+                    admitted_cid: None,
                     guest_payload: serde_json::json!({}),
                     interactive: false,
                     capsule_args: Vec::new(),
