@@ -939,9 +939,7 @@ pub fn bind_object_bridge(
     use elastos_runtime::provider::bridge::BridgeError;
     let dir = data_dir.to_owned();
     let admit = move |line: String| {
-        object_line(&dir, &line)
-            .map(|line| Box::new(line) as elastos_runtime::provider::bridge::ObjectLine)
-            .map_err(|e| provider_error_from("library_error", &e).to_string())
+        object_line(&dir, &line).map_err(|e| provider_error_from("library_error", &e).to_string())
     };
     bridge
         .object_admission
@@ -949,7 +947,11 @@ pub fn bind_object_bridge(
         .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
 }
 
-fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+#[cfg(any(unix, test))]
+fn object_line(
+    data_dir: &Path,
+    line: &str,
+) -> anyhow::Result<elastos_runtime::provider::bridge::ObjectLine> {
     use crate::auth::{self, ResolvedPrincipalRoot};
     use ObjectProviderRequest as Op;
     let mut request: Value = serde_json::from_str(line)?;
@@ -958,23 +960,28 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
     let mut key = None;
-    // List and stat normally compute content hashes and read publication
-    // records. A locked Home supplies only filesystem metadata.
+    let mut parent_lifecycle = None;
+    let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
+    // A wrapped Home always takes its key from the vault. Locking after
+    // this snapshot makes key acquisition return HomeLockedError too.
     #[cfg(unix)]
-    let locked = auth::reads::archive_key_state(data_dir)?.locked;
+    let archive = protection
+        .as_ref()
+        .map(|_| auth::reads::archive_key_state(data_dir))
+        .transpose()?;
+    #[cfg(unix)]
+    let locked = archive.as_ref().is_some_and(|state| state.locked);
     #[cfg(not(unix))]
     let locked = false;
     let access = if matches!(op, Op::Roots { .. })
         || locked && matches!(op, Op::List { .. } | Op::Stat { .. })
     {
         json!({"mode":"metadata"})
-    } else if let Some(protection) =
-        auth::load_principal_root_protection(data_dir, principal, root)?
-    {
+    } else if let Some(protection) = protection {
         #[cfg(unix)]
         if locked {
             return Err(crate::home_key_custody::HomeLockedError.into());
-        } else if !crate::HomeKeyVault::is_unlocked(data_dir) {
+        } else if archive.is_some_and(|state| state.wrapped_path.is_none()) {
             use std::os::unix::fs::PermissionsExt;
             let path = data_dir.join("ElastOS/System/Auth/recovery-archive.key");
             anyhow::ensure!(
@@ -988,9 +995,7 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
         ));
         json!({"mode":"protected","data_key_id":protection.data_key_id})
     } else {
-        if crate::api::gateway::home_launch_auth_data_dir(data_dir) != data_dir {
-            return Err(auth::ProtectedRecordKeptElsewhere.into());
-        }
+        parent_lifecycle = auth::reads::guard_child_root(data_dir, principal, root)?;
         json!({"mode":"stored_unprotected"})
     };
     request["_runtime_object_authority"] = json!({
@@ -1010,12 +1015,87 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
         }
         wire.push_str(r#""}"#);
     }
-    Ok(wire)
+    Ok(elastos_runtime::provider::bridge::ObjectLine {
+        wire: Box::new(wire),
+        parent_lifecycle: parent_lifecycle.map(|guard| Box::new(guard) as Box<dyn Send>),
+    })
 }
 
-/// Consume the private pipe buffer before dispatch.
-pub fn parse_object_line(line: String) -> serde_json::Result<Value> {
-    serde_json::from_str(&zeroize::Zeroizing::new(line))
+/// Bypass StdinLock's process-wide buffer. The Unix object fence permits
+/// reading the inherited pipe but does not permit duplicating its descriptor.
+pub fn read_object_stdin(
+    dispatch: impl FnMut(serde_json::Result<Value>) -> bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        struct Pipe;
+        impl std::io::Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(nix::unistd::read(std::io::stdin(), buf)?)
+            }
+        }
+        read_object_pipe(Pipe, dispatch)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let handle = std::io::stdin().as_handle().try_clone_to_owned()?;
+        read_object_pipe(std::fs::File::from(handle), dispatch)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dispatch;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Read the private pipe without leaving consumed bytes in a buffered reader.
+/// The callback returns false on shutdown or when the reply pipe closes.
+#[cfg(any(unix, windows))]
+fn read_object_pipe(
+    mut input: impl std::io::Read,
+    mut dispatch: impl FnMut(serde_json::Result<Value>) -> bool,
+) -> std::io::Result<()> {
+    use zeroize::{Zeroize, Zeroizing};
+    let mut buffer = Zeroizing::new(vec![0u8; 8192]);
+    let mut used = 0;
+    loop {
+        if used == buffer.len() {
+            // Growing in place could abandon a partially received key.
+            let mut larger = Zeroizing::new(vec![0; used * 2]);
+            larger[..used].copy_from_slice(&buffer);
+            buffer = larger;
+        }
+        let n = match input.read(&mut buffer[used..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        // As with lines(), deliver a final record without a trailing newline.
+        if n == 0 {
+            buffer[used] = b'\n';
+        }
+        let end = used + n.max(1);
+        let mut start = 0;
+        for i in used..end {
+            if buffer[i] == b'\n' {
+                let line = &mut buffer[start..=i];
+                let request = (!line.trim_ascii().is_empty()).then(|| serde_json::from_slice(line));
+                line.zeroize();
+                if request.is_some_and(|request| !dispatch(request)) {
+                    return Ok(());
+                }
+                start = i + 1;
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        used = end - start;
+        if start != 0 {
+            buffer.copy_within(start..end, 0);
+            buffer[used..end].zeroize();
+        }
+    }
 }
 
 /// In-process fixtures take the same admission step as the object pipe.
@@ -1023,7 +1103,7 @@ pub fn parse_object_line(line: String) -> serde_json::Result<Value> {
 pub(crate) fn test_object_request(data_dir: &Path, request: &Value) -> Value {
     match object_line(data_dir, &request.to_string()) {
         Ok(line) => {
-            handle_object_provider_raw_request(data_dir, serde_json::from_str(&line).unwrap())
+            handle_object_provider_raw_request(data_dir, serde_json::from_str(&line.wire).unwrap())
         }
         Err(e) => provider_error_from("library_error", &e),
     }

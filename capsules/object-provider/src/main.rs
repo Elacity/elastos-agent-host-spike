@@ -5,7 +5,7 @@
 //! provider process.
 
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -142,27 +142,14 @@ fn response_error(code: &str, message: &str) -> Value {
     })
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     #[cfg(unix)]
     std::env::set_var("ELASTOS_OBJECT_HELPER", "1");
     eprintln!("object-provider: starting v{PROVIDER_VERSION}");
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut provider = ObjectProviderProcess::new();
-
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(err) => {
-                eprintln!("object-provider read error: {err}");
-                break;
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let request = match elastos_server::library::parse_object_line(line) {
+    elastos_server::library::read_object_stdin(|line| {
+        let request = match line {
             Ok(request) => request,
             Err(err) => response_error("invalid_request", &err.to_string()),
         };
@@ -177,19 +164,27 @@ fn main() {
         if writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).is_err()
             || stdout.flush().is_err()
         {
-            break;
+            return false;
         }
-        if is_shutdown {
-            break;
-        }
-    }
-
+        !is_shutdown
+    })?;
     eprintln!("object-provider: exiting");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_pipe_bypasses_persistent_stdin_buffer() {
+        let source = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(!source.contains("stdin.lock()"));
+        assert!(source.contains("read_object_stdin("));
+    }
 
     #[test]
     fn rejects_requests_before_init() {

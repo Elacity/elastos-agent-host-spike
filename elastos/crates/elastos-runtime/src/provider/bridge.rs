@@ -135,7 +135,10 @@ pub struct ProviderBridge {
 
 /// The server owns the request line and can wipe it after the pipe write.
 /// An admission refusal supplies a local reply instead of a line to send.
-pub type ObjectLine = Box<dyn std::ops::Deref<Target = String> + Send>;
+pub struct ObjectLine {
+    pub wire: Box<dyn std::ops::Deref<Target = String> + Send>,
+    pub parent_lifecycle: Option<Box<dyn Send>>,
+}
 pub type ObjectAdmission = dyn Fn(String) -> Result<ObjectLine, String> + Send + Sync;
 
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
@@ -2974,16 +2977,19 @@ impl ProviderBridge {
                 if action_traced {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
-                if let Some(admit) = admission.filter(|_| op != "shutdown") {
+                // Wipe the wire after writing. Hold parent activation until the helper replies.
+                let _parent_lifecycle = if let Some(admit) = admission.filter(|_| op != "shutdown") {
                     let line = match tokio::task::spawn_blocking(move || admit(json)).await
                         .map_err(|err| BridgeError::TaskJoin(err.to_string()))? {
                         Ok(line) => line,
                         Err(reply) => return Ok(reply),
                     };
-                    io.writer.write_all(line.as_bytes()).await.map_err(BridgeError::Io)?;
+                    io.writer.write_all(line.wire.as_bytes()).await.map_err(BridgeError::Io)?;
+                    line.parent_lifecycle
                 } else {
                     io.writer.write_all(json.as_bytes()).await.map_err(BridgeError::Io)?;
-                }
+                    None
+                };
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);

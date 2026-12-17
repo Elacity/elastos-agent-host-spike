@@ -1580,3 +1580,165 @@ fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
     }
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
+
+#[test]
+fn object_line_is_only_built_for_unix_or_tests() {
+    let source = include_str!("../library.rs");
+    let (before, _) = source.split_once("fn object_line(").unwrap();
+    assert!(before.trim_end().ends_with("#[cfg(any(unix, test))]"));
+}
+
+#[test]
+fn object_bridge_refuses_caller_keys_before_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_human_principal(home.path(), principal).localhost_root;
+    let uri = format!("{root}/Documents/file.txt");
+    let path = seed(home.path(), &uri, b"kept");
+    let mut request = json!({"op":"write","principal_id":principal,"uri":uri,"data":"bmV3"});
+    for field in ["data_key", "_runtime_object_dek"] {
+        request[field] = json!("ab".repeat(32));
+        let reply = test_object_request(home.path(), &request);
+        assert_eq!(reply["status"], "error");
+        let err = object_line(home.path(), &request.to_string())
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        request.as_object_mut().unwrap().remove(field);
+    }
+    assert_eq!(test_object_request(home.path(), &request)["status"], "ok");
+}
+
+#[test]
+fn object_helper_protects_legacy_plaintext_with_bound_key() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/legacy.txt", protection.localhost_root);
+    let path = seed(home.path(), &uri, b"legacy");
+    let request = json!({"op":"read","principal_id":principal,"uri":uri});
+    let line = object_line(home.path(), &request.to_string()).unwrap();
+    let raw = || serde_json::from_str(&line.wire).unwrap();
+    make_auth_unreadable(home.path());
+    let read = || handle_object_provider_raw_request(home.path(), raw());
+    let first = read();
+    assert_eq!(first["status"], "ok", "{first}");
+    assert_eq!(decoded(&first["data"]), b"legacy");
+    let sealed = std::fs::read(&path).unwrap();
+    let envelope: Value = serde_json::from_slice(&sealed).unwrap();
+    assert_eq!(envelope["data_key_id"], protection.data_key_id);
+    assert_eq!(decoded(&read()["data"]), b"legacy");
+    assert_eq!(std::fs::read(&path).unwrap(), sealed);
+    let mut damaged = envelope;
+    damaged["data_key_id"] = json!("pdek:00000000000000000000000000000000");
+    let damaged = serde_json::to_vec(&damaged).unwrap();
+    std::fs::write(&path, &damaged).unwrap();
+    assert_eq!(read()["status"], "error");
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    let large = crate::auth::MAX_MIGRATION_OBJECT_BYTES + 1;
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(large)
+        .unwrap();
+    assert_eq!(read()["status"], "error");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), large);
+}
+
+#[test]
+fn child_object_requests_follow_parent_root_protection() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_human_principal(child.path(), principal).localhost_root;
+    let uri = format!("{root}/Documents/file.txt");
+    let path = seed(child.path(), &uri, b"kept");
+    let write = json!({"op":"write","principal_id":principal,"uri":uri,"data":"bmV3"});
+    let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+    let call = |request: &Value| test_object_request(child.path(), request);
+    assert_eq!(call(&write)["status"], "error");
+    crate::auth::prepare_principal_root_lifecycle(parent.path()).unwrap();
+    let admitted = object_line(child.path(), &write.to_string()).unwrap();
+    assert!(object_line(child.path(), &write.to_string()).is_err());
+    drop(admitted);
+    let reply = call(&write);
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    for op in ["read", "stat", "list"] {
+        let target = if op == "list" { &root } else { &uri };
+        let reply = call(&json!({"op":op,"principal_id":principal,"uri":target}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+    }
+    crate::auth::store_test_principal_root_protection(parent.path(), principal);
+    std::fs::write(&path, b"kept").unwrap();
+    assert_eq!(call(&write)["status"], "error");
+    assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn locked_home_preserves_unprotected_object_access() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    elastos_identity::load_or_create_did(home.path()).unwrap();
+    crate::HomeKeyVault::unlock_for_test(home.path()).unwrap();
+    let root = crate::auth::store_test_human_principal(home.path(), principal).localhost_root;
+    let protected =
+        crate::auth::store_test_principal_root_protection(home.path(), "person:local:bob");
+    crate::HomeKeyVault::lock(home.path());
+    for op in ["list", "stat"] {
+        let request = json!({"op":op,"principal_id":principal,"uri":root});
+        let line = object_line(home.path(), &request.to_string()).unwrap();
+        let raw: Value = serde_json::from_str(&line.wire).unwrap();
+        assert_eq!(
+            raw["_runtime_object_authority"]["access"]["mode"],
+            "stored_unprotected"
+        );
+        let request =
+            json!({"op":op,"principal_id":protected.principal_id,"uri":protected.localhost_root});
+        let line = object_line(home.path(), &request.to_string()).unwrap();
+        let raw: Value = serde_json::from_str(&line.wire).unwrap();
+        assert_eq!(
+            raw["_runtime_object_authority"]["access"]["mode"],
+            "metadata"
+        );
+        assert!(raw.get("_runtime_object_dek").is_none());
+    }
+    let uri = format!("{}/file.txt", protected.localhost_root);
+    let request = json!({"op":"read","principal_id":protected.principal_id,"uri":uri});
+    assert_eq!(
+        test_object_request(home.path(), &request)["code"],
+        "home_locked"
+    );
+}
+
+#[test]
+fn pipe_wipes_consumed_bytes_before_reuse() {
+    use std::io;
+    struct Pipe(std::io::Cursor<Vec<u8>>);
+    impl io::Read for Pipe {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            assert!(dst.iter().all(|byte| *byte == 0));
+            self.0.read(dst)
+        }
+    }
+    // Split a key across a buffer growth, then deliver a bad record,
+    // an empty line and a final request without a newline.
+    let mut bytes = vec![b' '; 8160];
+    let key = "ab".repeat(32);
+    bytes.extend_from_slice(format!(r#"{{"_runtime_object_dek":"{key}"}}"#).as_bytes());
+    bytes.extend_from_slice(b"\r\n{bad}\n\n{}");
+    let mut count = 0;
+    read_object_pipe(Pipe(io::Cursor::new(bytes)), |line| {
+        match count {
+            0 => assert_eq!(line.unwrap()["_runtime_object_dek"], key),
+            1 => assert!(line.is_err()),
+            2 => assert_eq!(line.unwrap(), json!({})),
+            _ => panic!("unexpected record"),
+        }
+        count += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(count, 3);
+}
