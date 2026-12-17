@@ -149,7 +149,21 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
         }
     };
     match installed_apps(data_dir) {
-        Ok(apps) => capsules.extend(apps),
+        Ok(mut apps) => {
+            // A name-only Home request cannot choose between two publishers
+            // or replace a built-in target with an installed bundle.
+            let mut names = BTreeMap::new();
+            for row in capsules.iter().chain(&apps) {
+                *names.entry(row.name.clone()).or_insert(0) += 1;
+            }
+            for row in &mut apps {
+                if names[&row.name] > 1 || launch_targets.contains_key(&row.name) {
+                    row.launchable = false;
+                    row.launch_target = None;
+                }
+            }
+            capsules.extend(apps);
+        }
         Err(error) => tracing::warn!(%error, "Installed app catalog unavailable"),
     }
     capsules.sort_by(|left, right| {
@@ -295,8 +309,21 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
             &BTreeMap::new(),
             &BTreeMap::new(),
         );
-        let revoked =
-            revocations.contains_key(&(app.publisher_did.clone(), app.active_cid.clone()));
+        let notice = revocations.get(&(app.publisher_did.clone(), app.active_cid.clone()));
+        let revoked = notice.is_some();
+        row.launchable = !revoked;
+        if let Some((withdrawal, _)) = notice {
+            row.description = format!("Revoked by publisher: {}", withdrawal.reason);
+        } else {
+            row.launch_target = Some(app.app_name);
+            row.route = Some(String::new());
+            if let Some(update) = &app.pending_update {
+                row.description = format!(
+                    "Review the permissions for version {} in Inbox.",
+                    update.version
+                );
+            }
+        }
         row.revoked = Some(revoked);
         row.update_pending = Some(app.pending_update.is_some());
         row.active_cid = Some(app.active_cid.clone());
@@ -1121,9 +1148,9 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     pub(in crate::api::gateway) window_policy: Option<elastos_common::CapsuleWindowPolicy>,
     pub(in crate::api::gateway) version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    active_cid: Option<String>,
+    pub(in crate::api::gateway) active_cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    revoked: Option<bool>,
+    pub(super) revoked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_pending: Option<bool>,
     pub(in crate::api::gateway) title: String,

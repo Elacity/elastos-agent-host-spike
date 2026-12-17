@@ -132,7 +132,25 @@ pub(super) async fn home_launch(
         .await
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
-    if target_summary.is_none() || installed_target {
+    let mut active_cid = None;
+    if target_summary.is_none() && !installed_target {
+        let catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let mut apps = catalog
+            .capsules
+            .iter()
+            .filter(|row| row.active_cid.is_some());
+        if let Some(row) = apps.find(|row| row.name == target) {
+            if !row.launchable {
+                let body = serde_json::json!({"error":row.description});
+                return Err((StatusCode::FORBIDDEN, Json(body)));
+            }
+            active_cid = row.active_cid.clone();
+            target_summary = home_targets_from_catalog(&catalog)
+                .into_iter()
+                .find(|app| app.target == target);
+        }
+    }
+    if active_cid.is_none() && (target_summary.is_none() || installed_target) {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let required = target_summary.is_none() && !installed_target;
@@ -222,8 +240,16 @@ pub(super) async fn home_launch(
         target_summary.target.as_str(),
         &context,
         document.as_ref(),
+        active_cid.as_deref(),
     )
     .await;
+    if let Some(refusal) = launch
+        .as_ref()
+        .filter(|outcome| outcome.status == "bundle_revoked")
+    {
+        let body = serde_json::json!({"code":refusal.status,"error":refusal.detail});
+        return Err((StatusCode::FORBIDDEN, Json(body)));
+    }
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -294,6 +320,9 @@ pub(super) fn append_home_launch_token(
     query: &BTreeMap<String, String>,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
+    if route.is_empty() {
+        return Ok(String::new());
+    }
     let token = issue_home_projection_launch_token_with_context(
         data_dir,
         selected_resource,
@@ -606,7 +635,33 @@ pub(super) async fn launch_runtime_backed_home_target(
     target: &str,
     context: &HomeLaunchTokenContext,
     document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    active_cid: Option<&str>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
+    if let Some(cid) = active_cid {
+        let result = async {
+            let actor = format!("bundle:{cid}");
+            let grant =
+                issue_home_projection_launch_token_with_context(data_dir, target, &actor, context)?;
+            let request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            #[cfg(all(test, unix))]
+            if let Ok((app, token)) = crate::bundle_start_tests::APP_RUNTIME.try_with(Clone::clone)
+            {
+                use crate::bundle_start_tests::http;
+                let json = request.to_string();
+                let (status, body) =
+                    http(&app, &token, "POST", "/api/capsules", None, Some(&json)).await;
+                return runtime_launch_response(status, &body);
+            }
+            crate::runtime_control::ensure_runtime_for_home(data_dir).await?;
+            send_runtime_capsule_launch(data_dir, request).await
+        }
+        .await;
+        return Some(result.unwrap_or_else(|_| GatewayRuntimeLaunchOutcome {
+            status: "failed".into(),
+            capsule_id: None,
+            detail: Some("Runtime could not start this app.".into()),
+        }));
+    }
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
@@ -766,11 +821,27 @@ async fn send_runtime_capsule_launch(
         .send()
         .await?;
     let status = response.status();
+    runtime_launch_response(status, &response.text().await?)
+}
+
+fn runtime_launch_response(
+    status: StatusCode,
+    text: &str,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
+    if status == StatusCode::FORBIDDEN {
+        let error: serde_json::Value = serde_json::from_str(text)?;
+        if error["code"] == "bundle_revoked" {
+            return Ok(GatewayRuntimeLaunchOutcome {
+                status: "bundle_revoked".into(),
+                capsule_id: None,
+                detail: error["error"].as_str().map(str::to_owned),
+            });
+        }
+    }
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
         anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
     }
-    let payload = response.json::<GatewayRuntimeLaunchResponse>().await?;
+    let payload: GatewayRuntimeLaunchResponse = serde_json::from_str(text)?;
     Ok(GatewayRuntimeLaunchOutcome {
         status: "launched".to_string(),
         capsule_id: Some(payload.id),
@@ -2879,7 +2950,8 @@ mod tests {
                 .is_none()
         );
         let outcome =
-            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None).await;
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None, None)
+                .await;
         let outcome = outcome.expect("a named launch refusal");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
@@ -2928,7 +3000,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None, None)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
