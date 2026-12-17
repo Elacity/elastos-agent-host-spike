@@ -2673,7 +2673,13 @@ fn resource_invoke_dispatch(
         .ok_or_else(|| "resource_invoke missing operation".to_string())?;
     refuse_unoffered_v2_read(operation, request, uri, principal_id, data_dir)?;
     let operation = operation.to_string();
-    let uri = scope_current_user_alias(uri, principal_id, data_dir)?;
+    // Check both names independently: a body path can replace the invoke URI.
+    let scope_path = |path: &str| -> Result<String, String> {
+        let scoped = scope_current_user_alias(path, principal_id, data_dir)?;
+        reject_localhost_parent_segments(&scoped)?;
+        Ok(scoped)
+    };
+    let uri = scope_path(uri)?;
 
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
@@ -2722,7 +2728,7 @@ fn resource_invoke_dispatch(
             object.remove("token");
         }
         let path = match body.get("path").and_then(|value| value.as_str()) {
-            Some(path) => scope_current_user_alias(path, principal_id, data_dir)?,
+            Some(path) => scope_path(path)?,
             None => uri.to_string(),
         };
         body["path"] = serde_json::Value::String(path);
@@ -4270,28 +4276,21 @@ fn scope_current_user_alias(
         return Ok(uri_or_resource.to_string());
     };
 
-    // A parent spelling that collapses to an area root is invalid here. A
-    // plain area root reaches the manifest ceiling first, so a launched agent
-    // receives the same refusal as any other name beyond its own grant.
-    if let Err(message) = reject_localhost_user_area_root(&rooted) {
-        if message == "localhost paths cannot contain .." {
-            return Err(message);
-        }
-        let area = rooted
-            .trim_start_matches("localhost://")
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        return Ok(format!("localhost://{area}"));
-    }
-
-    // A5-S3a-2: the stored record's kind picks the one root area a principal may use.
+    // Only user areas need alias scoping. Other roots keep their literal
+    // segments for the manifest check, then the traversal guard before grant.
     let Some(area) = ["Users", "UsersAI"]
         .into_iter()
         .find(|area| rooted.starts_with(&format!("localhost://{area}/")))
     else {
         return Ok(rooted);
     };
+    // A parent segment must never become a bare area or a principal alias.
+    reject_localhost_parent_segments(&rooted)?;
+    if reject_localhost_user_area_root(&rooted).is_err() {
+        return Ok(format!("localhost://{area}"));
+    }
+
+    // A5-S3a-2: the stored record's kind picks the one root area a principal may use.
     let alias = format!("localhost://{area}/self");
     let is_alias = rooted == alias || rooted.starts_with(&format!("{alias}/"));
     let Some(principal_id) = principal_id else {
@@ -8501,6 +8500,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn resource_invoke_refuses_parent_segments_in_either_path() {
+        let safe = "localhost://Public/allowed.txt";
+        for parent in [
+            "localhost://Public/../outside.txt",
+            "localhost://Public/.. /",
+        ] {
+            for (uri, path) in [(parent, safe), (safe, parent)] {
+                let request = serde_json::json!({
+                    "uri": uri, "operation": "read", "body": {"path": path}
+                });
+                let error = resource_invoke_dispatch(&request, None, None)
+                    .err()
+                    .expect("each invoke path must be safe independently");
+                assert_eq!(error.code, "invalid_resource_invoke");
+                assert_eq!(error.message, "localhost paths cannot contain ..");
+            }
+        }
+    }
+
+    #[test]
     fn resource_invoke_dispatch_rejects_unscoped_current_user_alias() {
         let result = resource_invoke_dispatch(
             &serde_json::json!({
@@ -12173,6 +12192,57 @@ pub(crate) mod tests {
         let requests = provider.requests().await;
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["path"], principal_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launched_agent_parent_path_is_refused_at_the_manifest_ceiling() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = "person:local:owner";
+        crate::auth::store_test_human_principal(home.path(), owner);
+        let agent = crate::agents::tests::plant_for_dispatch(home.path(), owner, owner);
+        let (mut ctx, provider) = submit_plan_bridge(home.path(), &agent).await;
+        let resource = "localhost://Public/../../outside.txt";
+        let line = serde_json::json!({
+            "id": 43,
+            "request": {"type": "request_capability", "resource": resource, "action": "read"}
+        })
+        .to_string();
+
+        // Even an exact manifest entry cannot turn a parent path into a grant.
+        for (bound, code, message) in [
+            (
+                "localhost://Public/allowed/*",
+                "manifest_capability_denied",
+                format!("capsule manifest does not declare authority for {resource}"),
+            ),
+            (
+                resource,
+                "principal_context_required",
+                "localhost paths cannot contain ..".to_string(),
+            ),
+        ] {
+            ctx.manifest_capabilities = vec![bound.into()];
+            let attached = handle_remote_request_with_audit_dir(
+                &line,
+                "http://127.0.0.1:12345",
+                "client-token",
+                &ctx.capsule_id,
+                &ctx.manifest_capabilities,
+                Some(&agent),
+                Some(home.path()),
+            )
+            .await
+            .unwrap();
+            let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+            for reply in [attached, local] {
+                assert_eq!(reply["response"]["type"], "error");
+                assert_eq!(reply["response"]["code"], code, "{reply}");
+                assert_eq!(reply["response"]["message"], message);
+            }
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+            assert!(provider.requests().await.is_empty());
+        }
     }
 
     #[tokio::test]
