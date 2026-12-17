@@ -1100,13 +1100,23 @@ struct SignedArchiveRepairRestart {
 }
 
 struct CutoverBoot {
+    // enter_browser_home resolves the data directory before scheduling repair.
     data: PathBuf,
     native_refused: bool,
 }
 
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum RestartSignal {
+    WaitingForGateway,
+    Armed,
+    Sent,
+    Stopping,
+}
+
 struct HomeRestart {
     #[cfg(unix)]
-    armed: bool,
+    signal: RestartSignal,
     boot: Option<CutoverBoot>,
     restart: Option<SignedArchiveRepairRestart>,
 }
@@ -1114,7 +1124,7 @@ struct HomeRestart {
 static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
     std::sync::Mutex::new(HomeRestart {
         #[cfg(unix)]
-        armed: false,
+        signal: RestartSignal::WaitingForGateway,
         boot: None,
         restart: None,
     });
@@ -1129,8 +1139,12 @@ fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
 // provider that failed admission on this boot still needs a fresh registry.
 #[cfg(unix)]
 pub(crate) fn native_provider_refused_at_boot(data: &Path) {
+    // Provider admission uses the configured path, which can include symlinks.
+    let Ok(data) = fs::canonicalize(data) else {
+        return;
+    };
     let mut state = home_restart();
-    if state.armed {
+    if state.signal != RestartSignal::WaitingForGateway {
         return;
     }
     if let Some(boot) = state.boot.as_mut().filter(|boot| boot.data == data) {
@@ -1142,11 +1156,11 @@ pub(crate) fn native_provider_refused_at_boot(data: &Path) {
 impl HomeRestart {
     // Signal once when both the gateway and the repaired Home are ready.
     fn signal_if_ready(&mut self) -> Result<()> {
-        if self.armed && self.restart.is_some() {
+        if self.signal == RestartSignal::Armed && self.restart.is_some() {
             if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            self.armed = false;
+            self.signal = RestartSignal::Sent;
         }
         Ok(())
     }
@@ -1156,8 +1170,22 @@ impl HomeRestart {
 #[cfg(unix)]
 pub(crate) fn arm_home_restart_signal() -> Result<()> {
     let mut state = home_restart();
-    state.armed = true;
+    if state.signal == RestartSignal::WaitingForGateway {
+        state.signal = RestartSignal::Armed;
+    }
     state.signal_if_ready()
+}
+
+/// Only the repair's own TERM authorizes exec after the gateway drains.
+#[cfg(unix)]
+pub(crate) fn home_shutdown_started(signal: tokio::signal::unix::SignalKind) {
+    let mut state = home_restart();
+    if signal == tokio::signal::unix::SignalKind::terminate() && state.signal == RestartSignal::Sent
+    {
+        return;
+    }
+    state.signal = RestartSignal::Stopping;
+    state.restart = None;
 }
 
 /// Home-ready wait plus the post-journal lock attempts. The v2 controller
@@ -1274,6 +1302,10 @@ fn request_home_restart_after_archive_repair(
     let checksum = format!("sha256:{}", installed.binary_sha256);
     {
         let mut slot = home_restart();
+        #[cfg(unix)]
+        if matches!(slot.signal, RestartSignal::Stopping | RestartSignal::Sent) {
+            return Ok(());
+        }
         slot.restart = Some(SignedArchiveRepairRestart {
             binary: binary.to_path_buf(),
             checksum,

@@ -10132,21 +10132,45 @@ async fn signed_archive_repair_queued_before_arming_signals_home() {
 
 #[tokio::test]
 async fn a_cutover_with_every_archive_already_in_place_does_not_restart() {
-    check_cutover_restart(false).await;
+    check_cutover_restart(Cutover::Intact).await;
 }
 
 #[tokio::test]
 async fn a_cutover_that_repairs_one_archive_restarts_once_through_the_armed_sigterm_drain() {
-    check_cutover_restart(true).await;
+    check_cutover_restart(Cutover::Repair).await;
 }
 
-async fn check_cutover_restart(missing: bool) {
+#[tokio::test]
+async fn a_cutover_remembers_a_boot_refusal_through_a_symlinked_ancestor() {
+    check_cutover_restart(Cutover::RestoredByUpdater).await;
+}
+
+#[tokio::test]
+async fn a_cutover_stops_on_sigterm_during_repair() {
+    check_cutover_restart(Cutover::Stop(libc::SIGTERM)).await;
+}
+
+#[tokio::test]
+async fn a_cutover_stops_on_sigint_during_repair() {
+    check_cutover_restart(Cutover::Stop(libc::SIGINT)).await;
+}
+
+#[derive(Clone, Copy)]
+enum Cutover {
+    Intact,
+    Repair,
+    RestoredByUpdater,
+    Stop(i32),
+}
+
+async fn check_cutover_restart(case: Cutover) {
     use crate::installed_release::tests::{install_signed_localhost_provider, Fixture};
     use crate::setup::release_closure_tests::transport::FILES;
     use tokio::time::timeout;
 
     // Isolate the installation lock, SIGTERM and exec from the test runner.
     const CHILD: &str = "ELASTOS_TEST_CUTOVER_RESTART";
+    let expect_restart = matches!(case, Cutover::Repair | Cutover::RestoredByUpdater);
     let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let root = tempfile::tempdir().unwrap();
         let runtime = root.path().join("runtime");
@@ -10167,7 +10191,7 @@ async fn check_cutover_restart(missing: bool) {
         let boots = fs::read_to_string(fixture.data.join("boots")).unwrap();
         assert_eq!(
             boots,
-            format!("{}\n", child.id()).repeat(if missing { 2 } else { 1 })
+            format!("{}\n", child.id()).repeat(if expect_restart { 2 } else { 1 })
         );
         return;
     };
@@ -10180,7 +10204,10 @@ async fn check_cutover_restart(missing: bool) {
     writeln!(boots, "{}", std::process::id()).unwrap();
     let provider = data.join("bin/localhost-provider");
     if std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() == Ok("1") {
-        assert!(missing);
+        assert!(
+            expect_restart,
+            "Home replaced its image after an external stop"
+        );
         assert!(crate::binaries::AdmittedProvider::admit_path(
             &data,
             "localhost-provider",
@@ -10202,8 +10229,27 @@ async fn check_cutover_restart(missing: bool) {
         .path();
     let archive = fs::read(&cached).unwrap();
     let bytes = fs::read(provider).unwrap();
-    if missing {
+    if !matches!(case, Cutover::Intact) {
         fs::remove_file(&cached).unwrap();
+    }
+    if matches!(case, Cutover::RestoredByUpdater) {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("home");
+        symlink(data.parent().unwrap(), &link).unwrap();
+        let alias = link.join(data.file_name().unwrap());
+        assert_eq!(fs::canonicalize(&alias).unwrap(), data);
+        home_restart().boot = Some(CutoverBoot {
+            data: data.clone(),
+            native_refused: false,
+        });
+        let Err(error) = crate::binaries::AdmittedProvider::admit_path(
+            &alias,
+            "localhost-provider",
+            &alias.join("bin/localhost-provider"),
+        ) else {
+            panic!("admitted the provider without its archive");
+        };
+        assert!(format!("{error:#}").contains("repair"), "{error:#}");
     }
     let files = std::collections::HashMap::from([
         (raw_cid(&archive), archive.clone()),
@@ -10222,14 +10268,36 @@ async fn check_cutover_restart(missing: bool) {
     assert!(timeout(SIGNED_ARCHIVE_REPAIR_POLL, &mut first)
         .await
         .is_err());
+    if matches!(case, Cutover::RestoredByUpdater) {
+        fs::write(&cached, &archive).unwrap();
+    }
     fs::remove_file(journal).unwrap();
+    if let Cutover::Stop(signal) = case {
+        // Hold the writer until the gateway enters drain. The pending repair
+        // then finishes before the gateway returns to the Home entry point.
+        let writer =
+            crate::install_transaction::InstallationGuard::acquire(binary.parent().unwrap())
+                .unwrap();
+        assert!(timeout(SIGNED_ARCHIVE_REPAIR_POLL * 2, &mut first)
+            .await
+            .is_err());
+        assert_eq!(unsafe { libc::kill(libc::getpid(), signal) }, 0);
+        timeout(Duration::from_secs(2), &mut shutdown)
+            .await
+            .expect("gateway missed the external stop");
+        drop(writer);
+    }
     timeout(Duration::from_secs(60), first)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(fs::read(cached).unwrap(), archive);
     let take_plan = || home_restart().restart.take();
-    if missing {
+    if matches!(case, Cutover::Stop(_)) {
+        restart_home_after_signed_archive_repair().unwrap();
+        return;
+    }
+    if expect_restart {
         timeout(Duration::from_secs(2), &mut shutdown)
             .await
             .expect("repair did not signal the armed gateway");

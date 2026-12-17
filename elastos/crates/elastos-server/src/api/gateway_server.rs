@@ -422,10 +422,13 @@ pub(crate) fn shutdown_signal(
         let mut terminate = signal(SignalKind::terminate())?;
         crate::update_controller::arm_home_restart_signal()?;
         Ok(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
-            }
+            let signal = tokio::select! {
+                // A user interrupt takes priority over a queued repair TERM.
+                biased;
+                _ = interrupt.recv() => SignalKind::interrupt(),
+                _ = terminate.recv() => SignalKind::terminate(),
+            };
+            crate::update_controller::home_shutdown_started(signal);
         })
     }
     #[cfg(not(unix))]
