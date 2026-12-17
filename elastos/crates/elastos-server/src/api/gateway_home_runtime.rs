@@ -2578,19 +2578,58 @@ pub async fn record_home_revocations(
 ) -> anyhow::Result<Vec<String>> {
     crate::bundle_revocation::record_revocations(data_dir, notices)?;
     let planes = crate::api::agent_plane::watched_runtimes(data_dir);
+    let dial_remote = planes.is_empty();
     let agents = planes
         .iter()
         .map(|runtime| runtime.stop_revoked_bundles(data_dir));
-    let (home, agents) = tokio::join!(
+    let (home, agents, remote) = tokio::join!(
         enforce_managed_runtime_revocations(data_dir),
         futures_util::future::join_all(agents),
+        enforce_remote_agent_plane(data_dir, dial_remote),
     );
     let mut stopped = home?;
+    stopped.extend(remote?);
     for result in agents {
         stopped.extend(result?);
     }
     stopped.sort();
     Ok(stopped)
+}
+
+async fn enforce_remote_agent_plane(data_dir: &FsPath, dial: bool) -> anyhow::Result<Vec<String>> {
+    if !dial {
+        return Ok(Vec::new());
+    }
+    #[cfg(unix)]
+    {
+        let Some(coords) = crate::api::agent_plane::remote_plane_coords(data_dir)? else {
+            return Ok(Vec::new());
+        };
+        return post_enforce_revocations(&coords.api_url, &coords.attach_secret).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        Ok(Vec::new())
+    }
+}
+
+async fn post_enforce_revocations(
+    api_url: &str,
+    attach_secret: &str,
+) -> anyhow::Result<Vec<String>> {
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let token = home_attach_shell(&client, api_url, attach_secret).await?;
+    Ok(client
+        .post(format!("{api_url}/api/capsules/enforce-revocations"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 /// A surviving child may have missed a stop between the durable write and
@@ -2621,21 +2660,7 @@ pub(super) async fn enforce_managed_runtime_revocations(
         coords.runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
         "Expected the managed Home Runtime"
     );
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
-    let token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
-    Ok(client
-        .post(format!(
-            "{}/api/capsules/enforce-revocations",
-            coords.api_url
-        ))
-        .bearer_auth(token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+    post_enforce_revocations(&coords.api_url, &coords.attach_secret).await
 }
 
 pub(super) async fn home_attach_shell(

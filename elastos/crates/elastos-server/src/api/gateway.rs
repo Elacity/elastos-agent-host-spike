@@ -889,8 +889,6 @@ async fn refresh_home_catalog(
 #[serde(deny_unknown_fields)]
 struct AppInstallRequest {
     cid: String,
-    #[serde(default)]
-    approve_pending: bool,
 }
 
 async fn install_home_app(
@@ -905,14 +903,23 @@ async fn install_home_app(
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let runtime = app_admission_runtime(&dir).await?;
-        if request.approve_pending {
-            app_install::approve_pending_app_update(&runtime, &dir, &request.cid).await
-        } else {
-            app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
-        }
+        app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
     }
     .await;
     match result {
+        Ok(record)
+            if record.active_cid != request.cid
+                && record
+                    .pending_update
+                    .as_ref()
+                    .is_some_and(|pending| pending.cid == request.cid) =>
+        {
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error":"app_update_needs_inbox"})),
+            )
+                .into_response()
+        }
         Ok(record) => Json(record).into_response(),
         Err(error) => {
             let reason = error
@@ -1136,7 +1143,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             "/api/auth/passkey-step-up/cancel",
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
-        .route("/api/home/catalog/refresh", post(refresh_home_catalog))
+        .route(
+            "/api/home/catalog/refresh",
+            post(refresh_home_catalog).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/home/apps", get(list_home_apps))
         .route(
             "/api/home/apps/install",

@@ -481,6 +481,137 @@ async fn revoked_slot_refuses_a_signed_folder() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn catalog_refresh_stops_revoked_agent_on_another_process_plane() -> Result<()> {
+    use crate::api::agent_plane;
+    use crate::api::server::{build_router, ServerConfig};
+    use crate::runtime_control::{write_runtime_coords, RuntimeCoords};
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let data = home.path();
+    let (cli, key, _other, source) = homes(remote, data).await?;
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &cli, remote, &old).await?;
+    let agent = runtime(data).await?;
+    let secret = hex::encode(rand::random::<[u8; 32]>());
+    let audit = Arc::new(AuditLog::new());
+    let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+    let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+    let caps = Arc::new(CapabilityManager::new(
+        store.clone(),
+        audit.clone(),
+        Arc::new(MetricsManager::new()),
+    ));
+    let pending = Arc::new(PendingRequestStore::new(audit));
+    agent
+        .set_provider_registry(
+            Arc::new(ProviderRegistry::new()),
+            caps.clone(),
+            pending.clone(),
+            data.into(),
+        )
+        .await;
+    let user = auth::load_auth_state(data)?.sessions[0]
+        .grant
+        .principal_id
+        .clone();
+    let (handle, _) = agent
+        .start_resident_by_bundle(
+            data,
+            &old.bundle_cid,
+            Some(BridgePrincipal::for_test(&user)),
+        )
+        .await?;
+    wait_capsule_running(&agent, handle.id.as_str()).await;
+    let app = build_router(ServerConfig {
+        runtime: agent.clone(),
+        session_registry: sessions,
+        capability_manager: caps,
+        capability_store: store,
+        pending_store: pending,
+        namespace_store: None,
+        provider_registry: None,
+        audit_log: None,
+        identity_state: None,
+        docs_dir: None,
+        addr: "127.0.0.1:0".into(),
+        capsule_dir: None,
+        data_dir: Some(data.into()),
+        local_apps_dir: Some(data.into()),
+        tls_config: None,
+        supervisor: None,
+        ready_tx: None,
+        attach_secret: Some(secret.clone()),
+        host_helpers: Vec::new(),
+        agents_only: true,
+        listener: None,
+    })?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let local = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let sleeper = std::process::Command::new("sleep").arg("180").spawn()?;
+    let sleeper_pid = sleeper.id();
+    struct Stop {
+        server: tokio::task::JoinHandle<std::io::Result<()>>,
+        sleeper: std::process::Child,
+    }
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.server.abort();
+            let _ = self.sleeper.kill();
+            let _ = self.sleeper.wait();
+        }
+    }
+    let _stop = Stop { server, sleeper };
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .no_proxy()
+        .build()?;
+    let health = format!("http://{local}/api/health");
+    let mut up = false;
+    for _ in 0..50 {
+        if client
+            .get(&health)
+            .send()
+            .await
+            .ok()
+            .is_some_and(|response| response.status().is_success())
+        {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    anyhow::ensure!(up, "agent plane did not accept connections");
+    let coords = RuntimeCoords {
+        api_url: format!("http://{local}"),
+        attach_secret: secret,
+        pid: sleeper_pid,
+        runtime_kind: "agent".into(),
+        binary_sha256: String::new(),
+        policy_sha256: String::new(),
+        dependency_sha256: String::new(),
+        generation: String::new(),
+        process_start: String::new(),
+        home_url: String::new(),
+    };
+    write_runtime_coords(&agent_plane::coords_path(data), &coords)?;
+    assert!(agent_plane::watched_runtimes(data).is_empty());
+    publish_catalog_revocation(remote, &old.bundle_cid, "Withdrawn")?;
+    CATALOG_LOOPBACK
+        .scope(
+            remote.to_owned(),
+            refresh_publisher_catalog(&cli, data, key.did(), &source),
+        )
+        .await?;
+    let row = agent.get_capsule(handle.id.as_str()).await.unwrap();
+    assert_eq!(row.cause.as_deref(), Some("revoked"), "{row:?}");
+    assert!(row.ended_at.is_some(), "{row:?}");
+    assert!(agent_plane::coords_path(data).is_file());
+    Ok(())
+}
+
 // The integration driver starts this test executable for each Home role.
 // Keep test keys, passkey provisioning and Runtime setup out of the product CLI.
 async fn process(role: &str) -> Result<()> {
@@ -498,8 +629,10 @@ async fn process(role: &str) -> Result<()> {
             Default::default(),
             data.clone(),
             data,
-            Some(|_| {
-                fs::write(default_data_dir().join("gateway.ready"), []).unwrap();
+            Some(|url| {
+                let dir = default_data_dir();
+                fs::write(dir.join("gateway.ready"), []).unwrap();
+                fs::write(dir.join("gateway.url"), url).unwrap();
             }),
         )
         .await;
@@ -540,6 +673,67 @@ async fn process(role: &str) -> Result<()> {
         )?;
         ready()?;
         return std::future::pending().await;
+    }
+    if role == "serve" {
+        let rt = runtime(&data).await?;
+        let file = publisher_root_path(&remote).join("app-catalog.json");
+        let old = crate::app_catalog::verify_catalog_envelope(&fs::read(file)?)?
+            .entries
+            .remove(0);
+        install(&data, &rt, &remote, &old).await?;
+        let config = data.join("config.toml");
+        let existing = fs::read_to_string(&config)?;
+        if !existing.starts_with("dev_mode") {
+            fs::write(&config, format!("dev_mode = true\n{existing}"))?;
+        }
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        let (app, _shell, _, _) = server(&rt, &data, Some(secret.clone())).await;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local = listener.local_addr()?;
+        let stamp = managed_home_reuse_stamp(&data)?;
+        let coords = serde_json::from_value(json!({
+            "pid": std::process::id(),
+            "runtime_kind": RUNTIME_KIND_MANAGED_HOME,
+            "api_url": format!("http://{local}"),
+            "attach_secret": secret,
+            "binary_sha256": stamp.binary_sha256,
+            "policy_sha256": stamp.policy_sha256,
+            "dependency_sha256": stamp.dependency_sha256,
+        }))?;
+        write_runtime_coords(&home_runtime_coord_path(&data), &coords)?;
+        let grant = auth::load_auth_state(&data)?.sessions[0].grant.clone();
+        fs::write(
+            data.join("home-gui.token"),
+            test_app_token(&data, "home-gui", &grant)?,
+        )?;
+        std::env::set_var(
+            crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+            &data,
+        );
+        let client = crate::tls_provider::reqwest_client_builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .no_proxy()
+            .build()?;
+        let health = format!("http://{local}/api/health");
+        let served = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut up = false;
+        for _ in 0..100 {
+            if client
+                .get(&health)
+                .send()
+                .await
+                .ok()
+                .is_some_and(|response| response.status().is_success())
+            {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        anyhow::ensure!(up, "home runtime did not accept connections");
+        ready()?;
+        served.await??;
+        return Ok(());
     }
     let rt = runtime(&data).await?;
     if role == "initial" {

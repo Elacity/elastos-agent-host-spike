@@ -227,3 +227,114 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     assert!(child("restart").status()?.success());
     Ok(())
 }
+
+#[tokio::test]
+async fn installed_app_launches_through_the_gateway_runtime_http_path() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let consumer = tempfile::tempdir()?;
+    let remote = data(publisher.path());
+    let dir = data(consumer.path());
+    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&remote)?;
+    fs::write(dir.join("cc4-fixture"), [])?;
+    let exe = fixture()?;
+    let child = |role: &str| {
+        let mut cmd = isolated(Command::new(&exe), consumer.path());
+        cmd.args([
+            "--exact",
+            "cc4_update_revoke_tests::update_revoke_and_restart",
+            "--nocapture",
+        ])
+        .env("CC4_PROCESS", role)
+        .env("CC4_PUBLISHER", &remote);
+        cmd
+    };
+    let start = |role: &str| -> Result<Process> {
+        let mut p = Process(child(role).spawn()?);
+        let marker = dir.join(format!("{role}.ready"));
+        for _ in 0..600 {
+            ensure!(p.0.try_wait()?.is_none(), "{role} exited during startup");
+            if marker.exists() {
+                fs::remove_file(marker)?;
+                return Ok(p);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("{role} did not start")
+    };
+    let _publisher = start("publisher")?;
+    let serve = start("serve")?;
+    let _gateway = start("gateway")?;
+    let origin = fs::read_to_string(dir.join("gateway.url"))?;
+    let origin = origin
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/home")
+        .trim_end_matches('/')
+        .to_string();
+    let token = fs::read_to_string(dir.join("home-gui.token"))?;
+    let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let body = serde_json::json!({
+        "request_id":"notes-open","capsule":"home-gui","interface":"elastos.shell.gui",
+        "method":"capsule.open","input":{"target":"notes-app"}
+    });
+    let mut launched = None;
+    for _ in 0..40 {
+        match client
+            .post(format!("{origin}/api/capsules/interfaces/invoke"))
+            .header("origin", "null")
+            .header("x-elastos-home-token", token.trim())
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(response) => {
+                launched = Some(response);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let response = launched.ok_or_else(|| anyhow::anyhow!("gateway did not accept the launch"))?;
+    let status = response.status();
+    let text = response.text().await?;
+    ensure!(status.is_success(), "{status} {text}");
+    let payload: Value = serde_json::from_str(&text)?;
+    let id = payload["output"]["capsule_id"].as_str().unwrap_or("");
+    ensure!(!id.is_empty(), "{text}");
+    let installed = list_installed_apps(&dir)?.remove(0);
+    let coords = serde_json::from_slice(&fs::read(home_runtime_coord_path(&dir))?)?;
+    let shell = attach_to_runtime(&coords).await?.shell_token;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let listed: Value = client
+                .get(format!("{}/api/capsules", coords.api_url))
+                .bearer_auth(&shell)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if listed["capsules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|capsule| {
+                    capsule["id"] == id
+                        && capsule["bundle_cid"] == installed.active_cid
+                        && capsule["status"] == "running"
+                })
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    drop(serve);
+    drop(_gateway);
+    Ok(())
+}

@@ -11217,6 +11217,83 @@ async fn installed_app_requires_approval_for_new_actions_and_refuses_older_versi
 
 #[cfg(unix)]
 #[tokio::test]
+async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_installs_it(
+) -> anyhow::Result<()> {
+    let publisher = key(153);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let current = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let wide = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &current).await?;
+    let install = |body: serde_json::Value| {
+        let router = router.clone();
+        let data = data.clone();
+        async move {
+            let state = crate::auth::load_auth_state(&data)?;
+            let grant = &state.sessions.last().unwrap().grant;
+            let token = crate::api::gateway::test_app_token(&data, "home", grant)?;
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/home/apps/install")
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost/home/")
+                .header("x-elastos-home-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?;
+            let response = router.oneshot(request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into());
+            Ok::<_, anyhow::Error>((status, parsed))
+        }
+    };
+    let (status, body) = install(serde_json::json!({"cid": &wide})).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "app_update_needs_inbox");
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    assert_eq!(notes_summary(&data)["version"], "0.1.0");
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let (status, body) =
+        install(serde_json::json!({"cid": &wide, "approve_pending": true})).await?;
+    assert!(!status.is_success(), "{status} {body}");
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    let (status, summary) = notes_request(
+        &router,
+        &data,
+        "inbox",
+        "/api/apps/inbox/summary",
+        serde_json::Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let approve = format!("app-update-approve:{wide}");
+    let cards = summary["notifications"]["entries"].as_array().unwrap();
+    assert!(
+        cards
+            .iter()
+            .any(|card| card["action_ref"]["action_id"] == approve),
+        "{summary}"
+    );
+    let (status, body) = notes_request(
+        &router,
+        &data,
+        "inbox",
+        "/api/apps/inbox/actions",
+        serde_json::json!({"action_id": approve}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(notes_summary(&data)["active_cid"], wide);
+    assert_eq!(notes_summary(&data)["version"], "0.2.0");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn installed_app_revoked_update_leaves_previous_version_active() -> anyhow::Result<()> {
     use crate::app_install::install_or_update_staged_app;
     let publisher = key(145);
@@ -11632,6 +11709,36 @@ async fn app_catalog_refresh_records_signed_revocation() -> anyhow::Result<()> {
     fs::write(&copy, saved)?;
     std::os::unix::fs::symlink(copy, &cursor)?;
     assert_eq!(post("home").await?.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_refresh_rejects_a_body_over_1024_bytes() -> anyhow::Result<()> {
+    let publisher = key(154);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &cid).await?;
+    let state = crate::auth::load_auth_state(&data)?;
+    let token = crate::api::gateway::test_app_token(&data, "home", &state.sessions[0].grant)?;
+    let post = |bytes: String| {
+        let request = Request::post("/api/home/catalog/refresh")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("sec-fetch-site", "same-origin")
+            .header("referer", "http://localhost/home/")
+            .header("x-elastos-home-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(bytes))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    let small = post("x".repeat(20)).await?;
+    assert_ne!(small.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let large = post("x".repeat(1025)).await?;
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
     Ok(())
 }
 

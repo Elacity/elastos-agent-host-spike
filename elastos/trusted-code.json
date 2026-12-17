@@ -23,6 +23,8 @@
     "elastos/crates/elastos-server/src/component.rs",
     "elastos/crates/elastos-server/src/bundle_admission.rs",
     "elastos/crates/elastos-server/src/bundle_revocation.rs",
+    "elastos/crates/elastos-server/src/app_catalog_sync.rs",
+    "elastos/crates/elastos-server/src/app_install.rs",
     "elastos/crates/elastos-server/src/release_closure.rs",
     "elastos/crates/elastos-server/src/provider_claims.rs",
     "elastos/crates/elastos-server/src/stage_cmd.rs",

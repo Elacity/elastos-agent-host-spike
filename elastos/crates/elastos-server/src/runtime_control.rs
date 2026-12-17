@@ -1276,6 +1276,62 @@ fn managed_home_allow_resources() -> &'static [&'static str] {
     ]
 }
 
+#[cfg(unix)]
+struct ManagedRuntimeStamp {
+    binary_sha256: String,
+    policy_sha256: String,
+    dependency_sha256: String,
+    policy: serde_json::Value,
+    signer_did: String,
+}
+
+#[cfg(unix)]
+fn stamp_managed_runtime(
+    data_dir: &Path,
+    admitted: &crate::binaries::AdmittedRuntime,
+    allow_resources: &[&str],
+) -> anyhow::Result<ManagedRuntimeStamp> {
+    let binary_sha256 = match admitted.signed_checksum().ok() {
+        Some(checksum) => checksum
+            .strip_prefix("sha256:")
+            .unwrap_or(checksum)
+            .to_string(),
+        None => crate::running_executable::RunningExecutable::current()?.sha256,
+    };
+    let (_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let policy = serde_json::json!({
+        "allow": allow_resources,
+        "home_launch_signer_did": &signer_did,
+        "home_launch_auth_data_dir": data_dir.display().to_string(),
+    });
+    let policy_sha256 = sha256_bytes(serde_json::to_vec(&policy)?.as_slice());
+    Ok(ManagedRuntimeStamp {
+        binary_sha256,
+        policy_sha256,
+        dependency_sha256: managed_runtime_dependency_sha256(),
+        policy,
+        signer_did,
+    })
+}
+
+#[cfg(all(unix, test))]
+pub(crate) struct ManagedHomeReuseStamp {
+    pub(crate) binary_sha256: String,
+    pub(crate) policy_sha256: String,
+    pub(crate) dependency_sha256: String,
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn managed_home_reuse_stamp(data_dir: &Path) -> anyhow::Result<ManagedHomeReuseStamp> {
+    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
+    let stamp = stamp_managed_runtime(data_dir, &admitted, managed_home_allow_resources())?;
+    Ok(ManagedHomeReuseStamp {
+        binary_sha256: stamp.binary_sha256,
+        policy_sha256: stamp.policy_sha256,
+        dependency_sha256: stamp.dependency_sha256,
+    })
+}
+
 fn runtime_notices_enabled() -> bool {
     std::env::var("ELASTOS_QUIET_RUNTIME_NOTICES")
         .ok()
@@ -1327,15 +1383,12 @@ async fn ensure_managed_runtime(
         }
     };
 
-    let (_home_launch_signing_key, home_launch_signer_did) =
-        elastos_identity::load_or_create_did(data_dir)?;
-    let policy = serde_json::json!({
-        "allow": allow_resources,
-        "home_launch_signer_did": home_launch_signer_did.clone(),
-        "home_launch_auth_data_dir": data_dir.display().to_string(),
-    });
-    let policy_sha256 = sha256_bytes(serde_json::to_vec(&policy)?.as_slice());
-    let dependency_sha256 = managed_runtime_dependency_sha256();
+    let stamp = stamp_managed_runtime(data_dir, &admitted, allow_resources)?;
+    let home_launch_signer_did = stamp.signer_did;
+    let policy = stamp.policy;
+    let policy_sha256 = stamp.policy_sha256;
+    let dependency_sha256 = stamp.dependency_sha256;
+    let reuse_binary_sha256 = stamp.binary_sha256;
 
     // 1. Check for existing runtime (operator-started or previous chat-started)
     if let Some(coords) = read_runtime_coords(&coords_path).await {
@@ -1357,13 +1410,7 @@ async fn ensure_managed_runtime(
                 {
                     match runtime_version_from_health(&coords.api_url).await {
                         Some(actual) if actual == expected => {
-                            let binary_sha256 = match &signed_sha {
-                                Some(sha) => sha.clone(),
-                                None => {
-                                    crate::running_executable::RunningExecutable::current()?.sha256
-                                }
-                            };
-                            if coords.binary_sha256 == binary_sha256
+                            if coords.binary_sha256 == reuse_binary_sha256
                                 && coords.policy_sha256 == policy_sha256
                                 && coords.dependency_sha256 == dependency_sha256
                             {
