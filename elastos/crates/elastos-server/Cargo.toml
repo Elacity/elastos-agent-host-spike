@@ -182,6 +182,9 @@ gossip-rand = { package = "rand", version = "0.10", default-features = false, fe
 bytes = "1.7"
 postcard = { version = "1", default-features = false, features = ["alloc", "use-std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.12.0", default-features = false, features = ["tokio"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # File-based login Keychain and insert-only generic passwords.
 security-framework = "=3.7.0"

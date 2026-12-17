@@ -113,6 +113,9 @@ enum HostTrustArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[command(hide = true)]
+    RemoveHomeKek,
     /// Power-user path: run an arbitrary capsule from a local directory or IPFS
     /// CID, or host a native provider (e.g. `custody-provider`) standalone
     Run {
@@ -1512,6 +1515,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     }
 
     match command {
+        #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+        Commands::RemoveHomeKek => {
+            elastos_server::HomeKeyVault::remove_home_kek(&sources::default_data_dir())?;
+        }
         Commands::Run {
             path,
             cid,
