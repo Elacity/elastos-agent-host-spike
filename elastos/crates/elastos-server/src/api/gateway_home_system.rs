@@ -1431,7 +1431,8 @@ pub(super) async fn home_v2_frame(
     headers: HeaderMap,
     Query(query): Query<HomeFrameQuery>,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, &headers) {
+    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, &headers)
+    {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
@@ -1445,7 +1446,7 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &token, &app).await
     };
     Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
@@ -1492,7 +1493,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
     kind: &str,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, headers) {
+    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, headers)
+    {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
@@ -1513,7 +1515,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     let Some(coords) = frame_coords(&state.data_dir) else {
         return unavailable();
     };
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+    let Some((client, shell)) =
+        frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
     else {
         return unavailable();
     };
@@ -1573,7 +1576,8 @@ pub(super) async fn home_v2_press(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, &headers) {
+    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, &headers)
+    {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
@@ -1594,7 +1598,7 @@ pub(super) async fn home_v2_press(
     };
     for attempt in 0..2 {
         let Some((client, shell)) =
-            frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+            frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
         else {
             return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
         };
@@ -1633,7 +1637,7 @@ pub(super) async fn home_v2_press(
 /// child Runtime that store is the parent named by
 /// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. An unreadable binding and a
 /// binding for another principal are different refusals.
-fn home_frame_binding_refusal(
+pub(super) fn home_frame_binding_refusal(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
 ) -> Option<&'static str> {
@@ -1703,9 +1707,11 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
     SLOT.get_or_init(|| {
         Mutex::new(FrameSlot {
             client: crate::tls_provider::reqwest_client_builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
-                .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
+                .expect("local frame client"),
             shells: Vec::new(),
             served: Vec::new(),
             ended: std::collections::VecDeque::new(),
@@ -1748,6 +1754,19 @@ struct FrameAttachResponse {
     token: String,
 }
 
+pub(super) fn frame_attach_body(
+    attach_secret: &str,
+    context: &HomeLaunchTokenContext,
+    home_token: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "secret": attach_secret,
+        "scope": "shell",
+        "principal": context.principal_id(),
+        "home_token": home_token,
+    })
+}
+
 /// Mints one shell for the principal on this verified launch. A caller of
 /// this function cannot name a different principal.
 async fn home_attach_frame_shell(
@@ -1755,15 +1774,11 @@ async fn home_attach_frame_shell(
     api_url: &str,
     attach_secret: &str,
     context: &HomeLaunchTokenContext,
+    home_token: &str,
 ) -> anyhow::Result<String> {
-    let principal = context.principal_id();
     Ok(client
         .post(format!("{}/api/auth/attach", api_url))
-        .json(&serde_json::json!({
-            "secret": attach_secret,
-            "scope": "shell",
-            "principal": principal,
-        }))
+        .json(&frame_attach_body(attach_secret, context, home_token))
         .send()
         .await?
         .error_for_status()?
@@ -1813,6 +1828,7 @@ async fn frame_shell(
     api_url: &str,
     secret: &str,
     context: &HomeLaunchTokenContext,
+    home_token: &str,
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
@@ -1848,7 +1864,7 @@ async fn frame_shell(
         }
         FrameLookup::Mint(client, guard) => (client, guard),
     };
-    let token = home_attach_frame_shell(&client, api_url, secret, context)
+    let token = home_attach_frame_shell(&client, api_url, secret, context, home_token)
         .await
         .ok();
     if let Some(token) = &token {
@@ -1994,7 +2010,7 @@ pub(super) async fn testing_frame_shell_for_session(
         "grant",
         crate::auth::PrincipalKind::Human,
     );
-    frame_shell(api_url, secret, &context)
+    frame_shell(api_url, secret, &context, "test-frame-token")
         .await
         .map(|(_, token)| token)
 }
@@ -2072,13 +2088,15 @@ async fn ask_resident_frame(
 async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
+    home_token: &str,
     app: &str,
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
         return (0, Vec::new());
     };
     let principal = context.principal_id();
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
+    let Some((client, shell)) =
+        frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
     else {
         return (0, Vec::new());
     };
@@ -2088,7 +2106,7 @@ async fn managed_frame_nodes(
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context).await
+                frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
             else {
                 return (0, Vec::new());
             };

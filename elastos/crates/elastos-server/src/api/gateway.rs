@@ -275,6 +275,7 @@ pub(super) use gateway_home_token::{
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
     HomeLaunchContext, RequiredHomeLaunchToken,
 };
+pub(super) use gateway_home_token::{retire_device_launch_grant, verify_frame_principal};
 use gateway_home_update::*;
 
 #[cfg(test)]

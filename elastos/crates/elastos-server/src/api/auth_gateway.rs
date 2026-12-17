@@ -4714,11 +4714,7 @@ async fn passkey_register_complete_inner(
         crate::auth::now_ts(),
     )? {
         drop(manager);
-        // Auth has committed the owner. Even if cleanup fails, grant verification
-        // checks the same permanent setup marker before accepting a device grant.
-        if state.remove_device_launch_grant().is_err() {
-            tracing::warn!("Could not remove the retired device launch grant");
-        }
+        super::gateway::retire_device_launch_grant(&state.data_dir);
         record_passkey_added_from(
             &state.data_dir,
             headers,
@@ -5003,7 +4999,7 @@ pub(in crate::api) fn prepare_owner_claim(
     Ok(())
 }
 
-fn clear_owner_claim_cookie(headers: &HeaderMap, response: &mut Response) {
+pub(in crate::api) fn clear_owner_claim_cookie(headers: &HeaderMap, response: &mut Response) {
     let cookies = response.headers_mut();
     cookies.append(
         SET_COOKIE,
@@ -7421,6 +7417,163 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn armed_home_hides_enrollment_state_before_setup() {
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let state = test_gateway_state(dir);
+        crate::auth::arm_owner_enrollment(dir, "https://home.example", "home.example", 300)
+            .unwrap();
+        let status = passkey_status(State(state)).await;
+        assert_eq!(status.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(status.into_body(), 65536)
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["setup_completed"], false);
+        assert!(status.get("owner_enrollment_armed").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owner_frame_attach_requires_matching_active_home_token() {
+        use crate::api::handlers::attach::{attach, AttachShells, AttachState};
+        use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
+
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let _auth = super::super::gateway::set_test_home_launch_auth_data_dir(dir);
+        let (_, owner) = local_profile_owner_grant(dir);
+        let token = issue_home_launch_token_for_auth_grant(dir, HOME_CAPSULE_ID, &owner).unwrap();
+        let shells = AttachShells::default();
+        let path = "/api/auth/attach";
+        let app = axum::Router::new()
+            .route(path, axum::routing::post(attach))
+            .with_state(AttachState {
+                data_dir: Some(root.path().into()),
+                session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
+                secret: "frame-secret".into(),
+                shells: shells.clone(),
+            });
+        let request = |principal: &str, proof: &str| {
+            guided_owner_http(
+                &app,
+                path,
+                "",
+                json!({
+                    "secret":"frame-secret", "scope":"shell", "principal":principal, "home_token":proof
+                }),
+            )
+        };
+        let id = owner.principal_id.as_str();
+        assert_eq!(request(id, "invalid").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            request("person:local:other", &token).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(shells.frame_tokens().is_empty());
+        let (status, _, body) = request(id, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shells
+                .frame_principal(body["token"].as_str().unwrap())
+                .as_deref(),
+            Some(id)
+        );
+        crate::auth::revoke_session_grant(dir, &owner.session_id, crate::auth::now_ts()).unwrap();
+        assert_eq!(request(id, &token).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(shells.frame_tokens().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn identity_owner_completion_expires_claim_and_retires_device_grant() {
+        use crate::api::handlers::identity::{register_begin, register_complete, IdentityState};
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            routing::post,
+            Router,
+        };
+        use elastos_runtime::{
+            primitives::audit::AuditLog,
+            session::{SessionRegistry, SessionType},
+        };
+        use tower::ServiceExt;
+
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        super::super::gateway::issue_local_runtime_home_launch_token(dir, HOME_CAPSULE_ID).unwrap();
+        let grant = elastos_common::localhost::rooted_localhost_fs_path(
+            dir,
+            "ElastOS/System/device-launch-grant.json",
+        )
+        .unwrap();
+        assert!(grant.exists());
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let session = sessions.create_session(SessionType::Shell, None).await;
+        let app = Router::new()
+            .route("/api/identity/register/begin", post(register_begin))
+            .route("/api/identity/register/complete", post(register_complete))
+            .with_state(IdentityState {
+                manager: Arc::new(tokio::sync::Mutex::new(
+                    elastos_identity::IdentityManager::new(dir.into()).unwrap(),
+                )),
+                data_dir: dir.into(),
+                session_registry: sessions,
+                audit_log: None,
+            })
+            .layer(axum::Extension(session));
+        let origin = "http://localhost:61180";
+        let request = |step: &str| {
+            Request::post(format!("/api/identity/register/{step}"))
+                .header("host", "localhost:61180")
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+        };
+        let begin = app
+            .clone()
+            .oneshot(request("begin").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(begin.status(), StatusCode::OK);
+        let cookie = begin.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        assert!(cookie.starts_with("elastos-owner-claim="));
+        let complete = request("complete").header("cookie", cookie).header(
+            "x-elastos-owner-ceremony",
+            &begin.headers()["x-elastos-owner-ceremony"],
+        );
+        let options: Value =
+            serde_json::from_slice(&to_bytes(begin.into_body(), 65536).await.unwrap()).unwrap();
+        let response = crate::auth::owner_attestation_for_test(
+            options["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            origin,
+        );
+        let done = app
+            .oneshot(
+                complete
+                    .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status(), StatusCode::OK);
+        assert!(done
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .any(|c| c == "elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"));
+        assert!(!grant.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn attach_secret_refuses_enrolled_owner_and_owned_person() {
         use crate::api::handlers::attach::{attach, AttachState};
         use crate::runtime_control::{write_runtime_coords, RuntimeCoords};
@@ -7438,6 +7591,7 @@ mod tests {
         let app = axum::Router::new()
             .route("/api/auth/attach", axum::routing::post(attach))
             .with_state(AttachState {
+                data_dir: Some(root.path().into()),
                 session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
                 secret: coords.attach_secret,
                 shells: Default::default(),
