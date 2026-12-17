@@ -1680,7 +1680,19 @@ fn renderer_router(access: SessionAccess, root: String, token: &str) -> axum::Ro
         if body["path"] != path {
             return Err(StatusCode::FORBIDDEN);
         }
-        let request = serde_json::json!({"path":path,"content":body["content"],"append":false});
+        // Read must not carry write fields. localhost-provider rejects them.
+        let request = if op == "read" {
+            serde_json::json!({
+                "path": path,
+                "encoding": "utf8",
+            })
+        } else {
+            serde_json::json!({
+                "path": path,
+                "content": body["content"],
+                "append": false,
+            })
+        };
         let (api, shell) = (&access.api_url, &access.client_token);
         provider_call(&access.client, api, shell, "localhost", &op, &request)
             .await
@@ -5472,6 +5484,245 @@ pub(crate) mod tests {
             assert!(read_intent(&access, &session).await.unwrap().is_none());
         }
         server.abort();
+    }
+
+    fn renderer_post(
+        uri: &str,
+        bearer: Option<&str>,
+        body: serde_json::Value,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            builder = builder.header("authorization", bearer);
+        }
+        builder
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Home CLI's first call is a read. The body that reaches localhost-provider
+    /// must deserialize as that provider's Read, which rejects write fields.
+    #[tokio::test]
+    async fn renderer_router_read_and_write_match_localhost_provider_request() {
+        use axum::extract::Path as AxumPath;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::Json;
+        use serde::Deserialize;
+        use tower::ServiceExt;
+
+        // Same fields and deny_unknown_fields as localhost-provider ProviderRequest.
+        // The runtime mirror in bridge_protocol omits encoding and requires token.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum LocalhostProviderRequest {
+            Read {
+                path: String,
+                #[serde(default)]
+                token: Option<String>,
+                #[serde(default)]
+                encoding: Option<String>,
+                offset: Option<u64>,
+                length: Option<u64>,
+                #[serde(default)]
+                check_revision: bool,
+                #[serde(default)]
+                ranged: bool,
+                #[serde(default)]
+                if_revision: Option<String>,
+            },
+            Write {
+                path: String,
+                #[serde(default)]
+                token: Option<String>,
+                content: Vec<u8>,
+                append: bool,
+            },
+        }
+
+        async fn localhost(
+            AxumPath(op): AxumPath<String>,
+            headers: HeaderMap,
+            Json(mut body): Json<serde_json::Value>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            if headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                != Some("Bearer host")
+                || headers.contains_key("x-capability-token")
+            {
+                return (StatusCode::OK, Json(serde_json::json!({"parsed": "auth"})));
+            }
+            body["op"] = serde_json::Value::String(op);
+            let parsed = match serde_json::from_value::<LocalhostProviderRequest>(body) {
+                Ok(LocalhostProviderRequest::Read {
+                    path,
+                    token,
+                    encoding,
+                    offset,
+                    length,
+                    check_revision,
+                    ranged,
+                    if_revision,
+                }) => serde_json::json!({
+                    "parsed": "read",
+                    "path": path,
+                    "token": token,
+                    "encoding": encoding,
+                    "offset": offset,
+                    "length": length,
+                    "check_revision": check_revision,
+                    "ranged": ranged,
+                    "if_revision": if_revision,
+                }),
+                Ok(LocalhostProviderRequest::Write {
+                    path,
+                    token,
+                    content,
+                    append,
+                }) => serde_json::json!({
+                    "parsed": "write",
+                    "path": path,
+                    "token": token,
+                    "bytes": content.len(),
+                    "append": append,
+                }),
+                Err(err) => serde_json::json!({
+                    "parsed": "error",
+                    "message": err.to_string(),
+                }),
+            };
+            (StatusCode::OK, Json(parsed))
+        }
+
+        let app = axum::Router::new().route(
+            "/api/provider/localhost/:op",
+            axum::routing::post(localhost),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let root = "localhost://Local/Shared/Home/sessions/renderer".to_string();
+        let snapshot = format!("{root}/snapshot.json");
+        let intent = format!("{root}/intent.json");
+        let access =
+            create_session_access(&reqwest::Client::new(), &format!("http://{addr}"), "host");
+        let router = renderer_router(access, root, "renderer");
+
+        let read = router
+            .clone()
+            .oneshot(renderer_post(
+                "/api/provider/localhost/read",
+                Some("Bearer renderer"),
+                serde_json::json!({"path": snapshot, "encoding": "utf8"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        let read_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(read.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_body["parsed"], "read", "{read_body}");
+        assert_eq!(read_body["path"], snapshot, "{read_body}");
+        assert_eq!(read_body["encoding"], "utf8", "{read_body}");
+
+        let write = router
+            .oneshot(renderer_post(
+                "/api/provider/localhost/write",
+                Some("Bearer renderer"),
+                serde_json::json!({
+                    "path": intent,
+                    "content": [9, 8, 7],
+                    "append": true,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(write.status(), StatusCode::OK);
+        let write_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(write.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(write_body["parsed"], "write", "{write_body}");
+        assert_eq!(write_body["path"], intent, "{write_body}");
+        assert_eq!(write_body["bytes"], 3, "{write_body}");
+        assert_eq!(write_body["append"], false, "{write_body}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn renderer_router_refuses_bad_bearer_op_path_and_other_provider() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let root = "localhost://Local/Shared/Home/sessions/renderer".to_string();
+        let snapshot = format!("{root}/snapshot.json");
+        let intent = format!("{root}/intent.json");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let access = create_session_access(&client, "http://127.0.0.1:9", "host");
+        let router = renderer_router(access, root, "renderer");
+        let cases = [
+            (
+                "/api/provider/localhost/read",
+                None,
+                serde_json::json!({"path": snapshot}),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/api/provider/localhost/read",
+                Some("Bearer other"),
+                serde_json::json!({"path": snapshot, "encoding": "utf8"}),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/api/provider/localhost/delete",
+                Some("Bearer renderer"),
+                serde_json::json!({"path": snapshot}),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/provider/localhost/read",
+                Some("Bearer renderer"),
+                serde_json::json!({"path": intent, "encoding": "utf8"}),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/provider/localhost/write",
+                Some("Bearer renderer"),
+                serde_json::json!({"path": snapshot, "content": [1], "append": false}),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/provider/localhost/read",
+                Some("Bearer renderer"),
+                serde_json::json!({"path": "localhost://other/snapshot.json", "encoding": "utf8"}),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/provider/did/read",
+                Some("Bearer renderer"),
+                serde_json::json!({"path": snapshot, "encoding": "utf8"}),
+                StatusCode::NOT_FOUND,
+            ),
+        ];
+        for (uri, bearer, body, expected) in cases {
+            let response = router
+                .clone()
+                .oneshot(renderer_post(uri, bearer, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{uri}");
+        }
     }
 
     #[cfg(unix)]

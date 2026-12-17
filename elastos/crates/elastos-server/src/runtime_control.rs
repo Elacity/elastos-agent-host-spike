@@ -1122,27 +1122,40 @@ pub struct AttachTokens {
     pub client_token: String,
 }
 
-/// Exchange the attach secret for short-lived session tokens.
-///
-/// Calls `/api/auth/attach` twice — once for shell scope, once for client scope.
-pub async fn attach_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<AttachTokens> {
+fn require_attach_target(coords: &RuntimeCoords) -> anyhow::Result<LoopbackHttpBaseUrl> {
     if coords.attach_secret.is_empty() {
         anyhow::bail!(
             "runtime coords missing attach_secret; restart the runtime with:\n  elastos serve"
         );
     }
-
-    let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).map_err(|e| {
+    LoopbackHttpBaseUrl::parse(&coords.api_url).map_err(|e| {
         anyhow::anyhow!(
             "runtime API URL must remain local-only for attach/session control: {}",
             e
         )
-    })?;
+    })
+}
 
-    let client = crate::tls_provider::reqwest_client_builder()
+fn attach_http_client() -> anyhow::Result<reqwest::Client> {
+    crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(5))
-        .build()?;
+        .build()
+        .map_err(Into::into)
+}
 
+/// Exchange the attach secret for one shell session.
+pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<String> {
+    let api_base = require_attach_target(coords)?;
+    let client = attach_http_client()?;
+    call_attach(&client, &api_base, &coords.attach_secret, "shell").await
+}
+
+/// Exchange the attach secret for short-lived session tokens.
+///
+/// Calls `/api/auth/attach` twice — once for shell scope, once for client scope.
+pub async fn attach_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<AttachTokens> {
+    let api_base = require_attach_target(coords)?;
+    let client = attach_http_client()?;
     let shell_token = call_attach(&client, &api_base, &coords.attach_secret, "shell").await?;
     let client_token = call_attach(&client, &api_base, &coords.attach_secret, "client").await?;
 

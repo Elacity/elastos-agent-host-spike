@@ -1328,7 +1328,6 @@ async fn decide_capability(
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
     let (path, body, done) = if approve {
         (
             "grant",
@@ -1346,12 +1345,23 @@ async fn decide_capability(
             "Denied.",
         )
     };
-    let response = client
+    let mut shell = cached_shell(&client, coords).await?;
+    let mut response = client
         .post(format!("{}/api/capability/{path}", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
         .json(&body)
         .send()
         .await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        forget_shell_url(&coords.api_url);
+        shell = cached_shell(&client, coords).await?;
+        response = client
+            .post(format!("{}/api/capability/{path}", coords.api_url))
+            .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .json(&body)
+            .send()
+            .await?;
+    }
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {

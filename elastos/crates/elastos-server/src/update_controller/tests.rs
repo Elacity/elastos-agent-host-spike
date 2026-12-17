@@ -1429,10 +1429,6 @@ fn launch_capture_and_retained_commands_exclude_unrelated_credentials() {
         ),
         ("ELASTOS_IPFS_KUBO_PATH", "/private/native-support/kubo"),
         (
-            "ELASTOS_POLICY_FILE",
-            "/private/Home fixture/data/elastos/policy.json",
-        ),
-        (
             "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
             "/private/Home fixture/data/elastos",
         ),
@@ -1451,6 +1447,7 @@ fn launch_capture_and_retained_commands_exclude_unrelated_credentials() {
         "ELASTOS_AVAILABILITY_AUTHORIZATION",
         "ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_AUTHORIZATION",
         "ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG",
+        "ELASTOS_POLICY_FILE",
         "ELASTOS_UNKNOWN_API_KEY",
         "ELASTOS_UPDATE_GENERATION",
     ];

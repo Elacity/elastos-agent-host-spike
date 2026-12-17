@@ -269,11 +269,10 @@ async fn run_native_chat_with_runtime(
     coords: crate::runtime_control::RuntimeCoords,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
+    let shell_token = crate::runtime_control::attach_shell_to_runtime(&coords).await?;
     let client = elastos_server::tls_provider::reqwest_client();
     let api = &coords.api_url;
-    let client_token = &tokens.shell_token;
-    let shell_token = tokens.shell_token.clone();
+    let client_token = &shell_token;
     let identity = load_attached_chat_identity(&client, api, client_token).await;
     let local_nickname = load_local_chat_nickname(data_dir)?;
     let self_did = identity.did;
@@ -2759,7 +2758,18 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         assert!(!home.path().join("bin/shell").exists());
         let (tx, mut calls) = tokio::sync::mpsc::channel(3);
-        let attach = |Json(b): Json<Value>| async move { Json(json!({"token":b["scope"]})) };
+        let scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = scopes.clone();
+        let attach = move |Json(body): Json<Value>| {
+            let record = record.clone();
+            async move {
+                record
+                    .lock()
+                    .expect("attach scopes")
+                    .push(body["scope"].as_str().unwrap_or("").to_string());
+                Json(json!({"token": body["scope"]}))
+            }
+        };
         let provider = move |headers: HeaderMap, Path((_, op)): Path<(String, String)>| async move {
             assert_eq!(headers["authorization"], "Bearer shell");
             assert!(!headers.contains_key("X-Capability-Token"));
@@ -2783,6 +2793,11 @@ mod tests {
             for op in ["get_did", "get_nickname", "gossip_join"] {
                 assert_eq!(calls.recv().await.as_deref(), Some(op));
             }
+            assert_eq!(
+                scopes.lock().expect("attach scopes").as_slice(),
+                ["shell"],
+                "chat attaches a shell session only"
+            );
         };
         tokio::select! {
             result = chat => panic!("Chat stopped before joining: {result:?}"),

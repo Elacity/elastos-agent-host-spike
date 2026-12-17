@@ -2326,6 +2326,20 @@ async fn serve_web_capsule(
             open_browser(public_preview.as_deref().unwrap_or(&local_preview));
         }
 
+        {
+            let registry = infra.session_registry.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let removed = registry.cleanup_stale_sessions(600).await;
+                    if removed > 0 {
+                        tracing::debug!("Cleaned up {} idle attach sessions", removed);
+                    }
+                }
+            });
+        }
+
         let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
             runtime,
             session_registry: infra.session_registry,
@@ -3462,9 +3476,10 @@ mod tests {
         let (secret, _guard) =
             runtime_control::publish_preview(home, listener.local_addr().unwrap()).unwrap();
         let coords = runtime_control::preview_coords(home).unwrap();
-        let (app, pending) = preview_app(&dir, None, Some(secret)).await;
+        let (app, pending, sessions) = preview_app(&dir, None, Some(secret)).await;
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let tokens = runtime_control::attach_to_runtime(&coords).await.unwrap();
+        let attached = sessions.session_count().await;
         let client = reqwest::Client::new();
         use super::chat_cmd::request_attached_capability as ask;
         let url = &coords.api_url;
@@ -3486,6 +3501,30 @@ mod tests {
         use tokio::time::{timeout, Duration};
         let grant = timeout(Duration::from_secs(5), check).await.unwrap();
         assert!(!grant.is_empty());
+        let denied = ask(&client, url, token, "elastos://peer/*", "execute");
+        let refuse = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            preview_inbox(home, None, Some(row.id.to_string()))
+                .await
+                .unwrap();
+        };
+        let denied = timeout(Duration::from_secs(5), async {
+            tokio::join!(denied, refuse).0
+        })
+        .await
+        .unwrap();
+        let message = denied.unwrap_err().to_string();
+        assert!(message.to_ascii_lowercase().contains("denied"), "{message}");
+        assert_eq!(
+            sessions.session_count().await,
+            attached + 1,
+            "preview inbox keeps one shell session"
+        );
         server.abort();
     }
 
@@ -3497,6 +3536,7 @@ mod tests {
     ) -> (
         axum::Router,
         std::sync::Arc<elastos_runtime::capability::PendingRequestStore>,
+        std::sync::Arc<elastos_runtime::session::SessionRegistry>,
     ) {
         use elastos_runtime::{
             capability::{CapabilityManager, CapabilityStore, PendingRequestStore},
@@ -3514,10 +3554,11 @@ mod tests {
         let runtime =
             super::Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
         let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+        let sessions = Arc::new(SessionRegistry::new(Arc::clone(&audit)));
         let app =
             elastos_server::api::server::build_router(elastos_server::api::server::ServerConfig {
                 runtime: Arc::new(runtime),
-                session_registry: Arc::new(SessionRegistry::new(Arc::clone(&audit))),
+                session_registry: Arc::clone(&sessions),
                 capability_manager: Arc::new(CapabilityManager::new(
                     Arc::clone(&store),
                     Arc::clone(&audit),
@@ -3543,7 +3584,7 @@ mod tests {
                 listener: None,
             })
             .unwrap();
-        (app, pending)
+        (app, pending, sessions)
     }
 
     #[cfg(unix)]
@@ -3559,7 +3600,7 @@ mod tests {
             .data_dir
             .as_ref()
             .map(|_| snapshot.path().join("data"));
-        let (app, _) = preview_app(&snapshot, data, None).await;
+        let (app, _, _) = preview_app(&snapshot, data, None).await;
         let response = app
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
