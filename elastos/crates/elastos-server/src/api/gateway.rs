@@ -911,7 +911,11 @@ async fn serve_app_catalog(
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::app_catalog::catalog_bytes(&state.data_dir)
+        let bytes = crate::app_catalog::catalog_bytes(&state.data_dir)?;
+        if let Some(signed) = &bytes {
+            crate::app_catalog::verify_catalog_envelope(signed)?;
+        }
+        Ok::<_, anyhow::Error>(bytes)
     })
     .await
     {
@@ -926,6 +930,9 @@ async fn serve_app_catalog(
         Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
         Ok(Err(err)) => {
             tracing::error!("Cannot read app catalog: {err:#}");
+            if let Some(limit) = err.downcast_ref::<crate::app_catalog::CatalogLimit>() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, limit.to_string()).into_response();
+            }
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
         Err(err) => {

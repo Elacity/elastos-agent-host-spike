@@ -1,5 +1,7 @@
 //! A publisher owns one signed sequence of app versions and withdrawals.
 //! Consumers separately pin the expected publisher and enforce their cursor.
+//! The signed catalog allows 48 apps, 64 withdrawals and 64 KiB in total.
+//! All three limits rise when CC-4 unit 1 raises the envelope cap.
 use crate::auth_state_files as custody;
 use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
 use crate::bundle_revocation::{sign_revocation, verify_revocation_envelope, RevocationPayload};
@@ -25,6 +27,25 @@ pub const MAX_REVOCATIONS: usize = 64;
 pub const MAX_CATALOG_BYTES: usize = crate::signature_envelope::MAX_ENVELOPE_BYTES;
 // The private file adds a sequence and pretty-printed JSON around the envelope.
 const MAX_STATE_BYTES: usize = MAX_CATALOG_BYTES + 512;
+
+#[derive(Debug)]
+pub(crate) enum CatalogLimit {
+    Apps,
+    Withdrawals,
+    Bytes,
+}
+
+impl std::fmt::Display for CatalogLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Apps => write!(f, "Catalog exceeds {MAX_CATALOG_ENTRIES} apps"),
+            Self::Withdrawals => write!(f, "Catalog exceeds {MAX_REVOCATIONS} withdrawals"),
+            Self::Bytes => write!(f, "Signed catalog exceeds {MAX_CATALOG_BYTES} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for CatalogLimit {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,8 +82,20 @@ struct VerifiedCatalog {
     withdrawals: HashMap<String, (usize, String)>,
 }
 
+fn check_counts(catalog: &AppCatalogPayload) -> Result<()> {
+    ensure!(
+        catalog.entries.len() <= MAX_CATALOG_ENTRIES,
+        CatalogLimit::Apps
+    );
+    ensure!(
+        catalog.revocations.len() <= MAX_REVOCATIONS,
+        CatalogLimit::Withdrawals
+    );
+    Ok(())
+}
+
 fn verify_catalog(bytes: &[u8]) -> Result<VerifiedCatalog> {
-    ensure!(bytes.len() <= MAX_CATALOG_BYTES, "Catalog is too large");
+    ensure!(bytes.len() <= MAX_CATALOG_BYTES, CatalogLimit::Bytes);
     let policy = SignaturePolicy {
         required: &["ed25519"],
         optional: &[],
@@ -75,14 +108,7 @@ fn verify_catalog(bytes: &[u8]) -> Result<VerifiedCatalog> {
         "Catalog signer differs from publisher"
     );
     ensure!(catalog.sequence > 0, "Invalid catalog sequence");
-    ensure!(
-        catalog.entries.len() <= MAX_CATALOG_ENTRIES,
-        "Too many apps"
-    );
-    ensure!(
-        catalog.revocations.len() <= MAX_REVOCATIONS,
-        "Too many withdrawals"
-    );
+    check_counts(&catalog)?;
     let mut withdrawals = HashMap::new();
     for (index, envelope) in catalog.revocations.iter().enumerate() {
         let notice = verify_revocation_envelope(envelope)?;
@@ -164,7 +190,7 @@ fn read_file(data: &Path, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> 
     );
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "Catalog is too large");
+    ensure!(bytes.len() <= limit, CatalogLimit::Bytes);
     Ok(Some(bytes))
 }
 
@@ -265,7 +291,9 @@ fn publish(
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let archive = edit(&key, &mut catalog)?;
-    let bytes = sign_envelope(key.signing_key(), &serde_json::to_vec(&catalog)?, DOMAIN)?;
+    check_counts(&catalog)?;
+    let bytes = sign_envelope(key.signing_key(), &serde_json::to_vec(&catalog)?, DOMAIN)
+        .context(CatalogLimit::Bytes)?;
     verify_catalog_envelope(&bytes)?;
     let saved = CatalogState {
         sequence: catalog.sequence,
@@ -437,12 +465,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn full_catalog_round_trips_through_private_state() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let data = home.path();
+    fn publish_apps(data: &Path, count: usize, fill: bool) -> Result<AppCatalogPayload> {
         publish(data, None, |key, catalog| {
-            for i in 0..48 {
+            for i in 0..count {
                 catalog.entries.push(CatalogAppEntry {
                     name: format!("app-{i}"),
                     version: "1.0.0".into(),
@@ -454,15 +479,24 @@ mod tests {
                     requires_cids: vec![],
                 });
             }
-            // Fill the remaining base64url payload space with valid JSON whitespace.
-            let overhead = sign_envelope(key.signing_key(), b"", DOMAIN)?.len();
-            let remaining =
-                (MAX_ENVELOPE_BYTES - overhead) * 3 / 4 - serde_json::to_vec(catalog)?.len();
-            catalog.entries[0]
-                .bundle_signature_json
-                .push_str(&" ".repeat(remaining));
+            if fill {
+                // Fill the remaining base64url payload space with valid JSON whitespace.
+                let overhead = sign_envelope(key.signing_key(), b"", DOMAIN)?.len();
+                let remaining =
+                    (MAX_ENVELOPE_BYTES - overhead) * 3 / 4 - serde_json::to_vec(catalog)?.len();
+                catalog.entries[0]
+                    .bundle_signature_json
+                    .push_str(&" ".repeat(remaining));
+            }
             Ok(None)
-        })?;
+        })
+    }
+
+    #[test]
+    fn full_catalog_round_trips_through_private_state() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish_apps(data, 48, true)?;
         let mut bytes = catalog_bytes(data)?.unwrap();
         assert_eq!(bytes.len(), MAX_ENVELOPE_BYTES);
         assert_eq!(verify_catalog_envelope(&bytes)?.entries.len(), 48);
@@ -480,7 +514,7 @@ mod tests {
             Ok(None)
         })
         .unwrap_err();
-        assert_eq!(err.to_string(), "Too many apps");
+        assert_eq!(err.to_string(), "Catalog exceeds 48 apps");
         assert_eq!(
             publish_catalog_revocation(data, CID_A, "Withdrawn")?.sequence,
             2
@@ -559,6 +593,105 @@ mod tests {
         Ok(())
     }
 
+    async fn check_limit(
+        data: &Path,
+        edit: impl FnOnce() -> Result<AppCatalogPayload>,
+        overflow: Vec<u8>,
+        expected: &str,
+    ) -> Result<()> {
+        use crate::bundle_start_tests::get_app_catalog;
+        use axum::{body::to_bytes, http::StatusCode};
+        let file = publisher_root_path(data).join(FILE);
+        let state = data.join("publisher/catalog-state.json");
+        let before = fs::read(&file)?;
+        let saved = fs::read(&state)?;
+        let error = edit().unwrap_err();
+        assert_eq!(fs::read(&file)?, before);
+        assert_eq!(fs::read(&state)?, saved);
+        let response = get_app_catalog(data).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), MAX_CATALOG_BYTES).await?,
+            before
+        );
+
+        // Simulate an over-limit file supplied independently of the command.
+        fs::write(&file, &overflow)?;
+        let response = get_app_catalog(data).await?;
+        assert_eq!(fs::read(&file)?, overflow);
+        assert_eq!(fs::read(&state)?, saved);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(to_bytes(response.into_body(), 256).await?, expected);
+        assert_eq!(error.to_string(), expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publisher_and_gateway_refuse_49th_app() -> Result<()> {
+        use crate::runtime::tests::{component_manifest_json, quiet_component};
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let app = data.join("extra");
+        fs::create_dir(&app)?;
+        fs::write(app.join("capsule.json"), component_manifest_json("extra"))?;
+        fs::write(app.join("app.component.wasm"), quiet_component())?;
+        let mut catalog = publish_apps(data, 48, false)?;
+        let mut extra = catalog.entries[0].clone();
+        extra.name = "extra".into();
+        catalog.entries.push(extra);
+        let key = open_publisher_key(data)?;
+        let overflow = sign_envelope(key.signing_key(), &serde_json::to_vec(&catalog)?, DOMAIN)?;
+        check_limit(
+            data,
+            || publish_catalog_app(data, &app),
+            overflow,
+            "Catalog exceeds 48 apps",
+        )
+        .await?;
+        assert!(!publisher_artifacts_path(data).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publisher_and_gateway_refuse_65th_withdrawal() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let mut catalog = publish_withdrawals(data, 64)?;
+        let key = open_publisher_key(data)?;
+        catalog
+            .revocations
+            .push(crate::bundle_start_tests::withdrawal(
+                key.signing_key(),
+                &cid(64),
+            ));
+        let overflow = sign_envelope(key.signing_key(), &serde_json::to_vec(&catalog)?, DOMAIN)?;
+        check_limit(
+            data,
+            || publish_catalog_revocation(data, &cid(64), "Withdrawn"),
+            overflow,
+            "Catalog exceeds 64 withdrawals",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn publisher_and_gateway_refuse_65537th_byte() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish_catalog_revocation(data, CID_B, "Withdrawn")?;
+        publish_apps(data, 1, true)?;
+        let mut overflow = catalog_bytes(data)?.unwrap();
+        assert_eq!(overflow.len(), 65536);
+        overflow.push(b' ');
+        check_limit(
+            data,
+            || publish_catalog_revocation(data, CID_B, "A longer withdrawal reason"),
+            overflow,
+            "Signed catalog exceeds 65536 bytes",
+        )
+        .await
+    }
+
     #[test]
     fn catalog_withdrawal_count_fits_the_signed_envelope() -> Result<()> {
         let home = tempfile::tempdir()?;
@@ -566,7 +699,7 @@ mod tests {
         let catalog = publish_withdrawals(data, 64)?;
         assert_eq!(catalog.revocations.len(), 64);
         let err = publish_catalog_revocation(data, &cid(64), "Withdrawn").unwrap_err();
-        assert_eq!(err.to_string(), "Too many withdrawals");
+        assert_eq!(err.to_string(), "Catalog exceeds 64 withdrawals");
         assert_eq!(
             verify_catalog_envelope(&catalog_bytes(data)?.unwrap())?.sequence,
             1

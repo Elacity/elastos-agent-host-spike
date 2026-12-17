@@ -330,6 +330,23 @@ Neither publish command turns an unsigned source package into a complete
 Digital Capsule. Signed bundle identity, publisher verification, portable
 admission, and install receipts remain required distribution work.
 
+## Signed app catalog
+
+`elastos catalog publish <folder>` adds or updates an app in `entries`.
+`elastos catalog revoke <cid> --reason <text>` records a signed withdrawal in
+`revocations`. The publisher signs both lists together with its DID, sequence
+number and publication time. `GET /app-catalog.json` serves the signed envelope
+for the `elastos.capsule.catalog/v1` payload.
+
+The catalog holds up to **48 apps** and **64 withdrawals**. The complete
+signed envelope can contain up to **64 KiB (65,536 bytes)**. Long entries or
+withdrawal reasons can reach the byte limit before either list is full.
+All three limits will rise when CC-4 unit 1 raises the signature envelope cap.
+
+If an edit exceeds a limit, the command names the limit and keeps the previous
+catalog. If the file exceeds a limit, the server returns HTTP 500 with the
+limit name and leaves the file unchanged. Both preserve each withdrawal in full.
+
 ## Verify the change
 
 Run the checks that cover the manifest, WIT contract, artifact, and scaffold:

@@ -11351,9 +11351,32 @@ async fn installed_app_routes_require_home_admin() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+pub(crate) async fn get_app_catalog(data: &Path) -> anyhow::Result<axum::response::Response> {
+    use crate::api::gateway::{gateway_router, GatewayState};
+    let router = gateway_router(GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        carrier_endpoint: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.to_owned(),
+        data_dir: data.to_owned(),
+    });
+    Ok(router
+        .oneshot(
+            Request::get("/app-catalog.json")
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn app_catalog_gateway_serves_signed_bytes() -> anyhow::Result<()> {
-    use crate::api::gateway::{gateway_router, GatewayState};
     let home = tempfile::tempdir()?;
     let data = home.path().to_path_buf();
     let publisher = crate::publisher_key::open_publisher_key(&data)?;
@@ -11368,26 +11391,7 @@ async fn app_catalog_gateway_serves_signed_bytes() -> anyhow::Result<()> {
     )?;
     let root = elastos_common::localhost::publisher_root_path(&data);
     let file = root.join("app-catalog.json");
-    let router = gateway_router(GatewayState {
-        provider_registry: None,
-        collaboration_chat_product_port: None,
-        collaboration_presence_product_port: None,
-        collaboration_discovery_service: None,
-        carrier_endpoint: None,
-        browser_internet: Default::default(),
-        walletconnect: Default::default(),
-        identity_manager: Default::default(),
-        cache_dir: data.clone(),
-        data_dir: data,
-    });
-    let get = || {
-        router.clone().oneshot(
-            Request::get("/app-catalog.json")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-    };
+    let get = || get_app_catalog(&data);
     assert_eq!(get().await?.status(), StatusCode::NOT_FOUND);
     fs::create_dir_all(&root)?;
     assert_eq!(get().await?.status(), StatusCode::NOT_FOUND);
