@@ -794,7 +794,10 @@ async fn dispatch_capsule_launch_affordance(
     let catalog_target = catalog
         .capsules
         .iter()
-        .find(|capsule| capsule.name == target || capsule.launch_target.as_deref() == Some(target))
+        .filter(|capsule| {
+            capsule.name == target || capsule.launch_target.as_deref() == Some(target)
+        })
+        .min_by_key(|row| row.active_cid.is_some())
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -802,6 +805,10 @@ async fn dispatch_capsule_launch_affordance(
                 "launch target not found".to_string(),
             )
         })?;
+    if catalog_target.revoked == Some(true) {
+        let cause = catalog_target.description.clone();
+        return Err((StatusCode::FORBIDDEN, "bundle_revoked", cause));
+    }
     if !catalog_target.launchable {
         return Err((
             StatusCode::FORBIDDEN,
@@ -814,7 +821,13 @@ async fn dispatch_capsule_launch_affordance(
         .launch_target
         .as_deref()
         .unwrap_or(catalog_target.name.as_str());
-    let target_summary = {
+    // Only the ledger projection supplies a CID. The caller selects a name.
+    let active_cid = catalog_target.active_cid.as_deref();
+    let target_summary = if active_cid.is_some() {
+        home_targets_from_catalog(&catalog)
+            .into_iter()
+            .find(|app| app.target == target_name)
+    } else {
         let data = state.data_dir.clone();
         let target = target_name.to_string();
         blocking_capsule_inventory(move || home_launch_target(&data, &target)).await
@@ -831,8 +844,16 @@ async fn dispatch_capsule_launch_affordance(
         target_summary.target.as_str(),
         context,
         None,
+        active_cid,
     )
     .await;
+    if let Some(refusal) = launch
+        .as_ref()
+        .filter(|outcome| outcome.status == "bundle_revoked")
+    {
+        let cause = refusal.detail.clone().unwrap_or_default();
+        return Err((StatusCode::FORBIDDEN, "bundle_revoked", cause));
+    }
     if let Some(message) = runtime_launch_failure(launch.as_ref()) {
         return Err((StatusCode::BAD_GATEWAY, "runtime_launch_failed", message));
     }

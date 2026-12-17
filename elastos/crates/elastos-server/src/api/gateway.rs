@@ -889,8 +889,6 @@ async fn refresh_home_catalog(
 #[serde(deny_unknown_fields)]
 struct AppInstallRequest {
     cid: String,
-    #[serde(default)]
-    approve_pending: bool,
 }
 
 async fn install_home_app(
@@ -905,14 +903,19 @@ async fn install_home_app(
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let runtime = app_admission_runtime(&dir).await?;
-        if request.approve_pending {
-            app_install::approve_pending_app_update(&runtime, &dir, &request.cid).await
-        } else {
-            app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
-        }
+        app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
     }
     .await;
     match result {
+        // The ledger kept the active version. Only Inbox can approve the new asks.
+        Ok(record) if record.active_cid != request.cid => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "app_update_pending",
+                "error": "Review the new app permissions in Inbox."
+            })),
+        )
+            .into_response(),
         Ok(record) => Json(record).into_response(),
         Err(error) => {
             let reason = error

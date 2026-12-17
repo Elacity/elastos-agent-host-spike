@@ -2,6 +2,7 @@
 """The per-file rule of scripts/trusted-code.py: #[cfg(test)] modules and statements, comments,
 strings that hold //, and test files, each case pinned to its hand-counted number."""
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -88,6 +89,15 @@ BLOCK_COMMENT_IN_RAW_STRING = """fn raw() -> &'static str {
 
 
 class CountFileTest(unittest.TestCase):
+    def test_installed_app_authority_is_counted(self):
+        manifest = trusted_code.ROOT / trusted_code.MANIFEST
+        files = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+        for module in ("app_install", "app_catalog", "app_catalog_sync",
+                       "api/gateway_capsule_catalog/read_model"):
+            with self.subTest(module=module):
+                path = f"elastos/crates/elastos-server/src/{module}.rs"
+                self.assertEqual(files.count(path), 1, path)
+
     def test_cfg_test_module_is_test_code(self):
         self.assertEqual(trusted_code.count_file(CFG_TEST_MODULE),
                          {"total": 11, "tests": 7, "comments": 0, "blank": 1, "code": 3})
