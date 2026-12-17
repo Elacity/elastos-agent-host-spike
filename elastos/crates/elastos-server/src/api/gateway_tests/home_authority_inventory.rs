@@ -720,11 +720,11 @@ fn rows() -> Vec<AuthorityRow> {
         row(VIEWER, "viewer_storage_target", "require_viewer_bound_launch_token_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
         row(VIEWER, "viewer_library_object_get", "require_library_object_viewer_context", 1,
-            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
+            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(VIEWER, "viewer_library_object_post", "require_library_object_viewer_context", 1,
-            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
+            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(VIEWER, "viewer_library_roots_get", "require_library_object_viewer_context", 1,
-            "app-grant:list not resolved: counted; archive-manager guard"),
+            "app-grant:list not resolved: counted; archive-manager guard; object via viewer_object_provider_request"),
     ]
 }
 

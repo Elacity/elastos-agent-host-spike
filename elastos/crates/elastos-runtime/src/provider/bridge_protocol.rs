@@ -6,6 +6,12 @@ use super::registry::ProviderError;
 
 // === Wire protocol types (mirror capsules/localhost-provider/src/main.rs) ===
 
+/// The server owns the request line and can wipe it after the pipe write.
+pub struct ObjectLine {
+    pub wire: Box<dyn std::ops::Deref<Target = String> + Send>,
+    pub parent_lifecycle: Option<Box<dyn Send>>,
+}
+
 /// Request from runtime to provider capsule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -277,5 +283,18 @@ mod scheme_tests {
             assert!(text.contains(PROVIDER_SCHEME_INTERNER_FULL), "{text}");
             assert!(!text.contains("invalid claim"), "{text}");
         });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn object_line_is_exported_by_both_bridges() {
+    for source in [include_str!("bridge.rs"), include_str!("bridge_windows.rs")] {
+        let exports = source
+            .split_once("pub use super::bridge_protocol::{")
+            .unwrap()
+            .1;
+        let names = exports.split_once('}').unwrap().0;
+        assert!(names.split(',').any(|name| name.trim() == "ObjectLine"));
     }
 }

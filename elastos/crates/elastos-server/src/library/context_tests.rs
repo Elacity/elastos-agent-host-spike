@@ -1685,6 +1685,9 @@ fn locked_home_preserves_unprotected_object_access() {
     let root = crate::auth::store_test_human_principal(home.path(), principal).localhost_root;
     let protected =
         crate::auth::store_test_principal_root_protection(home.path(), "person:local:bob");
+    let uri = format!("{}/file.txt", protected.localhost_root);
+    let write = json!({"op":"write","principal_id":protected.principal_id,"uri":uri,"data":"b2s="});
+    assert_eq!(test_object_request(home.path(), &write)["status"], "ok");
     crate::HomeKeyVault::lock(home.path());
     for op in ["list", "stat"] {
         let request = json!({"op":op,"principal_id":principal,"uri":root});
@@ -1704,7 +1707,13 @@ fn locked_home_preserves_unprotected_object_access() {
         );
         assert!(raw.get("_runtime_object_dek").is_none());
     }
-    let uri = format!("{}/file.txt", protected.localhost_root);
+    let stat = json!({"op":"stat","principal_id":protected.principal_id,"uri":uri});
+    let locked = test_object_request(home.path(), &stat);
+    assert_eq!(locked["data"]["object"]["blocked_reason"], "home_locked");
+    assert_eq!(
+        test_object_request(home.path(), &write)["code"],
+        "home_locked"
+    );
     let request = json!({"op":"read","principal_id":protected.principal_id,"uri":uri});
     assert_eq!(
         test_object_request(home.path(), &request)["code"],
@@ -1729,16 +1738,106 @@ fn pipe_wipes_consumed_bytes_before_reuse() {
     bytes.extend_from_slice(format!(r#"{{"_runtime_object_dek":"{key}"}}"#).as_bytes());
     bytes.extend_from_slice(b"\r\n{bad}\n\n{}");
     let mut count = 0;
-    read_object_pipe(Pipe(io::Cursor::new(bytes)), |line| {
-        match count {
-            0 => assert_eq!(line.unwrap()["_runtime_object_dek"], key),
-            1 => assert!(line.is_err()),
-            2 => assert_eq!(line.unwrap(), json!({})),
-            _ => panic!("unexpected record"),
+    read_object_pipe(
+        Pipe(io::Cursor::new(bytes)),
+        MAX_OBJECT_LINE_BYTES,
+        |line| {
+            match count {
+                0 => assert_eq!(line.unwrap()["_runtime_object_dek"], key),
+                1 => assert!(line.is_err()),
+                2 => assert_eq!(line.unwrap(), json!({})),
+                _ => panic!("unexpected record"),
+            }
+            count += 1;
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(count, 3);
+}
+
+#[tokio::test]
+async fn locked_list_and_stat_report_blocked_objects() {
+    let co = coordinator().await;
+    co.seed_published(&co.context);
+    let folder = format!("{COORDINATOR_ROOT}/Documents");
+    let call = |mode: &str, op: &str, target: &str| {
+        let mut request = envelope_request(r4_fixture::ID, COORDINATOR_ROOT, json!({"mode":mode}));
+        request["op"] = json!(op);
+        request["uri"] = json!(target);
+        let mut reply = handle_object_provider_raw_request(co.path(), request);
+        assert_eq!(reply["status"], "ok", "{reply}");
+        fill_fenced_library_fields(co.path(), &mut reply);
+        reply["data"].take()
+    };
+    let unlocked = call("stored_unprotected", "stat", &co.uri);
+    assert_eq!(unlocked["object"]["published"], true);
+    let listed = call("metadata", "list", &folder);
+    let stat = call("metadata", "stat", &co.uri);
+    assert_eq!(listed["objects"][0], stat["object"]);
+    for object in [
+        &stat["object"],
+        &call("metadata", "stat", &folder)["object"],
+    ] {
+        assert_eq!(object["blocked_reason"], "home_locked");
+        assert_eq!(object["availability"], "blocked");
+        assert_eq!(object["capabilities"], json!(["properties"]));
+        assert_eq!(
+            object["metadata"]["visibility"]["effective_access"],
+            "blocked"
+        );
+        for field in ["published", "shared"] {
+            assert!(object[field].is_null());
+            assert!(object["metadata"]["visibility"][field].is_null());
         }
-        count += 1;
+    }
+}
+
+#[test]
+fn object_pipe_releases_large_buffers_between_requests() {
+    struct Input(usize);
+    impl std::io::Read for Input {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => {
+                    buf.fill(b' ');
+                    Ok(buf.len())
+                }
+                2 => {
+                    buf[..3].copy_from_slice(b"{}\n");
+                    Ok(3)
+                }
+                _ => {
+                    assert_eq!(buf.len(), 8192);
+                    Ok(0)
+                }
+            }
+        }
+    }
+    read_object_pipe(Input(0), MAX_OBJECT_LINE_BYTES, |line| {
+        assert_eq!(line.unwrap(), json!({}));
         true
     })
     .unwrap();
-    assert_eq!(count, 3);
+}
+
+#[test]
+fn object_pipe_rejects_oversized_lines_before_dispatch() {
+    let mut bytes = vec![b' '; 9000];
+    bytes.extend_from_slice(b"{}\n");
+    let mut dispatched = 0;
+    let result = read_object_pipe(bytes.as_slice(), 9001, |_| {
+        dispatched += 1;
+        true
+    });
+    assert_eq!(dispatched, 0);
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    read_object_pipe(bytes.as_slice(), 9002, |line| {
+        assert_eq!(line.unwrap(), json!({}));
+        dispatched += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(dispatched, 1);
 }
