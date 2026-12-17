@@ -1325,6 +1325,28 @@ fn runtime_notices_enabled() -> bool {
 }
 
 #[cfg(unix)]
+fn managed_runtime_command(
+    executable: &Path,
+    addr: &str,
+    runtime_kind: &str,
+    binary_sha256: &str,
+    policy_sha256: &str,
+    dependency_sha256: &str,
+) -> std::process::Command {
+    let mut child = std::process::Command::new(executable);
+    child
+        .arg("serve")
+        .arg("--addr")
+        .arg(addr)
+        .env_remove("ELASTOS_POLICY_FILE")
+        .env("ELASTOS_RUNTIME_KIND", runtime_kind)
+        .env("ELASTOS_RUNTIME_BINARY_SHA256", binary_sha256)
+        .env("ELASTOS_RUNTIME_POLICY_SHA256", policy_sha256)
+        .env("ELASTOS_RUNTIME_DEPENDENCY_SHA256", dependency_sha256);
+    child
+}
+
+#[cfg(unix)]
 async fn ensure_managed_runtime(
     data_dir: &Path,
     runtime_kind: &str,
@@ -1532,15 +1554,15 @@ async fn ensure_managed_runtime(
         Some(sha) => sha,
         None => prepared.held_content_sha256().to_string(),
     };
-    let mut child = std::process::Command::new(prepared.exec_path());
+    let mut child = managed_runtime_command(
+        prepared.exec_path(),
+        &managed_addr,
+        runtime_kind,
+        &binary_sha256,
+        &policy_sha256,
+        &dependency_sha256,
+    );
     child
-        .arg("serve")
-        .arg("--addr")
-        .arg(&managed_addr)
-        .env("ELASTOS_RUNTIME_KIND", runtime_kind)
-        .env("ELASTOS_RUNTIME_BINARY_SHA256", &binary_sha256)
-        .env("ELASTOS_RUNTIME_POLICY_SHA256", &policy_sha256)
-        .env("ELASTOS_RUNTIME_DEPENDENCY_SHA256", &dependency_sha256)
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
         .stdin(std::process::Stdio::null());
@@ -2267,6 +2289,28 @@ mod tests {
             !coords_path.exists(),
             "a blank secret does not stay as proof"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_runtime_keeps_reuse_digest_and_removes_shell_policy_file() {
+        for kind in [RUNTIME_KIND_MANAGED_HOME, RUNTIME_KIND_MANAGED_CHAT] {
+            let child = managed_runtime_command(
+                Path::new("elastos"),
+                "127.0.0.1:0",
+                kind,
+                "binary",
+                "reuse",
+                "dependencies",
+            );
+            assert!(child.get_envs().any(|(key, value)| {
+                key == "ELASTOS_RUNTIME_POLICY_SHA256" && value == Some("reuse".as_ref())
+            }));
+            // An omitted key would inherit a policy file from the parent.
+            assert!(child
+                .get_envs()
+                .any(|(key, value)| key == "ELASTOS_POLICY_FILE" && value.is_none()));
+        }
     }
 
     #[test]

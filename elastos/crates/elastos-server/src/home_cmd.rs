@@ -3487,6 +3487,16 @@ pub(crate) mod tests {
 
     pub(crate) static HOME_CMD_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    #[test]
+    fn home_status_omits_the_legacy_home_session_layer_and_service() {
+        let layers = gather_platform_layers();
+        assert!(layers.iter().any(|layer| layer.name == "Home"));
+        assert!(layers.iter().all(|layer| layer.name != "Home Session"));
+        assert!(gather_system_services(&[])
+            .iter()
+            .all(|service| service.name != "Home Session"));
+    }
+
     /// Route 19 fence: `home_cmd.rs:1575-1592 create_session` builds the
     /// session root itself from a fresh id
     /// (`format!("{}/{}", HOME_SESSION_ROOT, id)`), and the function takes no
