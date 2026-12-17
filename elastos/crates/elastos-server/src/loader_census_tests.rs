@@ -1234,7 +1234,7 @@ fn rows() -> Vec<Row> {
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         "run",
         "start_provider.start",
-        "VM host launch",
+        "VM host launch after rootfs identity and kernel/initrd SHA-256 preflight and verified copies",
         "none",
         "P2-8",
         1,
