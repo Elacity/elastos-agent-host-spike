@@ -8,9 +8,10 @@ pub(crate) type Key = Zeroizing<[u8; 32]>;
 pub enum PlatformKekAvailability {
     Available,
     Unavailable,
+    Unsupported,
 }
 
-#[cfg(any(not(target_os = "macos"), elastos_unsupported_os_check))]
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
 mod platform {
     use super::*;
 
@@ -32,7 +33,42 @@ mod platform {
     }
 }
 
+// Windows and every other host have no Home key backend in this unit.
+// The unsupported-os check compiles this same refusal on macOS and Linux.
+#[cfg(any(
+    elastos_unsupported_os_check,
+    not(any(target_os = "macos", target_os = "linux"))
+))]
+mod platform {
+    use super::*;
+
+    pub fn probe_platform_kek() -> PlatformKekAvailability {
+        PlatformKekAvailability::Unsupported
+    }
+
+    pub fn seal_or_unseal_platform_kek(_: &str, _: Option<&Key>) -> Result<Key> {
+        anyhow::bail!("Home platform key storage is unsupported")
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unsupported_refuses_seal_and_unseal() {
+        let did = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
+        assert_eq!(probe_platform_kek(), PlatformKekAvailability::Unsupported);
+        assert!(seal_or_unseal_platform_kek(did, Some(&Key::default())).is_err());
+        assert!(seal_or_unseal_platform_kek(did, None).is_err());
+    }
+}
+
 pub use platform::{probe_platform_kek, seal_or_unseal_platform_kek};
+
+#[cfg(test)]
+pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    platform::delete_stored_home_kek_for_test(did);
+    #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
+    let _ = did;
+}
 
 #[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 pub(crate) fn hold_keychain_tests() -> std::sync::MutexGuard<'static, ()> {
@@ -44,16 +80,28 @@ pub(crate) fn hold_keychain_tests() -> std::sync::MutexGuard<'static, ()> {
 mod platform {
     use super::*;
     use anyhow::{ensure, Context};
-    use core_foundation::base::{Boolean, TCFType};
+    use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
+    use core_foundation::base::{Boolean, CFRelease, CFTypeRef, TCFType};
+    use core_foundation::string::{CFString, CFStringRef};
     use nix::unistd::{Uid, User};
-    use security_framework::{base::Error, os::macos::keychain::SecKeychain};
-    use security_framework_sys::base::{errSecSuccess, SecKeychainRef};
+    use security_framework::{
+        base::Error,
+        os::macos::{
+            access::SecAccess, keychain::SecKeychain, keychain_item::SecKeychainItem,
+            passwords::SecKeychainItemPassword,
+        },
+    };
+    use security_framework_sys::base::{
+        errSecSuccess, SecAccessRef, SecKeychainAttribute, SecKeychainAttributeList,
+        SecKeychainItemRef, SecKeychainRef,
+    };
     use security_framework_sys::keychain::{
         SecKeychainGetUserInteractionAllowed, SecKeychainSetUserInteractionAllowed,
     };
     #[cfg(test)]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subtle::ConstantTimeEq;
+    use zeroize::Zeroize;
 
     // Security.framework's AuthSession.h and SecKeychain.h. The Rust bindings
     // expose file-based password operations but omit these two status queries.
@@ -214,6 +262,176 @@ mod platform {
         Ok(keychain)
     }
 
+    // SecKeychainItem.h four-character codes.
+    const GENERIC_PASSWORD: u32 = u32::from_be_bytes(*b"genp");
+    const SERVICE_ATTR: u32 = u32::from_be_bytes(*b"svce");
+    const ACCOUNT_ATTR: u32 = u32::from_be_bytes(*b"acct");
+    // SecACL.h. Set when a reader must type the keychain password.
+    const PROMPT_FOR_PASSPHRASE: u16 = 0x0001;
+
+    unsafe extern "C" {
+        static kSecACLAuthorizationDecrypt: CFStringRef;
+
+        fn SecAccessCreate(
+            descriptor: CFStringRef,
+            trusted_list: CFArrayRef,
+            access: *mut SecAccessRef,
+        ) -> i32;
+
+        fn SecAccessCopyMatchingACLList(
+            access: SecAccessRef,
+            authorization: CFTypeRef,
+        ) -> CFArrayRef;
+
+        fn SecACLCopyContents(
+            acl: *const std::ffi::c_void,
+            applications: *mut CFArrayRef,
+            description: *mut CFStringRef,
+            prompt: *mut u16,
+        ) -> i32;
+
+        fn SecACLSetContents(
+            acl: *const std::ffi::c_void,
+            applications: CFArrayRef,
+            description: CFStringRef,
+            prompt: u16,
+        ) -> i32;
+
+        fn SecKeychainItemCreateFromContent(
+            item_class: u32,
+            attributes: *mut SecKeychainAttributeList,
+            length: u32,
+            data: *const std::ffi::c_void,
+            keychain: SecKeychainRef,
+            initial_access: SecAccessRef,
+            item: *mut SecKeychainItemRef,
+        ) -> i32;
+
+        fn SecKeychainItemSetAccess(item: SecKeychainItemRef, access: SecAccessRef) -> i32;
+    }
+
+    fn release_cf(value: CFTypeRef) {
+        if !value.is_null() {
+            unsafe { CFRelease(value) };
+        }
+    }
+
+    fn status_error(status: i32, context: &'static str) -> anyhow::Error {
+        Err::<(), _>(Error::from_code(status))
+            .context(context)
+            .expect_err("status is an error")
+    }
+
+    // A null application list is "any application" (SecACLSetContents). The
+    // default list is only the binary that created the item, so a rebuilt
+    // binary cannot read it while prompts are disabled.
+    fn allow_any_application(access: &SecAccess, authorization: CFStringRef) -> Result<()> {
+        let list = unsafe {
+            SecAccessCopyMatchingACLList(access.as_concrete_TypeRef(), authorization as CFTypeRef)
+        };
+        if list.is_null() {
+            anyhow::bail!("Home key access entry is missing");
+        }
+        let count = unsafe { CFArrayGetCount(list) };
+        if count < 1 {
+            release_cf(list as CFTypeRef);
+            anyhow::bail!("Home key access entry is missing");
+        }
+        let acl = unsafe { CFArrayGetValueAtIndex(list, 0) };
+        let mut applications: CFArrayRef = std::ptr::null();
+        let mut description: CFStringRef = std::ptr::null();
+        let mut prompt = 0u16;
+        let copied =
+            unsafe { SecACLCopyContents(acl, &mut applications, &mut description, &mut prompt) };
+        if copied != errSecSuccess {
+            release_cf(list as CFTypeRef);
+            return Err(status_error(copied, "cannot read Home key access"));
+        }
+        prompt &= !PROMPT_FOR_PASSPHRASE;
+        let updated = unsafe { SecACLSetContents(acl, std::ptr::null(), description, prompt) };
+        release_cf(applications as CFTypeRef);
+        release_cf(description as CFTypeRef);
+        release_cf(list as CFTypeRef);
+        if updated != errSecSuccess {
+            return Err(status_error(updated, "cannot set Home key access"));
+        }
+        Ok(())
+    }
+
+    fn access_for_updated_binary() -> Result<SecAccess> {
+        let label = CFString::from_static_string("ElastOS Home key");
+        let mut raw: SecAccessRef = std::ptr::null_mut();
+        let created =
+            unsafe { SecAccessCreate(label.as_concrete_TypeRef(), std::ptr::null(), &mut raw) };
+        if created != errSecSuccess {
+            return Err(status_error(created, "cannot create Home key access"));
+        }
+        let access = unsafe { SecAccess::wrap_under_create_rule(raw) };
+        allow_any_application(&access, unsafe { kSecACLAuthorizationDecrypt })?;
+        Ok(access)
+    }
+
+    fn insert_generic_password(
+        login: &SecKeychain,
+        service: &str,
+        account: &str,
+        key: &[u8],
+        access: &SecAccess,
+    ) -> Result<SecKeychainItem> {
+        let mut attributes = [
+            SecKeychainAttribute {
+                tag: SERVICE_ATTR,
+                length: u32::try_from(service.len())
+                    .context("Home key service name is too long")?,
+                data: service.as_ptr().cast_mut().cast(),
+            },
+            SecKeychainAttribute {
+                tag: ACCOUNT_ATTR,
+                length: u32::try_from(account.len())
+                    .context("Home key account name is too long")?,
+                data: account.as_ptr().cast_mut().cast(),
+            },
+        ];
+        let mut list = SecKeychainAttributeList {
+            count: 2,
+            attr: attributes.as_mut_ptr(),
+        };
+        let mut item: SecKeychainItemRef = std::ptr::null_mut();
+        // SAFETY: the attribute list, service, account, and key bytes stay
+        // alive through this call. The lengths do not include a trailing NUL.
+        // The keychain and access objects are retained by their wrappers.
+        let status = unsafe {
+            SecKeychainItemCreateFromContent(
+                GENERIC_PASSWORD,
+                &mut list,
+                u32::try_from(key.len()).expect("Home key is 32 bytes"),
+                key.as_ptr().cast(),
+                login.as_concrete_TypeRef(),
+                access.as_concrete_TypeRef(),
+                &mut item,
+            )
+        };
+        if status != errSecSuccess {
+            return Err(status_error(status, "cannot store Home key"));
+        }
+        Ok(unsafe { SecKeychainItem::wrap_under_create_rule(item) })
+    }
+
+    // Create the item so an updated binary can read it with prompts left off.
+    // The decrypt entry allows any application. The change entry stays with
+    // the creating binary. securityd can stamp a partition onto a new login
+    // item; replacing the access clears that stamp when the call is allowed.
+    // The key stays stored when the replacement is refused.
+    fn store_home_key(login: &SecKeychain, service: &str, account: &str, key: &[u8]) -> Result<()> {
+        let created = access_for_updated_binary()?;
+        let item = insert_generic_password(login, service, account, key, &created)?;
+        let tightened = access_for_updated_binary()?;
+        let _replaced = unsafe {
+            SecKeychainItemSetAccess(item.as_concrete_TypeRef(), tightened.as_concrete_TypeRef())
+        };
+        Ok(())
+    }
+
     const HOME: MacOsKeychainKekBackend<'static> =
         MacOsKeychainKekBackend("org.elastos.runtime.home-kek");
 
@@ -227,6 +445,27 @@ mod platform {
             Ok(key)
         }
 
+        // The binding frees this buffer in Drop and does not wipe it.
+        // Copy the key out, then wipe the framework buffer before that free.
+        fn wipe_copied_password(password: &SecKeychainItemPassword) {
+            let len = password.len();
+            if len == 0 {
+                return;
+            }
+            // SAFETY: SecKeychainFindGenericPassword allocated this buffer for
+            // the caller. It stays writable until SecKeychainItemFreeContent
+            // runs from the password value's Drop.
+            unsafe {
+                std::slice::from_raw_parts_mut(password.as_ptr().cast_mut(), len).zeroize();
+            }
+        }
+
+        fn take_key(password: &SecKeychainItemPassword) -> Result<Key> {
+            let key = Self::decode(password);
+            Self::wipe_copied_password(password);
+            key
+        }
+
         fn seal_or_unseal(&self, did: &str, new: Option<&Key>) -> Result<Key> {
             elastos_identity::decode_did_key(did)?;
             let quiet = refuse_keychain_prompts()?;
@@ -235,12 +474,12 @@ mod platform {
                 // Add only. The setter would overwrite an existing Home key.
                 #[cfg(test)]
                 note_keychain_attempt();
-                login.add_generic_password(self.0, did, key.as_ref())?;
+                store_home_key(&login, self.0, did, key.as_ref())?;
             }
             #[cfg(test)]
             note_keychain_attempt();
-            let (password, _) = login.find_generic_password(self.0, did)?;
-            let stored = Self::decode(&password)?;
+            let (password, _item) = login.find_generic_password(self.0, did)?;
+            let stored = Self::take_key(&password)?;
             if let Some(key) = new {
                 ensure!(
                     bool::from(key.ct_eq(&*stored)),
@@ -270,10 +509,26 @@ mod platform {
     }
 
     #[cfg(test)]
+    pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
+        let _serial = super::hold_keychain_tests();
+        let Ok(quiet) = refuse_keychain_prompts() else {
+            return;
+        };
+        let Ok(login) = open_login_keychain(true, &quiet) else {
+            return;
+        };
+        if let Ok((password, item)) = login.find_generic_password(HOME.0, did) {
+            MacOsKeychainKekBackend::wipe_copied_password(&password);
+            item.delete();
+        }
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
         use rand::RngCore;
         use security_framework_sys::base::errSecItemNotFound;
+        use sha2::Digest;
         use std::os::unix::process::CommandExt;
 
         struct RestorePromptFlag(bool);
@@ -320,7 +575,10 @@ mod platform {
                     return;
                 };
                 for did in self.dids {
-                    if let Ok((_, item)) = self.login.find_generic_password(self.service, did) {
+                    if let Ok((password, item)) =
+                        self.login.find_generic_password(self.service, did)
+                    {
+                        MacOsKeychainKekBackend::wipe_copied_password(&password);
                         item.delete();
                     }
                 }
@@ -369,10 +627,9 @@ mod platform {
                     login.find_generic_password(&service, did)?
                 };
                 let stored = access(did, None)?;
-                ensure!(
-                    password.as_ref() == &stored[..],
-                    "wrong login Keychain item"
-                );
+                let matches = password.as_ref() == &stored[..];
+                MacOsKeychainKekBackend::wipe_copied_password(&password);
+                ensure!(matches, "wrong login Keychain item");
             }
             drop(fixture);
             for did in dids {
@@ -434,7 +691,8 @@ mod platform {
                     return;
                 };
                 for did in self.dids {
-                    if let Ok((_, item)) = login.find_generic_password(self.service, did) {
+                    if let Ok((password, item)) = login.find_generic_password(self.service, did) {
+                        MacOsKeychainKekBackend::wipe_copied_password(&password);
                         item.delete();
                     }
                 }
@@ -546,6 +804,105 @@ mod platform {
                 "helper status {}\n{stdout}\n{stderr}",
                 output.status
             );
+            Ok(())
+        }
+
+        fn code_directory_hash(path: &std::path::Path) -> Result<String> {
+            let output = std::process::Command::new("/usr/bin/codesign")
+                .args(["-d", "--verbose=2"])
+                .arg(path)
+                .output()?;
+            let text = String::from_utf8_lossy(&output.stderr);
+            text.lines()
+                .find(|line| line.trim_start().starts_with("CDHash="))
+                .map(|line| line.trim().to_owned())
+                .context("codesign did not report a code directory hash")
+        }
+
+        struct StoredItem {
+            service: String,
+            did: String,
+        }
+
+        impl Drop for StoredItem {
+            fn drop(&mut self) {
+                let Ok(quiet) = refuse_keychain_prompts() else {
+                    return;
+                };
+                let Ok(login) = open_login_keychain(true, &quiet) else {
+                    return;
+                };
+                if let Ok((password, item)) = login.find_generic_password(&self.service, &self.did)
+                {
+                    MacOsKeychainKekBackend::wipe_copied_password(&password);
+                    item.delete();
+                }
+            }
+        }
+
+        #[test]
+        fn updated_binary_reads_the_keychain_item_with_prompts_disabled() -> Result<()> {
+            const MARK: &str = "TEST_HOME_KEK_UPDATED_BINARY";
+            if std::env::var_os(MARK).is_some() {
+                let _restore = RestorePromptFlag(prompts_allowed()?);
+                set_prompts_allowed(false)?;
+                let service = std::env::var("TEST_HOME_KEK_SERVICE").context("missing service")?;
+                let did = std::env::var("TEST_HOME_KEK_DID").context("missing did")?;
+                let expect = std::env::var("TEST_HOME_KEK_SHA256").context("missing digest")?;
+                ensure!(!prompts_allowed()?);
+                let loaded = MacOsKeychainKekBackend(&service).seal_or_unseal(&did, None)?;
+                let digest = hex::encode(sha2::Sha256::digest(&loaded[..]));
+                ensure!(digest == expect, "updated binary read a different Home key");
+                ensure!(!prompts_allowed()?, "read restored prompts");
+                return Ok(());
+            }
+
+            let _serial = hold_keychain_tests();
+            let _restore = RestorePromptFlag(prompts_allowed()?);
+            let service = format!("{}.test.{:032x}", HOME.0, rand::random::<u128>());
+            let did = homes()[0].clone();
+            let key = random_key();
+            let cleanup = StoredItem {
+                service: service.clone(),
+                did: did.clone(),
+            };
+            MacOsKeychainKekBackend(&service).seal_or_unseal(&did, Some(&key))?;
+            let exe = std::env::current_exe()?;
+            let dir = tempfile::tempdir()?;
+            let copy = dir.path().join("elastos-updated");
+            std::fs::copy(&exe, &copy)?;
+            let signed = std::process::Command::new("/usr/bin/codesign")
+                .args([
+                    "-f",
+                    "-s",
+                    "-",
+                    "--identifier",
+                    "org.elastos.runtime.home-kek.updated",
+                ])
+                .arg(&copy)
+                .output()?;
+            ensure!(
+                signed.status.success(),
+                "codesign {}",
+                String::from_utf8_lossy(&signed.stderr)
+            );
+            ensure!(code_directory_hash(&exe)? != code_directory_hash(&copy)?);
+            let digest = hex::encode(sha2::Sha256::digest(&key[..]));
+            let output = std::process::Command::new(&copy)
+                .env(MARK, "1")
+                .env("TEST_HOME_KEK_SERVICE", &service)
+                .env("TEST_HOME_KEK_DID", &did)
+                .env("TEST_HOME_KEK_SHA256", &digest)
+                .arg("updated_binary_reads_the_keychain_item_with_prompts_disabled")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                output.status.success() && stdout.contains("1 passed"),
+                "updated binary status {}\n{stdout}\n{stderr}",
+                output.status
+            );
+            drop(cleanup);
             Ok(())
         }
     }

@@ -639,6 +639,32 @@ jobs:
             exit 1
           fi
 
+      - name: macOS Home key module without a login session
+        # Compiles the macOS home_kek_platform module and runs the rows that
+        # need no login session. These Keychain-session rows stay on the
+        # logged-in Mini. The Mac Studio runners have no graphic session:
+        #   home_kek_platform::platform::tests::keychain_prompts_stay_off_only_during_the_call
+        #   home_kek_platform::platform::tests::keychain_round_trip_isolates_homes_and_deletes_on_drop
+        #   home_kek_platform::platform::tests::updated_binary_reads_the_keychain_item_with_prompts_disabled
+        #   home_key_custody::macos_keychain_is_available
+        timeout-minutes: 45
+        working-directory: elastos
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/home-kek-macos-target
+          CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/home-kek-macos-target
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_TARGET_DIR"
+          log="${RUNNER_TEMP}/home-kek-platform-no-session.log"
+          cargo test --locked -p elastos-server --lib -- --test-threads=1 \
+            login_keychain_requires_user_session_and_unlocked_access \
+            object_helper_refuses_probe_and_seal \
+            round_trip_rejects_unavailable_and_static_keys \
+            seal_rejects_invalid_and_noncanonical_dids_before_keychain \
+            | tee "$log"
+          grep -Eq '^test result: ok\. 4 passed; 0 failed;' "$log" \
+            || { echo "::error::Home key module selected no test or failed"; exit 1; }
+
   # The lab stand-in is a separate cargo project, outside the elastos workspace.
   # Without this job, tests/standin_contract.rs can stop compiling without a red check.
   lab-standin:

@@ -23,6 +23,9 @@ const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
 #[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 #[test]
 fn macos_keychain_is_available() {
+    // The red result is this assertion. The Unit 4 stub returns Unavailable.
+    // Unit 4 also has no hold_keychain_tests, so this test does not compile
+    // unchanged on that base. The red is the assertion, not a verbatim build.
     let _serial = crate::home_kek_platform::hold_keychain_tests();
     assert_eq!(probe_platform_kek(), PlatformKekAvailability::Available);
 }
@@ -31,9 +34,21 @@ pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
     "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
 
 pub trait HomeKekBackend {
+    fn kek_backend_name(&self) -> &'static str;
+
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
+
+    fn home_kek(self, did: &str, salt: &[u8; 16], creating: bool) -> Result<Key>;
 }
 impl HomeKekBackend for Zeroizing<String> {
+    fn kek_backend_name(&self) -> &'static str {
+        "passphrase"
+    }
+
+    fn home_kek(self, _: &str, salt: &[u8; 16], _: bool) -> Result<Key> {
+        self.derive_passphrase_kek(salt)
+    }
+
     #[cfg(not(feature = "passphrase-unlock"))]
     fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
         anyhow::bail!(PASSPHRASE_UNLOCK_DISABLED)
@@ -52,6 +67,112 @@ impl HomeKekBackend for Zeroizing<String> {
         kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory[..])
             .map_err(|_| anyhow!("Home key derivation failed"))?;
         Ok(key)
+    }
+}
+
+pub struct MacosKeychainKek;
+
+impl HomeKekBackend for MacosKeychainKek {
+    fn kek_backend_name(&self) -> &'static str {
+        "macos-keychain"
+    }
+
+    fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+        anyhow::bail!("the macOS Keychain backend does not use a passphrase")
+    }
+
+    fn home_kek(self, did: &str, _: &[u8; 16], creating: bool) -> Result<Key> {
+        if !creating {
+            return seal_or_unseal_platform_kek(did, None);
+        }
+        let mut key = Key::default();
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
+        seal_or_unseal_platform_kek(did, Some(&key))?;
+        Ok(key)
+    }
+}
+
+pub(crate) fn sealing_kek_backend(availability: PlatformKekAvailability) -> &'static str {
+    match availability {
+        PlatformKekAvailability::Available => "macos-keychain",
+        PlatformKekAvailability::Unavailable | PlatformKekAvailability::Unsupported => "passphrase",
+    }
+}
+
+pub(crate) fn envelope_kek(
+    stored_backend: Option<&str>,
+    availability: PlatformKekAvailability,
+    backend: impl HomeKekBackend,
+    did: &str,
+    salt: &[u8; 16],
+) -> Result<(&'static str, Key)> {
+    let name = match stored_backend {
+        Some("macos-keychain") => "macos-keychain",
+        Some("passphrase") => "passphrase",
+        Some(_) => anyhow::bail!("unsupported Home key backend"),
+        None => sealing_kek_backend(availability),
+    };
+    let requested = backend.kek_backend_name();
+    let creating = stored_backend.is_none();
+    let kek = if name == "macos-keychain" && requested != "macos-keychain" {
+        drop(backend);
+        MacosKeychainKek.home_kek(did, salt, creating)?
+    } else {
+        ensure!(
+            requested == name,
+            "Home key backend does not match the envelope"
+        );
+        backend.home_kek(did, salt, creating)?
+    };
+    Ok((name, kek))
+}
+
+fn kdf_params_for(backend: &str) -> Result<Option<String>> {
+    match backend {
+        "passphrase" => Ok(Some(KDF.to_owned())),
+        "macos-keychain" => Ok(None),
+        _ => anyhow::bail!("unsupported Home key backend"),
+    }
+}
+
+fn accept_stored_backend(backend: &str, kdf_params: Option<&str>) -> Result<()> {
+    match backend {
+        "passphrase" => {
+            ensure!(
+                kdf_params == Some(KDF),
+                "unsupported Home passphrase settings"
+            );
+        }
+        "macos-keychain" => {
+            ensure!(kdf_params.is_none(), "unsupported Home keychain settings");
+        }
+        _ => anyhow::bail!("unsupported Home key backend"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) struct HomeKekItemGuard {
+    did: String,
+}
+
+#[cfg(test)]
+impl HomeKekItemGuard {
+    pub(crate) fn arm(dir: &Path) -> Self {
+        let did = elastos_identity::load_existing_did(dir)
+            .ok()
+            .map(|(_, did)| did)
+            .unwrap_or_default();
+        Self { did }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HomeKekItemGuard {
+    fn drop(&mut self) {
+        if !self.did.is_empty() {
+            crate::home_kek_platform::delete_stored_home_kek_for_test(&self.did);
+        }
     }
 }
 
@@ -83,24 +204,36 @@ impl WrappedHomeKeyEnvelopeV1 {
             e.schema == SCHEMA && e.key_purpose == purpose,
             "wrong wrapped key format or purpose"
         );
-        ensure!(
-            e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF),
-            "unsupported Home passphrase settings"
-        );
+        accept_stored_backend(&e.kek_backend, e.kdf_params.as_deref())?;
         Ok(e)
+    }
+
+    pub(crate) fn backend_name(&self) -> &str {
+        &self.kek_backend
     }
 
     fn aad(&self, did: &str) -> Result<Vec<u8>> {
         let binding = (SCHEMA, &self.key_purpose, did, self.salt);
         Ok(serde_json::to_vec(&binding)?)
     }
+    #[cfg(test)]
     pub(crate) fn wrap(id: (&str, &str), salt: [u8; 16], kek: &Key, key: &Key) -> Result<Self> {
+        Self::wrap_named("passphrase", id, salt, kek, key)
+    }
+
+    pub(crate) fn wrap_named(
+        backend: &str,
+        id: (&str, &str),
+        salt: [u8; 16],
+        kek: &Key,
+        key: &Key,
+    ) -> Result<Self> {
         let (purpose, did) = id;
         let mut e = Self {
             schema: SCHEMA.into(),
             key_purpose: purpose.into(),
-            kek_backend: "passphrase".into(),
-            kdf_params: Some(KDF.into()),
+            kek_backend: backend.to_owned(),
+            kdf_params: kdf_params_for(backend)?,
             salt,
             nonce: rand::random(),
             ciphertext: String::new(),
@@ -198,23 +331,143 @@ impl HomeKeyVault {
 fn lock_clears_keys_after_backend_panic() -> Result<()> {
     struct PanickingBackend;
     impl HomeKekBackend for PanickingBackend {
+        fn kek_backend_name(&self) -> &'static str {
+            "passphrase"
+        }
+
         fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
             panic!("test backend panic")
+        }
+
+        fn home_kek(self, _: &str, salt: &[u8; 16], _: bool) -> Result<Key> {
+            self.derive_passphrase_kek(salt)
         }
     }
 
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".to_owned()))?;
     assert!(HomeKeyVault::is_unlocked(dir));
-    assert!(
-        std::panic::catch_unwind(|| HomeKeyVault::unlock_with_kek(dir, PanickingBackend)).is_err()
-    );
-    assert!(HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
-        .is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
+    if probe_platform_kek() == PlatformKekAvailability::Available {
+        // The stored backend is the login Keychain, so the passphrase backend
+        // is not asked to derive and cannot panic.
+        HomeKeyVault::unlock_with_kek(dir, PanickingBackend)?;
+    } else {
+        assert!(std::panic::catch_unwind(|| {
+            HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
+        })
+        .is_err());
+        assert!(HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
+            .is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
+    }
     HomeKeyVault::lock(dir);
     assert!(!HomeKeyVault::is_unlocked(dir));
     assert!(HomeKeyVault::archive_key(dir).is_err_and(|err| err.is::<HomeLockedError>()));
+    Ok(())
+}
+
+#[cfg(test)]
+struct StandInBackend {
+    name: &'static str,
+    kek: Key,
+}
+
+#[cfg(test)]
+impl HomeKekBackend for StandInBackend {
+    fn kek_backend_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+        Ok(self.kek)
+    }
+
+    fn home_kek(self, _: &str, _: &[u8; 16], _: bool) -> Result<Key> {
+        Ok(self.kek)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sealing_backend_follows_platform_availability() {
+    assert_eq!(
+        sealing_kek_backend(PlatformKekAvailability::Available),
+        "macos-keychain"
+    );
+    assert_eq!(
+        sealing_kek_backend(PlatformKekAvailability::Unavailable),
+        "passphrase"
+    );
+    assert_eq!(
+        sealing_kek_backend(PlatformKekAvailability::Unsupported),
+        "passphrase"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn macos_keychain_envelope_round_trips_through_a_stand_in() -> Result<()> {
+    let did = "did:example:home";
+    let purpose = "recovery-archive";
+    let salt = [5; 16];
+    let kek = Key::new([9; 32]);
+    let archive = Key::new([7; 32]);
+    let (name, produced) = envelope_kek(
+        None,
+        PlatformKekAvailability::Available,
+        StandInBackend {
+            name: "macos-keychain",
+            kek: kek.clone(),
+        },
+        did,
+        &salt,
+    )?;
+    assert_eq!(name, "macos-keychain");
+    assert!(produced == kek);
+    let sealed =
+        WrappedHomeKeyEnvelopeV1::wrap_named(name, (purpose, did), salt, &produced, &archive)?;
+    assert!(sealed.kdf_params.is_none());
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("recovery-archive.key.enc");
+    crate::auth_state_files::write_secret_json_atomic(&path, &sealed)?;
+    let read = WrappedHomeKeyEnvelopeV1::read(&path, purpose)?;
+    assert_eq!(read.backend_name(), "macos-keychain");
+    let (_, opened) = envelope_kek(
+        Some(read.backend_name()),
+        PlatformKekAvailability::Unavailable,
+        StandInBackend {
+            name: "macos-keychain",
+            kek: kek.clone(),
+        },
+        did,
+        &read.salt,
+    )?;
+    assert!(opened == kek);
+    assert!(read.open(did, &opened)? == archive);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn envelope_refuses_an_unknown_kek_backend() -> Result<()> {
+    let did = "did:example:home";
+    let purpose = "recovery-archive";
+    let sealed = WrappedHomeKeyEnvelopeV1::wrap(
+        (purpose, did),
+        [5; 16],
+        &Key::new([9; 32]),
+        &Key::new([7; 32]),
+    )?;
+    let mut value = serde_json::to_value(sealed)?;
+    value["kek_backend"] = "unknown-backend".into();
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("recovery-archive.key.enc");
+    crate::auth_state_files::write_secret_json_atomic(&path, &value)?;
+    let error = WrappedHomeKeyEnvelopeV1::read(&path, purpose)
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(error.as_deref(), Some("unsupported Home key backend"));
     Ok(())
 }

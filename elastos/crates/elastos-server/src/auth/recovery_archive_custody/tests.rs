@@ -14,8 +14,16 @@ fn unlock_home(dir: &Path) -> Result<()> {
 fn passphrase_unlock_refuses_before_derivation_without_zeroize() -> Result<()> {
     struct UnexpectedDerivation;
     impl HomeKekBackend for UnexpectedDerivation {
+        fn kek_backend_name(&self) -> &'static str {
+            "passphrase"
+        }
+
         fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
             panic!("unlock called the key backend")
+        }
+
+        fn home_kek(self, _: &str, salt: &[u8; 16], _: bool) -> Result<Key> {
+            self.derive_passphrase_kek(salt)
         }
     }
 
@@ -63,6 +71,7 @@ fn check_missing_envelope(migrated: bool) -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     if migrated {
@@ -137,6 +146,7 @@ fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
@@ -231,6 +241,7 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     fs::create_dir_all(plain.parent().unwrap())?;
     let key = b"0123456789abcdef0123456789abcdef";
@@ -246,8 +257,12 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     assert_eq!(json.as_object().unwrap().len(), 8);
     assert!(json["schema"] == "elastos.home.wrapped-key/v1");
     assert!(json["key_purpose"] == "recovery-archive");
-    assert!(json["kek_backend"] == "passphrase");
-    assert!(json["kdf_params"] == "argon2id:v=19,m=19456,t=2,p=1,len=32");
+    if json["kek_backend"] == "macos-keychain" {
+        assert!(json["kdf_params"].is_null());
+    } else {
+        assert!(json["kek_backend"] == "passphrase");
+        assert!(json["kdf_params"] == "argon2id:v=19,m=19456,t=2,p=1,len=32");
+    }
     assert!(json["key_fingerprint"] == hex::encode(Sha256::digest(key)));
     assert_eq!(json["salt"].as_array().unwrap().len(), 16);
     assert_eq!(json["nonce"].as_array().unwrap().len(), 12);
@@ -267,6 +282,7 @@ fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     unlock_home(dir)?;
     assert!(!plain.exists());
@@ -306,6 +322,7 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     load_or_create_recovery_archive_key(dir)?;
     unlock_home(dir)?;
     HomeKeyVault::lock(dir);

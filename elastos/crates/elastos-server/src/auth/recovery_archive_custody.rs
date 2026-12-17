@@ -85,14 +85,23 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     let enc = path.with_extension("key.enc");
     let (kek, archive) = if envelope_present(dir, &enc)? {
         let envelope = Envelope::read(&enc, PURPOSE)?;
-        let kek = backend.derive_passphrase_kek(&envelope.salt)?;
+        let (_, kek) = envelope_kek(
+            Some(envelope.backend_name()),
+            probe_platform_kek(),
+            backend,
+            &did,
+            &envelope.salt,
+        )?;
         let key = envelope.open(&did, &kek)?;
         (kek, key)
     } else {
         let salt = rand::random();
-        let kek = backend.derive_passphrase_kek(&salt)?;
         let key = legacy_or_new(&path, false)?;
-        write_secret_json_atomic(&enc, &Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?)?;
+        let (name, kek) = envelope_kek(None, probe_platform_kek(), backend, &did, &salt)?;
+        write_secret_json_atomic(
+            &enc,
+            &Envelope::wrap_named(name, (PURPOSE, &did), salt, &kek, &key)?,
+        )?;
         let verified = Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?;
         ensure!(
             bool::from(key.ct_eq(&*verified)),
@@ -131,13 +140,19 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let plain = super::recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
     let mut held = File::open(&plain)?;
     let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     let phrase = "twelve chars";
-    assert!(unlock("ééééééééééé").is_err());
+    assert!(zeroize::Zeroizing::new("ééééééééééé".to_owned())
+        .derive_passphrase_kek(&[0; 16])
+        .is_err());
+    if probe_platform_kek() != PlatformKekAvailability::Available {
+        assert!(unlock("ééééééééééé").is_err());
+    }
     // Before rename only a partial temporary file can survive. After rename
     // the envelope is complete, even if verification and publication never run.
     std::fs::write(
@@ -170,7 +185,12 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     assert!(error.is::<HomeLockedError>());
     assert!(unlock(phrase).is_err() && plain.exists() && enc.exists());
     write_secret_bytes_atomic(&plain, original.as_ref())?;
-    assert!(unlock("wrong phrase").is_err() && !HomeKeyVault::is_unlocked(dir));
+    let wrong = unlock("wrong phrase");
+    if probe_platform_kek() == PlatformKekAvailability::Available {
+        assert!(wrong.is_ok() && HomeKeyVault::is_unlocked(dir));
+    } else {
+        assert!(wrong.is_err() && !HomeKeyVault::is_unlocked(dir));
+    }
     unlock(phrase)?;
     assert!(plain.exists() && original == load_or_create_recovery_archive_key(dir)?);
     HomeKeyVault::lock(dir);
@@ -190,10 +210,16 @@ fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     unlock("twelve chars")?;
     let original = load_or_create_recovery_archive_key(dir)?;
-    assert!(unlock("wrong phrase").is_err());
+    let wrong = unlock("wrong phrase");
+    if probe_platform_kek() == PlatformKekAvailability::Available {
+        assert!(wrong.is_ok());
+    } else {
+        assert!(wrong.is_err());
+    }
     assert!(HomeKeyVault::is_unlocked(dir));
     assert!(load_or_create_recovery_archive_key(dir)? == original);
     HomeKeyVault::lock(dir);
@@ -207,6 +233,7 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     let pending = unlock(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(
@@ -235,6 +262,7 @@ fn object_helper_reads_retained_archive_key() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
     load_or_create_recovery_archive_key(dir)?;
     HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
     let status = std::process::Command::new(std::env::current_exe()?)
