@@ -157,6 +157,26 @@ pub(crate) struct RestartRecord {
     pub process_start: Option<String>,
 }
 
+/// Conditions that can clear as the previous controller finishes a restart.
+#[derive(Debug)]
+pub(crate) enum WriterUnavailable {
+    #[cfg(unix)]
+    Busy,
+    PendingRecovery,
+}
+
+impl std::fmt::Display for WriterUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Busy => f.write_str("another writer owns the installation lock"),
+            Self::PendingRecovery => f.write_str(
+                "A signed update requires recovery; preserve its release files and support.",
+            ),
+        }
+    }
+}
+
 /// Serializes installation writers at an absolute, resolved binary parent.
 /// Writers resolve the parent once and use the same path for their destinations.
 /// The lock path stays in place after the guard releases the flock and closes its file.
@@ -183,8 +203,13 @@ impl InstallationGuard {
             .open(&lock_path)
             .context("open installation lock")?;
         check_file(&lock, &lock_path, true)?;
-        let lock = crate::host_lock::FileLock::try_exclusive(lock)
-            .context("another writer owns the installation lock")?;
+        let lock = crate::host_lock::FileLock::try_exclusive(lock).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                anyhow::Error::new(err).context(WriterUnavailable::Busy)
+            } else {
+                anyhow::Error::new(err).context("lock installation")
+            }
+        })?;
         Ok(Self {
             _lock: lock,
             binary_parent: binary_parent.to_path_buf(),
@@ -315,9 +340,7 @@ pub(crate) fn acquire_installed_writer(
     };
     let guard = InstallationGuard::acquire(&parent)?;
     match fs::symlink_metadata(parent.join(JOURNAL)) {
-        Ok(_) => {
-            bail!("A signed update requires recovery; preserve its release files and support.")
-        }
+        Ok(_) => bail!(WriterUnavailable::PendingRecovery),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }

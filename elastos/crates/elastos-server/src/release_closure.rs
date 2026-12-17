@@ -134,29 +134,27 @@ impl RestartArchives {
                 server.await
             }
         };
-        if let Err(error) = Self::publish_for_runtime(&self.data).await {
+        if let Err(error) = Self::publish_once(&self.data).await {
             eprintln!("[gateway] Could not save restart archives at shutdown: {error:#}");
         }
         result
     }
+
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
     async fn publish_after_update(&self) -> anyhow::Result<()> {
         use crate::install_transaction::{installed_binary, InstallTransaction};
         use anyhow::Context as _;
         let binary = installed_binary(&self.data, None)?.context("missing installed binary")?;
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(Self::RETRY_INTERVAL).await;
             if InstallTransaction::has_pending_recovery(&binary) {
                 continue;
             }
             // The controller can still own the writer after clearing its
             // journal. The writer checks the journal again under lock.
-            match Self::publish_for_runtime(&self.data).await {
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
-                {
+            match Self::publish_once(&self.data).await {
+                Err(error) if error.is::<crate::install_transaction::WriterUnavailable>() => {
                     continue
                 }
                 result => return result,
@@ -165,6 +163,27 @@ impl RestartArchives {
     }
 
     pub(crate) async fn publish_for_runtime(data: &Path) -> anyhow::Result<()> {
+        use tokio::time::{sleep_until, Duration, Instant};
+
+        // Home can answer before the old controller clears its journal and
+        // releases the writer. Give both conditions one deadline. Between
+        // attempts the browser can still read the private archives.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match Self::publish_once(data).await {
+                Err(error) if error.is::<crate::install_transaction::WriterUnavailable>() => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(error);
+                    }
+                    sleep_until(deadline.min(now + Self::RETRY_INTERVAL)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn publish_once(data: &Path) -> anyhow::Result<()> {
         if restart_archives().is_empty() {
             return Ok(());
         }
