@@ -343,6 +343,60 @@ pub(crate) async fn resident_frame_submit(
     }
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentFrameChange {
+    app: String,
+    revision: u64,
+    action: String,
+    value: serde_json::Value,
+}
+
+impl ResidentFrameChange {
+    pub(crate) fn parse(body: &[u8]) -> Result<Self, (StatusCode, &'static str)> {
+        let body =
+            std::str::from_utf8(body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid UTF-8"))?;
+        serde_json::from_str(body)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid choice change JSON"))
+    }
+}
+
+pub(crate) async fn resident_frame_change(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let change = match ResidentFrameChange::parse(&body) {
+        Ok(change) => change,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if !valid_frame_action(&change.app, &change.action) {
+        return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
+    }
+    let Some(guests) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    match guests
+        .change_v2_frame(
+            Some(&principal),
+            &change.app,
+            change.revision,
+            &change.action,
+            &change.value,
+        )
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "changed": true })).into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
 fn valid_frame_action(app: &str, action: &str) -> bool {
     !app.is_empty() && app.len() <= 128 && !action.is_empty() && action.len() <= 64
 }
@@ -1349,6 +1403,242 @@ async fn stop_collected_agent_rows(
         .into_response()
 }
 
+/// A resident launch carries only a canonical CID; the signed grant owns identity.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentLaunchRequest {
+    cid: String,
+}
+
+pub async fn resident_launch(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(audit_log): Extension<Arc<AuditLog>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    headers: HeaderMap,
+    Json(req): Json<ResidentLaunchRequest>,
+) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
+    let data_dir = data_dir.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no data folder for launches".to_string(),
+    ))?;
+    let principal =
+        super::gateway::require_internal_shell_resident_principal(&data_dir, &headers, &req.cid)
+            .map_err(|err| (StatusCode::FORBIDDEN, err.to_string()))?;
+    let owner = principal.principal_str().to_string();
+    let (handle, accepted) = runtime
+        .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
+        .await
+        .map_err(|err| match err {
+            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+            }
+            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+            }
+            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+        })?;
+    audit_log.emit(AuditEvent::CapsuleLaunch {
+        timestamp: SecureTimestamp::now(),
+        capsule_id: handle.id.0.clone(),
+        capsule_name: handle.manifest.name.clone(),
+        cid: Some(req.cid),
+        trust_level: TrustLevel::Untrusted,
+        signer_did: Some(accepted.signer_did),
+        agent_id: None,
+        owner: Some(owner),
+        launch_id: None,
+        session_id: Some(handle.id.0.clone()),
+    });
+    Ok(Json(LaunchResponse {
+        id: handle.id.0.clone(),
+        name: handle.manifest.name,
+        status: crate::runtime::CAPSULE_STARTING.into(),
+        session_id: handle.id.0,
+    }))
+}
+
+/// `POST /api/launch/open` (shell only), `{cid}`: start the content at `cid`
+/// for the person whose Home launch grant the shell carries, and keep its launch
+/// for the page it pins (`page_launch.rs`). Answers the launch's id and the
+/// page's name; a refusal names its reason.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenLaunchRequest {
+    cid: String,
+}
+
+#[derive(Serialize)]
+pub struct OpenLaunchResponse {
+    id: String,
+    page: String,
+    entrypoint: String,
+    content_name: String,
+    binding: String,
+}
+
+pub async fn open_launch(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    headers: HeaderMap,
+    Json(req): Json<OpenLaunchRequest>,
+) -> Result<Json<OpenLaunchResponse>, (StatusCode, String)> {
+    use crate::page_launch::OpenRefusal;
+    let data_dir = data_dir.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no data folder for launches".to_string(),
+    ))?;
+    let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
+        .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
+    match runtime
+        .open_for_page(&data_dir, &req.cid, person.principal_id())
+        .await
+    {
+        Ok(opened) => Ok(Json(OpenLaunchResponse {
+            id: opened.id,
+            page: opened.page,
+            entrypoint: opened.entrypoint,
+            content_name: opened.content_name,
+            binding: opened.binding,
+        })),
+        Err(OpenRefusal::Start(refusal)) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("{}: {refusal}", refusal.code()),
+        )),
+        Err(OpenRefusal::NotContent) => Err((StatusCode::BAD_REQUEST, "not_content".into())),
+        Err(OpenRefusal::PageEntrypointNotPlain) => {
+            Err((StatusCode::BAD_REQUEST, "page_entrypoint_not_plain".into()))
+        }
+        Err(OpenRefusal::TooManyOpen) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_open_launches".into(),
+        )),
+        Err(OpenRefusal::NoPrincipal) => Err((StatusCode::UNAUTHORIZED, "no_principal".into())),
+        Err(OpenRefusal::TooManyInFlight) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_opens_in_flight".into(),
+        )),
+        Err(OpenRefusal::OpenFailed) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "kept_launch_open_failed".into(),
+        )),
+        Err(OpenRefusal::PlaceLost) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "kept_launch_place_lost".into(),
+        )),
+        Err(OpenRefusal::TooManyInAll) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_kept_launches".into(),
+        )),
+    }
+}
+
+/// Who reads a kept launch: the page's own launch token, bound to
+/// `elastos://launch/<id>/<content>/<binding>` with the page the launch was kept for as its
+/// executable, gives the person. Nothing else does.
+fn kept_launch_reader(
+    runtime: &Runtime,
+    data_dir: Option<&std::path::Path>,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<Option<(String, String)>, &'static str> {
+    let Some(page) = runtime.kept_launch_page(id) else {
+        return Ok(None);
+    };
+    let Some(content_name) = runtime.kept_launch_content_name(id) else {
+        return Ok(None);
+    };
+    let Some(binding) = runtime.kept_launch_binding(id) else {
+        return Ok(None);
+    };
+    let bound = format!("elastos://launch/{id}/{content_name}/{binding}");
+    let token = super::gateway::require_internal_shell_projection_context(
+        data_dir.ok_or("not_found")?,
+        headers,
+        &bound,
+        &page,
+    )
+    .map_err(|err| {
+        if err.to_string().contains("kept_launch_grant_mismatch") {
+            "kept_launch_grant_mismatch"
+        } else {
+            "not_found"
+        }
+    })?;
+    Ok(Some((token.principal_id().to_string(), page)))
+}
+
+/// The answer to a read of a kept launch: its bytes, never stored by the
+/// reader, or `not_found` for anything else alike.
+fn kept_launch_answer(bytes: Option<Vec<u8>>) -> axum::response::Response {
+    match bytes {
+        Some(bytes) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/octet-stream"),
+                ("cache-control", "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "not_found").into_response(),
+    }
+}
+
+/// `GET /api/launch/:id/output/:name` (shell only, with the page's token):
+/// what the program of a kept launch wrote under that one name.
+pub async fn kept_launch_output(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    axum::extract::Path((id, name)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
+        Ok(reader) => reader,
+        Err("kept_launch_grant_mismatch") => {
+            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
+        }
+        Err(_) => None,
+    };
+    let read = reader.and_then(|(person, page)| {
+        let what = crate::page_launch::KeptRead::Output(&name);
+        runtime.read_kept_launch(&id, &person, &page, what)
+    });
+    kept_launch_answer(read)
+}
+
+/// `GET /api/launch/:id/content/*path` (shell only, with the page's token):
+/// the content's file at exactly that path, under the path rule of
+/// `page_launch.rs`.
+pub async fn kept_launch_content(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
+        Ok(reader) => reader,
+        Err("kept_launch_grant_mismatch") => {
+            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
+        }
+        Err(_) => None,
+    };
+    let read = reader.and_then(|(person, page)| {
+        let what = crate::page_launch::KeptRead::Content(&path);
+        runtime.read_kept_launch(&id, &person, &page, what)
+    });
+    kept_launch_answer(read)
+}
+
+/// `GET /api/launch/:id/page/*path` (shell only): one file of the page a kept
+/// launch was opened for, at exactly that plain path. No page token: the
+/// page's files are not secret; the launch's id says which page.
+pub async fn kept_launch_page_file(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
+) -> axum::response::Response {
+    kept_launch_answer(runtime.read_kept_page_file(&id, &path))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1701,15 +1991,44 @@ pub(crate) mod tests {
         assert!(err.1.contains("not authorized"));
     }
 
-    /// `POST /api/capsules` with a launch grant, for a pinned manifest. The
-    /// walk accepts the pin, so the grant is checked against this Home's
-    /// gateway identity, and the handler's own manifest parse then refuses it.
+    #[cfg(unix)]
+    fn sign_folder_fixture(
+        store: &std::path::Path,
+        folder: &std::path::Path,
+        key: &ed25519_dalek::SigningKey,
+    ) {
+        use crate::bundle_admission::{self, BUNDLE_WALK_BUDGET};
+        let cid = bundle_admission::walk_folder(folder, BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .bundle
+            .cid();
+        let signature = bundle_admission::bundle_signature_path(store, &cid);
+        std::fs::create_dir_all(signature.parent().unwrap()).unwrap();
+        std::fs::write(
+            signature,
+            bundle_admission::tests::signed(&cid.to_string(), key),
+        )
+        .unwrap();
+    }
+
+    /// A launch grant authorizes the caller. The signed folder still needs
+    /// every pinned requirement before compute can load it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_launch_with_a_grant_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn a_launch_with_a_grant_refuses_a_signed_folder_with_a_missing_pin() {
         use crate::runtime::tests::{test_runtime, write_fixture_capsule, PINNED_MANIFEST};
         let (runtime, temp) = test_runtime().await;
         let capsule_dir = write_fixture_capsule(temp.path(), PINNED_MANIFEST);
+        let key = crate::bundle_admission::tests::key(29);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
         let context = gateway::bind_device_session_grant(temp.path(), &["pinned-fixture"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(temp.path(), "pinned-fixture", &context)
@@ -1732,8 +2051,10 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected = "Invalid manifest: Failed to parse capsule.json: unknown field `cid`";
-        assert!(message.starts_with(expected), "{message}");
+        assert!(
+            message.starts_with("Invalid manifest: bundle_missing:"),
+            "{message}"
+        );
         assert!(audit_log.recent_events(2).is_empty());
     }
 
@@ -1830,15 +2151,15 @@ pub(crate) mod tests {
     }
 
     /// S1: the audit for the real instance handle names the verified signer.
+    #[cfg(unix)]
     #[tokio::test]
     async fn launch_audit_names_the_verified_signer_on_the_instance_handle() {
         use crate::runtime::tests::test_runtime;
         use elastos_runtime::primitives::audit::AuditEvent;
-        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
 
         let (runtime, temp) = test_runtime().await;
         let runtime = std::sync::Arc::new(runtime);
-        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let key = crate::bundle_admission::tests::key(0x44);
         runtime
             .configure_capsule_admission(
                 temp.path(),
@@ -1849,18 +2170,12 @@ pub(crate) mod tests {
             .unwrap();
         let capsule_dir = temp.path().join("signed-app");
         std::fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = b"microvm image";
-        std::fs::write(capsule_dir.join("rootfs.ext4"), entrypoint).unwrap();
-        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
-            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
-        )
-        .unwrap();
-        sign_capsule(&key, &mut manifest, &hash_content(entrypoint)).unwrap();
+        std::fs::write(capsule_dir.join("rootfs.ext4"), b"microvm image").unwrap();
         std::fs::write(
             capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
+        ).unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
@@ -1906,20 +2221,21 @@ pub(crate) mod tests {
     /// before the launch entry, and nothing is minted. The control is the same
     /// body without a kind, launched for real, so the refusals cannot pass
     /// because the route refuses everything. Every violated check is reported
-    /// in one run, so a plant shows all of them.
+    /// in one run, so a plant shows all of them. Forged fields are refused on
+    /// every platform; the control launch runs on Unix.
     #[tokio::test]
     async fn a_forged_kind_is_refused_through_the_launch_route_and_mints_nothing() {
         use crate::runtime::tests::test_runtime;
         use axum::body::Body;
         use axum::http::Request;
         use axum::routing::post;
+        #[cfg(unix)]
         use elastos_runtime::primitives::audit::AuditEvent;
-        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
         use tower::ServiceExt;
 
         let (runtime, temp) = test_runtime().await;
         let runtime = Arc::new(runtime);
-        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let key = crate::bundle_admission::tests::key(0x44);
         runtime
             .configure_capsule_admission(
                 temp.path(),
@@ -1930,18 +2246,13 @@ pub(crate) mod tests {
             .unwrap();
         let capsule_dir = temp.path().join("signed-app");
         std::fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = b"microvm image";
-        std::fs::write(capsule_dir.join("rootfs.ext4"), entrypoint).unwrap();
-        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
-            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
-        )
-        .unwrap();
-        sign_capsule(&key, &mut manifest, &hash_content(entrypoint)).unwrap();
+        std::fs::write(capsule_dir.join("rootfs.ext4"), b"microvm image").unwrap();
         std::fs::write(
             capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
+        ).unwrap();
+        #[cfg(unix)]
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = Arc::new(AuditLog::new());
         // The shell-only and auth layers sit in `api/server.rs:476-496`; this
@@ -2011,24 +2322,35 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
 
         // The control: the same body without a forged field really launches.
+        // Signed folder admission, and this MicroVM launch, run on Unix.
+        #[cfg(unix)]
         let (status, text) = send(serde_json::json!({ "path": path })).await;
+        #[cfg(unix)]
         assert_eq!(status, StatusCode::OK, "the control body launches: {text}");
+        #[cfg(unix)]
         let control: serde_json::Value = serde_json::from_str(&text).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             control["status"], "launched",
             "the control names its status"
         );
+        #[cfg(unix)]
         let id = control["id"].as_str().unwrap_or_default();
+        #[cfg(unix)]
         assert!(!id.is_empty(), "the control names its instance id");
+        #[cfg(unix)]
         let events = audit_log.recent_events(4);
+        #[cfg(unix)]
         assert_eq!(
             events.len(),
             1,
             "the control emits one launch event: {events:?}"
         );
+        #[cfg(unix)]
         let AuditEvent::CapsuleLaunch { capsule_id, .. } = &events[0] else {
             unreachable!("the control launch emits a capsule_launch event")
         };
+        #[cfg(unix)]
         assert_eq!(
             capsule_id, id,
             "the one launch event names the launched instance"
@@ -11662,188 +11984,6 @@ pub(crate) mod tests {
         let landing_answer: serde_json::Value = serde_json::from_slice(&landing_bytes).unwrap();
         assert_eq!(landing_answer["status"], "stopping");
     }
-}
-
-/// `POST /api/launch/open` (shell only), `{cid}`: start the content at `cid`
-/// for the person whose Home launch grant the shell carries, and keep its launch
-/// for the page it pins (`page_launch.rs`). Answers the launch's id and the
-/// page's name; a refusal names its reason.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenLaunchRequest {
-    cid: String,
-}
-
-#[derive(Serialize)]
-pub struct OpenLaunchResponse {
-    id: String,
-    page: String,
-    entrypoint: String,
-    content_name: String,
-    binding: String,
-}
-
-pub async fn open_launch(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    headers: HeaderMap,
-    Json(req): Json<OpenLaunchRequest>,
-) -> Result<Json<OpenLaunchResponse>, (StatusCode, String)> {
-    use crate::page_launch::OpenRefusal;
-    let data_dir = data_dir.ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "no data folder for launches".to_string(),
-    ))?;
-    let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
-        .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
-    match runtime
-        .open_for_page(&data_dir, &req.cid, person.principal_id())
-        .await
-    {
-        Ok(opened) => Ok(Json(OpenLaunchResponse {
-            id: opened.id,
-            page: opened.page,
-            entrypoint: opened.entrypoint,
-            content_name: opened.content_name,
-            binding: opened.binding,
-        })),
-        Err(OpenRefusal::Start(refusal)) => Err((
-            StatusCode::BAD_REQUEST,
-            format!("{}: {refusal}", refusal.code()),
-        )),
-        Err(OpenRefusal::NotContent) => Err((StatusCode::BAD_REQUEST, "not_content".into())),
-        Err(OpenRefusal::PageEntrypointNotPlain) => {
-            Err((StatusCode::BAD_REQUEST, "page_entrypoint_not_plain".into()))
-        }
-        Err(OpenRefusal::TooManyOpen) => Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_open_launches".into(),
-        )),
-        Err(OpenRefusal::NoPrincipal) => Err((StatusCode::UNAUTHORIZED, "no_principal".into())),
-        Err(OpenRefusal::TooManyInFlight) => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_opens_in_flight".into(),
-        )),
-        Err(OpenRefusal::OpenFailed) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "kept_launch_open_failed".into(),
-        )),
-        Err(OpenRefusal::PlaceLost) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "kept_launch_place_lost".into(),
-        )),
-        Err(OpenRefusal::TooManyInAll) => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_kept_launches".into(),
-        )),
-    }
-}
-
-/// Who reads a kept launch: the page's own launch token, bound to
-/// `elastos://launch/<id>/<content>/<binding>` with the page the launch was kept for as its
-/// executable, gives the person. Nothing else does.
-fn kept_launch_reader(
-    runtime: &Runtime,
-    data_dir: Option<&std::path::Path>,
-    headers: &HeaderMap,
-    id: &str,
-) -> Result<Option<(String, String)>, &'static str> {
-    let Some(page) = runtime.kept_launch_page(id) else {
-        return Ok(None);
-    };
-    let Some(content_name) = runtime.kept_launch_content_name(id) else {
-        return Ok(None);
-    };
-    let Some(binding) = runtime.kept_launch_binding(id) else {
-        return Ok(None);
-    };
-    let bound = format!("elastos://launch/{id}/{content_name}/{binding}");
-    let token = super::gateway::require_internal_shell_projection_context(
-        data_dir.ok_or("not_found")?,
-        headers,
-        &bound,
-        &page,
-    )
-    .map_err(|err| {
-        if err.to_string().contains("kept_launch_grant_mismatch") {
-            "kept_launch_grant_mismatch"
-        } else {
-            "not_found"
-        }
-    })?;
-    Ok(Some((token.principal_id().to_string(), page)))
-}
-
-/// The answer to a read of a kept launch: its bytes, never stored by the
-/// reader, or `not_found` for anything else alike.
-fn kept_launch_answer(bytes: Option<Vec<u8>>) -> axum::response::Response {
-    match bytes {
-        Some(bytes) => (
-            StatusCode::OK,
-            [
-                ("content-type", "application/octet-stream"),
-                ("cache-control", "no-store"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        None => (StatusCode::NOT_FOUND, "not_found").into_response(),
-    }
-}
-
-/// `GET /api/launch/:id/output/:name` (shell only, with the page's token):
-/// what the program of a kept launch wrote under that one name.
-pub async fn kept_launch_output(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    axum::extract::Path((id, name)): axum::extract::Path<(String, String)>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
-        Ok(reader) => reader,
-        Err("kept_launch_grant_mismatch") => {
-            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
-        }
-        Err(_) => None,
-    };
-    let read = reader.and_then(|(person, page)| {
-        let what = crate::page_launch::KeptRead::Output(&name);
-        runtime.read_kept_launch(&id, &person, &page, what)
-    });
-    kept_launch_answer(read)
-}
-
-/// `GET /api/launch/:id/content/*path` (shell only, with the page's token):
-/// the content's file at exactly that path, under the path rule of
-/// `page_launch.rs`.
-pub async fn kept_launch_content(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
-        Ok(reader) => reader,
-        Err("kept_launch_grant_mismatch") => {
-            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
-        }
-        Err(_) => None,
-    };
-    let read = reader.and_then(|(person, page)| {
-        let what = crate::page_launch::KeptRead::Content(&path);
-        runtime.read_kept_launch(&id, &person, &page, what)
-    });
-    kept_launch_answer(read)
-}
-
-/// `GET /api/launch/:id/page/*path` (shell only): one file of the page a kept
-/// launch was opened for, at exactly that plain path. No page token: the
-/// page's files are not secret; the launch's id says which page.
-pub async fn kept_launch_page_file(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
-) -> axum::response::Response {
-    kept_launch_answer(runtime.read_kept_page_file(&id, &path))
 }
 
 /// Tokens for the kept-launch tests, minted as the gateway mints them.

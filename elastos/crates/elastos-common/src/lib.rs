@@ -41,6 +41,7 @@ pub mod resolv;
 pub mod test_fixtures;
 pub mod timestamp;
 mod types;
+pub mod worker_load;
 
 pub use access_proof::{AccessProof, AccessProofError};
 pub use cid_form::cid_form;

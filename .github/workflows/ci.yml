@@ -41,7 +41,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
   # Reviewed ARM64 archive pin, shared by the producer and every CI consumer.
-  CI_LLAMA_AMD64_SHA256: 0dee60d855f864aa9e8a7200014baf9419e3a4c9ccb3f3609532aad0ed34f2c0
+  CI_LLAMA_AMD64_SHA256: 13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028
   CI_LLAMA_ARM64_SHA256: a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8
   # The released Runtime the mixed-version Community gate pairs the head with.
   CI_MIXED_VERSION_TAG: ${{ inputs.mixed_version_tag || 'v2.0.1' }}
@@ -301,9 +301,9 @@ jobs:
       - name: core size against elastos/CORE-BUDGET
         run: python3 -I scripts/core-size.py --check
 
-  # One reviewed input per Linux architecture. PRs restore their base's cache; only a
-  # trusted writer run can save a verified recipe result in this namespace, whose
-  # develop- prefix release-package.yml shares.
+  # Only trusted CI runs save verified engines. PRs and release-package.yml
+  # restore exact develop-llama keys for each architecture. On AMD64 both
+  # workflows include the APT package manifest in the recipe.
   engine-llama-amd64:
     name: engine-llama-amd64
     runs-on: ubuntu-24.04
@@ -364,6 +364,7 @@ jobs:
             cat scripts/build/build-llama-server-bundle.sh
             cat scripts/verify-linux-engine.py
             printf '\n%s\n%s\n' "$BUILD_CONTAINER_IMAGE" "$ENGINE_BUILD_TOOLS"
+            sha256sum /var/cache/apt/ci-packages
           } | sha256sum | cut -d ' ' -f 1)
           echo "cache-key=develop-llama-amd64-${recipe_hash}" >> "$GITHUB_OUTPUT"
       - name: restore pinned AMD64 engine
@@ -381,7 +382,33 @@ jobs:
           export RECIPE_COMMIT
           bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 "$RUNNER_TEMP/llama-amd64-bundle"
       - name: verify accepted AMD64 engine archive
-        run: bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
+        run: |
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle" || verify_status=$?
+          # Report the count even when the pinned archive is missing.
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/llama-amd64-bundle/llama-*-bin-*-amd64-cpu.tar.gz)
+          if (( ${#archives[@]} != 1 )); then
+            echo "expected one AMD64 engine archive, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          if [[ -n ${verify_status:-} ]]; then exit "$verify_status"; fi
+          test -f "${archives[0]}"
+          archive_name=${archives[0]##*/}
+          binary_sha=$(tar -xOf "${archives[0]}" "${archive_name%%-bin-*}/llama-server" | sha256sum)
+          gcc_version=$(gcc --version)
+          gxx_version=$(g++ --version)
+          ld_version=$(ld --version)
+          cmake_version=$(cmake --version)
+          binutils_version=$(dpkg-query -W -f='${Version}' binutils)
+          cmake_package=$(dpkg-query -W -f='${Version}' cmake)
+          printf 'llama-server sha256: %s\n' "${binary_sha%% *}"
+          printf 'Toolchain (this job):\n'
+          printf 'gcc: %s\n' "${gcc_version%%$'\n'*}"
+          printf 'g++: %s\n' "${gxx_version%%$'\n'*}"
+          printf 'binutils: %s\n' "$binutils_version"
+          printf 'ld: %s\n' "${ld_version%%$'\n'*}"
+          printf 'cmake: %s\n' "${cmake_version%%$'\n'*}"
+          printf 'cmake-package: %s\n' "$cmake_package"
       - name: save pinned AMD64 engine
         if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.engine-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -530,6 +557,8 @@ jobs:
       # The binary filter covers server_infra. The agent-launch row is a
       # integration test and runs only with the agents feature; exactly one pass
       # is required, so a missing row cannot pass.
+      # The enclave key refusal is a library test under this cfg. Exactly one
+      # pass is required, so a missing test cannot pass.
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
@@ -537,6 +566,8 @@ jobs:
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-agent-launch.log
       - name: Rust compile cache statistics
@@ -633,6 +664,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - name: gba-viewer gate
         run: bash examples/gba-viewer/verify.sh
       - name: stand-in contract journeys
@@ -662,6 +696,13 @@ jobs:
           bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
+      # P2-12: the elastos.module.v1 verifier stays buildable inside a wasm32
+      # guest, so a capsule's own loader can check every piece it loads.
+      - name: module-record guest load gate runs in Wasm
+        working-directory: elastos
+        run: |
+          cargo build --locked --offline --target wasm32-unknown-unknown --release -p elastos-module-record-guest
+          node --test tests/fixtures/module-record-guest/load-gate.test.mjs
       # Every PR, including spark/*, exercises the generated Bus v2 guest.
       # Keep the full build, admission, presentation and stop assertions in this row.
       - name: generated Bus v2 scaffold journey
@@ -779,7 +820,7 @@ jobs:
     # in the queue, lint, musl-check-linux and source-home-linux stay x86-64.
     runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    timeout-minutes: 90  # main runs take 45-55 min; 60 cancelled good runs (29 Nov)
+    timeout-minutes: 120  # 90 cancelled good runs (16 Dec, #2138, #2197)
     needs: fork-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -920,6 +961,7 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           for name in \
+            auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
             protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \
@@ -1241,6 +1283,8 @@ jobs:
               - 'elastos/crates/elastos-common/**'
               - 'elastos/crates/elastos-guest/**'
               - 'elastos/crates/elastos-identity/**'
+              # Cargo reads this dev-dependency manifest and does not compile it.
+              - 'elastos/crates/elastos-module-record/Cargo.toml'
               # Targeted, not the whole elastos-server crate (which would
               # fire this 60-minute job on most PRs): exactly the modules
               # this smoke actually exercises -- Carrier transport/dial,
@@ -1828,8 +1872,11 @@ jobs:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y iproute2 iptables iputils-ping
+            # Ubuntu sources only, with the script's retries and mirror fallback.
+            # A bare apt-get update also reads the runner image's Microsoft list
+            # and exits 100 when packages.microsoft.com returns 403.
+            CI_APT_PACKAGES='iproute2 iptables iputils-ping' \
+              bash scripts/ci-apt-prerequisites.sh
           fi
           scripts/ci-installed-journeys.sh two-home-messages
       # Homes and the Community node update at different times, so a release
@@ -1995,11 +2042,12 @@ jobs:
     # about 20 for the cold object-provider workspace, about 5 for chain on
     # that same target, and about 20 for the fence-row test build on the
     # localhost target once those dependencies exist.
-    timeout-minutes: 220
+    timeout-minutes: 235
     # cancel-on-failure never runs after merge, so the gate's verdict is what
     # spares about 80 macOS minutes when it fails; macOS is off the PR path.
     needs: source-gate
     env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       # Cargo and its C dependencies target macOS 11.0, not the runner SDK.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -2045,7 +2093,7 @@ jobs:
       - name: B4-R named localhost decision tests
         # 20 Nov: the cold debug build alone took 25m04s on the hosted Mac (run 44658596104)
         # and hit the old 25-minute limit after the tests had already started passing.
-        timeout-minutes: 45
+        timeout-minutes: 60
         working-directory: elastos
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/b4r-s4-target
@@ -2076,6 +2124,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
+          name=api::model_provider_egress::hosted_forward::hosted_broker_timeout_starts_after_the_heavy_permit
+          log="${RUNNER_TEMP}/hosted-broker-timeout.log"
+          cargo test --locked -p elastos-server --lib --features prototype-agents "$name" -- --exact | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
+            || { echo "::error::${name} selected no test or failed"; exit 1; }
           log="${RUNNER_TEMP}/hosted-agent-rows.log"
           cargo test --locked -p elastos-server --lib --features prototype-agents hosted_agent_rows:: -- --test-threads=8 | tee "$log"
           grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" \
@@ -2388,6 +2441,7 @@ jobs:
     timeout-minutes: 150
     needs: [installed-app-paths, fork-gate]
     env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
     steps:
       - name: set job build directories

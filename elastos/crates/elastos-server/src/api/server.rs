@@ -178,6 +178,10 @@ pub(crate) fn resident_frame_routes(
         .route("/api/residents/frame", get(routes::resident_frame))
         .route("/api/residents/press", post(routes::resident_press))
         .route(
+            "/api/residents/frame/change",
+            post(routes::resident_frame_change).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/residents/frame/submit",
             post(routes::resident_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
                 routes::FRAME_SUBMIT_BODY_LIMIT,
@@ -203,7 +207,7 @@ pub(crate) fn resident_frame_routes(
 ///
 /// `start_server_with_sessions` serves this router, and the test server
 /// builds it too, so tests reach the routes `elastos serve` serves.
-pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
+pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     if config.agents_only {
         return crate::api::agent_plane::router(config);
     }
@@ -549,6 +553,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let capsule_mgmt_routes = capsule_mgmt_routes
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))
+        .route("/api/launch/resident", post(routes::resident_launch))
         .route(
             "/api/launch/:id/output/:name",
             get(routes::kept_launch_output),
