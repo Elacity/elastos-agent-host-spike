@@ -1150,7 +1150,7 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) active_cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) revoked: Option<bool>,
+    pub(in crate::api::gateway) revoked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_pending: Option<bool>,
     pub(in crate::api::gateway) title: String,
