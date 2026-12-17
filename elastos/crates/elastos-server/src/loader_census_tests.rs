@@ -314,6 +314,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Hermetic build runs docker or podman from PATH. Inspect checks the
+        // image digest; neither call admits the runtime binary.
+        row(
+            "elastos-server/src/build_cmd/hermetic.rs",
+            "inspect",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/build_cmd/hermetic.rs",
+            "run_hermetic_cargo",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/carrier.rs",
             "start_carrier_node_with_network",

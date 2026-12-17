@@ -63,7 +63,10 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     let image = if options.hermetic {
         let image = hermetic::builder_image(options.builder_image)?;
-        anyhow::ensure!(!is_symlink(&options.dir)?, "capsule directory is a symlink");
+        anyhow::ensure!(
+            !is_symlink(&without_trailing_slashes(&options.dir))?,
+            "capsule directory is a symlink"
+        );
         Some(image)
     } else {
         None
@@ -552,6 +555,30 @@ fn write_without_following(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::rename(&tmp_path, path)?;
     remove_tmp.keep = true;
     Ok(())
+}
+
+fn without_trailing_slashes(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = path.as_os_str().as_bytes();
+        let mut kept = raw;
+        while let Some(stripped) = kept.strip_suffix(b"/") {
+            if stripped.is_empty() {
+                break;
+            }
+            kept = stripped;
+        }
+        if kept.len() == raw.len() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(std::ffi::OsStr::from_bytes(kept))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_path_buf()
+    }
 }
 
 fn is_symlink(path: &Path) -> std::io::Result<bool> {
@@ -1314,6 +1341,10 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
 
         const CHILD: &str = "ELASTOS_TEST_HERMETIC_BUILD";
         if let Ok(image) = std::env::var(CHILD) {
+            // 077 hides a missing chmod: config must still be 0755/0644.
+            let _previous = nix::sys::stat::umask(
+                nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO,
+            );
             let mut args = vec![
                 "elastos",
                 "capsule",
@@ -1446,6 +1477,77 @@ exit 1
         refuse(&image, "docker");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hermetic_build_refuses_a_trailing_slash_symlink_like_a_plain_one() {
+        use std::os::unix::ffi::OsStrExt;
+
+        fn slashed(path: &Path) -> PathBuf {
+            let mut bytes = path.as_os_str().as_bytes().to_vec();
+            bytes.push(b'/');
+            PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+        }
+
+        let image: super::hermetic::BuilderImage =
+            format!("registry:5000/builder@sha256:{}", "a".repeat(64))
+                .parse()
+                .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("capsule");
+        std::fs::create_dir(&real).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let capsule = |dir: PathBuf| {
+            super::run_with_options(super::BuildOptions {
+                dir,
+                hermetic: true,
+                builder_image: Some(image.clone()),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        let plain = capsule(link.clone());
+        let slash = capsule(slashed(&link));
+        assert_eq!(plain, "capsule directory is a symlink");
+        assert_eq!(slash, plain);
+        let directory = capsule(slashed(&real));
+        assert!(
+            !directory.contains("capsule directory is a symlink"),
+            "{directory}"
+        );
+
+        let _guard = build_lock();
+        let (root, project) = generated();
+        std::fs::write(project.join("Cargo.lock"), "lock").unwrap();
+        let vendor = root.path().join("vendor-real");
+        std::fs::create_dir(&vendor).unwrap();
+        std::fs::write(vendor.join("marker"), "vendored").unwrap();
+        let vendor_link = root.path().join("vendor-link");
+        std::os::unix::fs::symlink(&vendor, &vendor_link).unwrap();
+        let vendored = |dir: PathBuf| {
+            super::run_with_options(super::BuildOptions {
+                dir: project.clone(),
+                hermetic: true,
+                builder_image: Some(image.clone()),
+                vendor: Some(dir),
+                out: Some(root.path().join("out")),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        let plain_vendor = vendored(vendor_link.clone());
+        let slash_vendor = vendored(slashed(&vendor_link));
+        assert!(
+            plain_vendor.contains("cannot stage --vendor directory"),
+            "{plain_vendor}"
+        );
+        assert_eq!(slash_vendor, plain_vendor);
+        let real_vendor = vendored(slashed(&vendor));
+        assert!(real_vendor.contains("docker or podman"), "{real_vendor}");
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const FAKE_DOCKER: &str = r#"#!/usr/bin/python3
 import json, os, stat, sys
@@ -1478,7 +1580,16 @@ for name in ['.DS_Store', 'target', 'dist', '.git', 'hello.component.wasm']:
 assert (ws/'Cargo.lock').is_file()
 assert stat.S_IMODE((ws/'src').stat().st_mode) == 0o755
 assert stat.S_IMODE((ws/'src/lib.rs').stat().st_mode) == 0o644
-cfg = (mounts['/cargo-config']/'config.toml').read_text()
+runtime = Path(sys.argv[0]).name
+if runtime == 'podman' and os.getuid() != 0:
+    assert '--userns=keep-id' in args
+else:
+    assert '--userns=keep-id' not in args
+cfg_dir = mounts['/cargo-config']
+assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o755, oct(stat.S_IMODE(cfg_dir.stat().st_mode))
+cfg_file = cfg_dir/'config.toml'
+assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o644, oct(stat.S_IMODE(cfg_file.stat().st_mode))
+cfg = cfg_file.read_text()
 for setting in ['offline = true', 'replace-with = "vendored-sources"', 'directory = "/vendor"']:
     assert setting in cfg
 assert args[args.index(image)+1:] == ['cargo','build','--locked','--offline','--lib','--target','wasm32-unknown-unknown','--release','--manifest-path','/workspace/Cargo.toml','--config','/cargo-config/config.toml']

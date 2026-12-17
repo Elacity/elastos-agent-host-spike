@@ -176,8 +176,9 @@ directory = "/vendor"
                 );
                 let stat = fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
                 let kind = source_kind(stat.st_mode, &path)?;
-                if self.entry.is_some() && matches!(name, "target" | "dist" | ".git" | ".DS_Store")
-                {
+                let root_build_dir =
+                    relative.as_os_str().is_empty() && matches!(name, "target" | "dist" | ".git");
+                if self.entry.is_some() && (name == ".DS_Store" || root_build_dir) {
                     return Ok(());
                 }
                 if self.entry.as_deref() == Some(&path) {
@@ -205,7 +206,8 @@ directory = "/vendor"
     }
 
     fn stage(dir: &Path, dest: &Path, entry: Option<&Path>) -> Result<()> {
-        let root = open(dir, READ | OFlag::O_DIRECTORY, Mode::empty())?;
+        let dir = build::without_trailing_slashes(dir);
+        let root = open(&dir, READ | OFlag::O_DIRECTORY, Mode::empty())?;
         Staging {
             dest,
             entry: entry.map(build::lexical_normal),
@@ -242,6 +244,10 @@ directory = "/vendor"
             }
         }
         anyhow::bail!("hermetic builds require docker or podman on PATH")
+    }
+
+    fn rootless_podman(runtime: &Path) -> bool {
+        runtime.file_name().is_some_and(|name| name == "podman") && !nix::unistd::getuid().is_root()
     }
 
     fn inspect(runtime: &Path, image: &str) -> Result<()> {
@@ -361,24 +367,29 @@ directory = "/vendor"
         inspect(&runtime, &image.0)?;
         let config = root.join("config");
         let target = root.join("target");
+        let config_file = config.join("config.toml");
         fs::create_dir(&config)?;
-        fs::write(config.join("config.toml"), CONFIG)?;
+        fs::set_permissions(&config, Permissions::from_mode(0o755))?;
+        fs::write(&config_file, CONFIG)?;
+        fs::set_permissions(&config_file, Permissions::from_mode(0o644))?;
         fs::create_dir(&target)?;
 
-        let mut command = Command::new(runtime);
+        let mut command = Command::new(&runtime);
+        command.stdin(Stdio::null()).args([
+            "run",
+            "--rm",
+            "--pull=never",
+            "--platform=linux/amd64",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ]);
+        if rootless_podman(&runtime) {
+            command.arg("--userns=keep-id");
+        }
         command
-            .stdin(Stdio::null())
-            .args([
-                "run",
-                "--rm",
-                "--pull=never",
-                "--platform=linux/amd64",
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user",
-            ])
+            .arg("--user")
             .arg(format!(
                 "{}:{}",
                 nix::unistd::getuid(),
@@ -490,5 +501,64 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::create_dir_all(dir.join("d/".repeat(BUNDLE_WALK_BUDGET.max_depth + 1))).unwrap();
         refuse("too deep");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hermetic_staging_keeps_nested_module_dist_and_vendor_crate_target() {
+        use std::fs;
+        use std::path::Path;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("source");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("Cargo.lock"), "lock").unwrap();
+        fs::create_dir_all(dir.join("src/widget/dist")).unwrap();
+        fs::write(dir.join("src/widget/mod.rs"), "mod dist;\n").unwrap();
+        fs::write(
+            dir.join("src/widget/dist/generated.rs"),
+            "pub fn generated() {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("vendor/cc/src/target")).unwrap();
+        fs::write(dir.join("vendor/cc/src/target/keep.rs"), "kept\n").unwrap();
+        fs::write(dir.join("vendor/cc/.cargo-checksum.json"), "{}\n").unwrap();
+        fs::create_dir_all(dir.join("src/widget/.git")).unwrap();
+        fs::write(dir.join("src/widget/.git/config"), "keep\n").unwrap();
+        for name in ["target", "dist", ".git"] {
+            let path = dir.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("drop.txt"), "drop\n").unwrap();
+        }
+        fs::write(dir.join(".DS_Store"), "drop\n").unwrap();
+        fs::write(dir.join("src/.DS_Store"), "drop\n").unwrap();
+        fs::write(dir.join("vendor/cc/.DS_Store"), "drop\n").unwrap();
+        let dest = root.path().join("workspace");
+        super::stage_hermetic_source(&dir, &dest, Path::new("hello.component.wasm")).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("src/widget/dist/generated.rs")).unwrap(),
+            "pub fn generated() {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("src/widget/mod.rs")).unwrap(),
+            "mod dist;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("vendor/cc/src/target/keep.rs")).unwrap(),
+            "kept\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("vendor/cc/.cargo-checksum.json")).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("src/widget/.git/config")).unwrap(),
+            "keep\n"
+        );
+        for name in ["target", "dist", ".git", ".DS_Store"] {
+            assert!(!dest.join(name).exists(), "{name} was staged");
+        }
+        assert!(!dest.join("src/.DS_Store").exists());
+        assert!(!dest.join("vendor/cc/.DS_Store").exists());
     }
 }
