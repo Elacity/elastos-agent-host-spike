@@ -884,6 +884,11 @@ impl ReleasePins {
     pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
         self.resolve_installed_path(data, dest).is_some()
     }
+
+    /// The components manifest names `name`, before this machine's platform row is read.
+    pub(crate) fn lists(&self, name: &str) -> bool {
+        self.manifest.external.contains_key(name)
+    }
 }
 
 /// The same path after resolving the existing ancestor. A missing final
