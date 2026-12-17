@@ -381,8 +381,15 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "spawn_allow_listed_provider",
             spawn.clone(),
-            2,
-            "localhost, object, chain path allow-list; Windows P2-11 parked",
+            1,
+            "Windows P2-11 parked",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "spawn_allow_listed_provider",
+            [spawn.as_str(), "_path_allow"].concat(),
+            1,
+            "Unix localhost, object and chain path allow-list",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -408,14 +415,14 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/server_infra/managed/chain.rs",
             "launch_chain",
-            spawn.clone(),
+            [spawn.as_str(), "_path_allow"].concat(),
             1,
             "Chain: admitted helper authority and pinned executable",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
-            spawn.clone(),
+            [spawn.as_str(), "_path_allow"].concat(),
             1,
             P2_2,
         ),
@@ -708,17 +715,16 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
         }
     }
     let spawn = joined(SPAWN);
-    let confined_spawn = [spawn.as_str(), "_confined"].concat();
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
-        let label = if suffix
-            .strip_prefix("_confined")
-            .is_some_and(|tail| tail.trim_start().starts_with('('))
-        {
-            confined_spawn.clone()
-        } else {
-            spawn.clone()
-        };
+        let label = ["_confined", "_path_allow"]
+            .into_iter()
+            .find(|method| {
+                suffix
+                    .strip_prefix(method)
+                    .is_some_and(|tail| tail.trim_start().starts_with('('))
+            })
+            .map_or_else(|| spawn.clone(), |method| [spawn.as_str(), method].concat());
         sites.push(Site {
             file: file.to_string(),
             function: enclosing_fn(&code, at),

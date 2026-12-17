@@ -91,7 +91,7 @@ impl ManagedStartup {
         let Some(config) = ChainConfig::load(&self.root, &self.did)? else {
             return proxy::send(stream.get_mut(), (self.runtime, false)).await;
         };
-        #[cfg(test)]
+        #[cfg(all(test, feature = "product-bundle"))]
         if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some() {
             return proxy::send(stream.get_mut(), ()).await;
         }

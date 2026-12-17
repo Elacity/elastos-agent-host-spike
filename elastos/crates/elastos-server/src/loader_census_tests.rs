@@ -808,7 +808,7 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/server_infra/managed/chain.rs",
             "launch_chain",
-            "ProviderBridge::spawn",
+            "ProviderBridge::spawn_path_allow",
             "native provider",
             "admitted rights+checked directory+bound executable",
             "P2-8",
@@ -817,7 +817,7 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
-            "ProviderBridge::spawn",
+            "ProviderBridge::spawn_path_allow",
             "native provider",
             "checksum",
             "P2-8",
@@ -843,11 +843,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             8,
         ),
-        // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
-        // The scanner labels both ProviderBridge::spawn, because
-        // spawn_path_allow starts with that prefix. The start census already
-        // counts these two arms. Localhost's file-key bringup calls this
-        // helper from apply, so apply has no spawn of its own.
+        // Windows and Unix each have a distinct start.
         row(
             "elastos-server/src/server_infra.rs",
             "spawn_allow_listed_provider",
@@ -855,7 +851,16 @@ fn rows() -> Vec<Row> {
             "native provider",
             "admitted rights+checked directory+bound executable",
             "P2-8",
-            2,
+            1,
+        ),
+        row(
+            "elastos-server/src/server_infra.rs",
+            "spawn_allow_listed_provider",
+            "ProviderBridge::spawn_path_allow",
+            "native provider",
+            "admitted rights+checked directory+bound executable",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-server/src/server_infra.rs",

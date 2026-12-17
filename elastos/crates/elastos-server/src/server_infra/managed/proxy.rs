@@ -407,7 +407,7 @@ pub(in crate::server_infra) async fn relay_chain(
         let reply: ChainReply = match result {
             Err(error)
                 if matches!(&error, ProviderError::NoProvider(_))
-                    || matches!(&error, ProviderError::Provider(code) if code == "chain is off")
+                    || elastos_runtime::provider::is_chain_off(&error)
                     || elastos_runtime::provider::is_bridge_transport_failure(&error) =>
             {
                 return Err(error.into());

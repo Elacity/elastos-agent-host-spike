@@ -874,10 +874,7 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
             os_path: "",
         },
-        // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
-        // Both re-check the CheckedExecutable's pinned release digest in
-        // verify_at_spawn before the process starts. The scanner's label is
-        // ProviderBridge::spawn because spawn_path_allow starts with that prefix.
+        // Both platform entries recheck the pinned executable digest.
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "spawn_allow_listed_provider",
@@ -885,7 +882,17 @@ fn columns() -> Vec<TrustColumn> {
             class: "n/a",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "ProviderBridge::spawn(".into(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "spawn_allow_listed_provider",
+            call: "ProviderBridge::spawn_path_allow",
+            class: "n/a",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "ProviderBridge::spawn_path_allow(".into(),
             os_path: "",
         },
         // Chain restart calls spawn_path_allow again. The scanner's label is
@@ -905,21 +912,21 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/server_infra/managed/chain.rs",
             function: "launch_chain",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_path_allow",
             class: "n/a",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn_path_allow"].concat(),
+            evidence: "ProviderBridge::spawn_path_allow(".into(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_chain_provider_plane",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_path_allow",
             class: "n/a",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "ProviderBridge::spawn_path_allow(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -2175,10 +2182,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // from none/never to release-signature/at-every-start on both platforms.
     // The two VM rows stay class n/a, so the gate queue is unchanged.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 139);
+    // The two platform starts in spawn_allow_listed_provider have separate rows.
+    assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&66));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2193,12 +2201,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&36));
-        assert_eq!(roots.get("release-signature"), Some(&50));
+        assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&46));
-        assert_eq!(roots.get("release-signature"), Some(&40));
+        assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2212,10 +2220,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&78));
+    assert_eq!(times.get("at-every-start"), Some(&79));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&68));
+        assert_eq!(times.get("at-every-start"), Some(&69));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
