@@ -11148,11 +11148,9 @@ async fn installed_app_update_preserves_principal_state() {
     let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
     let new = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
     write_approved_publishers_config(&data, &[&publisher]);
-    let principal = crate::auth::passkey_credential_principal_id(
-        "elastos.elacitylabs.com",
-        "gateway-test-passkey",
-    )
-    .unwrap();
+    let principal =
+        crate::auth::passkey_credential_principal_id("publisher.example", "gateway-test-passkey")
+            .unwrap();
     let note = data
         .join("Users")
         .join(principal)
