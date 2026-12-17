@@ -3512,19 +3512,26 @@ def cli_process_executable(pid):
 def cli_private_json(path, limit=256 * 1024, private=True):
     """A Home record the observer reads. Private records are exactly 0600; the host lock
     (private=False) follows the person's umask and must only be closed to others' writes."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        mode = stat.S_IMODE(info.st_mode)
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
-             and (mode == 0o600 if private else mode & 0o7022 == 0) and info.st_size <= limit,
-             "private Home record ownership or bound differs")
-        raw = stream.read(limit + 1)
-        need(len(raw) <= limit, "private Home record grew beyond its bound")
-        def unique(pairs):
-            need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
-            return dict(pairs)
-        return json.loads(raw, object_pairs_hook=unique)
+    for attempt in range(2):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            # The controller publishes status by rename. If it retired our inode
+            # between open and fstat, discard it and validate the new file once.
+            if attempt == 0 and info.st_nlink == 0 and Path(path).parts[-2:] == ("update-controller", "status.json"):
+                continue
+            mode = stat.S_IMODE(info.st_mode)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                 and (mode == 0o600 if private else mode & 0o7022 == 0) and info.st_size <= limit,
+                 "private Home record ownership or bound differs")
+            raw = stream.read(limit + 1)
+            break
+    need(len(raw) <= limit, "private Home record grew beyond its bound")
+
+    def unique(pairs):
+        need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
+        return dict(pairs)
+    return json.loads(raw, object_pairs_hook=unique)
 
 
 def cli_home_base(value, public=False):
