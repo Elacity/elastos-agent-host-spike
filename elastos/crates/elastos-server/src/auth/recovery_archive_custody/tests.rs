@@ -337,3 +337,101 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
     assert!(status.success());
     Ok(())
 }
+
+#[test]
+fn pending_platform_envelope_blocks_plaintext_creation() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let plain = recovery_archive_key_path(dir)?;
+    fs::create_dir_all(plain.parent().unwrap())?;
+    write_secret_bytes_atomic(
+        &plain.with_file_name(".recovery-archive.key.enc.pending"),
+        b"{}",
+    )?;
+    assert!(load_or_create_recovery_archive_key(dir).is_err());
+    assert!(!plain.exists());
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn platform_seal_restarts_at_each_commit_boundary() -> Result<()> {
+    for migrate in [false, true] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let did = elastos_identity::load_or_create_did(dir)?.1;
+        let plain = recovery_archive_key_path(dir)?;
+        let enc = plain.with_extension("key.enc");
+        let pending = enc.with_file_name(PENDING_ENVELOPE_NAME);
+        fs::create_dir_all(plain.parent().unwrap())?;
+        let retained = migrate
+            .then(|| load_or_create_recovery_archive_key(dir))
+            .transpose()?;
+
+        // A partial atomic write never becomes the pending envelope.
+        fs::write(
+            enc.with_file_name("..recovery-archive.key.enc.pending.1.2.tmp"),
+            b"{",
+        )?;
+        let stopped = seal_platform(&plain, &did, None, |kek| {
+            Envelope::read(&pending, PURPOSE)?.open(&did, kek)?;
+            anyhow::bail!("before insert")
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), "before insert");
+        assert!(pending.exists() && !enc.exists());
+        assert!(load_or_create_recovery_archive_key(dir).is_err());
+        assert_eq!(plain.exists(), migrate);
+
+        // A successful insert followed by a failed rename leaves both halves.
+        let mut item = None;
+        let failed = seal_platform(&plain, &did, None, |kek| {
+            item = Some(kek.clone());
+            fs::create_dir(&enc)?;
+            Ok(kek.clone())
+        });
+        assert!(failed.unwrap_err().is::<std::io::Error>());
+        fs::remove_dir(&enc)?;
+        let kek = item.unwrap();
+        let expected = Envelope::read(&pending, PURPOSE)?.open(&did, &kek)?;
+        if let Some(original) = retained {
+            assert!(expected == original);
+        }
+        let bytes = fs::read(&pending)?;
+        let retry = |key| seal_platform(&plain, &did, Some(key), |_| panic!("duplicate insert"));
+        assert!(retry(Key::default()).is_err());
+        assert_eq!(fs::read(&pending)?, bytes);
+        let (saved, archive) = retry(kek.clone())?;
+        assert!(saved == kek && archive == expected);
+        assert!(!pending.exists() && fs::read(&enc)? == bytes);
+
+        // Restart after rename but before publication. Only the final file
+        // and the stored key are needed, and no availability probe runs.
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        HomeKeyVault::unlock_with_probe(
+            dir,
+            StandInBackend {
+                name: PLATFORM_BACKEND,
+                kek,
+            },
+            || panic!("probed a stored backend"),
+        )?;
+        assert!(load_or_create_recovery_archive_key(dir)? == expected);
+        HomeKeyVault::lock(dir);
+    }
+    Ok(())
+}
+
+#[test]
+fn platform_seal_reuses_an_orphan_item() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    let plain = recovery_archive_key_path(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    let item = Key::new([7; 32]);
+    let (kek, archive) = seal_platform(&plain, &did, Some(item.clone()), |_| {
+        panic!("duplicate insert")
+    })?;
+    assert!(item == kek && archive == original);
+    Ok(())
+}

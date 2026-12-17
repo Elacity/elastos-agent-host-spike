@@ -35,6 +35,11 @@ mod platform {
         PlatformKekAvailability::Unsupported
     }
 
+    #[cfg(unix)]
+    pub(crate) fn existing_platform_kek(_: &str) -> Result<Option<Key>> {
+        anyhow::bail!("Home platform key storage is unsupported")
+    }
+
     pub fn seal_or_unseal_platform_kek(_: &str, _: Option<&Key>) -> Result<Key> {
         anyhow::bail!("Home platform key storage is unsupported")
     }
@@ -49,9 +54,11 @@ mod platform {
     }
 }
 
+#[cfg(unix)]
+pub(crate) use platform::existing_platform_kek;
 pub use platform::{probe_platform_kek, seal_or_unseal_platform_kek};
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     platform::delete_stored_home_kek_for_test(did);
@@ -496,13 +503,25 @@ mod platform {
         }
     }
 
+    pub(crate) fn existing_platform_kek(did: &str) -> Result<Option<Key>> {
+        runtime_may_access_home_keys()?;
+        elastos_identity::decode_did_key(did)?;
+        let quiet = refuse_keychain_prompts()?;
+        let login = open_login_keychain(false, &quiet)?;
+        match login.find_generic_password(HOME.0, did) {
+            Ok((password, _)) => MacOsKeychainKekBackend::take_key(&password).map(Some),
+            Err(e) if e.code() == security_framework_sys::base::errSecItemNotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Some creates a new entry and verifies it. None only reads an existing entry.
     pub fn seal_or_unseal_platform_kek(did: &str, new: Option<&Key>) -> Result<Key> {
         runtime_may_access_home_keys()?;
         HOME.seal_or_unseal(did, new)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "passphrase-unlock"))]
     pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
         let _serial = super::hold_keychain_tests();
         let Ok(quiet) = refuse_keychain_prompts() else {

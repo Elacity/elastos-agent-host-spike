@@ -1355,6 +1355,61 @@ def release_entries(data_dir):
     return entries
 
 
+def linux_home_needs_key_removal(data_dir):
+    import json
+    import re
+
+    def unique_fields(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("duplicate field")
+        return dict(pairs)
+
+    # Only a complete v1 passphrase envelope can bypass the Runtime.
+    parent = data_dir
+    for part in ("ElastOS", "System", "Auth"):
+        parent = parent / part
+        info = lstat(parent)
+        if info is None:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"restore the Home directory at {parent} before removing data")
+    path = parent / "recovery-archive.key.enc"
+    pending = parent / ("." + path.name + ".pending")
+    if lstat(pending) is not None:
+        if lstat(path) is not None:
+            raise OSError("both pending and saved Home keys exist. Check the Home before removal")
+        path = pending
+    if lstat(path) is None:
+        return False
+    invalid = "restore the wrapped Home key from a backup before removing data"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise OSError(invalid)
+        raw = stream.read(8193)
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        if (len(raw) > 8192 or not isinstance(obj, dict) or len(obj) != 8 or
+                obj["schema"] != "elastos.home.wrapped-key/v1" or obj["key_purpose"] != "recovery-archive" or
+                not re.fullmatch("[0-9a-f]{64}", obj["key_fingerprint"]) or
+                not re.fullmatch("[A-Za-z0-9_-]{64}", obj["ciphertext"])):
+            raise ValueError()
+        for field, size in (("nonce", 12), ("salt", 16)):
+            values = obj[field]
+            if not isinstance(values, list) or len(values) != size or any(
+                    type(value) is not int or not 0 <= value <= 255 for value in values):
+                raise ValueError()
+        if obj["kek_backend"] == "linux-secret-service" and obj["kdf_params"] is None:
+            return True
+        if (path != pending and obj["kek_backend"] == "passphrase" and
+                obj["kdf_params"] == "argon2id:v=19,m=19456,t=2,p=1,len=32"):
+            return False
+    except (KeyError, ValueError, TypeError, RecursionError):
+        pass
+    raise OSError(invalid)
+
+
 def uninstall(home, mode, install_dir, data_dir, remove_data):
     binary = install_dir / "elastos"
     metadata = lstat(binary)
@@ -1375,16 +1430,18 @@ def uninstall(home, mode, install_dir, data_dir, remove_data):
         if lstat(install_dir / ".elastos.update-journal.json") is not None:
             raise OSError("an install or update was interrupted; run install.sh again to restore it")
     if sys.platform == "linux" and has_data and remove_data:
-        envelope = data_dir / "ElastOS/System/Auth/recovery-archive.key.enc"
-        if lstat(envelope) is not None:
+        if linux_home_needs_key_removal(data_dir):
             import subprocess
             runtime = lstat(binary)
             if (not runtime or not stat.S_ISREG(runtime.st_mode) or
                     runtime.st_uid != os.geteuid() or runtime.st_mode & 0o022):
                 raise OSError("reinstall the Runtime before removing this Home")
             env = dict(os.environ, XDG_DATA_HOME=str(data_dir.parent))
-            if subprocess.run([binary, "remove-home-kek"], env=env).returncode:
-                raise OSError("could not remove the Home key. Unlock the desktop keyring and retry")
+            status = subprocess.run([binary, "remove-home-kek"], env=env).returncode
+            if status == 2:
+                raise OSError("reinstall a Runtime with remove-home-kek support and retry")
+            if status:
+                raise OSError("the Home is still installed. Correct the Home key error above and retry")
     binary.unlink(missing_ok=True)
     # rmtree removes links inside a tree without following them.
     if has_data and remove_data:
@@ -1441,7 +1498,7 @@ uninstall_installation() {
         ok "Deleted the data directory"
     else
         ok "Kept your data in $(display_path "$data_dir")"
-        info "Installing again continues with the same identity. To delete the data too, run the uninstall again with --remove-data."
+        info "Installing again continues with the same identity. To delete data, run --uninstall --remove-data. For a Linux keyring Home, reinstall the Runtime first."
     fi
 }
 

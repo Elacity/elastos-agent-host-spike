@@ -10,6 +10,7 @@ use elastos_identity::object_helper_process;
 use subtle::ConstantTimeEq;
 
 const PURPOSE: &str = "recovery-archive";
+const PENDING_ENVELOPE_NAME: &str = ".recovery-archive.key.enc.pending";
 
 #[cfg(test)]
 mod tests;
@@ -64,7 +65,7 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     let path = recovery_archive_key_path(dir)?;
     let _guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
-    if envelope_present(dir, &enc)? {
+    if envelope_present(dir, &enc)? || pending_present(&enc)? {
         if object_helper_process() {
             return legacy_or_new(&path, false);
         }
@@ -79,15 +80,105 @@ impl HomeKeyVault {
     pub fn remove_home_kek(dir: &Path) -> Result<()> {
         let path = recovery_archive_key_path(dir)?.with_extension("key.enc");
         let _guard = lock_directory(dir, &path)?;
-        if Envelope::read(&path, PURPOSE)?.backend_name() == "linux-secret-service" {
-            let did = elastos_identity::load_existing_did(dir)?.1;
+        let pending = pending_present(&path)?;
+        let saved = observe_optional_regular_file_identity(&path, PURPOSE)?.is_some();
+        ensure!(!(saved && pending), "conflicting Home key envelopes");
+        let envelope = if pending {
+            path.with_file_name(PENDING_ENVELOPE_NAME)
+        } else {
+            path
+        };
+        let backend = Envelope::read(&envelope, PURPOSE)?;
+        ensure!(
+            !pending || backend.backend_name() == PLATFORM_BACKEND,
+            "invalid pending Home key"
+        );
+        if backend.backend_name() == PLATFORM_BACKEND {
+            let did = elastos_identity::load_existing_did(dir)
+                .context("restore the Home identity before removing the Home key")?
+                .1;
             crate::home_kek_platform::remove_home_kek(&did)?;
         }
         Ok(())
     }
 }
 
-pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
+fn pending_present(enc: &Path) -> Result<bool> {
+    Ok(
+        observe_optional_regular_file_identity(
+            &enc.with_file_name(PENDING_ENVELOPE_NAME),
+            PURPOSE,
+        )?
+        .is_some(),
+    )
+}
+
+// The directory lock covers lookup, staging, insert, verification and rename.
+// A failed lookup is not absence. Only an explicit miss permits a fresh key.
+fn seal_platform(
+    path: &Path,
+    did: &str,
+    existing: Option<Key>,
+    insert: impl FnOnce(&Key) -> Result<Key>,
+) -> Result<(Key, Key)> {
+    let enc = path.with_extension("key.enc");
+    let pending = enc.with_file_name(PENDING_ENVELOPE_NAME);
+    let staged = if pending_present(&enc)? {
+        let envelope = Envelope::read(&pending, PURPOSE)?;
+        ensure!(
+            envelope.backend_name() == PLATFORM_BACKEND,
+            "invalid pending Home key"
+        );
+        Some(envelope)
+    } else {
+        None
+    };
+    let (kek, archive) = match (staged, existing) {
+        (Some(envelope), Some(kek)) => {
+            let archive = envelope.open(did, &kek)?;
+            (kek, archive)
+        }
+        // With no item the pending key was never committed. Restage from
+        // the retained archive, or generate a key for an unused Home.
+        (_, stored) => {
+            let salt = rand::random();
+            let archive = legacy_or_new(path, false)?;
+            let fresh = stored.is_none();
+            let kek = match stored {
+                Some(key) => key, // A previous Runtime inserted before staging.
+                None => PlatformKek.home_kek(did, &salt, true)?,
+            };
+            let envelope =
+                Envelope::wrap_named(PLATFORM_BACKEND, (PURPOSE, did), salt, &kek, &archive)?;
+            write_secret_json_atomic(&pending, &envelope)?;
+            if fresh {
+                let saved = insert(&kek)?;
+                ensure!(
+                    bool::from(kek.ct_eq(&*saved)),
+                    "Home key verification failed"
+                );
+            }
+            (kek, archive)
+        }
+    };
+    if observe_optional_regular_file_identity(path, PURPOSE)?.is_some() {
+        verify_retained_archive_key(path, &archive)?;
+    }
+    std::fs::rename(&pending, &enc)?;
+    sync_parent_directory(&enc)?;
+    let verified = Envelope::read(&enc, PURPOSE)?.open(did, &kek)?;
+    ensure!(
+        bool::from(archive.ct_eq(&*verified)),
+        "the saved key differs from the recovery archive key"
+    );
+    Ok((kek, verified))
+}
+
+pub(crate) fn unlock(
+    dir: &Path,
+    backend: impl HomeKekBackend,
+    probe: fn() -> PlatformKekAvailability,
+) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     ensure!(
         cfg!(feature = "passphrase-unlock"),
@@ -99,19 +190,25 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     let enc = path.with_extension("key.enc");
     let (kek, archive) = if envelope_present(dir, &enc)? {
         let envelope = Envelope::read(&enc, PURPOSE)?;
-        let (_, kek) = envelope_kek(
-            Some(envelope.backend_name()),
-            probe_platform_kek(),
+        let kek = envelope_kek(
+            envelope.backend_name(),
+            false,
             backend,
             &did,
             &envelope.salt,
         )?;
         let key = envelope.open(&did, &kek)?;
         (kek, key)
+    } else if pending_present(&enc)? || sealing_kek_backend(probe()) == PLATFORM_BACKEND {
+        let stored = crate::home_kek_platform::existing_platform_kek(&did)?;
+        seal_platform(&path, &did, stored, |key| {
+            seal_or_unseal_platform_kek(&did, Some(key))
+        })?
     } else {
         let salt = rand::random();
         let key = legacy_or_new(&path, false)?;
-        let (name, kek) = envelope_kek(None, probe_platform_kek(), backend, &did, &salt)?;
+        let name = "passphrase";
+        let kek = envelope_kek(name, true, backend, &did, &salt)?;
         write_secret_json_atomic(
             &enc,
             &Envelope::wrap_named(name, (PURPOSE, &did), salt, &kek, &key)?,
@@ -154,19 +251,21 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
+
     let plain = super::recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
     let mut held = File::open(&plain)?;
-    let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
+    let unlock = |s: &str| {
+        HomeKeyVault::unlock_with_probe(dir, zeroize::Zeroizing::new(s.into()), || {
+            PlatformKekAvailability::Unavailable
+        })
+    };
     let phrase = "twelve chars";
     assert!(zeroize::Zeroizing::new("ééééééééééé".to_owned())
         .derive_passphrase_kek(&[0; 16])
         .is_err());
-    if probe_platform_kek() != PlatformKekAvailability::Available {
-        assert!(unlock("ééééééééééé").is_err());
-    }
+    assert!(unlock("ééééééééééé").is_err());
     // Before rename only a partial temporary file can survive. After rename
     // the envelope is complete, even if verification and publication never run.
     std::fs::write(
@@ -199,12 +298,7 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     assert!(error.is::<HomeLockedError>());
     assert!(unlock(phrase).is_err() && plain.exists() && enc.exists());
     write_secret_bytes_atomic(&plain, original.as_ref())?;
-    let wrong = unlock("wrong phrase");
-    if probe_platform_kek() == PlatformKekAvailability::Available {
-        assert!(wrong.is_ok() && HomeKeyVault::is_unlocked(dir));
-    } else {
-        assert!(wrong.is_err() && !HomeKeyVault::is_unlocked(dir));
-    }
+    assert!(unlock("wrong phrase").is_err() && !HomeKeyVault::is_unlocked(dir));
     unlock(phrase)?;
     assert!(plain.exists() && original == load_or_create_recovery_archive_key(dir)?);
     HomeKeyVault::lock(dir);
@@ -224,16 +318,17 @@ fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
-    let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
-    unlock("twelve chars")?;
+
+    HomeKeyVault::unlock_with_probe(dir, zeroize::Zeroizing::new("twelve chars".into()), || {
+        PlatformKekAvailability::Unavailable
+    })?;
     let original = load_or_create_recovery_archive_key(dir)?;
-    let wrong = unlock("wrong phrase");
-    if probe_platform_kek() == PlatformKekAvailability::Available {
-        assert!(wrong.is_ok());
-    } else {
-        assert!(wrong.is_err());
-    }
+    let wrong = HomeKeyVault::unlock_with_probe(
+        dir,
+        zeroize::Zeroizing::new("wrong phrase".into()),
+        || panic!("probed a passphrase Home"),
+    );
+    assert!(wrong.is_err());
     assert!(HomeKeyVault::is_unlocked(dir));
     assert!(load_or_create_recovery_archive_key(dir)? == original);
     HomeKeyVault::lock(dir);
@@ -248,7 +343,11 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
     let _item = HomeKekItemGuard::arm(dir);
-    let pending = unlock(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
+    let pending = unlock(
+        dir,
+        zeroize::Zeroizing::new(String::from("twelve chars")),
+        probe_platform_kek,
+    )?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(
         reader.try_lock(),

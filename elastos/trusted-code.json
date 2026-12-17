@@ -159,6 +159,9 @@
   ],
   "absent_candidates": [],
   "libraries": [
+    {"name": "zbus"},
+    {"name": "zbus_names"},
+    {"name": "zvariant"},
     {"name": "security-framework"},
     {"name": "security-framework-sys"},
     {"name": "core-foundation"},

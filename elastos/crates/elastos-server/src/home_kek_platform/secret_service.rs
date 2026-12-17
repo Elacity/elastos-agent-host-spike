@@ -22,6 +22,7 @@ trait Collection {
 enum Operation<'a> {
     Probe,
     Access(&'a str, Option<&'a Key>),
+    Lookup(&'a str),
     Remove(&'a str),
 }
 
@@ -33,17 +34,26 @@ fn availability(result: Result<Option<Key>>) -> PlatformKekAvailability {
 }
 
 async fn perform(store: &mut impl Collection, op: Operation<'_>) -> Result<Option<Key>> {
-    ensure!(!store.locked().await?, "locked collection");
+    ensure!(
+        !store.locked().await?,
+        "unlock the default Secret Service collection and retry"
+    );
     let (did, new) = match op {
         Probe => return Ok(None),
         Access(did, key) => (did, key),
-        Remove(did) => (did, None),
+        Lookup(did) | Remove(did) => (did, None),
     };
     elastos_identity::decode_did_key(did)?;
     const SERVICE: &str = "org.elastos.runtime.home-kek";
     let attrs = Attributes::from([("service", SERVICE), ("account", did)]);
     let items = store.search(&attrs).await?;
-    ensure!(items.len() <= 1, "ambiguous Home key");
+    ensure!(
+        items.len() <= 1,
+        "ambiguous Home key: check for duplicate Secret Service items for this Home"
+    );
+    if matches!(op, Lookup(_)) && items.is_empty() {
+        return Ok(None);
+    }
     if matches!(op, Remove(_)) {
         if let Some(item) = items.first() {
             store.delete(item).await?;
@@ -78,7 +88,10 @@ async fn perform(store: &mut impl Collection, op: Operation<'_>) -> Result<Optio
 mod tests {
     use super::*;
 
+    #[derive(Default)]
     struct StandIn {
+        duplicate: bool,
+        mismatch: bool,
         locked: Option<bool>,
         keys: HashMap<String, Key>,
     }
@@ -91,7 +104,11 @@ mod tests {
         async fn search(&self, attrs: &Attributes<'_>) -> Result<Vec<String>> {
             assert_eq!(attrs["service"], "org.elastos.runtime.home-kek");
             let did = attrs["account"];
-            Ok(self.keys.keys().filter(|id| *id == did).cloned().collect())
+            let mut found: Vec<_> = self.keys.keys().filter(|id| *id == did).cloned().collect();
+            if self.duplicate && !found.is_empty() {
+                found.push("duplicate".into());
+            }
+            Ok(found)
         }
         async fn create(&mut self, attrs: Attributes<'_>, key: &Key) -> Result<String> {
             let label = attrs["account"];
@@ -99,7 +116,11 @@ mod tests {
             Ok(label.into())
         }
         async fn read(&self, item: &String) -> Result<Key> {
-            Ok(self.keys[item].clone())
+            let mut key = self.keys[item].clone();
+            if self.mismatch {
+                key[0] ^= 1;
+            }
+            Ok(key)
         }
         async fn delete(&mut self, item: &String) -> Result<()> {
             self.keys.remove(item);
@@ -111,7 +132,7 @@ mod tests {
     async fn round_trip_isolates_homes_and_removes_only_one() -> Result<()> {
         let mut store = StandIn {
             locked: Some(false),
-            keys: HashMap::new(),
+            ..Default::default()
         };
         let a = &elastos_identity::derive_did(&[1; 32]).1;
         let b = &elastos_identity::derive_did(&[2; 32]).1;
@@ -137,7 +158,7 @@ mod tests {
         for locked in [None, Some(true)] {
             let mut store = StandIn {
                 locked,
-                keys: HashMap::new(),
+                ..Default::default()
             };
             let status = availability(perform(&mut store, Probe).await);
             assert_eq!(status, PlatformKekAvailability::Unavailable);
@@ -145,6 +166,57 @@ mod tests {
                 assert!(perform(&mut store, Access(did, key)).await.is_err());
             }
             assert!(store.keys.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_did_and_ambiguous_items_refuse_access() -> Result<()> {
+        let mut store = StandIn {
+            locked: Some(false),
+            ..Default::default()
+        };
+        let key = Key::default();
+        assert!(perform(&mut store, Access("bad", Some(&key)))
+            .await
+            .is_err());
+        assert!(store.keys.is_empty());
+        let did = &elastos_identity::derive_did(&[1; 32]).1;
+        assert!(perform(&mut store, Lookup(did)).await?.is_none());
+        perform(&mut store, Access(did, Some(&key))).await?;
+        store.duplicate = true;
+        for op in [Lookup(did), Access(did, None), Remove(did)] {
+            assert!(perform(&mut store, op)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous"));
+        }
+        assert!(store.keys.contains_key(did));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_create_mismatch_rolls_back_only_the_new_item() {
+        let did = &elastos_identity::derive_did(&[2; 32]).1;
+        for duplicate in [false, true] {
+            let mut store = StandIn {
+                locked: Some(false),
+                duplicate,
+                mismatch: !duplicate,
+                keys: HashMap::from([("other".into(), Key::default())]),
+            };
+            let error = perform(&mut store, Access(did, Some(&Key::default())))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if duplicate {
+                    "Home key changed"
+                } else {
+                    "wrong Home key"
+                }
+            );
+            assert!(store.keys.len() == 1 && store.keys.contains_key("other"));
         }
     }
 }

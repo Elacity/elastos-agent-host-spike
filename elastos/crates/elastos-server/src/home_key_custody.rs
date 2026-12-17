@@ -70,13 +70,13 @@ impl HomeKekBackend for Zeroizing<String> {
     }
 }
 
-const PLATFORM_BACKEND: &str = if cfg!(target_os = "linux") {
+pub(crate) const PLATFORM_BACKEND: &str = if cfg!(target_os = "linux") {
     "linux-secret-service"
 } else {
     "macos-keychain"
 };
 
-struct PlatformKek;
+pub(crate) struct PlatformKek;
 
 impl HomeKekBackend for PlatformKek {
     fn kek_backend_name(&self) -> &'static str {
@@ -93,7 +93,7 @@ impl HomeKekBackend for PlatformKek {
         }
         let mut key = Key::default();
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
-        seal_or_unseal_platform_kek(did, Some(&key))?;
+        // Custody stores the key only after the pending envelope is durable.
         Ok(key)
     }
 }
@@ -106,20 +106,17 @@ pub(crate) fn sealing_kek_backend(availability: PlatformKekAvailability) -> &'st
 }
 
 pub(crate) fn envelope_kek(
-    stored_backend: Option<&str>,
-    availability: PlatformKekAvailability,
+    name: &str,
+    creating: bool,
     backend: impl HomeKekBackend,
     did: &str,
     salt: &[u8; 16],
-) -> Result<(&'static str, Key)> {
-    let name = match stored_backend {
-        Some(PLATFORM_BACKEND) => PLATFORM_BACKEND,
-        Some("passphrase") => "passphrase",
-        Some(_) => anyhow::bail!("unsupported Home key backend"),
-        None => sealing_kek_backend(availability),
-    };
+) -> Result<Key> {
+    ensure!(
+        matches!(name, PLATFORM_BACKEND | "passphrase"),
+        "unsupported Home key backend"
+    );
     let requested = backend.kek_backend_name();
-    let creating = stored_backend.is_none();
     let kek = if name == PLATFORM_BACKEND && requested != PLATFORM_BACKEND {
         drop(backend);
         PlatformKek.home_kek(did, salt, creating)?
@@ -130,7 +127,7 @@ pub(crate) fn envelope_kek(
         );
         backend.home_kek(did, salt, creating)?
     };
-    Ok((name, kek))
+    Ok(kek)
 }
 
 fn kdf_params_for(backend: &str) -> Result<Option<String>> {
@@ -157,12 +154,12 @@ fn accept_stored_backend(backend: &str, kdf_params: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 pub(crate) struct HomeKekItemGuard {
     did: String,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 impl HomeKekItemGuard {
     pub(crate) fn arm(dir: &Path) -> Self {
         let did = elastos_identity::load_existing_did(dir)
@@ -173,7 +170,7 @@ impl HomeKekItemGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 impl Drop for HomeKekItemGuard {
     fn drop(&mut self) {
         if !self.did.is_empty() {
@@ -294,11 +291,20 @@ static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::
 
 impl HomeKeyVault {
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
+        Self::unlock_with_probe(dir, backend, probe_platform_kek)
+    }
+
+    pub(crate) fn unlock_with_probe(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        probe: fn() -> PlatformKekAvailability,
+    ) -> Result<()> {
         let dir = dir.canonicalize()?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
-        let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        let (vault, _directory) =
+            crate::auth::recovery_archive_custody::unlock(&dir, backend, probe)?;
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
@@ -353,21 +359,18 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
-    HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".to_owned()))?;
+    HomeKeyVault::unlock_with_probe(
+        dir,
+        Zeroizing::new("test Home passphrase".to_owned()),
+        || PlatformKekAvailability::Unavailable,
+    )?;
     assert!(HomeKeyVault::is_unlocked(dir));
-    if probe_platform_kek() == PlatformKekAvailability::Available {
-        // The stored backend is the platform store, so the passphrase backend
-        // is not asked to derive and cannot panic.
-        HomeKeyVault::unlock_with_kek(dir, PanickingBackend)?;
-    } else {
-        assert!(std::panic::catch_unwind(|| {
-            HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
-        })
-        .is_err());
-        assert!(HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
-            .is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
-    }
+    assert!(
+        std::panic::catch_unwind(|| { HomeKeyVault::unlock_with_kek(dir, PanickingBackend) })
+            .is_err()
+    );
+    assert!(HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
+        .is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
     HomeKeyVault::lock(dir);
     assert!(!HomeKeyVault::is_unlocked(dir));
     assert!(HomeKeyVault::archive_key(dir).is_err_and(|err| err.is::<HomeLockedError>()));
@@ -375,9 +378,9 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
 }
 
 #[cfg(test)]
-struct StandInBackend {
-    name: &'static str,
-    kek: Key,
+pub(crate) struct StandInBackend {
+    pub(crate) name: &'static str,
+    pub(crate) kek: Key,
 }
 
 #[cfg(test)]
@@ -420,9 +423,10 @@ fn platform_envelope_round_trips_through_a_stand_in() -> Result<()> {
     let salt = [5; 16];
     let kek = Key::new([9; 32]);
     let archive = Key::new([7; 32]);
-    let (name, produced) = envelope_kek(
-        None,
-        PlatformKekAvailability::Available,
+    let name = sealing_kek_backend(PlatformKekAvailability::Available);
+    let produced = envelope_kek(
+        name,
+        true,
         StandInBackend {
             name: PLATFORM_BACKEND,
             kek: kek.clone(),
@@ -440,9 +444,9 @@ fn platform_envelope_round_trips_through_a_stand_in() -> Result<()> {
     crate::auth_state_files::write_secret_json_atomic(&path, &sealed)?;
     let read = WrappedHomeKeyEnvelopeV1::read(&path, purpose)?;
     assert_eq!(read.backend_name(), PLATFORM_BACKEND);
-    let (_, opened) = envelope_kek(
-        Some(read.backend_name()),
-        PlatformKekAvailability::Unavailable,
+    let opened = envelope_kek(
+        read.backend_name(),
+        false,
         StandInBackend {
             name: PLATFORM_BACKEND,
             kek: kek.clone(),
@@ -479,8 +483,7 @@ fn envelope_refuses_an_unknown_kek_backend() -> Result<()> {
         name: "unknown-backend",
         kek: Key::default(),
     };
-    let status = PlatformKekAvailability::Available;
-    assert!(envelope_kek(Some(fake.name), status, fake, did, &[0; 16]).is_err());
+    assert!(envelope_kek(fake.name, false, fake, did, &[0; 16]).is_err());
     Ok(())
 }
 

@@ -2045,18 +2045,70 @@ class UninstallTests(unittest.TestCase):
                     self.assertEqual((home_dir / "notes.txt").read_bytes(), b"home stays\n")
                     self.assertTrue((home_dir / ".local/bin/elastos").is_file())
 
-    def test_linux_removal_keeps_home_until_key_deletion_succeeds(self):
+    def linux_home(self, box, backend):
+        self.installed(box)
+        auth = (INSTALLER.parents[1] / "elastos/crates/elastos-server/src/auth.rs").read_text()
+        def constant(name):
+            return re.search(r'const ' + name + r': &str = "([^"]+)";', auth)[1]
+        envelope = box.data / constant("AUTH_STATE_ROOT") / (constant("RECOVERY_ARCHIVE_KEY_FILE") + ".enc")
+        envelope.parent.mkdir(parents=True)
+        envelope.write_text(json.dumps({
+            "schema": "elastos.home.wrapped-key/v1", "key_purpose": "recovery-archive",
+            "kek_backend": backend, "salt": [1] * 16, "nonce": [2] * 12,
+            "key_fingerprint": "aa" * 32, "ciphertext": "A" * 64,
+            "kdf_params": "argon2id:v=19,m=19456,t=2,p=1,len=32" if backend == "passphrase" else None,
+        }))
+        envelope.chmod(0o600)
+        return envelope, [sys.executable, "-c", "import sys; sys.platform='linux'\n" + UNINSTALL_SOURCE,
+                          box.home, "remove", box.binary.parent, box.data, "true"]
+
+    def test_linux_passphrase_removal_with_older_runtime(self):
         with InstallerSandbox(*installable_fixture()[1:], FIXTURE_DID) as box:
-            self.installed(box)
-            envelope = box.data / "ElastOS/System/Auth/recovery-archive.key.enc"
-            envelope.parent.mkdir(parents=True)
-            envelope.touch()
-            command = [sys.executable, "-c", "import sys; sys.platform='linux'\n" + UNINSTALL_SOURCE,
-                       box.home, "remove", box.binary.parent, box.data, "true"]
-            for status in (1, 0):
-                box.binary.write_text(f'#!/bin/sh\n[ "$1" = remove-home-kek ] || exit 2\nexit {status}\n')
-                self.assertEqual(subprocess.run(command, capture_output=True).returncode, status)
-                self.assertEqual((envelope.exists(), box.binary.exists()), (bool(status),) * 2)
+            _, command = self.linux_home(box, "passphrase")
+            box.binary.write_text("#!/bin/sh\nexit 2\n")
+            subprocess.run(command, check=True)
+            self.assertFalse(box.data.exists() or box.binary.exists())
+
+    def test_linux_passphrase_removal_after_uninstall(self):
+        with InstallerSandbox(*installable_fixture()[1:], FIXTURE_DID) as box:
+            envelope, command = self.linux_home(box, "passphrase")
+            subprocess.run(command[:-1] + ["false"], check=True)
+            self.assertTrue(envelope.exists() and not box.binary.exists())
+            subprocess.run(command, check=True)
+            self.assertFalse(box.data.exists())
+
+    def test_linux_removal_keeps_home_until_key_deletion_succeeds(self):
+        for pending in (False, True):
+            with InstallerSandbox(*installable_fixture()[1:], FIXTURE_DID) as box:
+                envelope, command = self.linux_home(box, "linux-secret-service")
+                if pending:
+                    envelope = envelope.rename(envelope.with_name("." + envelope.name + ".pending"))
+                for status in (2, 1, 0):
+                    box.binary.write_text(
+                        '#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = remove-home-kek ] || exit 3\n'
+                        f'[ "$XDG_DATA_HOME/elastos" = {shlex.quote(str(box.data))} ] || exit 3\n'
+                        f'exit {status}\n')
+                    result = subprocess.run(command, capture_output=True)
+                    self.assertEqual(result.returncode, int(bool(status)), result.stderr)
+                    if status == 2:
+                        self.assertIn(b"reinstall", result.stderr)
+                    self.assertEqual((envelope.exists(), box.binary.exists()), (bool(status),) * 2)
+
+    def test_linux_removal_refuses_invalid_envelopes(self):
+        with InstallerSandbox(*installable_fixture()[1:], FIXTURE_DID) as box:
+            envelope, command = self.linux_home(box, "passphrase")
+            original = envelope.read_bytes()
+            box.binary.write_text("#!/bin/sh\nexit 0\n")
+            for invalid in (b"{", b'{"kek_backend":"passphrase"}', original + b" " * 8192,
+                            original.replace(b"passphrase", b"unknown"),
+                            b'{"kek_backend":"linux-secret-service",' + original[1:]):
+                envelope.write_bytes(invalid)
+                self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+                self.assertTrue(box.binary.exists() and envelope.exists())
+            other = envelope.rename(box.home / "linked")
+            envelope.symlink_to(other)
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertTrue(box.binary.exists() and envelope.is_symlink())
 
     def test_home_guard_compares_identity_not_path_text(self):
         # A path alias that realpath does not canonicalise, as a case variant on
