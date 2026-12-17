@@ -367,7 +367,9 @@ fn row_c_link_inspection_needs_no_recovery_key_and_rejects_links() {
     let dir = tempfile::tempdir().unwrap();
     let principal = "person:local:link-inspection";
     let protection = crate::auth::store_test_principal_root_protection(dir.path(), principal);
-    let key = dir.path().join("ElastOS/System/Auth/recovery-archive.key");
+    let key = dir
+        .path()
+        .join("ElastOS/System/Auth/recovery-archive.key.enc");
     std::fs::remove_file(&key).unwrap();
     let uri = format!("{}/Documents/plain.txt", protection.localhost_root);
     let path = seed(dir.path(), &uri, b"metadata only");

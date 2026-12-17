@@ -1674,7 +1674,7 @@ fn file_mode(path: &Path) -> u32 {
     )
 ))]
 fn recovery_key_path(data: &Path) -> PathBuf {
-    data.join("ElastOS/System/Auth/recovery-archive.key")
+    data.join("ElastOS/System/Auth/recovery-archive.key.enc")
 }
 
 #[cfg(any(
@@ -1780,7 +1780,6 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
         Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
     };
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     struct RecordingContent;
@@ -1859,8 +1858,6 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     let root = protection.localhost_root;
     let key = recovery_key_path(&data);
     let key_bytes = std::fs::read(&key).unwrap();
-    assert_eq!(key_bytes.len(), 32);
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
     let binary = provider_binary("object-provider");
     let object = spawn_object(&heavy, &_hold, &binary, &data, &did).await;
@@ -2059,7 +2056,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     again.shutdown().await.unwrap();
 }
 
-/// Runtime repairs the Recovery Kit key from 0644 to 0600 before launch.
+/// Runtime holds the Recovery Kit key in its vault.
 /// The helper leaves it at 0600 through one write and one read.
 #[cfg(any(
     all(not(elastos_unsupported_os_check), target_os = "macos"),
@@ -2071,13 +2068,11 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
 ))]
 async fn recovery_kit_touch(heavy: &crate::test_support::HeavyTestPermit, binary: &Path) {
     use base64::Engine;
-    use std::os::unix::fs::PermissionsExt;
     let (_hold, data) = helper_data_root();
     let principal = "person:local:ada";
     let protection = crate::auth::store_test_principal_root_protection(&data, principal);
     let key = recovery_key_path(&data);
-    assert!(key.is_file(), "the kit stores recovery-archive.key");
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(key.is_file() && !key.with_extension("").exists());
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
     let object = spawn_object(heavy, &_hold, binary, &data, &did).await;
     let bridge = object.bridge();
@@ -2106,7 +2101,6 @@ async fn recovery_kit_touch(heavy: &crate::test_support::HeavyTestPermit, binary
         0o600,
         "the helper does not write the recovery key"
     );
-    assert_eq!(std::fs::read(&key).unwrap().len(), 32);
     bridge.shutdown().await.unwrap();
 }
 
@@ -2131,8 +2125,6 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     let root = protection.localhost_root;
     let key = recovery_key_path(&data);
     let key_before = std::fs::read(&key).unwrap();
-    assert_eq!(key_before.len(), 32);
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
     let object = spawn_object(heavy, &_hold, binary, &data, &did).await;
     let bridge = object.bridge();
@@ -2273,12 +2265,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
         }),
     )
     .await;
-    let missing_text = missing.to_string();
     assert_ne!(missing["status"], "ok", "{missing}");
-    assert!(
-        missing_text.contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL),
-        "{missing}"
-    );
     assert!(!key.exists(), "the helper created the recovery key");
     std::fs::write(&key, &key_before).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2292,7 +2279,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
         0o644,
         "the helper leaves repair to Runtime"
     );
-    crate::auth::load_or_create_recovery_archive_key(&data).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(file_mode(&key), 0o600);
     let created = exchange_ok(
         bridge,
@@ -2363,6 +2350,7 @@ async fn confined_object_provider_uses_runtime_dek_without_plaintext_archive_key
     let principal = "person:local:ada";
     let protection = crate::auth::store_test_principal_root_protection(&data, principal);
     let key = recovery_key_path(&data);
+    let key = key.with_extension("");
     assert!(key.with_extension("key.enc").is_file() && !key.exists());
     let binary = provider_binary("object-provider");
     let child = spawn_object(&heavy, &hold, &binary, &data, &did).await;

@@ -811,7 +811,8 @@ fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     let did = elastos_identity::load_or_create_did(dir)?.1;
-    let key = load_or_create_recovery_archive_key(dir)?;
+    let key = Key::new([7; 32]);
+    std::fs::create_dir_all(recovery_archive_key_path(dir)?.parent().unwrap())?;
     crate::gateway_cmd::verify_ready_after_prepare(dir)?;
     let envelope = WrappedHomeKeyEnvelopeV1::wrap(
         ("recovery-archive", &did),

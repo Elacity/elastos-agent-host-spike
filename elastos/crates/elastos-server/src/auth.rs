@@ -8072,9 +8072,7 @@ pub fn commit_recovered_root_reassignment(
     let (_, runtime_did) = elastos_identity::load_or_create_did(data_dir)?;
     verify_audit_event_signature(&signed_audit_event, &runtime_did)?;
 
-    // Set only when this commit created the archive key: the archive it sealed.
-    let created_archive_key = std::cell::Cell::new(None::<String>);
-    let result = mutate_auth_state(data_dir, |state| {
+    mutate_auth_state(data_dir, |state| {
         normalize_principal_records(state);
         ensure_recovered_root_reassignable_in_state(
             state,
@@ -8140,16 +8138,7 @@ pub fn commit_recovered_root_reassignment(
             stored.principal_id != protection.principal_id
                 || stored.localhost_root != protection.localhost_root
         });
-        if attach_recovery_archive(data_dir, &mut protection, &kit)? {
-            created_archive_key.set(
-                protection
-                    .protectors
-                    .iter()
-                    .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
-                    .and_then(|protector| protector.archive.as_ref())
-                    .map(|archive| archive.encrypted_recovery_kit.clone()),
-            );
-        }
+        attach_recovery_archive(data_dir, &mut protection, &kit)?;
         state.principal_root_protections.push(protection);
         state.sessions.push(StoredAuthSession {
             grant: replacement_grant,
@@ -8162,42 +8151,15 @@ pub fn commit_recovered_root_reassignment(
         )?;
         push_audit_event(data_dir, state, signed_audit_event)?;
         Ok(record)
-    });
-    if let (Err(_), Some(sealed)) = (&result, created_archive_key.take()) {
-        // This commit created the archive key and then failed. Remove the key
-        // only if the auth file on disk does not reference its archive: a
-        // failure after the auth write (for example the checkpoint) has
-        // already committed it. An unreadable file keeps the key.
-        let durable = load_auth_state_unverified(data_dir)
-            .map(|raw| {
-                raw.into_iter().any(|state| {
-                    state.principal_root_protections.iter().any(|protection| {
-                        protection.protectors.iter().any(|protector| {
-                            protector
-                                .archive
-                                .as_ref()
-                                .is_some_and(|archive| archive.encrypted_recovery_kit == sealed)
-                        })
-                    })
-                })
-            })
-            .unwrap_or(true);
-        if !durable {
-            let _ = std::fs::remove_file(recovery_archive_key_path(data_dir)?);
-        }
-    }
-    result
+    })
 }
 
-/// Seal the Kit into the protection's Recovery Kit protector. Returns whether
-/// this call created the Home's recovery archive key.
+/// Seal the Kit using the unlocked Home's existing archive key.
 pub(crate) fn attach_recovery_archive(
     data_dir: &Path,
     protection: &mut PrincipalRootProtectionV1,
     kit: &RecoveryKitV1,
-) -> anyhow::Result<bool> {
-    let path = recovery_archive_key_path(data_dir)?;
-    let created = !path.with_extension("key.enc").try_exists()? && !path.is_file();
+) -> anyhow::Result<()> {
     let archive = recovery_archive_from_kit(data_dir, kit)?;
     protection
         .protectors
@@ -8205,7 +8167,7 @@ pub(crate) fn attach_recovery_archive(
         .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
         .ok_or_else(|| anyhow!("candidate protection has no Recovery Kit protector"))?
         .archive = Some(archive);
-    Ok(created)
+    Ok(())
 }
 
 fn validate_recovery_replacement_grant(
@@ -12871,6 +12833,8 @@ pub(crate) fn store_test_principal_root_protection_for(
         instructions: vec!["Test recovery kit.".to_string()],
     };
     verify_recovery_kit_material(&kit).unwrap();
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    recovery_archive_custody::unlock_fixture(data_dir);
     let archive = recovery_archive_from_kit(data_dir, &kit).unwrap();
     let protection = PrincipalRootProtectionV1 {
         schema: elastos_runtime::auth::PRINCIPAL_ROOT_PROTECTION_SCHEMA.to_string(),
@@ -14561,7 +14525,7 @@ pub(crate) mod tests {
                 _ => unreachable!(),
             }
             let key_path = recovery_archive_key_path(data_dir.path()).unwrap();
-            std::fs::remove_file(&key_path).unwrap();
+            assert!(!key_path.exists());
             let auth_path = auth_state_path(data_dir.path()).unwrap();
             let before = std::fs::read(&auth_path).unwrap();
 
@@ -14588,7 +14552,7 @@ pub(crate) mod tests {
         let principal_id = reassignment.recovered_principal_id.clone();
         let localhost_root = reassignment.recovered_localhost_root.clone();
         let key_path = recovery_archive_key_path(data_dir.path()).unwrap();
-        std::fs::remove_file(&key_path).unwrap();
+        assert!(!key_path.exists());
         // The auth file is written, then a later step (the checkpoint) fails.
         inject_recovery_reassignment_test_fault(
             data_dir.path(),
@@ -14607,7 +14571,7 @@ pub(crate) mod tests {
                 stored.principal_id == principal_id && stored.localhost_root == localhost_root
             })
             .unwrap();
-        assert!(key_path.exists(), "the written archive must stay readable");
+        assert!(key_path.with_extension("key.enc").exists() && !key_path.exists());
         recovery_kit_from_archive(
             data_dir.path(),
             protection.protectors[0].archive.as_ref().unwrap(),

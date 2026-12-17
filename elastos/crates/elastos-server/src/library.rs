@@ -974,14 +974,6 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
         #[cfg(unix)]
         if locked {
             return Err(crate::home_key_custody::HomeLockedError.into());
-        } else if !crate::HomeKeyVault::is_unlocked(data_dir) {
-            use std::os::unix::fs::PermissionsExt;
-            let path = data_dir.join("ElastOS/System/Auth/recovery-archive.key");
-            anyhow::ensure!(
-                std::fs::symlink_metadata(path)
-                    .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600),
-                crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL
-            );
         }
         key = Some(zeroize::Zeroizing::new(
             auth::principal_root_data_key_from_protection(data_dir, &protection)?,
@@ -5211,8 +5203,6 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
 }
 
 pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
-    #[cfg(unix)]
-    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
     Ok(json!({ "runtime_did": did }))
 }
 

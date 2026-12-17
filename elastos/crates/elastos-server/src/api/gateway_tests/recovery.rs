@@ -38,6 +38,8 @@ async fn export_full_recovery_bundle_response(
     authority: &TestPasskeyAuthority,
     principal: &crate::auth::PrincipalRecord,
 ) -> Response {
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    crate::auth::recovery_archive_custody::unlock_fixture(data_dir);
     let intent = json!({
         "principal_id": authority.principal_id,
         "localhost_root": principal.localhost_root,
@@ -782,6 +784,8 @@ async fn test_full_recovery_bundle_prevents_admin_exporting_guest_root() {
 #[tokio::test]
 async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
@@ -994,6 +998,8 @@ async fn test_full_recovery_activation_migrates_existing_plaintext_gba_save() {
     // succeeds, and the object and retained backup become bound encrypted
     // envelopes that can recover the original bytes.
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
     let principal =
@@ -1353,6 +1359,8 @@ async fn export_with_protection_returns_kit_despite_damaged_file() {
 #[tokio::test]
 async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
@@ -1614,6 +1622,8 @@ async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value
 
 async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     let original_dir = tempfile::tempdir().unwrap();
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    crate::auth::recovery_archive_custody::unlock_fixture(original_dir.path());
     let (original_state, _original_provider) =
         wallet_chain_test_state_with_observer(original_dir.path()).await;
     let original_app = gateway_router(original_state);
@@ -1688,6 +1698,8 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     // The fresh machine: a different data root whose device key cannot be the
     // original's.
     let fresh_dir = tempfile::tempdir().unwrap();
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    crate::auth::recovery_archive_custody::unlock_fixture(fresh_dir.path());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

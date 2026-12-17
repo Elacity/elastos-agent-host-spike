@@ -149,8 +149,7 @@ pub(crate) fn ensure_regular_auth_parent(_data_dir: &Path, _parent: &Path) -> an
 pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> anyhow::Result<File> {
     if elastos_identity::object_helper_process() && path.file_name().is_some_and(|n| n == "audit-chain-required.json.lock") {
         // Runtime holds this lock while it writes both records. Before Runtime
-        // makes it, the helper locks the Auth folder and skips relocking it
-        // when reading the archive key.
+        // makes it, the helper locks the Auth folder.
         let mut options = OpenOptions::new();
         options.read(true).custom_flags(libc::O_NOFOLLOW);
         match options.open(path) {
@@ -199,7 +198,7 @@ pub(crate) const OBJECT_HELPER_CHECKPOINT_REFUSAL: &str =
 /// The recovery key is read. Creating it is the unfenced gateway's write.
 #[cfg(unix)]
 pub(crate) const OBJECT_HELPER_RECOVERY_KEY_REFUSAL: &str =
-    "object helper refuses to create the recovery archive key";
+    "only Runtime can open the recovery archive key";
 
 fn auth_sign_in_family(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -250,7 +249,6 @@ fn restrict_open_file_mode(file: &File, mode: u32) -> anyhow::Result<()> {
 #[cfg(all(test, unix))]
 #[rustfmt::skip]
 pub(crate) fn set_secret_file_permissions(path: &Path) -> anyhow::Result<()> {
-    if elastos_identity::object_helper_process() && path.file_name().is_some_and(|n| n == "recovery-archive.key") { return Ok(()); }
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(libc::O_NOFOLLOW);
@@ -471,22 +469,12 @@ pub(crate) fn check_secret_key_metadata(
 }
 
 #[cfg(unix)]
-fn secret_key_uid() -> anyhow::Result<libc::uid_t> {
-    #[cfg(target_os = "linux")]
-    if elastos_identity::object_helper_process() {
-        // The helper keeps its exec-time credentials. Read the kernel's
-        // auxiliary vector in memory. A missing entry differs from UID zero.
-        nix::errno::Errno::clear();
-        // SAFETY: AT_EUID selects an integer and takes no pointer arguments.
-        let uid = unsafe { libc::getauxval(libc::AT_EUID) };
-        anyhow::ensure!(nix::errno::Errno::last_raw() == 0, "missing helper user ID");
-        return Ok(uid.try_into()?);
-    }
-    Ok(nix::unistd::Uid::effective().as_raw())
-}
-
-#[cfg(unix)]
 pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
+    anyhow::ensure!(
+        !elastos_identity::object_helper_process(),
+        OBJECT_HELPER_RECOVERY_KEY_REFUSAL
+    );
+    let legacy = path.ends_with("recovery-archive.key");
     let remedy = || {
         format!(
             "Check ownership of {} and set permissions to 0600",
@@ -494,18 +482,15 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
         )
     };
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(legacy);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options
         .open(path)
         .with_context(|| format!("failed to read secret key. {}", remedy()))?;
-    let uid = secret_key_uid()?;
+    let uid = nix::unistd::Uid::effective().as_raw();
     let inspect = || check_secret_key_metadata(&file.metadata()?, uid);
     let mode = inspect().with_context(remedy)?;
-    if mode == 0o644
-        && path.ends_with("recovery-archive.key")
-        && !elastos_identity::object_helper_process()
-    {
+    if legacy && mode == 0o644 {
         set_open_secret_file_permissions(&file).with_context(remedy)?;
         anyhow::ensure!(inspect().with_context(remedy)? == 0o600, "{}", remedy());
         tracing::warn!("Runtime restored permissions 0600 on the recovery archive key");
@@ -516,7 +501,8 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
 }
 
 #[cfg(unix)]
-pub(crate) fn verify_retained_archive_key(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> {
+pub(crate) fn remove_verified_archive_key(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
     use subtle::ConstantTimeEq;
     let parent = open_auth_directory(path.parent().context("missing key directory")?)?;
     let mut file = open_secret_key(path)?;
@@ -531,6 +517,12 @@ pub(crate) fn verify_retained_archive_key(path: &Path, expected: &[u8; 32]) -> a
         entry.st_dev == m.st_dev && entry.st_ino == m.st_ino,
         "the recovery archive key file changed during the check"
     );
+    // Remove the verified name first. A crash during erasure must not
+    // leave a partial key that blocks the next unlock.
+    nix::unistd::unlinkat(&parent, name, nix::unistd::UnlinkatFlags::NoRemoveDir)?;
+    parent.sync_all()?;
+    file.write_all_at(&[0; 32], 0)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -558,8 +550,6 @@ pub(crate) fn refuse_object_helper_recovery_key_create(
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     if elastos_identity::object_helper_process()
-        && !data_dir.join("ElastOS/System/Auth/recovery-archive.key").is_file()
-        && crate::auth::load_principal_root_protection(data_dir, principal_id, root)?.is_some()
     { anyhow::bail!(OBJECT_HELPER_RECOVERY_KEY_REFUSAL); }
     let _ = (data_dir, principal_id, root);
     Ok(())
@@ -574,6 +564,7 @@ pub(crate) fn write_secret_bytes_atomic(
     path: &Path,
     bytes: &[u8],
 ) -> anyhow::Result<Option<RegularFileIdentity>> {
+    anyhow::ensure!(!path.ends_with("recovery-archive.key"), "Home requires a wrapped archive key");
     if elastos_identity::object_helper_process() && auth_sign_in_family(path) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let checkpoint = name == "audit-chain-required.json"
@@ -793,7 +784,7 @@ mod tests {
         let path = dir.path().join("ElastOS/System/Auth/recovery-archive.key");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         write_mode(&path, &[7u8; 32], 0o000);
-        let error = crate::auth::load_or_create_recovery_archive_key(dir.path()).unwrap_err();
+        let error = super::open_secret_key(&path).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("failed to read"), "{text}");
         assert_eq!(mode(&path), 0o000);
