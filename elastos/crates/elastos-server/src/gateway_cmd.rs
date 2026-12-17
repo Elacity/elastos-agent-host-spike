@@ -109,6 +109,28 @@ where
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
     verify_ready_after_prepare(&data_dir)?;
     let enclaves = crate::enclave::start_host_enclaves(&data_dir);
+    crate::enclave::publish_host_enclaves(enclaves.as_ref());
+    #[cfg(all(test, unix))]
+    if std::env::var("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE")
+        .ok()
+        .as_deref()
+        == Some("gateway")
+    {
+        let cache_path = data_dir.join("gateway-cache");
+        std::fs::create_dir_all(&cache_path)?;
+        let server_result = api::gateway::start_gateway_server_with_ready(
+            &addr,
+            Some(Arc::new(provider::ProviderRegistry::new())),
+            api::gateway::GatewayCollaborationContext::default(),
+            cache_path,
+            data_dir.clone(),
+            Some(tests::note_gateway_shutdown_ready),
+        )
+        .await;
+        crate::enclave::shutdown_host_enclaves(enclaves.as_ref());
+        drop(enclaves);
+        return server_result;
+    }
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {
@@ -156,6 +178,7 @@ where
         }),
     )
     .await;
+    crate::enclave::shutdown_host_enclaves(enclaves.as_ref());
     drop(enclaves);
     result
 }
@@ -186,6 +209,21 @@ where
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway-public");
     verify_ready_after_prepare(&data_dir)?;
     let enclaves = crate::enclave::start_host_enclaves(&data_dir);
+    crate::enclave::publish_host_enclaves(enclaves.as_ref());
+    #[cfg(all(test, unix))]
+    if std::env::var("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE")
+        .ok()
+        .as_deref()
+        == Some("public")
+    {
+        if let Some(path) = std::env::var_os("ELASTOS_ENCLAVE_REPORT") {
+            std::fs::write(std::path::PathBuf::from(path).join("host-ready"), b"armed")?;
+        }
+        wait_for_gateway_stop().await?;
+        crate::enclave::shutdown_host_enclaves(enclaves.as_ref());
+        drop(enclaves);
+        return Ok(());
+    }
     let components_path = data_dir.join("components.json");
     if !components_path.exists() {
         anyhow::bail!(
@@ -392,7 +430,7 @@ where
         }
 
         eprintln!("[gateway] runtime gateway running; press Ctrl+C to stop");
-        tokio::signal::ctrl_c().await?;
+        wait_for_gateway_stop().await?;
 
         for handle in handles.iter().rev() {
             let _ = sup
@@ -424,8 +462,14 @@ where
         None,
     )
     .await;
+    crate::enclave::shutdown_host_enclaves(enclaves.as_ref());
     drop(enclaves);
     result
+}
+
+async fn wait_for_gateway_stop() -> anyhow::Result<()> {
+    crate::api::server::host_stop_signal()?.await;
+    Ok(())
 }
 
 /// The Home gateway's public IPFS supervisor, with what its stop needs.
@@ -1118,5 +1162,285 @@ for line in sys.stdin:
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[cfg(unix)]
+    pub(super) fn note_gateway_shutdown_ready(url: &str) {
+        let Some(path) = std::env::var_os("ELASTOS_ENCLAVE_REPORT") else {
+            return;
+        };
+        std::fs::write(std::path::Path::new(&path).join("host-ready"), url)
+            .expect("record gateway readiness");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_direct_sigint_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            gateway_shutdown_child(false).await;
+            return;
+        }
+        prove_gateway_signal(
+            "gateway_cmd::tests::gateway_direct_sigint_wipes_host_enclave_before_exit",
+            "gateway",
+            libc::SIGINT,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_direct_sigterm_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            gateway_shutdown_child(false).await;
+            return;
+        }
+        prove_gateway_signal(
+            "gateway_cmd::tests::gateway_direct_sigterm_wipes_host_enclave_before_exit",
+            "gateway",
+            libc::SIGTERM,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_public_sigterm_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            gateway_shutdown_child(true).await;
+            return;
+        }
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/gateway_cmd.rs"))
+                .unwrap();
+        let start = source
+            .find("async fn run_gateway_public")
+            .expect("run_gateway_public");
+        let rest = &source[start..];
+        let end = ["\nfn ", "\nasync fn ", "\npub async fn ", "\npub fn "]
+            .into_iter()
+            .filter_map(|needle| rest[1..].find(needle).map(|index| index + 1))
+            .min()
+            .expect("run_gateway_public ends");
+        let body = &rest[..end];
+        assert!(
+            !body.contains("tokio::signal::ctrl_c"),
+            "public gateway waits on Ctrl+C only"
+        );
+        assert_eq!(
+            body.matches("wait_for_gateway_stop()").count(),
+            2,
+            "the fixture and the running public gateway share one stop"
+        );
+        prove_gateway_signal(
+            "gateway_cmd::tests::gateway_public_sigterm_wipes_host_enclave_before_exit",
+            "public",
+            libc::SIGTERM,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn gateway_shutdown_child(public: bool) {
+        crate::enclave::arm_host_enclave_seam();
+        let report = PathBuf::from(std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap());
+        let data = default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(report.join("data-dir"), data.display().to_string()).unwrap();
+        let report_thread = report.clone();
+        std::thread::spawn(move || activate_stop_slot(&report_thread));
+        run_gateway_direct_with_ready(
+            "127.0.0.1:0".into(),
+            public,
+            None,
+            None,
+            || async { anyhow::bail!("shutdown fixture returned to provider setup") },
+            |_| Ok(()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn prove_gateway_signal(test_name: &str, kind: &str, signal: i32) {
+        prove_enclave_shutdown(test_name, kind, signal, std::time::Duration::from_secs(45)).await;
+    }
+
+    #[cfg(unix)]
+    fn activate_stop_slot(report: &Path) {
+        let start = std::time::Instant::now();
+        let manager = loop {
+            match crate::enclave::published_host_enclaves() {
+                Some(Some(manager)) => break manager,
+                Some(None) => panic!("host published no enclaves"),
+                None => {
+                    if start.elapsed() > std::time::Duration::from_secs(30) {
+                        panic!("host enclaves were not published");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        let id = crate::enclave::EnclaveId::parse("stop-slot").unwrap();
+        let handle = manager.create_enclave(id).unwrap();
+        let path = crate::enclave::EnclaveRelPath::parse("secret").unwrap();
+        handle.write_file(&path, b"plaintext-sentinel").unwrap();
+        std::fs::write(report.join("enclave-activated"), b"1").unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn prove_enclave_shutdown(
+        test_name: &str,
+        kind: &str,
+        signal: i32,
+        ready_limit: std::time::Duration,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let report = home.path().join("report");
+        std::fs::create_dir_all(&report).unwrap();
+        let mut child = KillHost(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture"])
+                .current_dir(home.path())
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .env("ELASTOS_ENCLAVE_SHUTDOWN_CHILD", "1")
+                .env("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE", kind)
+                .env("ELASTOS_ENCLAVE_REPORT", &report)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::fs::File::create(report.join("child-out")).unwrap())
+                .stderr(std::fs::File::create(report.join("child-err")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let ready_deadline = std::time::Instant::now() + ready_limit;
+        loop {
+            let ready = report.join("host-ready").is_file();
+            let activated = report.join("enclave-activated").is_file();
+            if ready && activated {
+                break;
+            }
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!(
+                    "host exited before it was ready ({status}): {}",
+                    child_tail(&report)
+                );
+            }
+            if std::time::Instant::now() > ready_deadline {
+                panic!("host was not ready: {}", child_tail(&report));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_health(
+            kind,
+            &std::fs::read_to_string(report.join("host-ready")).unwrap(),
+        );
+        let data = PathBuf::from(
+            std::fs::read_to_string(report.join("data-dir"))
+                .unwrap()
+                .trim(),
+        );
+        let slot = data.join("enclaves").join("stop-slot");
+        assert!(
+            slot.is_dir(),
+            "enclave was not created at {}",
+            slot.display()
+        );
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "host exited before the signal"
+        );
+        let pid = child.0.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal the host");
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > stop_deadline {
+                panic!("host stayed up after the signal: {}", child_tail(&report));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(
+            status.success() && status.code() == Some(0),
+            "host exit {status}: {}",
+            child_tail(&report)
+        );
+        let gone = std::fs::symlink_metadata(&slot).unwrap_err();
+        assert_eq!(
+            gone.raw_os_error(),
+            Some(libc::ENOENT),
+            "slot {} remained after shutdown",
+            slot.display()
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_health(kind: &str, ready: &str) {
+        if kind == "public" {
+            return;
+        }
+        let (host, path) = if kind == "serve" {
+            (format!("127.0.0.1:{}", ready.trim()), "/api/health")
+        } else {
+            let base = ready.trim().trim_end_matches('/');
+            let base = base.strip_suffix("/home").unwrap_or(base);
+            let host = base
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            let host = host.split('/').next().unwrap_or(host);
+            (host.to_string(), "/healthz")
+        };
+        let mut status = 0;
+        for _ in 0..50 {
+            if let Ok(mut stream) = std::net::TcpStream::connect(&host) {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                if std::io::Write::write_all(&mut stream, request.as_bytes()).is_ok() {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut stream, &mut buf);
+                    let text = String::from_utf8_lossy(&buf);
+                    status = text
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|code| code.parse().ok())
+                        .unwrap_or(0);
+                    if status == 200 {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("health {host}{path} returned {status}");
+    }
+
+    #[cfg(unix)]
+    fn child_tail(report: &Path) -> String {
+        let mut text = String::new();
+        for name in ["child-out", "child-err"] {
+            if let Ok(bytes) = std::fs::read(report.join(name)) {
+                let lossy = String::from_utf8_lossy(&bytes);
+                let start = lossy.len().saturating_sub(2000);
+                text.push_str(&lossy[start..]);
+            }
+        }
+        text
+    }
+
+    #[cfg(unix)]
+    struct KillHost(std::process::Child);
+    #[cfg(unix)]
+    impl Drop for KillHost {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
     }
 }

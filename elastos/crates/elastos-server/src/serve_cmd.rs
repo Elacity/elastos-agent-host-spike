@@ -50,10 +50,21 @@ pub async fn run_serve(
         // A route on the serve router may admit this process: the copy stays
         // for the process lifetime, and admission hashes those bytes.
         elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
-        elastos_server::enclave::start_host_enclaves(&data_dir)
+        let enclaves = elastos_server::enclave::start_host_enclaves(&data_dir);
+        elastos_server::enclave::publish_host_enclaves(enclaves.as_ref());
+        enclaves
     } else {
+        elastos_server::enclave::publish_host_enclaves(None);
         None
     };
+    #[cfg(all(test, unix))]
+    if std::env::var("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE")
+        .ok()
+        .as_deref()
+        == Some("serve")
+    {
+        return tests::serve_until_host_stop().await;
+    }
     let (_runtime_config, is_first_run) = bootstrap::RuntimeConfig::load(&data_dir);
     if is_first_run {
         crate::print_first_run_welcome(&data_dir);
@@ -297,7 +308,7 @@ pub async fn run_serve(
                         }
                     });
 
-                    tokio::signal::ctrl_c().await?;
+                    elastos_server::api::server::host_stop_signal()?.await;
                     println!("\nStopping...");
                     api_handle.abort();
                     runtime_arc.unregister_capsule(&handle.id.0).await;
@@ -324,6 +335,7 @@ pub async fn run_serve(
                 if result.is_ok() {
                     println!("MicroVM stopped.");
                 }
+                elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
                 return result;
             }
 
@@ -362,12 +374,15 @@ pub async fn run_serve(
                     run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
 
                 eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
+                elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
                 return Ok(());
             }
         }
 
         tracing::info!("Serving web capsule from: {}", capsule_dir.display());
-        return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
+        let web = crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
+        elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
+        return web;
     }
 
     let infra = crate::setup_server_infrastructure(&runtime).await?;
@@ -598,6 +613,7 @@ pub async fn run_serve(
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
     server_result?;
     collaboration_shutdown?;
 
@@ -1086,5 +1102,303 @@ mod tests {
         manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
         let err = refuse_bounded_v2(&manifest).unwrap_err().to_string();
         assert!(err.contains("POST /api/capsules"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_sigint_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            serve_shutdown_child().await;
+            return;
+        }
+        prove_serve_signal(
+            "serve_cmd::tests::serve_sigint_wipes_host_enclave_before_exit",
+            libc::SIGINT,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_sigterm_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            serve_shutdown_child().await;
+            return;
+        }
+        prove_serve_signal(
+            "serve_cmd::tests::serve_sigterm_wipes_host_enclave_before_exit",
+            libc::SIGTERM,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn serve_shutdown_child() {
+        elastos_server::enclave::arm_host_enclave_seam();
+        let report = std::path::PathBuf::from(std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap());
+        let data = crate::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(report.join("data-dir"), data.display().to_string()).unwrap();
+        let report_thread = report.clone();
+        std::thread::spawn(move || activate_stop_slot(&report_thread));
+        run_serve("127.0.0.1:1".into(), data.join("storage"), None, None)
+            .await
+            .unwrap();
+    }
+
+    /// The server `run_serve` starts after it has published its own enclaves.
+    #[cfg(unix)]
+    pub(super) async fn serve_until_host_stop() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = std::sync::Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage")).await?,
+        );
+        let runtime = std::sync::Arc::new(
+            elastos_server::runtime::Runtime::with_providers_and_component(
+                storage,
+                Vec::new(),
+                None,
+            ),
+        );
+        let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let sessions = std::sync::Arc::new(elastos_runtime::session::SessionRegistry::new(
+            audit.clone(),
+        ));
+        let store = std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = std::sync::Arc::new(elastos_runtime::capability::CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending =
+            std::sync::Arc::new(elastos_runtime::capability::PendingRequestStore::new(audit));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let serve = elastos_server::api::server::start_server_with_sessions(
+            elastos_server::api::server::ServerConfig {
+                runtime,
+                session_registry: sessions,
+                capability_manager: manager,
+                capability_store: store,
+                pending_store: pending,
+                namespace_store: None,
+                provider_registry: None,
+                audit_log: None,
+                identity_state: None,
+                docs_dir: None,
+                addr: "127.0.0.1:1".to_string(),
+                capsule_dir: None,
+                data_dir: None,
+                local_apps_dir: None,
+                tls_config: None,
+                supervisor: None,
+                ready_tx: Some(ready_tx),
+                attach_secret: None,
+                host_helpers: Vec::new(),
+                agents_only: false,
+                listener: Some(listener),
+            },
+        );
+        tokio::pin!(serve);
+        tokio::select! {
+            result = &mut serve => return result,
+            ready = ready_rx => ready?,
+        }
+        if let Some(path) = std::env::var_os("ELASTOS_ENCLAVE_REPORT") {
+            std::fs::write(
+                std::path::PathBuf::from(path).join("host-ready"),
+                port.to_string(),
+            )?;
+        }
+        serve.await
+    }
+
+    #[cfg(unix)]
+    async fn prove_serve_signal(test_name: &str, signal: i32) {
+        prove_enclave_shutdown(
+            test_name,
+            "serve",
+            signal,
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    fn activate_stop_slot(report: &std::path::Path) {
+        let start = std::time::Instant::now();
+        let manager = loop {
+            match elastos_server::enclave::published_host_enclaves() {
+                Some(Some(manager)) => break manager,
+                Some(None) => panic!("host published no enclaves"),
+                None => {
+                    if start.elapsed() > std::time::Duration::from_secs(30) {
+                        panic!("host enclaves were not published");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        let id = elastos_server::enclave::EnclaveId::parse("stop-slot").unwrap();
+        let handle = manager.create_enclave(id).unwrap();
+        let path = elastos_server::enclave::EnclaveRelPath::parse("secret").unwrap();
+        handle.write_file(&path, b"plaintext-sentinel").unwrap();
+        std::fs::write(report.join("enclave-activated"), b"1").unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn prove_enclave_shutdown(
+        test_name: &str,
+        kind: &str,
+        signal: i32,
+        ready_limit: std::time::Duration,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let report = home.path().join("report");
+        std::fs::create_dir_all(&report).unwrap();
+        let mut child = KillHost(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture"])
+                .current_dir(home.path())
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .env("ELASTOS_ENCLAVE_SHUTDOWN_CHILD", "1")
+                .env("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE", kind)
+                .env("ELASTOS_ENCLAVE_REPORT", &report)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::fs::File::create(report.join("child-out")).unwrap())
+                .stderr(std::fs::File::create(report.join("child-err")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let ready_deadline = std::time::Instant::now() + ready_limit;
+        loop {
+            let ready = report.join("host-ready").is_file();
+            let activated = report.join("enclave-activated").is_file();
+            if ready && activated {
+                break;
+            }
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!(
+                    "host exited before it was ready ({status}): {}",
+                    child_tail(&report)
+                );
+            }
+            if std::time::Instant::now() > ready_deadline {
+                panic!("host was not ready: {}", child_tail(&report));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_health(
+            kind,
+            &std::fs::read_to_string(report.join("host-ready")).unwrap(),
+        );
+        let data = std::path::PathBuf::from(
+            std::fs::read_to_string(report.join("data-dir"))
+                .unwrap()
+                .trim(),
+        );
+        let slot = data.join("enclaves").join("stop-slot");
+        assert!(
+            slot.is_dir(),
+            "enclave was not created at {}",
+            slot.display()
+        );
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "host exited before the signal"
+        );
+        let pid = child.0.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal the host");
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > stop_deadline {
+                panic!("host stayed up after the signal: {}", child_tail(&report));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(
+            status.success() && status.code() == Some(0),
+            "host exit {status}: {}",
+            child_tail(&report)
+        );
+        let gone = std::fs::symlink_metadata(&slot).unwrap_err();
+        assert_eq!(
+            gone.raw_os_error(),
+            Some(libc::ENOENT),
+            "slot {} remained after shutdown",
+            slot.display()
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_health(kind: &str, ready: &str) {
+        if kind == "public" {
+            return;
+        }
+        let (host, path) = if kind == "serve" {
+            (format!("127.0.0.1:{}", ready.trim()), "/api/health")
+        } else {
+            let base = ready.trim().trim_end_matches('/');
+            let base = base.strip_suffix("/home").unwrap_or(base);
+            let host = base
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            let host = host.split('/').next().unwrap_or(host);
+            (host.to_string(), "/healthz")
+        };
+        let mut status = 0;
+        for _ in 0..50 {
+            if let Ok(mut stream) = std::net::TcpStream::connect(&host) {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                if std::io::Write::write_all(&mut stream, request.as_bytes()).is_ok() {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut stream, &mut buf);
+                    let text = String::from_utf8_lossy(&buf);
+                    status = text
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|code| code.parse().ok())
+                        .unwrap_or(0);
+                    if status == 200 {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("health {host}{path} returned {status}");
+    }
+
+    #[cfg(unix)]
+    fn child_tail(report: &std::path::Path) -> String {
+        let mut text = String::new();
+        for name in ["child-out", "child-err"] {
+            if let Ok(bytes) = std::fs::read(report.join(name)) {
+                let lossy = String::from_utf8_lossy(&bytes);
+                let start = lossy.len().saturating_sub(2000);
+                text.push_str(&lossy[start..]);
+            }
+        }
+        text
+    }
+
+    #[cfg(unix)]
+    struct KillHost(std::process::Child);
+    #[cfg(unix)]
+    impl Drop for KillHost {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
     }
 }

@@ -22,7 +22,9 @@ pub struct WipeReport {
 ))]
 mod imp {
     use super::*;
-    use crate::enclave::store::{ENCLAVE_LOCK_FILE_NAME as LOCK, MAX_ENCLAVE_DIR_DEPTH};
+    use crate::enclave::store::{
+        ENCLAVE_LOCK_FILE_NAME as LOCK, MAX_ENCLAVE_DIR_DEPTH, MAX_ENCLAVE_FILES,
+    };
     use nix::errno::Errno;
     use nix::fcntl::{openat, AtFlags, OFlag as F};
     use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
@@ -80,17 +82,70 @@ mod imp {
         Ok(len)
     }
 
-    // Reopen "." for an independent directory offset, including on the verification pass.
-    fn entries(dir: &OwnedFd) -> nix::Result<nix::dir::Dir> {
-        nix::dir::Dir::from_fd(open(dir, c".", F::O_RDONLY | F::O_DIRECTORY)?)
+    // A live `readdir` stream. Unlink runs only after this value is dropped.
+    struct Listing {
+        iter: nix::dir::OwningIter,
     }
-    fn walk(dir: &OwnedFd, depth: usize, report: &mut WipeReport) -> Res<()> {
+    #[cfg(test)]
+    std::thread_local! {
+        static OPEN_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    impl Listing {
+        fn open(dir: &OwnedFd) -> nix::Result<Self> {
+            let listing = Self {
+                iter: nix::dir::Dir::from_fd(open(dir, c".", F::O_RDONLY | F::O_DIRECTORY)?)?
+                    .into_iter(),
+            };
+            #[cfg(test)]
+            OPEN_LISTINGS.with(|open| open.set(open.get() + 1));
+            Ok(listing)
+        }
+    }
+    impl Iterator for Listing {
+        type Item = nix::Result<nix::dir::Entry>;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.iter.next()
+        }
+    }
+    impl Drop for Listing {
+        fn drop(&mut self) {
+            #[cfg(test)]
+            OPEN_LISTINGS.with(|open| open.set(open.get() - 1));
+        }
+    }
+    pub(crate) fn unlink_name(
+        dir: &OwnedFd,
+        name: &CStr,
+        flags: nix::unistd::UnlinkatFlags,
+    ) -> nix::Result<()> {
+        #[cfg(test)]
+        OPEN_LISTINGS.with(|open| {
+            assert_eq!(open.get(), 0, "unlink while a directory listing is open");
+        });
+        unlinkat(dir, name, flags)
+    }
+    fn entries(dir: &OwnedFd) -> nix::Result<Listing> {
+        Listing::open(dir)
+    }
+    /// Names from one closed listing. The cap refuses a directory this wipe cannot finish.
+    pub(crate) fn snapshot_directory_names(dir: &OwnedFd) -> Res<Vec<std::ffi::CString>> {
+        let mut names = Vec::new();
         for entry in entries(dir)? {
             let entry = entry?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
+            if names.len() == MAX_ENCLAVE_FILES + 16 {
+                return Err(E::LimitExceeded("directory entries".into()));
+            }
+            names.push(name.to_owned());
+        }
+        Ok(names)
+    }
+    fn walk(dir: &OwnedFd, depth: usize, report: &mut WipeReport) -> Res<()> {
+        for name in snapshot_directory_names(dir)? {
+            let name = name.as_c_str();
             let s = fstatat(dir, name, NOFOLLOW)?;
             let id = identity(&s);
             if depth == 0 && name.to_bytes() == LOCK.as_bytes() {
@@ -119,7 +174,7 @@ mod imp {
             if identity(&fstatat(dir, name, NOFOLLOW)?) != id {
                 return Err(Failed);
             }
-            unlinkat(dir, name, flags)?;
+            unlink_name(dir, name, flags)?;
         }
         Ok(fsync(dir)?)
     }
@@ -136,10 +191,8 @@ mod imp {
         verify(&fstat(slot_fd)?, expected_slot_id, libc::S_IFDIR)?;
         let mut report = WipeReport::default();
         walk(slot_fd, 0, &mut report)?;
-        for entry in entries(slot_fd)? {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if !matches!(name, b"." | b"..") && name != LOCK.as_bytes() {
+        for name in snapshot_directory_names(slot_fd)? {
+            if name.to_bytes() != LOCK.as_bytes() {
                 return Err(Failed);
             }
         }
@@ -168,11 +221,11 @@ mod imp {
             overwrite(&lock_file, lock_id)?;
             let lock = fstatat(&slot_fd, lock_name, NOFOLLOW)?;
             verify(&lock, lock_id, libc::S_IFREG)?;
-            unlinkat(&slot_fd, lock_name, NoRemoveDir)?;
+            unlink_name(&slot_fd, lock_name, NoRemoveDir)?;
             fsync(&slot_fd)?;
             verify(&fstatat(root_fd, slot_name, NOFOLLOW)?, id, libc::S_IFDIR)?;
             drop(slot_fd);
-            match unlinkat(root_fd, slot_name, RemoveDir) {
+            match unlink_name(root_fd, slot_name, RemoveDir) {
                 Err(Errno::ENOTEMPTY | Errno::EEXIST) => return Err(Failed),
                 result => result?,
             }
@@ -193,6 +246,13 @@ mod imp {
         }
     }
 }
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) use imp::{snapshot_directory_names, unlink_name};
 
 #[cfg(any(
     elastos_unsupported_os_check,
@@ -285,6 +345,22 @@ mod tests {
         let err = fs::symlink_metadata(tmp.path().join("a")).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
         assert!(report.anomaly);
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_removes_every_file_listed_in_one_directory() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let dir = tmp.path().join("a");
+        for index in 0..180 {
+            fs::write(dir.join(format!("f{index:04}")), b"x")?;
+        }
+        let report = wipe_enclave_slot_contents(&fd, id, LOCK)?;
+        finish(&root, fd, lock)?;
+        assert!(report.files_wiped >= 180, "{report:?}");
+        let err = fs::symlink_metadata(&dir).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
         Ok(())
     }
 

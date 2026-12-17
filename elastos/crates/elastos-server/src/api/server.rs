@@ -612,6 +612,29 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     Ok(app)
 }
 
+/// SIGINT and SIGTERM. Registered before the caller is told the socket is ready.
+pub fn host_stop_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static>
+{
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
+}
+
 /// Start the HTTP API server on the router `build_router` makes from `config`.
 pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Result<()> {
     let _host_helpers = std::mem::take(&mut config.host_helpers);
@@ -622,6 +645,7 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
         anyhow::bail!("a bound listener is served without TLS");
     }
     let app = build_router(config)?;
+    let shutdown = host_stop_signal()?;
 
     // Start server with or without TLS
     if let Some(tls_config) = tls_config {
@@ -634,7 +658,14 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
         if let Some(tx) = ready_tx {
             let _ = tx.send(());
         }
+        let connections = axum_server::Handle::new();
+        let stop = connections.clone();
+        tokio::spawn(async move {
+            shutdown.await;
+            stop.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
+        });
         axum_server::bind_rustls(socket_addr, tls_config)
+            .handle(connections)
             .serve(app.into_make_service())
             .await?;
     } else {
@@ -650,7 +681,9 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
         if let Some(tx) = ready_tx {
             let _ = tx.send(());
         }
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await?;
     }
 
     Ok(())

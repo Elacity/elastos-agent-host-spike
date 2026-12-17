@@ -34,7 +34,7 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{openat, AtFlags, OFlag as F};
     use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
-    use nix::unistd::{fsync, geteuid, unlinkat, UnlinkatFlags::NoRemoveDir};
+    use nix::unistd::{fsync, geteuid, UnlinkatFlags::NoRemoveDir};
     use std::ffi::CStr;
     use std::fs::{File, TryLockError};
     use std::os::fd::OwnedFd;
@@ -87,7 +87,7 @@ mod imp {
         let entry = fstatat(root, name, NOFOLLOW)?;
         if entry.st_mode & libc::S_IFMT != libc::S_IFDIR {
             verify(&entry, fstatat(root, name, NOFOLLOW)?)?;
-            unlinkat(root, name, NoRemoveDir)?;
+            crate::enclave::wipe::unlink_name(root, name, NoRemoveDir)?;
             fsync(root)?;
             summary.removed_strays += 1;
             return Ok(());
@@ -126,13 +126,9 @@ mod imp {
         let Some(root) = crate::enclave::manager::disk::recovery_root(data_dir)? else {
             return Ok(summary);
         };
-        for entry in nix::dir::Dir::openat(&root, c".", DIR, Mode::empty())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            if let Err(e) = recover(&root, name, &mut summary) {
+        let names = crate::enclave::wipe::snapshot_directory_names(&root)?;
+        for name in names {
+            if let Err(e) = recover(&root, name.as_c_str(), &mut summary) {
                 tracing::warn!("enclave entry recovery failed: {e}");
                 summary.failed_entries += 1;
             }
@@ -214,6 +210,25 @@ mod imp {
             let _host = acquire_host_process_lock(home.path(), "gateway", "fixture")?;
             assert_eq!(fs::read(root.join("keep"))?, b"private");
             assert_eq!(fs::read(keep)?, b"untouched");
+            Ok(())
+        }
+
+        #[test]
+        fn recovery_wipes_every_abandoned_slot_listed_in_the_root() -> anyhow::Result<()> {
+            let home = tempfile::tempdir()?;
+            let root = home.path().join("enclaves");
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            for index in 0..180 {
+                let slot = root.join(format!("s{index:04}"));
+                fs::create_dir(&slot)?;
+                fs::write(slot.join("blob"), b"ciphertext")?;
+            }
+            let summary = recover_abandoned_enclaves(home.path())?;
+            assert_eq!(summary.recovered_slots, 180, "{summary:?}");
+            assert_eq!(summary.failed_entries, 0, "{summary:?}");
+            assert_eq!(summary.skipped_live, 0, "{summary:?}");
+            assert_eq!(fs::read_dir(&root)?.count(), 0);
             Ok(())
         }
 
