@@ -1915,28 +1915,44 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_release_engine_restore_matches_ci_recipe_and_always_verifies(self):
         release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
-        engine = steps("engine-llama-arm64", release_jobs)
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assert_release_engine_parity(arch, release_jobs)
+
+    def assert_release_engine_parity(self, arch, release_jobs):
+        job = "engine-llama-" + arch
+        engine = steps(job, release_jobs)
         recipe, = [step for step in engine if "id: engine-recipe\n" in step]
-        ci_recipe, = [step for step in steps("engine-llama-arm64") if "id: engine-recipe\n" in step]
-        self.assertEqual(recipe.split("        run: |\n", 1)[1],
-                         ci_recipe.split("        run: |\n", 1)[1])
-        for key in ("BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS"):
-            self.assertEqual(field(release_jobs["engine-llama-arm64"], key),
-                             field(JOBS["engine-llama-arm64"], key))
+        ci_recipe, = [step for step in steps(job) if "id: engine-recipe\n" in step]
+        self.assertEqual(run_script(recipe), run_script(ci_recipe))
+        for key in ("image", "BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS"):
+            self.assertEqual(field(release_jobs[job], key), field(JOBS[job], key))
+        if arch == "amd64":
+            install, = [step for step in engine if step.startswith("name: install engine build tools\n")]
+            self.assertEqual(run_script(install), RESTORE_VERIFIERS["restore engine build-tool archives"])
+            bootstrap, checkout = [i for i, step in enumerate(engine) if "actions/checkout@" in step]
+            for index in (bootstrap, checkout):
+                self.assertEqual(field(engine[index], "ref"), "${{ inputs.source_commit }}")
+                self.assertEqual(field(engine[index], "path"), field(release_jobs[job], "working-directory"))
+            self.assertLess(bootstrap, engine.index(install))
+            self.assertLess(engine.index(install), checkout)
+            self.assertLess(checkout, engine.index(recipe))
         restore, = [step for step in engine if "actions/cache/restore@" in step]
-        ci_restore, = [step for step in steps("engine-llama-arm64")
-                       if step.startswith("name: restore pinned ARM64 engine\n")]
+        ci_restore, = [step for step in steps(job)
+                       if step.startswith(f"name: restore pinned {arch.upper()} engine\n")]
         self.assertIn("actions/cache/restore@", ci_restore)
         for key in ("uses", "key", "path"):
             self.assertEqual(field(restore, key), field(ci_restore, key))
+        self.assertEqual(field(restore, "key"), "${{ steps.engine-recipe.outputs.cache-key }}")
         self.assertNotIn("restore-keys:", restore)
         build, = [step for step in engine if "id: engine-build\n" in step]
         for hit in ("true", "false"):
             self.assertEqual(evaluate(field(build, "if"), {"steps.engine-cache.outputs.cache-hit": hit}), hit != "true")
-        verify, = [step for step in engine if step.startswith("name: verify accepted ARM64 engine archive\n")]
+        verify, = [step for step in engine if step.startswith(f"name: verify accepted {arch.upper()} engine archive\n")]
         self.assertNotIn("if:", verify)
-        self.assertIn('--verify-archive "$RUNNER_TEMP/llama-arm64-bundle"', verify)
+        self.assertIn(f'--verify-archive "$RUNNER_TEMP/llama-{arch}-bundle"', verify)
         upload, = [step for step in engine if "actions/upload-artifact@" in step]
+        self.assertLess(engine.index(recipe), engine.index(restore))
         self.assertLess(engine.index(restore), engine.index(build))
         self.assertLess(engine.index(build), engine.index(verify))
         self.assertLess(engine.index(verify), engine.index(upload))
@@ -3712,8 +3728,13 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertIn("steps.apt-prerequisites.outputs.changed == 'true'", field(save, "if"))
 
     def test_engine_recipe_key_changes_with_source_container_or_tools(self):
-        recipe, = [step for step in steps("engine-llama-arm64") if "id: engine-recipe" in step]
-        script = textwrap.dedent(recipe.split("        run: |\n", 1)[1])
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assert_engine_recipe_inputs(arch)
+
+    def assert_engine_recipe_inputs(self, arch):
+        recipe, = [step for step in steps("engine-llama-" + arch) if "id: engine-recipe" in step]
+        script = run_script(recipe).replace("/var/cache/apt/ci-packages", "ci-packages")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "scripts/build/build-llama-server-bundle.sh"
@@ -3724,16 +3745,30 @@ class ReleasePolicyTests(unittest.TestCase):
             output = root / "output"
             env = {**os.environ, "GITHUB_OUTPUT": str(output),
                    "BUILD_CONTAINER_IMAGE": "pinned-image", "ENGINE_BUILD_TOOLS": "pinned-tools"}
+            if arch == "amd64":
+                manifest = root / "ci-packages"
+                manifest.write_text("gcc:amd64=11.1\n")
+
             def key():
                 output.write_text("")
                 subprocess.run(["bash", "-euo", "pipefail", "-c", script],
-                               cwd=root, env=env, check=True)
+                               cwd=root, env=env, check=True, capture_output=True, text=True)
                 return output.read_text()
+
             original = key()
+            if arch == "amd64":
+                manifest.write_text("gcc:amd64=11.2\n")
+                self.assertNotEqual(original, key())
+                manifest.unlink()
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    key()
+                self.assertIn("ci-packages", failed.exception.stderr)
+                self.assertEqual(output.read_text(), "")
+                manifest.write_text("gcc:amd64=11.1\n")
             helper.write_text("changed verifier")
             self.assertNotEqual(original, key())
             helper.write_text("original verifier")
-            self.assertRegex(original, r"^cache-key=develop-llama-arm64-[0-9a-f]{64}\n$")
+            self.assertRegex(original, rf"^cache-key=develop-llama-{arch}-[0-9a-f]{{64}}\n$")
             source.write_text("changed flags")
             self.assertNotEqual(original, key())
             source.write_text("original flags")
@@ -3744,6 +3779,56 @@ class ReleasePolicyTests(unittest.TestCase):
                 env[name] = previous
             env["RECIPE_COMMIT"] = "changed checkout"
             self.assertEqual(original, key())
+
+    def test_amd64_engine_diagnostics_use_the_verified_archive(self):
+        verify, = [step for step in steps("engine-llama-amd64") if "--verify-archive" in step]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "llama-amd64-bundle"
+            bundle.mkdir()
+            # Stand in for the pinned verifier and Ubuntu tools. Use real tar and sha256sum.
+            verifier = root / "scripts/build/build-llama-server-bundle.sh"
+            verifier.parent.mkdir(parents=True)
+            verifier.write_text('exit "$VERIFY_STATUS"\n')
+            for tool in ("gcc", "g++", "ld", "cmake", "dpkg-query"):
+                shim = root / tool
+                shim.write_text("#!/bin/sh\necho fixture-version\n")
+                shim.chmod(0o700)
+
+            def diagnose(status=0):
+                env = {**os.environ, "RUNNER_TEMP": directory, "VERIFY_STATUS": str(status),
+                       "PATH": directory + os.pathsep + os.environ["PATH"]}
+                return subprocess.run(["bash", "-eo", "pipefail", "-c", run_script(verify)],
+                                      cwd=root, env=env, capture_output=True, text=True)
+
+            payload = b"fixture llama-server"
+            archive = bundle / "llama-b12345-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                # Hashing the entire archive stream must differ from hashing the server.
+                for name, data in (("libllama.so", b"fixture library"), ("llama-server", payload)):
+                    member = tarfile.TarInfo("llama-b12345/" + name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            result = diagnose()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("llama-server sha256: " + hashlib.sha256(payload).hexdigest(), result.stdout.splitlines())
+            self.assertIn("Toolchain (this job):", result.stdout.splitlines())
+            rejected = diagnose(status=7)
+            self.assertEqual(rejected.returncode, 7)
+            self.assertNotIn("llama-server sha256:", rejected.stdout)
+
+            other = bundle / "llama-b67890-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            shutil.copyfile(archive, other)
+            for count in (2, 0):
+                with self.subTest(count=count):
+                    if count == 0:
+                        archive.unlink()
+                        other.unlink()
+                    # The production verifier also fails when its pinned archive is absent.
+                    result = diagnose(status=1 if count == 0 else 0)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"expected one AMD64 engine archive, found {count}", result.stderr.splitlines())
+                    self.assertNotIn("llama-server sha256:", result.stdout)
 
     def test_engine_build_receipt_uses_the_checked_out_recipe_commit(self):
         build, = [step for step in steps("engine-llama-arm64") if "id: engine-build" in step]
@@ -7401,7 +7486,8 @@ class SourceHomeShardTests(unittest.TestCase):
             status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
             # Empty evidence: every shard fails rather than passing vacuously.
             self.assertEqual(status, 1, stderr)
-            self.assertIn("installed journey acceptance is incomplete", stderr)
+            self.assertIn("journeys did not run: setup failed", stderr)
+            self.assertNotIn("acceptance is incomplete", stderr)
             shards[shard] = names
         self.assertEqual(shards["core"] | shards["two-home"], before)
         self.assertFalse(shards["core"] & shards["two-home"])
