@@ -131,7 +131,8 @@ impl WalletProvider {
             None
         } else {
             let mut exact_account = None;
-            let mut distinct_keys = Vec::<SigningKey>::new();
+            // A Vec can leave the moved key in its allocation after pop.
+            let mut reusable = None;
             for account in self.store.accounts.iter().filter(|account| {
                 account.principal_id == input.principal_id
                     && account.revoked_at.is_none()
@@ -148,22 +149,23 @@ impl WalletProvider {
                 {
                     exact_account = Some(account.clone());
                 }
-                if !distinct_keys.contains(&signing_key) {
-                    distinct_keys.push(signing_key);
+                match &reusable {
+                    Some(key) if key != &signing_key => {
+                        return Response::error(
+                            "managed_key_ambiguous",
+                            "multiple distinct active managed wallet keys are eligible for reuse; create_new is required",
+                        );
+                    }
+                    Some(_) => {}
+                    None => reusable = Some(signing_key),
                 }
-            }
-            if distinct_keys.len() > 1 {
-                return Response::error(
-                    "managed_key_ambiguous",
-                    "multiple distinct active managed wallet keys are eligible for reuse; create_new is required",
-                );
             }
             if let Some(existing) = exact_account {
                 return Response::ok(
                     json!({ "account": self.account_record_summary(&existing), "created": false }),
                 );
             }
-            distinct_keys.pop()
+            reusable
         };
 
         let previous = self.store.clone();

@@ -120,6 +120,51 @@ fn locked() -> (tempfile::TempDir, WalletProvider, LinkedAccount) {
 }
 
 #[test]
+fn reinit_clears_the_previous_key_before_any_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    let account = create(&mut wallet, false);
+    assert!(wallet.storage_key.is_some());
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert!(wallet.storage_key.is_none());
+    assert_code(
+        wallet.export_managed_recovery_key(OWNER, &account.account_id),
+        "wallet_locked",
+    );
+    unlock_fixture(&mut wallet);
+    assert_code(wallet.init(json!({})), "storage_error");
+    assert!(wallet.storage_key.is_none());
+}
+
+#[test]
+fn init_ignores_an_existing_wallet_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = init_provider(dir.path());
+    let account = create(&mut original, false);
+    let file = original
+        .store_path
+        .as_ref()
+        .unwrap()
+        .with_file_name(WALLET_KEY_FILE);
+    drop(original);
+    // Even the correct legacy key cannot authorize a managed operation.
+    let key = "42".repeat(32);
+    fs::write(&file, &key).unwrap();
+    let mut wallet = WalletProvider::new();
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert!(wallet.storage_key.is_none());
+    assert_code(
+        wallet.export_managed_recovery_key(OWNER, &account.account_id),
+        "wallet_locked",
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), key);
+    unlock_fixture(&mut wallet);
+    let signing_key = wallet.managed_signing_key_for_account(&account).unwrap();
+    fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+    wipes_on_drop(&signing_key);
+}
+
+#[test]
 fn locked_account_reports_wallet_locked() {
     let (_dir, mut wallet, _) = locked();
     let Response::Ok { data: Some(data) } = wallet.accounts(OWNER, false) else {

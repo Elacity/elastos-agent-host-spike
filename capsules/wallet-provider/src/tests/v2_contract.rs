@@ -321,8 +321,8 @@ fn wallet_contract_requires_the_exact_runtime_local_json_envelope() {
     assert!(matches!(response, Response::Error { ref code, .. } if code == "invalid_request"));
 }
 
-/// Runs one request through the provider's own `wallet_contract` entry point (`src/main.rs:106`),
-/// so the answer proves what `WalletProviderRequestV2::decode_at` reports at `src/main.rs:121`. The
+/// Runs one request through the provider's own `wallet_contract` entry point,
+/// so the answer proves what `WalletProviderRequestV2::decode_value_at` reports. The
 /// whole refusal `message` is returned for the caller to compare with `assert_eq!`, so a swapped,
 /// reworded or dropped reason fails the test.
 fn request_envelope_refusal(provider: &mut WalletProvider, outer: Value) -> String {

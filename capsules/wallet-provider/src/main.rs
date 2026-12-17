@@ -117,17 +117,12 @@ impl WalletProvider {
         if let Err(err) = runtime_invocation.validate_wallet_contract() {
             return Response::error("invalid_runtime_invocation", err);
         }
-        let request_bytes = match serde_json::to_vec(&request_value) {
-            Ok(bytes) => Zeroizing::new(bytes),
-            Err(err) => return Response::error("invalid_wallet_contract", err.to_string()),
-        };
-        drop(request_value);
         let now = now_ts();
-        let request = match WalletProviderRequestV2::decode_at(&request_bytes, now) {
+        let request = match WalletProviderRequestV2::decode_value_at(&request_value, now) {
             Ok(request) => ContractRequest(request),
             Err(err) => return Response::error("invalid_wallet_contract", err.to_string()),
         };
-        drop(request_bytes);
+        drop(request_value);
         let request = &request.0;
         let result = if request.is_effectful() {
             self.execute_effectful_wallet_request(request, now)
