@@ -1871,10 +1871,20 @@ impl ConfinedProvider {
     }
 
     fn init(&mut self, root: &Path) -> Value {
-        self.send(&json!({
+        let init = self.send(&json!({
             "op": "init",
             "config": { "base_path": root.display().to_string() }
-        }))
+        }));
+        if init["status"] == "ok" {
+            assert_eq!(init["data"]["locked"], true);
+            self.unlock();
+        }
+        init
+    }
+
+    fn unlock(&mut self) {
+        let reply = self.send(&json!({"op":"unlock", "storage_key_hex":"42".repeat(32)}));
+        assert_eq!(reply["status"], "ok", "{reply}");
     }
 
     fn wallet(&mut self, operation: WalletProviderOperationV2) -> WalletResultV2 {
@@ -2265,7 +2275,7 @@ fn assert_storage_error(response: &Value) {
         .as_str()
         .expect("storage refusal must carry a reason");
     assert!(
-        message.contains("wallet storage"),
+        message.contains("wallet storage") || message.contains("wallet store"),
         "storage refusal must state what it could not reach: {message}"
     );
 }
@@ -2302,7 +2312,7 @@ fn confined_provider_serves_wallet_operations_under_its_root() {
     let init = provider.init(&root);
     assert_eq!(init["status"], "ok", "confined Init must succeed: {init}");
     assert_eq!(init["data"]["storage_configured"], true);
-    assert_eq!(init["data"]["managed_wallets_configured"], true);
+    assert_eq!(init["data"]["managed_wallets_configured"], false);
 
     let status = provider.send(&json!({ "op": "status" }));
     assert_eq!(
@@ -2348,8 +2358,8 @@ fn confined_provider_serves_wallet_operations_under_its_root() {
     );
     let key_path = wallet_dir(&root).join(WALLET_KEY_FILE);
     assert!(
-        fs::metadata(&key_path).is_ok_and(|metadata| metadata.len() > 0),
-        "the storage key must land under the wallet root: {}",
+        !key_path.exists(),
+        "unexpected key file: {}",
         key_path.display()
     );
 
@@ -2362,7 +2372,7 @@ fn confined_provider_serves_wallet_operations_under_its_root() {
 /// `status`, `shutdown`, `wallet_contract list_accounts`, `default_account`
 /// and `list_approvals` name no granted resource: after `init`,
 /// `create_managed_account`, `set_default_account` and one pending
-/// `request_approval`, the wallet directory holds `wallet-key.hex` and
+/// `request_approval`, the wallet directory holds only the store,
 /// `wallet-state.json`, and each call leaves those names and those bytes
 /// unchanged.
 ///
@@ -2446,8 +2456,8 @@ fn no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged() {
             .iter()
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>(),
-        vec![WALLET_KEY_FILE, "wallet-state.json"],
-        "the setup must leave exactly the key and the store under the wallet directory"
+        vec!["wallet-state.json"],
+        "the setup must leave only the store under the wallet directory"
     );
 
     // The one comparison every call below makes: the wallet directory's entry
@@ -4299,17 +4309,16 @@ fn confined_outside_read_is_denied() {
     let outside = root.join("sibling");
     let outside_wallet = wallet_dir(&outside);
     plant_storage_key(&outside_wallet);
-    // Let Init inspect/sync the fixture directories and stat the key and
-    // absent store. Only reading the key's contents remains denied. The
-    // profile under test is still read from the single confine.sb source.
+    // Permit metadata for both store names. Deny reading the actual store.
     let profile = fs::read_to_string(PROFILE_PATH).expect("profile source");
     let mut read_profile = tempfile::NamedTempFile::new().expect("read fixture profile");
     write!(read_profile, "{profile}\n\
         (allow file-read* (literal (param \"READ_FIXTURE_WALLET\")) (literal (param \"READ_FIXTURE_PARENT\")))\n\
-        (allow file-read-metadata (literal (param \"READ_FIXTURE_KEY\")) (literal (param \"READ_FIXTURE_STORE\")))\n")
+        (allow file-read-metadata (literal (param \"READ_FIXTURE_ALTERNATE\")) (literal (param \"READ_FIXTURE_STORE\")))\n")
         .expect("write read fixture profile");
-    let key_path = outside_wallet.join(WALLET_KEY_FILE);
+    let alternate = outside_wallet.join("wallet-store.json");
     let store_path = outside_wallet.join("wallet-state.json");
+    fs::write(&store_path, b"{}").unwrap();
     let outside_parent = storage_parent(WALLET_PROVIDER, &outside);
     let mut provider = ConfinedProvider::start_with_profile(
         &root,
@@ -4317,7 +4326,7 @@ fn confined_outside_read_is_denied() {
         &[
             ("READ_FIXTURE_WALLET", &outside_wallet),
             ("READ_FIXTURE_PARENT", outside_parent.as_path()),
-            ("READ_FIXTURE_KEY", &key_path),
+            ("READ_FIXTURE_ALTERNATE", &alternate),
             ("READ_FIXTURE_STORE", &store_path),
         ],
     );
@@ -4328,8 +4337,8 @@ fn confined_outside_read_is_denied() {
         denied["message"]
             .as_str()
             .unwrap()
-            .starts_with("failed to open wallet storage key:"),
-        "the refusal must reach the planted key read: {denied}"
+            .starts_with("failed to open wallet store:"),
+        "the refusal must reach the planted store read: {denied}"
     );
 
     let status = provider.send(&json!({ "op": "status" }));
@@ -4350,8 +4359,7 @@ fn confined_outside_read_is_denied() {
 /// `STORAGE_PARENT` and outside `STORAGE_ROOT`, and records its bytes. With
 /// the real profile `init` for that sibling base refuses with `storage_error`,
 /// the planted bytes stay unchanged and no `wallet-state.json` appears beside
-/// them. The provider then serves its own root, and the key it writes there
-/// differs from the planted one, so it never adopted the planted key. The
+/// them. The provider then serves its own root without writing a key. The
 /// write half beneath the parent is the `<STORAGE_PARENT>/Fresh` case of
 /// `confined_outside_write_is_denied`, which is refused at its first write
 /// (the `mkdir`).
@@ -4398,13 +4406,7 @@ fn planted_key_beneath_storage_parent_is_not_read() {
     let init = provider.init(&root);
     assert_eq!(init["status"], "ok", "the granted root must serve: {init}");
     let own_key = wallet_dir(&root).join(WALLET_KEY_FILE);
-    let own_bytes = fs::read(&own_key).expect("the provider writes its own key");
-    assert_ne!(
-        own_bytes,
-        planted_bytes,
-        "the provider must not adopt the planted key: {}",
-        own_key.display()
-    );
+    assert!(!own_key.exists());
 
     provider.shutdown();
 }
@@ -15577,10 +15579,10 @@ fn linux_wallet_file_row_is_refused_outside_storage_root() {
         |provider, outside| provider.init(outside),
     );
     assert!(
-        provider_storage_root(WALLET_PROVIDER, &fixture.base)
+        !provider_storage_root(WALLET_PROVIDER, &fixture.base)
             .join(WALLET_KEY_FILE)
             .exists(),
-        "the confined launch must create its storage key under STORAGE_ROOT"
+        "the confined launch must leave its storage key off disk"
     );
 }
 
@@ -15845,7 +15847,7 @@ fn assert_seccomp_journey_files(
         (Some(path), Some(expected_inside)) => {
             let inside_reason = match name {
                 WALLET_PROVIDER => {
-                    "the read-only journey must keep the exact key bytes from init".to_owned()
+                    "the wallet must preserve the exact legacy key bytes".to_owned()
                 }
                 DID_PROVIDER => format!(
                     "the {name} journey must keep the exact bytes set_nickname wrote under STORAGE_ROOT"
@@ -15916,7 +15918,7 @@ fn seccomp_journey_file_comparison_catches_corruption_for_each_provider() {
                 .expect("the comparison must report its assertion reason");
             let expected_reason = match changed {
                 "inside" => match name {
-                    WALLET_PROVIDER => "the read-only journey must keep the exact key bytes from init",
+                    WALLET_PROVIDER => "the wallet must preserve the exact legacy key bytes",
                     DID_PROVIDER => "the did-provider journey must keep the exact bytes set_nickname wrote under STORAGE_ROOT",
                     _ => unreachable!(),
                 },
@@ -16159,14 +16161,14 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
     // `status`, carry no inside file to compare.
     let expected_inside: Option<Vec<u8>> = match name {
         WALLET_PROVIDER => {
-            // Init creates the random key. Keep those exact bytes as the expected
-            // value across the read-only calls, and also compare a fixed byte
-            // fixture.
+            // A legacy key belongs to Runtime and stays untouched across the journey.
             let key_file = files
                 .inside
                 .as_ref()
                 .expect("wallet names its storage key file");
-            let expected_key = fs::read(key_file).expect("init must create the storage key");
+            assert!(!key_file.exists());
+            let expected_key = format!("{}\n", "ab".repeat(WALLET_KEY_BYTES)).into_bytes();
+            fs::write(key_file, &expected_key).unwrap();
             let status = provider.send(&json!({ "op": "status" }));
             assert_eq!(status["status"], "ok", "status must answer: {status}");
             assert_eq!(
@@ -16178,9 +16180,10 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
                 "the launch's init must have configured storage: {status}"
             );
             assert_eq!(
-                status["data"]["managed_wallets_configured"], true,
-                "the launch's init must have configured managed wallets: {status}"
+                status["data"]["locked"], true,
+                "the launch must start locked: {status}"
             );
+            provider.unlock();
             for count in [
                 "active_account_count",
                 "managed_account_count",
@@ -16251,7 +16254,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
             .inside
             .as_ref()
             .expect("wallet names its storage key file");
-        let text = String::from_utf8(written.expect("wallet's init must write its storage key"))
+        let text = String::from_utf8(written.expect("wallet must preserve the legacy fixture"))
             .expect("the storage key must be hex text");
         let digits = text
             .strip_suffix('\n')
@@ -29498,12 +29501,13 @@ fn file_profile_contract_rejects_a_non_canonical_token() {
     check_profile_contract("fixture-provider", &complete).expect(
         "a profile with the version, default denial, network denial and shared rules must pass",
     );
-    let profile = format!("{complete}(allow file-read* (literal (param \"READ_FIXTURE_KEY\")))\n");
+    let profile =
+        format!("{complete}(allow file-read* (literal (param \"READ_FIXTURE_ALTERNATE\")))\n");
     let refusal = check_profile_contract("fixture-provider", &profile)
         .expect_err("a profile with a non-canonical parameter token must fail");
     assert!(
         refusal.contains("fixture-provider")
-            && refusal.contains("non-canonical parameter token READ_FIXTURE_KEY"),
+            && refusal.contains("non-canonical parameter token READ_FIXTURE_ALTERNATE"),
         "the refusal must name the profile and the token: {refusal}"
     );
 }

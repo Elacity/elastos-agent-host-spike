@@ -6,7 +6,22 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 const MAX_WALLET_STORE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(test)]
 const MAX_WALLET_STORAGE_KEY_BYTES: usize = 128;
+
+// Keep existing stores in place and reject ambiguous roots.
+pub(super) fn wallet_store_path(dir: &Path) -> Result<PathBuf, String> {
+    let state = dir.join("wallet-state.json");
+    let store = dir.join("wallet-store.json");
+    match fs::symlink_metadata(&store) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(state),
+        Err(err) => Err(format!("failed to inspect wallet store: {err}")),
+        Ok(_) => match fs::symlink_metadata(&state) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(store),
+            _ => Err("Cannot select a unique wallet store".into()),
+        },
+    }
+}
 
 pub(super) fn load_store(path: &Path) -> Result<WalletStore, String> {
     Ok(load_store_if_present(path)?.unwrap_or_default())
@@ -399,82 +414,14 @@ pub(super) fn save_store(path: &Path, store: &WalletStore) -> Result<(), String>
     }
 }
 
-pub(super) fn load_or_create_storage_key(wallet_dir: &Path) -> Result<[u8; 32], String> {
-    ensure_directory(wallet_dir, "wallet storage directory")?;
-    let key_path = wallet_dir.join(WALLET_KEY_FILE);
-    if let Some(key) = read_storage_key_if_present(&key_path)? {
-        return Ok(key);
-    }
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    let tmp = wallet_dir.join(format!(
-        ".{WALLET_KEY_FILE}.{}.{}.tmp",
-        std::process::id(),
-        rand::thread_rng().next_u64()
-    ));
-    let staged = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&tmp).map_err(|err| err.to_string())?;
-        #[cfg(unix)]
-        {
-            let mut permissions = file
-                .metadata()
-                .map_err(|err| err.to_string())?
-                .permissions();
-            permissions.set_mode(0o600);
-            file.set_permissions(permissions)
-                .map_err(|err| err.to_string())?;
-        }
-        file.write_all(hex::encode(key).as_bytes())
-            .map_err(|err| err.to_string())?;
-        file.write_all(b"\n").map_err(|err| err.to_string())?;
-        file.sync_all().map_err(|err| err.to_string())
-    })();
-    if let Err(err) = staged {
-        return match fs::remove_file(&tmp) {
-            Ok(()) => Err(err),
-            Err(cleanup_err) if cleanup_err.kind() == std::io::ErrorKind::NotFound => Err(err),
-            Err(cleanup_err) => Err(format!(
-                "failed to stage wallet storage key: {err}; failed to remove staging key: {cleanup_err}"
-            )),
-        };
-    }
-    match fs::hard_link(&tmp, &key_path) {
-        Ok(()) => {
-            sync_directory(wallet_dir, "wallet storage directory")?;
-            fs::remove_file(&tmp).map_err(|err| err.to_string())?;
-            sync_directory(wallet_dir, "wallet storage directory")?;
-            let installed = read_storage_key(&key_path)?;
-            if installed != key {
-                return Err("wallet storage key changed during installation".to_string());
-            }
-            Ok(installed)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            fs::remove_file(&tmp).map_err(|remove_err| remove_err.to_string())?;
-            sync_directory(wallet_dir, "wallet storage directory")?;
-            read_storage_key(&key_path)
-        }
-        Err(err) => {
-            let cleanup = fs::remove_file(&tmp);
-            match cleanup {
-                Ok(()) => Err(err.to_string()),
-                Err(cleanup_err) => Err(format!(
-                    "failed to install wallet storage key: {err}; failed to remove staging key: {cleanup_err}"
-                )),
-            }
-        }
-    }
-}
-
+// Legacy fixtures exercise the file checks separately from the provider.
+#[cfg(test)]
 fn read_storage_key(key_path: &Path) -> Result<[u8; 32], String> {
     read_storage_key_if_present(key_path)?
         .ok_or_else(|| "wallet storage key does not exist".to_string())
 }
 
+#[cfg(test)]
 fn read_storage_key_if_present(key_path: &Path) -> Result<Option<[u8; 32]>, String> {
     let Some(mut file) = open_regular_file_if_present(key_path, "wallet storage key")? else {
         return Ok(None);
@@ -516,7 +463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_key_bootstrap_is_private_atomic_and_concurrent() {
+    fn concurrent_init_keeps_key_material_off_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::sync::Arc::new(dir.path().to_path_buf());
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
@@ -526,33 +473,16 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    load_or_create_storage_key(path.as_ref())
+                    WalletProvider::new().init(json!({"base_path": path.as_ref()}))
                 })
             })
             .collect::<Vec<_>>();
-        let keys = threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap().unwrap())
-            .collect::<Vec<_>>();
-
-        assert!(keys.iter().all(|key| key == &keys[0]));
-        assert_eq!(
-            fs::read_dir(dir.path())
-                .unwrap()
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name())
-                .collect::<Vec<_>>(),
-            vec![std::ffi::OsString::from(WALLET_KEY_FILE)]
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(dir.path().join(WALLET_KEY_FILE))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o600
-        );
+        for thread in threads {
+            assert!(thread.join().unwrap().is_ok());
+        }
+        assert!(!path
+            .join("ElastOS/SystemServices/Wallet/wallet-key.hex")
+            .exists());
     }
 
     #[test]
@@ -619,7 +549,7 @@ mod tests {
         let external_key_contents = format!("{}\n", "ab".repeat(32));
         fs::write(&external_key, &external_key_contents).unwrap();
         symlink(&external_key, wallet_dir.join(WALLET_KEY_FILE)).unwrap();
-        assert!(load_or_create_storage_key(&wallet_dir)
+        assert!(read_storage_key(&wallet_dir.join(WALLET_KEY_FILE))
             .unwrap_err()
             .contains("regular non-symlink file"));
         assert_eq!(

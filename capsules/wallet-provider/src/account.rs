@@ -90,6 +90,9 @@ impl WalletProvider {
                 (false, "external_connector_required")
             };
         }
+        if self.storage_key.is_none() {
+            return (false, "wallet_locked");
+        }
         match self.managed_signing_key_for_account(account) {
             Ok(_) => (true, "managed_key_available"),
             Err(err) if err == "managed wallet key not found" => (false, "managed_key_missing"),
@@ -110,17 +113,11 @@ impl WalletProvider {
     }
 
     pub(super) fn create_managed_account(&mut self, input: CreateManagedAccountInput) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = input.validate() {
             return Response::error("invalid_request", err);
-        }
-        if self.storage_key.is_none() {
-            return Response::error(
-                "not_initialized",
-                "wallet-provider managed wallet storage is not initialized",
-            );
         }
         let proof_type = match managed_proof_type(&input.chain_namespace) {
             Ok(proof_type) => proof_type,
@@ -195,7 +192,7 @@ impl WalletProvider {
             }
             signing_key = SigningKey::random(&mut OsRng);
         };
-        let private_key_bytes = signing_key.to_bytes();
+        let private_key_bytes = Zeroizing::new(signing_key.to_bytes());
         let secret = match self.encrypt_managed_key(
             &new_account_id,
             &input.principal_id,
@@ -236,17 +233,11 @@ impl WalletProvider {
         &mut self,
         input: ImportManagedRecoveryKeyInput,
     ) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = input.validate() {
             return Response::error("invalid_request", err);
-        }
-        if self.storage_key.is_none() {
-            return Response::error(
-                "not_initialized",
-                "wallet-provider managed wallet storage is not initialized",
-            );
         }
 
         let recovery_key = input.recovery_key;
@@ -303,7 +294,7 @@ impl WalletProvider {
             }
         };
         let private_key = match hex::decode(private_key_hex) {
-            Ok(value) if value.len() == 32 => value,
+            Ok(value) if value.len() == 32 => Zeroizing::new(value),
             _ => return Response::error("invalid_request", "private_key_hex must be 32 bytes"),
         };
         let signing_key = match SigningKey::from_slice(&private_key) {
@@ -331,7 +322,7 @@ impl WalletProvider {
             &input.principal_id,
             chain_namespace,
             &normalized_address,
-            signing_key.to_bytes().as_ref(),
+            &private_key,
             now,
         ) {
             Ok(secret) => secret,
@@ -395,7 +386,7 @@ impl WalletProvider {
         principal_id: &str,
         recovery_set: &ManagedRecoverySetV1,
     ) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = validate_opaque_id(principal_id, "principal_id") {
@@ -403,12 +394,6 @@ impl WalletProvider {
         }
         if let Err(err) = recovery_set.validate() {
             return Response::error("invalid_request", err.to_string());
-        }
-        if self.storage_key.is_none() {
-            return Response::error(
-                "not_initialized",
-                "wallet-provider managed wallet storage is not initialized",
-            );
         }
 
         for entry in &recovery_set.keys {
@@ -604,7 +589,7 @@ impl WalletProvider {
         principal_id: &str,
         account_id: &str,
     ) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = validate_opaque_id(principal_id, "principal_id") {
@@ -642,7 +627,7 @@ impl WalletProvider {
     }
 
     pub(super) fn export_managed_recovery_set(&self, principal_id: &str) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = validate_opaque_id(principal_id, "principal_id") {
@@ -868,13 +853,7 @@ impl WalletProvider {
 /// Runtime decides whether the provider runs at all, and no test here speaks for
 /// that decision.
 ///
-/// Three strings across five sites are not reachable from a call, so none has a
-/// test. `managed recovery key import returned no account` and `managed recovery
-/// key export returned no key` sit in `Response::Ok { data: None }` arms of
-/// calls that always answer `data: Some(..)`. `wallet-provider managed wallet
-/// storage is not initialized` is guarded by `self.storage_key.is_none()`, and
-/// `ensure_initialized` already refuses with `wallet-provider is not
-/// initialized` when either field is `None`, while `init` sets both together.
+/// Recovery key import and export always return data on success.
 #[cfg(test)]
 mod uf_account_refusal_tests {
     use super::*;
@@ -973,6 +952,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
 
         assert_eq!(
             provider.rename_account(PRINCIPAL, UNLINKED_ACCOUNT_ID, "Spending"),
@@ -1040,6 +1020,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let linked_account_id = link_external_account(&mut provider);
         assert_eq!(
             provider.export_managed_recovery_key(PRINCIPAL, &linked_account_id),
@@ -1154,6 +1135,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         assert!(matches!(
             create_managed_account(&mut provider, true),
             Response::Ok { .. }
@@ -1182,6 +1164,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key["schema"] = json!("elastos.wallet.recovery-key/v2");
         assert_eq!(
@@ -1202,6 +1185,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key.as_object_mut().unwrap().remove("account_id");
         assert_eq!(
@@ -1221,6 +1205,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key
             .as_object_mut()
@@ -1243,6 +1228,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key.as_object_mut().unwrap().remove("address");
         assert_eq!(
@@ -1262,6 +1248,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key["secret_type"] = json!("bip39_seed_phrase");
         assert_eq!(
@@ -1281,6 +1268,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key["account_id"] = json!(account_id(EVM_CHAIN, OTHER_ADDRESS));
         assert_eq!(
@@ -1303,6 +1291,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key
             .as_object_mut()
@@ -1325,6 +1314,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key["private_key_hex"] = json!(hex::encode([1_u8; 31]));
         assert_eq!(
@@ -1344,6 +1334,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key["private_key_hex"] = json!(hex::encode([0_u8; 32]));
         assert_eq!(
@@ -1363,6 +1354,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let mut recovery_key = recovery_key_value();
         recovery_key["private_key_hex"] = json!(hex::encode([9_u8; 32]));
         assert_eq!(
@@ -1390,6 +1382,7 @@ mod uf_account_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         let recovery_set = ManagedRecoverySetV1 {
             schema: MANAGED_RECOVERY_SET_SCHEMA.to_string(),
             keys: vec![ManagedRecoveryKeyEntryV1 {

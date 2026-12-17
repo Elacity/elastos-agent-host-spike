@@ -15,6 +15,10 @@ pub(super) enum Request {
         #[serde(default)]
         config: Value,
     },
+    Unlock {
+        storage_key_hex: String,
+    },
+    Lock,
     Status,
     WalletContract {
         request: Value,
