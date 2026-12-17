@@ -11737,3 +11737,291 @@ async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() 
     assert_eq!(notes_summary(&data)["version"], "0.2.0");
     Ok(())
 }
+
+#[cfg(unix)]
+async fn loopback_catalog_source(
+    node: &crate::carrier::CarrierNode,
+) -> anyhow::Result<crate::sources::TrustedSource> {
+    let _ = crate::carrier::tests::wait_for_direct_endpoint_addr(&node.endpoint).await;
+    let port = node
+        .endpoint
+        .bound_sockets()
+        .into_iter()
+        .find(|socket| socket.is_ipv4())
+        .map(|socket| socket.port())
+        .ok_or_else(|| anyhow::anyhow!("Carrier node has no IPv4 socket"))?;
+    let socket = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let endpoint =
+        iroh::EndpointAddr::from(node.endpoint.id()).with_addrs([iroh::TransportAddr::Ip(socket)]);
+    let ticket_json = serde_json::json!({
+        "topic": null,
+        "endpoints": [endpoint],
+    });
+    let mut ticket = data_encoding::BASE32_NOPAD.encode(&serde_json::to_vec(&ticket_json)?);
+    ticket.make_ascii_lowercase();
+    Ok(serde_json::from_value(serde_json::json!({
+        "name": "publisher",
+        "publisher_node_id": node.endpoint.id().to_string(),
+        "connect_ticket": ticket,
+    }))?)
+}
+
+#[cfg(unix)]
+fn assert_carrier_not_found(result: anyhow::Result<impl std::fmt::Debug>, marker: &str) {
+    let error = match result {
+        Ok(value) => panic!("catalog carrier served {value:?} for {marker}"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("not found"),
+        "missing catalog file must be a wire error, got {text}"
+    );
+    assert!(
+        !text.contains(marker),
+        "refused catalog file leaked {marker}: {text}"
+    );
+}
+
+#[cfg(unix)]
+async fn fetch_catalog_head(
+    source: &crate::sources::TrustedSource,
+    path: &str,
+) -> anyhow::Result<Vec<u8>> {
+    crate::carrier::fetch_file_from_trusted_source_bound(
+        source,
+        None,
+        path,
+        15,
+        None,
+        crate::app_catalog::MAX_CATALOG_BYTES,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn fetch_catalog_exact(
+    source: &crate::sources::TrustedSource,
+    path: &str,
+    size: u64,
+) -> anyhow::Result<()> {
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+    crate::carrier::fetch_file_from_trusted_source_to_bound(
+        source,
+        path,
+        &mut file,
+        size,
+        &mut |_, _| Ok(()),
+        None,
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_refresh_fetches_catalog_and_archive_over_isolated_carrier(
+) -> anyhow::Result<()> {
+    use crate::app_catalog::publish_catalog_app;
+    use crate::app_catalog_sync::refresh_publisher_catalog;
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let home = Home::trusting(&[]).await;
+    let data = home.data();
+    let runtime = &home.runtime;
+    fs::create_dir_all(&data)?;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await?;
+    let old = stage_notes(&home, key.signing_key(), "0.1.0", &["read"]).await;
+    crate::app_install::install_or_update_staged_app(runtime, &data, &old).await?;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", json!([])))?;
+    app["version"] = json!("0.2.0");
+    let folder = home.bundle("new", &app.to_string(), &bytes);
+    let catalog = publish_catalog_app(remote, &folder)?;
+    let node = crate::carrier::start_isolated_carrier_node_with_registry(
+        key.signing_key(),
+        key.did(),
+        remote.to_path_buf(),
+        None,
+    )
+    .await?;
+    let source = loopback_catalog_source(&node).await?;
+    let refreshed = refresh_publisher_catalog(runtime, &data, key.did(), &source).await;
+    crate::carrier::tests::shutdown_test_carrier_node(node).await;
+    assert_eq!(refreshed?, catalog.sequence);
+    let summary = notes_summary(&data);
+    assert_eq!(summary["version"], "0.2.0");
+    assert_eq!(
+        summary["active_cid"],
+        catalog.entries.last().unwrap().bundle_cid
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_carrier_replies_not_found_for_missing_catalog_and_archive(
+) -> anyhow::Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let artifacts = elastos_common::localhost::publisher_artifacts_path(remote);
+    fs::create_dir_all(&artifacts)?;
+    let decoy = "DECOY-CATALOG-NOT-THE-SIGNED-ENVELOPE";
+    fs::write(artifacts.join("app-catalog.json"), decoy)?;
+    let node = crate::carrier::start_isolated_carrier_node_with_registry(
+        key.signing_key(),
+        key.did(),
+        remote.to_path_buf(),
+        None,
+    )
+    .await?;
+    let source = loopback_catalog_source(&node).await?;
+    let missing_catalog = fetch_catalog_head(&source, "app-catalog.json").await;
+    let archive = format!("app-{}.tar.gz", "ab".repeat(32));
+    let missing_archive = fetch_catalog_exact(&source, &archive, 1).await;
+    let hidden = remote.join("hidden-archives");
+    fs::create_dir_all(&hidden)?;
+    let linked = "SECRET-SYMLINK-CATALOG-ARCHIVE";
+    fs::write(hidden.join(&archive), linked)?;
+    fs::remove_dir_all(&artifacts)?;
+    std::os::unix::fs::symlink(&hidden, &artifacts)?;
+    let symlinked = fetch_catalog_exact(&source, &archive, linked.len() as u64).await;
+    fs::remove_file(&artifacts)?;
+    fs::create_dir_all(&artifacts)?;
+    let outside = remote.join("outside-secret");
+    let hard = "SECRET-HARDLINK-CATALOG-ARCHIVE";
+    fs::write(&outside, hard)?;
+    fs::hard_link(&outside, artifacts.join(&archive))?;
+    let hard_linked = fetch_catalog_exact(&source, &archive, hard.len() as u64).await;
+    let upper = format!("app-{}.tar.gz", "ab".repeat(32).to_ascii_uppercase());
+    let upper_secret = "SECRET-UPPERCASE-CATALOG-ARCHIVE";
+    fs::write(artifacts.join(&upper), upper_secret)?;
+    let uppercase = fetch_catalog_exact(&source, &upper, upper_secret.len() as u64).await;
+    crate::carrier::tests::shutdown_test_carrier_node(node).await;
+    assert_carrier_not_found(missing_catalog, decoy);
+    assert_carrier_not_found(missing_archive, "MISSING-ARCHIVE-BODY");
+    assert_carrier_not_found(symlinked, linked);
+    assert_carrier_not_found(hard_linked, hard);
+    assert_carrier_not_found(uppercase, upper_secret);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn catalog_gateway(data: PathBuf) -> axum::Router {
+    use crate::api::gateway::{gateway_router, GatewayState};
+    gateway_router(GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        carrier_endpoint: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.clone(),
+        data_dir: data,
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_refresh_rejects_a_body_over_1024_bytes() -> anyhow::Result<()> {
+    use crate::api::gateway::{provider_lifecycle_for_start_test, test_app_token};
+    use serde_json::json;
+    let publisher = key(152);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    provider_lifecycle_for_start_test(&data, "apps/install", json!({"cid": cid})).await;
+    let grant = &crate::auth::load_auth_state(&data)?.sessions[0].grant;
+    let token = test_app_token(&data, "home", grant)?;
+    let router = catalog_gateway(data);
+    let post = |body: String| {
+        Request::post("/api/home/catalog/refresh")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("sec-fetch-site", "same-origin")
+            .header("referer", "http://localhost/home/")
+            .header("x-elastos-home-token", token.clone())
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let small = router
+        .clone()
+        .oneshot(post(
+            r#"{"publisher_did":"did:key:z","source":"publisher"}"#.into(),
+        ))
+        .await?;
+    assert_eq!(small.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(small.into_body(), 4096).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(value["error"], "catalog_refresh_refused");
+    let large = router.oneshot(post("x".repeat(1025))).await?;
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_refresh_logs_non_refresh_error_and_keeps_the_refusal() -> anyhow::Result<()> {
+    use crate::api::gateway::{provider_lifecycle_for_start_test, test_app_token};
+    use serde_json::json;
+    #[derive(Clone)]
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let publisher = key(151);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    provider_lifecycle_for_start_test(&data, "apps/install", json!({"cid": cid})).await;
+    let grant = &crate::auth::load_auth_state(&data)?.sessions[0].grant;
+    let token = test_app_token(&data, "home", grant)?;
+    let request = Request::post("/api/home/catalog/refresh")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("referer", "http://localhost/home/")
+        .header("x-elastos-home-token", token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"publisher_did":"did:key:z","source":"missing"}).to_string(),
+        ))?;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer({
+            let log = log.clone();
+            move || LogWriter(log.clone())
+        })
+        .finish();
+    let logging = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+    let response = catalog_gateway(data).oneshot(request).await?;
+    drop(logging);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(value["error"], "catalog_refresh_refused");
+    let output = String::from_utf8(log.lock().unwrap().clone())?;
+    assert!(output.contains("catalog refresh refused"), "{output}");
+    assert!(output.contains("Unknown catalog source"), "{output}");
+    Ok(())
+}

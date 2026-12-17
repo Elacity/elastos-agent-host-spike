@@ -2659,7 +2659,10 @@ pub(crate) async fn fetch_file_from_trusted_source_to_bound(
     #[cfg(all(test, unix))]
     if let Ok(dir) = crate::bundle_start_tests::CATALOG_LOOPBACK.try_with(Clone::clone) {
         let mut wire = Vec::new();
-        anyhow::ensure!(send_catalog_file(&mut wire, &dir, path).await?);
+        // The sender's future holds the transfer buffer. Keep it off this
+        // download future so a refresh test does not overflow its stack.
+        let reply = Box::pin(send_catalog_file(&mut wire, &dir, path)).await?;
+        anyhow::ensure!(matches!(reply, CatalogReply::Served), "not found");
         let len = (&wire[..8]).read_u64().await?;
         anyhow::ensure!(len == (wire.len() - 8) as u64);
         anyhow::ensure!(match size {
@@ -2686,30 +2689,107 @@ pub(crate) async fn fetch_file_from_trusted_source_to_bound(
     progress(bytes.len() as u64, bytes.len() as u64)
 }
 
+enum CatalogReply {
+    Served,
+    Missing,
+    Skip,
+}
+
+fn catalog_archive_hash(path: &str) -> Option<&str> {
+    let hash = path.strip_prefix("app-")?.strip_suffix(".tar.gz")?;
+    if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn open_catalog_archive(data: &Path, name: &str) -> Result<Option<std::fs::File>> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::MetadataExt;
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let relative = publisher_artifacts_path(data)
+        .strip_prefix(data)?
+        .join(name);
+    let Some(directory) = relative.parent() else {
+        anyhow::bail!("Catalog archive path has no parent");
+    };
+    let Some(file_name) = relative.file_name() else {
+        anyhow::bail!("Catalog archive path has no name");
+    };
+    let mut parent = std::fs::File::open(data)?;
+    for dir in directory.iter() {
+        parent = match openat(&parent, dir, flags | OFlag::O_DIRECTORY, Mode::empty()) {
+            Ok(fd) => fd.into(),
+            Err(nix::errno::Errno::ENOENT)
+            | Err(nix::errno::Errno::ELOOP)
+            | Err(nix::errno::Errno::ENOTDIR) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+    }
+    let file = match openat(&parent, file_name, flags, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(nix::errno::Errno::ENOENT)
+        | Err(nix::errno::Errno::ELOOP)
+        | Err(nix::errno::Errno::ENOTDIR) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+async fn send_catalog_archive<S: tokio::io::AsyncWrite + Unpin>(
+    send: &mut S,
+    data: &Path,
+    name: &str,
+) -> Result<CatalogReply> {
+    let Some(file) = open_catalog_archive(data, name)? else {
+        return Ok(CatalogReply::Missing);
+    };
+    let len = file.metadata()?.len();
+    let mut file = tokio::fs::File::from_std(file);
+    file_transfer::send_opened_file(send, &mut file, len).await?;
+    Ok(CatalogReply::Served)
+}
+
+#[cfg(not(unix))]
+async fn send_catalog_archive<S: tokio::io::AsyncWrite + Unpin>(
+    _: &mut S,
+    _: &Path,
+    _: &str,
+) -> Result<CatalogReply> {
+    anyhow::bail!("Catalog files are unsupported on this platform")
+}
+
 async fn send_catalog_file<S: tokio::io::AsyncWrite + Unpin>(
     send: &mut S,
     data: &Path,
     path: &str,
-) -> Result<bool> {
+) -> Result<CatalogReply> {
     if path == "app-catalog.json" {
-        let bytes = crate::app_catalog::catalog_bytes(data)?.context("Missing app catalog")?;
+        let Some(bytes) = crate::app_catalog::catalog_bytes(data)? else {
+            return Ok(CatalogReply::Missing);
+        };
         tokio::time::timeout(file_transfer::IDLE_TIMEOUT, async {
             send.write_u64(bytes.len() as u64).await?;
             send.write_all(&bytes).await
         })
         .await??;
-    } else if path
-        .strip_prefix("app-")
-        .and_then(|s| s.strip_suffix(".tar.gz"))
-        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        let file = publisher_artifacts_path(data).join(path);
-        anyhow::ensure!(file.symlink_metadata()?.is_file());
-        file_transfer::send_file(send, &file).await?;
-    } else {
-        return Ok(false);
+        return Ok(CatalogReply::Served);
     }
-    Ok(true)
+    if let Some(hash) = catalog_archive_hash(path) {
+        if hash.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(CatalogReply::Missing);
+        }
+        return send_catalog_archive(send, data, path).await;
+    }
+    Ok(CatalogReply::Skip)
 }
 
 async fn handle_file_stream<K, S, R, H>(
@@ -2772,8 +2852,18 @@ where
                 .await?;
                 return Ok(());
             }
-            if send_catalog_file(send, data_dir, path).await? {
-                return context.hooks.finish(send, true).await;
+            match send_catalog_file(send, data_dir, path).await? {
+                CatalogReply::Served => return context.hooks.finish(send, true).await,
+                CatalogReply::Missing => {
+                    peer_receive::reply::<K, S, R, H>(
+                        send,
+                        &serde_json::json!({ "ok": false, "error": "not found" }),
+                        context.hooks,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                CatalogReply::Skip => {}
             }
             let file_path = if path == "release.json" || path == "release-head.json" {
                 if path == "release.json" {

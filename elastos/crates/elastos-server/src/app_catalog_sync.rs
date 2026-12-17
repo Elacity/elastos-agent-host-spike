@@ -20,6 +20,7 @@ use std::{
 };
 
 const FILE: &str = "ElastOS/System/Auth/publisher-catalog-cursors.json";
+#[cfg(unix)]
 const SCHEMA: &str = "elastos.apps.catalog-cursors/v1";
 const MAX_CURSORS: usize = 128;
 const MAX_CURSOR_BYTES: usize = 256 * 1024;

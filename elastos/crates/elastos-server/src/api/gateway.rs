@@ -878,7 +878,10 @@ async fn refresh_home_catalog(
         Err(error) => {
             let (status, reason) = match error.downcast_ref::<RefreshError>() {
                 Some(e) => (StatusCode::BAD_GATEWAY, e.to_string()),
-                None => (StatusCode::FORBIDDEN, "catalog_refresh_refused".into()),
+                None => {
+                    tracing::warn!("catalog refresh refused: {error:#}");
+                    (StatusCode::FORBIDDEN, "catalog_refresh_refused".into())
+                }
             };
             (status, Json(serde_json::json!({"error":reason}))).into_response()
         }
@@ -1154,7 +1157,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             "/api/auth/passkey-step-up/cancel",
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
-        .route("/api/home/catalog/refresh", post(refresh_home_catalog))
+        .route(
+            "/api/home/catalog/refresh",
+            post(refresh_home_catalog).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/home/apps", get(list_home_apps))
         .route(
             "/api/home/apps/install",
