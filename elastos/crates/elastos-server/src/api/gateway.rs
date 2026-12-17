@@ -877,7 +877,16 @@ async fn refresh_home_catalog(
         Ok(sequence) => Json(serde_json::json!({"sequence": sequence})).into_response(),
         Err(error) => {
             let (status, reason) = match error.downcast_ref::<RefreshError>() {
-                Some(e) => (StatusCode::BAD_GATEWAY, e.to_string()),
+                Some(RefreshError::Download | RefreshError::Stage) => {
+                    (StatusCode::BAD_GATEWAY, error.to_string())
+                }
+                Some(RefreshError::Unavailable) => {
+                    tracing::warn!("catalog refresh unavailable: {error:#}");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        RefreshError::Unavailable.to_string(),
+                    )
+                }
                 None => {
                     tracing::warn!("catalog refresh refused: {error:#}");
                     (StatusCode::FORBIDDEN, "catalog_refresh_refused".into())

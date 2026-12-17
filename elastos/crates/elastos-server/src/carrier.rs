@@ -2792,6 +2792,27 @@ async fn send_catalog_file<S: tokio::io::AsyncWrite + Unpin>(
     Ok(CatalogReply::Skip)
 }
 
+/// A Carrier file name is one normal path segment. A slash, a backslash, a
+/// `..` part, or a leading dot is refused before catalog bytes are chosen,
+/// so `./app-catalog.json` cannot skip the catalog open and fall through to
+/// a plain file read.
+fn carrier_file_path_is_one_segment(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('/')
+        || path.contains('\\')
+        || path.contains("..")
+        || path.starts_with('.')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    let mut parts = std::path::Path::new(path).components();
+    let Some(std::path::Component::Normal(name)) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && name == std::ffi::OsStr::new(path)
+}
+
 async fn handle_file_stream<K, S, R, H>(
     send: &mut S,
     recv: R,
@@ -2843,7 +2864,7 @@ where
         }
         "file" => {
             let path = &msg.path;
-            if path.is_empty() || path.contains("..") || path.starts_with('/') {
+            if !carrier_file_path_is_one_segment(path) {
                 peer_receive::reply::<K, S, R, H>(
                     send,
                     &serde_json::json!({ "ok": false, "error": "invalid path" }),

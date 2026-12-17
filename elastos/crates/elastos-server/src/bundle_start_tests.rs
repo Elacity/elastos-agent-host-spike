@@ -12025,3 +12025,164 @@ async fn catalog_refresh_logs_non_refresh_error_and_keeps_the_refusal() -> anyho
     assert!(output.contains("Unknown catalog source"), "{output}");
     Ok(())
 }
+
+#[cfg(unix)]
+fn assert_catalog_path_refused(result: anyhow::Result<impl std::fmt::Debug>, marker: &str) {
+    let error = match result {
+        Ok(value) => panic!("catalog carrier served {value:?}"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("invalid path"),
+        "a dotted or nested catalog path must be refused before it is read, got {text}"
+    );
+    assert!(
+        !text.contains(marker),
+        "refused catalog path leaked {marker}: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_carrier_refuses_a_dot_slash_catalog_or_archive_name() -> anyhow::Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let artifacts = elastos_common::localhost::publisher_artifacts_path(remote);
+    fs::create_dir_all(&artifacts)?;
+    let decoy = "DECOY-DOT-SLASH-CATALOG";
+    fs::write(artifacts.join("app-catalog.json"), decoy)?;
+    let hash = "ab".repeat(32);
+    let archive = format!("app-{hash}.tar.gz");
+    let secret = "SECRET-DOT-SLASH-ARCHIVE";
+    fs::write(artifacts.join(&archive), secret)?;
+    let upper = format!("app-{}.tar.gz", hash.to_ascii_uppercase());
+    let upper_secret = "SECRET-DOT-SLASH-UPPERCASE";
+    fs::write(artifacts.join(&upper), upper_secret)?;
+    fs::create_dir(artifacts.join("nested"))?;
+    let nested_secret = "SECRET-NESTED-CATALOG";
+    fs::write(artifacts.join("nested/app-catalog.json"), nested_secret)?;
+    let release = b"RELEASE-JSON-STILL-SERVED";
+    fs::write(
+        elastos_common::localhost::publisher_release_manifest_path(remote),
+        release,
+    )?;
+    let node = crate::carrier::start_isolated_carrier_node_with_registry(
+        key.signing_key(),
+        key.did(),
+        remote.to_path_buf(),
+        None,
+    )
+    .await?;
+    let source = loopback_catalog_source(&node).await?;
+    let served_release = fetch_catalog_head(&source, "release.json").await;
+    let dotted_catalog = fetch_catalog_head(&source, "./app-catalog.json").await;
+    let dotted_archive =
+        fetch_catalog_exact(&source, &format!("./{archive}"), secret.len() as u64).await;
+    let dotted_upper =
+        fetch_catalog_exact(&source, &format!("./{upper}"), upper_secret.len() as u64).await;
+    let nested = fetch_catalog_head(&source, "nested/app-catalog.json").await;
+    let backslash = fetch_catalog_head(&source, "windows\\app-catalog.json").await;
+    crate::carrier::tests::shutdown_test_carrier_node(node).await;
+    assert_eq!(served_release?, release);
+    assert_catalog_path_refused(dotted_catalog, decoy);
+    assert_catalog_path_refused(dotted_archive, secret);
+    assert_catalog_path_refused(dotted_upper, upper_secret);
+    assert_catalog_path_refused(nested, nested_secret);
+    assert_catalog_path_refused(backslash, decoy);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_refresh_restages_a_pin_whose_signature_is_missing() -> anyhow::Result<()> {
+    use crate::app_catalog::publish_catalog_app;
+    use crate::app_catalog_sync::refresh_publisher_catalog;
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let home = Home::trusting(&[]).await;
+    let data = home.data();
+    let runtime = &home.runtime;
+    let source = catalog_source(&data, key.did())?;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await?;
+    let old = stage_notes(&home, key.signing_key(), "0.1.0", &["read"]).await;
+    crate::app_install::install_or_update_staged_app(runtime, &data, &old).await?;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let dep = home.bundle("dep", &v2_manifest("dependency", json!([])), &bytes);
+    publish_catalog_app(remote, &dep)?;
+    let pin = home.stage(&dep, key.signing_key()).await;
+    fs::remove_file(bundle_signature_path(&data, &pin.parse()?))?;
+    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", json!([])))?;
+    app["version"] = json!("0.2.0");
+    app["requires"] = json!([{"name":"dependency","kind":"capsule","cid":&pin}]);
+    let folder = home.bundle("new", &app.to_string(), &bytes);
+    let catalog = publish_catalog_app(remote, &folder)?;
+    let entry = catalog.entries.last().unwrap();
+    let refreshed = CATALOG_LOOPBACK
+        .scope(
+            remote.to_owned(),
+            refresh_publisher_catalog(runtime, &data, key.did(), &source),
+        )
+        .await?;
+    assert_eq!(refreshed, catalog.sequence);
+    assert!(bundle_signature_path(&data, &pin.parse()?).is_file());
+    assert_eq!(notes_summary(&data)["active_cid"], entry.bundle_cid);
+    assert_eq!(notes_summary(&data)["version"], "0.2.0");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_refresh_reports_an_unreachable_runtime_sweep_as_unavailable() -> anyhow::Result<()>
+{
+    use crate::api::gateway::{provider_lifecycle_for_start_test, test_app_token};
+    use crate::app_catalog;
+    use crate::runtime_control::home_runtime_coord_path;
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let key = crate::publisher_key::open_publisher_key(publisher.path())?;
+    let did = key.did();
+    let home = Home::trusting(&[key.signing_key()]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, key.signing_key(), "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    provider_lifecycle_for_start_test(&data, "apps/install", json!({"cid": cid})).await;
+    catalog_source(&data, did)?;
+    app_catalog::publish_catalog_revocation(publisher.path(), &cid, "Withdrawn")?;
+    fs::write(home_runtime_coord_path(&data), b"not-a-runtime")?;
+    let grant = &crate::auth::load_auth_state(&data)?.sessions[0].grant;
+    let token = test_app_token(&data, "home", grant)?;
+    let request = Request::post("/api/home/catalog/refresh")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("referer", "http://localhost/home/")
+        .header("x-elastos-home-token", token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"publisher_did":did,"source":"publisher"}).to_string(),
+        ))?;
+    let response = CATALOG_LOOPBACK
+        .scope(
+            publisher.path().to_owned(),
+            catalog_gateway(data.clone()).oneshot(request),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(value["error"], "catalog_refresh_unavailable");
+    assert!(crate::bundle_revocation::load_revocations(&data)?.contains_key(&(did.to_owned(), cid)));
+    assert!(!data
+        .join("ElastOS/System/Auth/publisher-catalog-cursors.json")
+        .exists());
+    Ok(())
+}

@@ -132,6 +132,7 @@ async fn lock_cursor(dir: &Path, next: Cursor) -> Result<(FileLock, Store)> {
 pub enum RefreshError {
     Download,
     Stage,
+    Unavailable,
 }
 
 impl std::fmt::Display for RefreshError {
@@ -139,6 +140,7 @@ impl std::fmt::Display for RefreshError {
         f.write_str(match self {
             Self::Download => "catalog_download_failed",
             Self::Stage => "catalog_staging_failed",
+            Self::Unavailable => "catalog_refresh_unavailable",
         })
     }
 }
@@ -175,7 +177,7 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()
         let mut output = fs::File::create_new(path)?;
         ensure!(std::io::copy(&mut member, &mut output)? == member.size());
     }
-    let bundle = elastos_bundle_identity::checked_bundle_within(root, BUNDLE_WALK_BUDGET)?;
+    let bundle = stage_cmd::bundle_for_signing(root)?;
     ensure!(bundle.cid().to_string() == entry.bundle_cid);
     let app = admission::admit_bundle_manifest(&bundle)?;
     ensure!(
@@ -190,17 +192,24 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()
 async fn trusted(runtime: &Runtime, did: &str) -> Result<()> {
     let key = crate::crypto::decode_did_key(did)?;
     let verifier = runtime.signature_verifier().await;
-    let fingerprint = crate::publisher_key::fingerprint(&key);
     ensure!(
-        !key.is_weak()
-            && (verifier.trusts(&key)
-                || verifier
-                    .approved_publishers()
-                    .iter()
-                    .any(|p| p.did == did && p.fingerprint == fingerprint && p.approved_at != 0)),
+        !key.is_weak() && admission::publisher_key_is_accepted(&verifier, did, &key),
         "Unapproved publisher"
     );
     Ok(())
+}
+
+async fn pin_already_staged(runtime: &Runtime, dir: &Path, cid_text: &str) -> Result<bool> {
+    let cid = cid_text.parse()?;
+    let slot = admission::bundle_slot(dir, &cid);
+    let signature = admission::bundle_signature_path(dir, &cid);
+    if !slot.try_exists()? || !signature.try_exists()? {
+        return Ok(false);
+    }
+    Ok(runtime
+        .check_bundle_signature(&signature, &cid)
+        .await
+        .is_ok())
 }
 
 async fn fetch(
@@ -259,13 +268,15 @@ pub async fn refresh_publisher_catalog(
     // watched agents. Sweep the caller too, even if a managed stop failed.
     let managed = crate::api::gateway::record_home_revocations(&dir, &catalog.revocations).await;
     let local = runtime.stop_revoked_bundles(&dir).await;
-    managed?;
-    local?;
-    custody::write_secret_json_atomic(&dir.join(FILE), &store)?;
+    managed.context(RefreshError::Unavailable)?;
+    local.context(RefreshError::Unavailable)?;
+    custody::write_secret_json_atomic(&dir.join(FILE), &store)
+        .context(RefreshError::Unavailable)?;
     drop(lock);
 
-    let revoked = bundle_revocation::load_revocations(&dir)?;
-    for app in app_install::list_installed_apps(&dir)?
+    let revoked = bundle_revocation::load_revocations(&dir).context(RefreshError::Unavailable)?;
+    for app in app_install::list_installed_apps(&dir)
+        .context(RefreshError::Unavailable)?
         .into_iter()
         .filter(|a| a.publisher_did == publisher_did)
     {
@@ -281,7 +292,9 @@ pub async fn refresh_publisher_catalog(
         stage_order(&dir, &catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
         for item in order {
             if item.bundle_cid != entry.bundle_cid
-                && admission::bundle_slot(&dir, &item.bundle_cid.parse()?).try_exists()?
+                && pin_already_staged(runtime, &dir, &item.bundle_cid)
+                    .await
+                    .context(RefreshError::Stage)?
             {
                 continue;
             }
