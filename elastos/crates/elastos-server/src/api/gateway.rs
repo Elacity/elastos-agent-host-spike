@@ -901,6 +901,22 @@ pub fn gateway_router(state: GatewayState) -> Router {
     gateway_router_with_api_url(state, "http://localhost".to_string())
 }
 
+async fn serve_app_catalog(State(state): State<GatewayState>) -> Response {
+    match tokio::task::spawn_blocking(move || crate::app_catalog::catalog_bytes(&state.data_dir))
+        .await
+    {
+        Ok(Ok(Some(bytes))) => (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -1171,6 +1187,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             delete(gateway_library_upload_cancel),
         )
         .route("/api/provider/:scheme/:op", post(gateway_provider_proxy))
+        .route("/app-catalog.json", get(serve_app_catalog))
         .route("/release.json", get(serve_release_manifest))
         .route("/release-head.json", get(serve_release_head))
         .route("/install.sh", get(serve_install_script))

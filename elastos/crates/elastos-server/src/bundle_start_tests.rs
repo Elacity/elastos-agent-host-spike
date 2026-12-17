@@ -11351,3 +11351,179 @@ async fn installed_app_routes_require_home_admin() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_gateway_serves_signed_bytes() -> anyhow::Result<()> {
+    use crate::api::gateway::{gateway_router, GatewayState};
+    let home = tempfile::tempdir()?;
+    let data = home.path().to_path_buf();
+    let publisher = crate::publisher_key::open_publisher_key(&data)?;
+    let payload = serde_json::json!({
+        "schema": "elastos.capsule.catalog/v1", "publisher_did": publisher.did(),
+        "sequence": 1, "published_at": 123, "entries": [], "revocations": []
+    });
+    let bytes = crate::signature_envelope::sign_envelope(
+        publisher.signing_key(),
+        &serde_json::to_vec(&payload)?,
+        "elastos.capsule.catalog.v1",
+    )?;
+    let root = elastos_common::localhost::publisher_root_path(&data);
+    fs::create_dir_all(&root)?;
+    let file = root.join("app-catalog.json");
+    fs::write(&file, &bytes)?;
+    let router = gateway_router(GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        carrier_endpoint: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.clone(),
+        data_dir: data,
+    });
+    let get = || {
+        router.clone().oneshot(
+            Request::get("/app-catalog.json")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let response = get().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), bytes.len()).await?,
+        bytes
+    );
+    fs::write(&file, vec![0; 256 * 1024 + 1])?;
+    assert!(!get().await?.status().is_success());
+    let other = root.join("other.json");
+    fs::rename(&file, &other)?;
+    fs::write(&other, &bytes)?;
+    std::os::unix::fs::symlink(other, file)?;
+    assert!(!get().await?.status().is_success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn app_catalog_publish_update_and_revoke() -> anyhow::Result<()> {
+    use crate::app_catalog::*;
+    use elastos_common::localhost::{publisher_artifacts_path, publisher_root_path};
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let folder = data.join("notes-app");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join(ENTRYPOINT), quiet_component())?;
+    let file = publisher_root_path(data).join("app-catalog.json");
+    let read = || verify_catalog_envelope(&fs::read(&file)?);
+    let mut cid = String::new();
+    for (seq, version) in [(1, "0.1.0"), (2, "0.2.0")] {
+        let mut app: serde_json::Value =
+            serde_json::from_str(&v2_manifest("notes-app", serde_json::json!([])))?;
+        app["version"] = version.into();
+        fs::write(folder.join("capsule.json"), serde_json::to_vec(&app)?)?;
+        publish_catalog_app(data, &folder)?;
+        let catalog = read()?;
+        assert_eq!(catalog.sequence, seq);
+        assert_eq!(catalog.entries.len(), 1);
+        let entry = &catalog.entries[0];
+        cid = bundle_cid(&folder)?;
+        assert_eq!(entry.bundle_cid, cid);
+        assert_eq!(entry.version, version);
+        let archive = fs::read(publisher_artifacts_path(data).join(&entry.archive_path))?;
+        assert_eq!(archive.len() as u64, entry.archive_size);
+        assert_eq!(hex::encode(Sha256::digest(&archive)), entry.archive_sha256);
+        let unpack = tempfile::tempdir()?;
+        tar::Archive::new(flate2::read::GzDecoder::new(&archive[..])).unpack(unpack.path())?;
+        assert_eq!(bundle_cid(unpack.path())?, cid);
+        let key = crate::publisher_key::open_publisher_key(data)?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&entry.bundle_signature_json)?,
+            serde_json::from_slice::<serde_json::Value>(&signed(&cid, key.signing_key()))?
+        );
+    }
+    publish_catalog_revocation(data, &cid, "Withdrawn")?;
+    let catalog = read()?;
+    assert_eq!(catalog.sequence, 3);
+    assert!(catalog.entries.is_empty());
+    assert_eq!(catalog.revocations.len(), 1);
+    let p = crate::bundle_revocation::verify_revocation_envelope(&catalog.revocations[0])?;
+    assert_eq!(p.publisher_did, catalog.publisher_did);
+    assert_eq!(p.revoked_cid, cid);
+    assert_eq!(p.sequence, 3);
+    assert!(publish_catalog_app(data, &folder).is_err());
+    let state = data.join("publisher/catalog-state.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&state)?)?["sequence"],
+        3
+    );
+    fs::write(state, b"{")?;
+    assert!(publish_catalog_revocation(data, &cid, "Retry").is_err());
+    assert_eq!(read()?.sequence, 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn app_catalog_checks_signer_and_each_revocation() -> anyhow::Result<()> {
+    use crate::app_catalog::verify_catalog_envelope;
+    use serde_json::json;
+    let publisher = key(148);
+    let other = key(149);
+    let cid = crate::bundle_admission::tests::CID_A;
+    let mut payload = json!({
+        "schema":"elastos.capsule.catalog/v1", "publisher_did":did(&publisher.verifying_key()),
+        "sequence":1, "published_at":123, "entries":[], "revocations":[]
+    });
+    let sign = |k: &SigningKey, p: &serde_json::Value| {
+        crate::signature_envelope::sign_envelope(
+            k,
+            &serde_json::to_vec(p)?,
+            "elastos.capsule.catalog.v1",
+        )
+    };
+    let mut bytes = sign(&publisher, &payload)?;
+    verify_catalog_envelope(&bytes)?;
+    let mut tampered: crate::signature_envelope::EnvelopeV1 = serde_json::from_slice(&bytes)?;
+    tampered.payload_b64.replace_range(..1, "A");
+    bytes = serde_json::to_vec(&tampered)?;
+    assert!(verify_catalog_envelope(&bytes).is_err());
+    assert!(verify_catalog_envelope(&sign(&other, &payload)?).is_err());
+    let check = |p: &serde_json::Value| verify_catalog_envelope(&sign(&publisher, p)?);
+    payload["sequence"] = json!(0);
+    assert!(check(&payload).is_err());
+    payload["sequence"] = json!(1);
+    payload["revocations"] = json!([withdrawal(&other, cid)]);
+    assert!(check(&payload).is_err());
+    payload["revocations"] = json!([withdrawal(&publisher, cid)]);
+    check(&payload)?;
+    payload["revocations"][0]["signatures"][0]["sig"] = json!("bad");
+    assert!(check(&payload).is_err());
+    payload["revocations"] = json!([]);
+    let entry = json!({"name":"notes-app","version":"0.1.0","bundle_cid":cid,
+        "bundle_signature_json":String::from_utf8(signed(cid, &publisher))?,
+        "archive_path":"notes.tar.gz","archive_sha256":"a".repeat(64),
+        "archive_size":12,"requires_cids":[]});
+    payload["entries"] = json!([entry, entry]);
+    assert!(check(&payload).is_err());
+    payload["entries"] = json!([entry]);
+    check(&payload)?;
+    for (field, bad) in [
+        ("version", json!("1")),
+        ("bundle_cid", json!("bad")),
+        ("requires_cids", json!(["bad"])),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = payload.clone();
+        invalid["entries"][0][field] = bad;
+        assert!(check(&invalid).is_err(), "{field}");
+    }
+    payload["schema"] = json!("other");
+    assert!(check(&payload).is_err());
+    Ok(())
+}

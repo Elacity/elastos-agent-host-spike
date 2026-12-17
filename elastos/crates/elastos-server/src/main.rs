@@ -214,6 +214,10 @@ enum Commands {
         path: PathBuf,
     },
 
+    /// Publish app versions and withdrawals with the publisher key
+    #[command(subcommand)]
+    Catalog(capsule_publish_cmd::CatalogCommand),
+
     /// Publish a signed runtime release
     #[command(name = "publish-release", hide = true)]
     PublishRelease {
@@ -1534,6 +1538,8 @@ async fn run() -> anyhow::Result<()> {
         } => {
             return trust_cmd::run_verify(path, public_key, cid, provenance).await;
         }
+
+        Commands::Catalog(cmd) => return capsule_publish_cmd::run_catalog(cmd),
 
         Commands::Publish { path } => {
             return capsule_publish_cmd::run_publish(path).await;
