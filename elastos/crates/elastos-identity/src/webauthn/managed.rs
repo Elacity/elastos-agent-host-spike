@@ -16,6 +16,18 @@ impl ManagedCredentials {
         IdentityManager::from_store(IdentityStore::existing(root, did)?).map(Self)
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn begin_test_challenge(&mut self, rp_id: &str) -> Result<()> {
+        self.0.begin_authentication("before-revoke", rp_id)?;
+        assert!(self.0.challenges.contains_key("before-revoke"));
+        Ok(())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn cancel_test_challenge(&mut self) -> bool {
+        self.0.cancel_challenge("before-revoke")
+    }
+
     // Every read and write can observe another writer's removal. Invalidate
     // challenges when we first see it, even if a status poll gets there first.
     fn with_store<T>(

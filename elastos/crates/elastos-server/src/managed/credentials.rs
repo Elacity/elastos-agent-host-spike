@@ -15,8 +15,17 @@ use tokio::sync::Mutex;
 #[serde(deny_unknown_fields)]
 enum Query {
     Status,
-    List { session: String, grant: String },
-    RemoveRevoked { proof: String },
+    List {
+        session: String,
+        grant: String,
+    },
+    RemoveRevoked {
+        proof: String,
+    },
+    #[cfg(test)]
+    BeginTestChallenge(String),
+    #[cfg(test)]
+    CancelTestChallenge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -25,6 +34,10 @@ enum Reply {
     Status(bool),
     List(PasskeyListResponse),
     Removed,
+    #[cfg(test)]
+    TestChallengeStarted,
+    #[cfg(test)]
+    TestChallengeCancelled(bool),
     Denied,
     Failed,
 }
@@ -60,6 +73,15 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
             Query::RemoveRevoked { proof } => remove_revoked(root, &mut store, &proof)
                 .map(|()| Reply::Removed)
                 .map_err(|_| CredentialReadError::Failed("credential removal")),
+            #[cfg(test)]
+            Query::BeginTestChallenge(rp_id) => {
+                store.begin_test_challenge(&rp_id)?;
+                Ok(Reply::TestChallengeStarted)
+            }
+            #[cfg(test)]
+            Query::CancelTestChallenge => {
+                Ok(Reply::TestChallengeCancelled(store.cancel_test_challenge()))
+            }
         };
         let reply = reply.unwrap_or_else(|error| match error {
             CredentialReadError::Denied => {
@@ -120,20 +142,38 @@ impl Client {
             send(&mut stream, (home, &query))?;
             let (sender, reply): (Peer, Reply) = receive(&mut stream, 4 << 20)?;
             ensure!(sender == runtime, "wrong credential response");
-            ensure!(
-                matches!(
-                    (&query, &reply),
-                    (Query::Status, Reply::Status(_))
-                        | (Query::RemoveRevoked { .. }, Reply::Removed)
-                        | (Query::List { .. }, Reply::List(_) | Reply::Denied)
-                        | (_, Reply::Failed)
-                ),
-                "wrong credential operation"
-            );
+            match (&query, &reply) {
+                (Query::Status, Reply::Status(_))
+                | (Query::RemoveRevoked { .. }, Reply::Removed)
+                | (Query::List { .. }, Reply::List(_) | Reply::Denied)
+                | (_, Reply::Failed) => {}
+                #[cfg(test)]
+                (Query::BeginTestChallenge(_), Reply::TestChallengeStarted)
+                | (Query::CancelTestChallenge, Reply::TestChallengeCancelled(_)) => {}
+                _ => anyhow::bail!("wrong credential operation"),
+            }
             *slot = Some(stream);
             Ok(reply)
         })
         .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn begin_test_challenge(&self, rp_id: &str) {
+        assert!(matches!(
+            self.request(Query::BeginTestChallenge(rp_id.into())).await,
+            Ok(Reply::TestChallengeStarted)
+        ));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn cancel_test_challenge(&self) -> bool {
+        let Reply::TestChallengeCancelled(cancelled) =
+            self.request(Query::CancelTestChallenge).await.unwrap()
+        else {
+            panic!("challenge cancellation failed");
+        };
+        cancelled
     }
 
     pub(crate) async fn registered(&self) -> Result<bool> {

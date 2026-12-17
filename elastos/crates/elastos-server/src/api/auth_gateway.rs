@@ -6118,6 +6118,28 @@ mod tests {
             }
         }
 
+        // Bind the revoke test to the manager that performs the follow-up.
+        // S15 uses a local manager. S16 owns the challenge in the Runtime worker.
+        pub(super) fn revoke_gateway(root: &std::path::Path) -> (Worker, GatewayState) {
+            gateway(root, root)
+        }
+
+        pub(super) async fn begin_challenge(state: &GatewayState, rp_id: &str) {
+            state
+                .credential_client()
+                .unwrap()
+                .begin_test_challenge(rp_id)
+                .await;
+        }
+
+        pub(super) async fn cancel_challenge(state: &GatewayState) -> bool {
+            state
+                .credential_client()
+                .unwrap()
+                .cancel_test_challenge()
+                .await
+        }
+
         pub(super) fn gateway(
             root: &std::path::Path,
             home: &std::path::Path,
@@ -6475,8 +6497,9 @@ mod tests {
             HeaderValue::from_str(&approval).unwrap(),
         );
 
-        let (_worker, state) = credential_fixture::gateway(root.path(), root.path());
+        let (_worker, state) = credential_fixture::revoke_gateway(root.path());
         assert!(registered(&state).await);
+        credential_fixture::begin_challenge(&state, &target.rp_id).await;
         let added = StoredCredential {
             credential_id: "credential-3".into(),
             public_key: "public-key-3".into(),
@@ -6503,6 +6526,10 @@ mod tests {
         result.expect("remove the approved credential after Auth commits");
         let reader = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
         assert_eq!(reader.credentials(), [admin, added]);
+        assert!(
+            !credential_fixture::cancel_challenge(&state).await,
+            "the challenge issued before revocation was still pending"
+        );
     }
 
     #[cfg(unix)]
