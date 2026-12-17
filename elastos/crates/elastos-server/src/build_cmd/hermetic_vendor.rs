@@ -148,6 +148,7 @@ fn registries(home: &Path) -> Result<Vec<OwnedFd>> {
 
 fn verified_archive(dirs: &[OwnedFd], id: &str, checksum: &str) -> Result<Vec<u8>> {
     let name = format!("{id}.crate");
+    let mut saw_mismatch = false;
     for dir in dirs {
         let file = match openat(dir, name.as_str(), READ, Mode::empty()) {
             Ok(fd) => File::from(fd),
@@ -163,12 +164,16 @@ fn verified_archive(dirs: &[OwnedFd], id: &str, checksum: &str) -> Result<Vec<u8
         let mut bytes = Vec::new();
         file.take(limit + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= limit, "{name} exceeds byte limit");
-        if hex::encode(Sha256::digest(&bytes)) != checksum {
-            return Err(CacheError::Checksum(id.to_owned()).into());
+        if hex::encode(Sha256::digest(&bytes)) == checksum {
+            return Ok(bytes);
         }
-        return Ok(bytes);
+        saw_mismatch = true;
     }
-    Err(CacheError::Missing(id.to_owned()).into())
+    if saw_mismatch {
+        Err(CacheError::Checksum(id.to_owned()).into())
+    } else {
+        Err(CacheError::Missing(id.to_owned()).into())
+    }
 }
 
 fn directory(path: &Path) -> Result<()> {
@@ -419,6 +424,25 @@ mod tests {
     }
 
     #[test]
+    fn vendor_uses_matching_archive_after_a_registry_checksum_mismatch() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("registry/cache");
+        let bytes = archive("demo-1.0.0/src/lib.rs", tar::EntryType::Regular);
+        let checksum = hex::encode(Sha256::digest(&bytes));
+        for (registry, contents) in [("a-mirror", b"wrong".as_slice()), ("b-index", &bytes)] {
+            let dir = cache.join(registry);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("demo-1.0.0.crate"), contents).unwrap();
+        }
+
+        let dirs = super::registries(home.path()).unwrap();
+        assert_eq!(
+            super::verified_archive(&dirs, "demo-1.0.0", &checksum).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
     fn hermetic_build_materializes_verified_vendor_from_cargo_cache_and_refuses_tampered_crate() {
         const CHILD: &str = "ELASTOS_TEST_CACHE_VENDOR";
         if std::env::var_os(CHILD).is_none() {
@@ -426,7 +450,7 @@ mod tests {
             let result = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    std::thread::current().name().unwrap(),
+                    "build_cmd::hermetic::hermetic_vendor::tests::hermetic_build_materializes_verified_vendor_from_cargo_cache_and_refuses_tampered_crate",
                     "--nocapture",
                 ])
                 .current_dir(temp.path())
@@ -436,6 +460,11 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{result:?}");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                stdout.contains("1 passed"),
+                "child selected no test: {stdout}"
+            );
             assert!(temp.path().join("out/hello.component.wasm").is_file());
             return;
         }
