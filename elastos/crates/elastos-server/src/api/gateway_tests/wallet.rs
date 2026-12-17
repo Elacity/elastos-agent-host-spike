@@ -1,6 +1,8 @@
 mod accounts;
 mod approvals_bus;
 mod auth;
+#[cfg(unix)]
+mod bridge;
 mod chain;
 mod connectors;
 mod inbox;

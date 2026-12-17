@@ -77,6 +77,7 @@ struct Generation {
 }
 #[derive(Default)]
 pub(crate) struct BrowserInternetService {
+    pub(super) bridge: Mutex<gateway_wallet_bridge::Book>,
     manager: Option<Arc<CapabilityManager>>,
     generation: Mutex<Option<Generation>>,
 }
@@ -90,6 +91,7 @@ impl BrowserInternetService {
         Self {
             manager,
             generation: Mutex::new(None),
+            bridge: Default::default(),
         }
     }
 }
@@ -481,6 +483,25 @@ pub(super) async fn effect(
         "Browser launch authority is required"
     );
     let mut live = state.browser_internet.generation.lock().await;
+    internet_generation(state, request_missing, &mut live).await?;
+    anyhow::ensure!(
+        read_json::<serde_json::Value>(&ended_path(&state.data_dir, launch))?.is_none(),
+        "This Browser instance has ended"
+    );
+    browser_instance(state, context, launch, live.as_mut().unwrap())
+}
+
+pub(super) async fn bridge_internet(state: &GatewayState) -> anyhow::Result<DispatchFence> {
+    let mut live = state.browser_internet.generation.lock().await;
+    internet_generation(state, false, &mut live).await?;
+    Ok(live.as_ref().unwrap().fence.clone())
+}
+
+async fn internet_generation(
+    state: &GatewayState,
+    request_missing: bool,
+    live: &mut Option<Generation>,
+) -> anyhow::Result<()> {
     let mut record = load(&state.data_dir)?;
     if request_missing
         && (record.is_none()
@@ -540,10 +561,6 @@ pub(super) async fn effect(
             return Err(error);
         }
     };
-    anyhow::ensure!(
-        read_json::<serde_json::Value>(&ended_path(&state.data_dir, launch))?.is_none(),
-        "This Browser instance has ended"
-    );
     if live.as_ref().is_none_or(|live| live.token_id != token_id) {
         if let Some(old) = live.as_ref() {
             retire_generation(old).await?;
@@ -580,7 +597,15 @@ pub(super) async fn effect(
             instances: BTreeMap::new(),
         });
     }
-    let live = live.as_mut().unwrap();
+    Ok(())
+}
+
+fn browser_instance(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    launch: &str,
+    live: &mut Generation,
+) -> anyhow::Result<BrowserInternetEffect> {
     live.instances.retain(|_, instance| {
         let active =
             crate::auth::load_active_session_grant(&state.data_dir, &instance.session_id, now_ts())

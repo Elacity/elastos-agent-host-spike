@@ -338,7 +338,7 @@ impl ChainProvider {
                 data,
             } => self.estimate_gas(
                 &network,
-                &from,
+                from.as_deref(),
                 &to,
                 value.as_deref().unwrap_or("0x0"),
                 data.as_deref().unwrap_or("0x"),
@@ -348,6 +348,17 @@ impl ChainProvider {
                 address,
                 block,
             } => self.transaction_count(&network, &address, block.as_deref()),
+            Request::BlockByNumber {
+                network,
+                block,
+                full,
+            } => match validate_block_tag(&block, "block") {
+                Ok(tag) => self.evm_read(&network, "eth_getBlockByNumber", json!([tag, full])),
+                Err(e) => Response::error("invalid_block", &e),
+            },
+            Request::MaxPriorityFeePerGas { network } => {
+                self.evm_read(&network, "eth_maxPriorityFeePerGas", json!([]))
+            }
             Request::GasPrice { network } => self.gas_price(&network),
             Request::FeeHistory {
                 network,
@@ -970,7 +981,7 @@ impl ChainProvider {
     fn estimate_gas(
         &self,
         network_id: &str,
-        from: &str,
+        from: Option<&str>,
         to: &str,
         value: &str,
         data: &str,
@@ -979,8 +990,10 @@ impl ChainProvider {
             Ok(network) => network,
             Err(response) => return response,
         };
-        if let Err(err) = validate_evm_address(from) {
-            return Response::error("invalid_from", &err);
+        if let Some(from) = from {
+            if let Err(err) = validate_evm_address(from) {
+                return Response::error("invalid_from", &err);
+            }
         }
         if let Err(err) = validate_evm_address(to) {
             return Response::error("invalid_to", &err);
@@ -994,21 +1007,26 @@ impl ChainProvider {
         if data.len() > 256 * 1024 {
             return Response::error("invalid_data", "transaction data is too large");
         }
-        match self.evm_rpc(
-            network,
-            "eth_estimateGas",
-            json!([{ "from": from, "to": to, "value": value, "data": data }]),
-        ) {
+        let mut transaction = json!({ "to": to, "value": value, "data": data });
+        if let Some(from) = from {
+            transaction["from"] = json!(from);
+        }
+        match self.evm_rpc(network, "eth_estimateGas", json!([transaction])) {
             Ok(gas_value) => match validated_rpc_quantity(&gas_value, "gas limit") {
-                Ok(gas_limit) => Response::ok(json!({
-                    "schema": "elastos.chain.gas_estimate/v1",
-                    "network": network.id,
-                    "from": from,
-                    "to": to,
-                    "value": value,
-                    "data": data,
-                    "gas_limit": gas_limit,
-                })),
+                Ok(gas_limit) => {
+                    let mut body = json!({
+                        "schema": "elastos.chain.gas_estimate/v1",
+                        "network": network.id,
+                        "to": to,
+                        "value": value,
+                        "data": data,
+                        "gas_limit": gas_limit,
+                    });
+                    if let Some(from) = from {
+                        body["from"] = json!(from);
+                    }
+                    Response::ok(body)
+                }
                 Err(err) => Response::error("upstream_invalid_gas_limit", &err),
             },
             Err(response) => response,
@@ -1039,6 +1057,14 @@ impl ChainProvider {
                 Err(err) => Response::error("upstream_invalid_transaction_count", &err),
             },
             Err(response) => response,
+        }
+    }
+
+    fn evm_read(&self, id: &str, method: &str, params: Value) -> Response {
+        let read = |network| self.evm_rpc(network, method, params);
+        match self.evm_network(id).and_then(read) {
+            Ok(result) => Response::ok(json!({"network":id,"result":result})),
+            Err(error) => error,
         }
     }
 

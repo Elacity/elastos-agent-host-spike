@@ -101,6 +101,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; block graph provider | block-graph | Read | status export_graph |
 | mapped | legacy | 2026-12-03 v1 compatibility; block graph provider | block-graph | Write | import_graph |
 | mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Read | networks status block_number sync_health balance transaction receipt proof erc1271_is_valid_signature contract_call estimate_gas transaction_count gas_price fee_history code logs |
+| mapped | internal | Runtime selects the registered chain for wallet bridge reads and rejects bridge sends | chain | Read | block_by_number max_priority_fee_per_gas |
 | mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Write | prepare_transaction |
 | mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Admin | broadcast_transaction node_lifecycle |
 | mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Read | status fetch |

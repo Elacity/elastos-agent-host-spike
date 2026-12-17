@@ -704,6 +704,13 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "verified token context", "token principal", "Verification rebuilds the context the token already carries"),
     ),
     row(
+        "elastos-server/src/api/gateway_wallet_bridge.rs",
+        "control",
+        "require_home_runtime_wallet_authority",
+        1,
+        mark("delegated", "Home wallet token", "Home", "Home controls the person's wallet bridge registration"),
+    ),
+    row(
         "elastos-server/src/api/gateway_home_wallet_connector.rs",
         "home_wallet_connector_approval_complete",
         "require_home_wallet_connector_authority",

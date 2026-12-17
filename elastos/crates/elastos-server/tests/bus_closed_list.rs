@@ -841,7 +841,9 @@ fn declared_versus_mapped_open() {
     // connect, get_ticket, and remember_peer are crate-private and unmapped.
     // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
     // with their schemes; `object/download_owned_copy` is new and mapped-only.
-    assert_eq!(mapped_only.len(), 45);
+    // The wallet bridge adds block_by_number and max_priority_fee_per_gas
+    // to the chain map without changing the provider manifest.
+    assert_eq!(mapped_only.len(), 47);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -876,7 +878,7 @@ fn file_operations_first() {
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
     // operations.
     assert_eq!(file.len(), 62);
-    assert_eq!(all.len() - file.len(), 94);
+    assert_eq!(all.len() - file.len(), 96);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1194,7 +1196,7 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 156);
+    assert_eq!(pairs(&table).len(), 158);
     assert_eq!(total, 16);
     assert_eq!(gap, expected);
 }

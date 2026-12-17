@@ -319,7 +319,9 @@ pub(super) enum Request {
     },
     EstimateGas {
         network: String,
-        from: String,
+        /// Absent when the wallet omits the optional transaction sender.
+        #[serde(default)]
+        from: Option<String>,
         to: String,
         #[serde(default)]
         value: Option<String>,
@@ -331,6 +333,14 @@ pub(super) enum Request {
         address: String,
         #[serde(default)]
         block: Option<String>,
+    },
+    BlockByNumber {
+        network: String,
+        block: String,
+        full: bool,
+    },
+    MaxPriorityFeePerGas {
+        network: String,
     },
     GasPrice {
         network: String,

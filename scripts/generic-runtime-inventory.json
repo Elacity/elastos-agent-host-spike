@@ -430,6 +430,21 @@
       "slice": 2
     },
     {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/wallet/bridge/protocol_surface.rs",
+      "name": "elacity",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/wallet/bridge/protocol_surface.rs",
+      "name": "literal:protected_content_rights_evidence",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/wallet/bridge/protocol_surface.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs",
       "name": "literal:protected-content-creator-mint",
       "slice": 3

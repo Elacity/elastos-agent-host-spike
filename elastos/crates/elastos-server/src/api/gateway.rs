@@ -102,6 +102,8 @@ mod gateway_home_update;
 mod gateway_home_wallet_connector;
 #[path = "gateway_inbox.rs"]
 mod gateway_inbox;
+#[path = "gateway_wallet_bridge.rs"]
+mod gateway_wallet_bridge;
 pub(in crate::api) use gateway_inbox::grant_answer_gate;
 #[cfg(unix)]
 #[cfg(test)]
@@ -220,6 +222,8 @@ pub(crate) fn principal_root_protected_object_inventory(
     inventory.extend(
         gateway_transaction_effects::principal_root_protected_object_inventory(localhost_root),
     );
+    let bridge = format!("{localhost_root}/{}", gateway_wallet_bridge::STORE);
+    inventory.push(crate::auth::PrincipalRootProtectedObjectDeclarationV1::exact(bridge));
     inventory
 }
 
@@ -1436,6 +1440,10 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
         .route(
             "/api/apps/wallet/wallet/approvals/:request_id/review",
             get(wallet_app_approval_review),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/bridge",
+            post(gateway_wallet_bridge::control),
         )
         .route(
             "/api/apps/home/wallet-connector/approvals/:request_id/review",
