@@ -65,6 +65,15 @@ fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     let mut listed = vec![
         row(
+            "elastos-server/src/home_kek_platform/secret_service/bus.rs",
+            "helper_and_tcp_bus_are_refused_before_connecting",
+            "command",
+            "test binary re-exec with an isolated bus address",
+            "none",
+            "B3 S10",
+            1,
+        ),
+        row(
             "elastos-server/src/provider_install.rs",
             "start_approved_provider_bundle_within",
             &confined_spawn,

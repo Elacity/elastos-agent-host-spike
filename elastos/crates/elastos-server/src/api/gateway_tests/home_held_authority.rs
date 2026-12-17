@@ -1097,6 +1097,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/auth/recovery_archive_custody.rs",
+        "remove_home_kek",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home uses its existing device DID to remove its Secret Service key"),
+    ),
+    row(
+        "elastos-server/src/auth/recovery_archive_custody.rs",
         "unlock",
         "load_existing_did",
         1,

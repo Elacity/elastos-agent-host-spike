@@ -212,11 +212,7 @@ fn seal_or_resume<B: HomeKekBackend>(
     Ok((kek, verified))
 }
 
-pub(crate) fn unlock(
-    dir: &Path,
-    backend: impl HomeKekBackend,
-    prefer_secret_service: bool,
-) -> Result<(HomeKeyVault, File)> {
+pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
@@ -232,26 +228,13 @@ pub(crate) fn unlock(
             .map(|_| Envelope::read(&pending, PURPOSE))
             .transpose()?
     };
-    // Linux selects the desktop store only for a new Home. Saved and pending
-    // envelopes always select the same backend, even when the desktop is locked.
-    let use_service = prefer_secret_service
-        && backend.kek_backend_name() == "passphrase"
-        && envelope.as_ref().map_or_else(
-            || probe_platform_kek() == PlatformKekAvailability::Available,
-            |e| e.backend_name() == PLATFORM_BACKEND,
-        );
     let (kek, archive) = match envelope {
         Some(envelope) if saved => {
             let name = Some(envelope.backend_name());
-            let (_, kek) = if use_service {
-                envelope_kek(name, PlatformKek, &did, &envelope.salt)?
-            } else {
-                envelope_kek(name, backend, &did, &envelope.salt)?
-            };
+            let (_, kek) = envelope_kek(name, backend, &did, &envelope.salt)?;
             let key = envelope.open(&did, &kek)?;
             (kek, key)
         }
-        staged if use_service => seal_or_resume(&path, &enc, &did, PlatformKek, staged)?,
         staged => seal_or_resume(&path, &enc, &did, backend, staged)?,
     };
     verify_archive(&path, &archive)?;
@@ -288,8 +271,7 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
     let mut held = File::open(&plain)?;
-    let unlock =
-        |s: &str| HomeKeyVault::unlock_with_policy(dir, zeroize::Zeroizing::new(s.into()), false);
+    let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     let phrase = "twelve chars";
     assert!(zeroize::Zeroizing::new("ééééééééééé".to_owned())
         .derive_passphrase_kek(&[0; 16])
@@ -348,8 +330,7 @@ fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
     let _item = HomeKekItemGuard::arm(dir);
-    let unlock =
-        |s: &str| HomeKeyVault::unlock_with_policy(dir, zeroize::Zeroizing::new(s.into()), false);
+    let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     unlock("twelve chars")?;
     let original = load_or_create_recovery_archive_key(dir)?;
     assert!(unlock("wrong phrase").is_err());
@@ -367,11 +348,7 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
     let _item = HomeKekItemGuard::arm(dir);
-    let pending = unlock(
-        dir,
-        zeroize::Zeroizing::new(String::from("twelve chars")),
-        false,
-    )?;
+    let pending = unlock(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(
         reader.try_lock(),
@@ -401,11 +378,7 @@ fn object_helper_reads_retained_archive_key() -> Result<()> {
     elastos_identity::load_or_create_did(dir)?;
     let _item = HomeKekItemGuard::arm(dir);
     load_or_create_recovery_archive_key(dir)?;
-    HomeKeyVault::unlock_with_policy(
-        dir,
-        zeroize::Zeroizing::new(String::from("twelve chars")),
-        false,
-    )?;
+    HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg0("object-provider")
         .env("ELASTOS_OBJECT_HELPER", "1")

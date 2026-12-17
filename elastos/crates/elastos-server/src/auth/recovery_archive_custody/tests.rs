@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 const PHRASE: &str = "test Home passphrase";
 
 fn unlock_home(dir: &Path) -> Result<()> {
-    HomeKeyVault::unlock_with_policy(dir, Zeroizing::new(PHRASE.to_owned()), false)
+    HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
 }
 
 #[cfg(not(feature = "passphrase-unlock"))]
@@ -416,6 +416,23 @@ fn pending_archive_blocks_plaintext_creation() -> Result<()> {
     let read = load_or_create_recovery_archive_key(dir);
     assert!(read.is_err_and(|error| error.is::<HomeLockedError>()));
     assert!(pending.exists() && !recovery_archive_key_path(dir)?.exists());
+    Ok(())
+}
+
+#[test]
+fn saved_platform_archive_refuses_passphrase_unlock() -> Result<()> {
+    let (home, pending) = pending_keychain_home()?;
+    let dir = home.path();
+    let saved = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    fs::rename(pending, &saved)?;
+    let before = fs::read(&saved)?;
+    let result = unlock_home(dir);
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Home key backend does not match the envelope"
+    );
+    assert_eq!(fs::read(saved)?, before);
     Ok(())
 }
 

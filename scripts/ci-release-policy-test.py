@@ -1321,6 +1321,15 @@ class PlaywrightDependenciesTests(unittest.TestCase):
 
 
 class ReleasePolicyTests(unittest.TestCase):
+    def test_linux_home_key_ci_requires_fixture_and_gnome(self):
+        step, = [s for s in steps("test-elastos") if s.startswith("name: Test Linux Home key custody")]
+        shell = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        self.assertIn("set -euo pipefail", shell)
+        self.assertRegex(shell, r"(?m)^ *command -v gnome-keyring-daemon$")
+        self.assertIn("for provider in fixture gnome; do", shell)
+        self.assertIn("gnome-keyring-daemon --unlock --components=secrets", shell)
+        self.assertIn("--exact linux_secret_service_home_lifecycle", shell)
+
     def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
         release = (WORKFLOW.parent / "release-package.yml").read_text()
         seed_steps = steps("seed", jobs(release))

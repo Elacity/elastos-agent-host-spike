@@ -975,9 +975,8 @@ jobs:
           test -x "$test_bin"
           fixture=$(mktemp -d)
           trap 'rm -rf "$fixture"' EXIT
-          providers=(fixture)
-          if command -v gnome-keyring-daemon >/dev/null; then providers+=(gnome); fi
-          for provider in "${providers[@]}"; do
+          command -v gnome-keyring-daemon
+          for provider in fixture gnome; do
             echo "Testing Secret Service with $provider"
             export HOME="$fixture/$provider" ELASTOS_TEST_SECRET_SERVICE="$provider"
             export XDG_RUNTIME_DIR="$HOME/run" XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config"

@@ -74,6 +74,17 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
+            file: "elastos-server/src/home_kek_platform/secret_service/bus.rs",
+            function: "helper_and_tcp_bus_are_refused_before_connecting",
+            call: "command",
+            class: "n/a",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(std::env::current_exe()?)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -2358,10 +2369,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 139);
+    // The Secret Service test re-exec adds one n/a, none, never row.
+    assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&66));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2375,12 +2387,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&34));
+        assert_eq!(roots.get("none"), Some(&35));
         assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("none"), Some(&45));
         assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
@@ -2405,7 +2417,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&34));
+    assert_eq!(times.get("never"), Some(&35));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 16);
     #[cfg(windows)]

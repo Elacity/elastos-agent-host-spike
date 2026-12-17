@@ -341,22 +341,11 @@ static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::
 
 impl HomeKeyVault {
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
-        let prefer_secret_service =
-            cfg!(all(target_os = "linux", not(elastos_unsupported_os_check)));
-        Self::unlock_with_policy(dir, backend, prefer_secret_service)
-    }
-
-    pub(crate) fn unlock_with_policy(
-        dir: &Path,
-        backend: impl HomeKekBackend,
-        prefer_secret_service: bool,
-    ) -> Result<()> {
         let dir = dir.canonicalize()?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
-        let (vault, _directory) =
-            crate::auth::recovery_archive_custody::unlock(&dir, backend, prefer_secret_service)?;
+        let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
@@ -412,11 +401,7 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
     let _item = HomeKekItemGuard::arm(dir);
-    HomeKeyVault::unlock_with_policy(
-        dir,
-        Zeroizing::new("test Home passphrase".to_owned()),
-        false,
-    )?;
+    HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".to_owned()))?;
     assert!(HomeKeyVault::is_unlocked(dir));
     assert!(
         std::panic::catch_unwind(|| HomeKeyVault::unlock_with_kek(dir, PanickingBackend)).is_err()
