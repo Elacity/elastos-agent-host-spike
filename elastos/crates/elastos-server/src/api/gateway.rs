@@ -901,6 +901,47 @@ pub fn gateway_router(state: GatewayState) -> Router {
     gateway_router_with_api_url(state, "http://localhost".to_string())
 }
 
+async fn serve_app_catalog(
+    State(state): State<GatewayState>,
+    Extension(gate): Extension<ReleaseReadGate>,
+) -> Response {
+    let Ok(permit) = gate.blocking_reads.try_acquire_owned() else {
+        tracing::warn!("App catalog read limit reached");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bytes = crate::app_catalog::catalog_bytes(&state.data_dir)?;
+        if let Some(signed) = &bytes {
+            crate::app_catalog::verify_catalog_envelope(signed)?;
+        }
+        Ok::<_, anyhow::Error>(bytes)
+    })
+    .await
+    {
+        Ok(Ok(Some(bytes))) => (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::error!("Cannot read app catalog: {err:#}");
+            if let Some(limit) = err.downcast_ref::<crate::app_catalog::CatalogLimit>() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, limit.to_string()).into_response();
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(err) => {
+            tracing::error!("App catalog read task failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -1171,6 +1212,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             delete(gateway_library_upload_cancel),
         )
         .route("/api/provider/:scheme/:op", post(gateway_provider_proxy))
+        .route("/app-catalog.json", get(serve_app_catalog))
         .route("/release.json", get(serve_release_manifest))
         .route("/release-head.json", get(serve_release_head))
         .route("/install.sh", get(serve_install_script))
