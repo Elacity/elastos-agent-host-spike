@@ -157,7 +157,7 @@
       "platform": "linux-amd64",
       "version": "0.0.10516",
       "source": {
-        "checksum": "sha256:0dee60d855f864aa9e8a7200014baf9419e3a4c9ccb3f3609532aad0ed34f2c0",
+        "checksum": "sha256:13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028",
         "max_bytes": 536870912,
         "path": "@llama-amd64-bundle"
       },
