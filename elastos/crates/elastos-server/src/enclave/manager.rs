@@ -4,13 +4,14 @@ use super::{
     EnclaveRelPath as Rel, EnclaveStore,
 };
 use disk::{Root, SlotDisk};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroizing;
 
 pub const MAX_ACTIVE_ENCLAVES: usize = 16;
+const MAX_SHUTDOWN_RESULTS: usize = 256;
 type Res<T> = Result<T, E>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShutdownReceipt {
@@ -25,8 +26,7 @@ enum SlotState {
         store: EnclaveStore,
         disk: SlotDisk,
     },
-    Wiped(ShutdownReceipt),
-    WipeFailed(String),
+    Finished(Res<ShutdownReceipt>),
 }
 struct EnclaveSlot {
     key_id: EnclaveKeyId,
@@ -74,26 +74,47 @@ impl EnclaveHandle {
     }
 }
 
+#[derive(Default)]
+struct Slots {
+    live: BTreeMap<EnclaveId, Arc<EnclaveSlot>>,
+    retired: BTreeMap<EnclaveId, Res<ShutdownReceipt>>,
+    order: VecDeque<EnclaveId>,
+    // Failed wipes still consume capacity, even after their result expires.
+    failed: usize,
+}
+impl Slots {
+    fn retire(&mut self, id: &EnclaveId, result: Res<ShutdownReceipt>) {
+        self.live.remove(id);
+        if result.is_err() {
+            self.failed += 1;
+        }
+        if self.order.len() == MAX_SHUTDOWN_RESULTS {
+            let oldest = self.order.pop_front().expect("full shutdown history");
+            self.retired.remove(&oldest);
+        }
+        self.order.push_back(id.clone());
+        self.retired.insert(id.clone(), result);
+    }
+}
+
 pub struct EnclaveManager {
     root: Root,
-    slots: Mutex<BTreeMap<EnclaveId, Arc<EnclaveSlot>>>,
-    active: AtomicUsize,
+    slots: Mutex<Slots>,
 }
 impl EnclaveManager {
     pub fn new(data_dir: &Path) -> Res<Self> {
         Ok(Self {
             root: Root::open(data_dir)?,
             slots: Mutex::default(),
-            active: AtomicUsize::new(0),
         })
     }
     pub fn create_enclave(&self, id: EnclaveId) -> Res<EnclaveHandle> {
         // Hold the reservation through publication. Only successful wipes return capacity.
         let mut slots = self.slots.lock().map_err(|_| E::Closed)?;
-        if slots.contains_key(&id) {
+        if slots.live.contains_key(&id) || slots.retired.contains_key(&id) {
             return Err(E::UnsafeSlot("duplicate enclave id"));
         }
-        if self.active.load(SeqCst) >= MAX_ACTIVE_ENCLAVES {
+        if slots.live.len() + slots.failed >= MAX_ACTIVE_ENCLAVES {
             return Err(E::LimitExceeded("active enclaves".into()));
         }
         let key = EnclaveKey::generate()?;
@@ -103,27 +124,33 @@ impl EnclaveManager {
             closing: AtomicBool::new(false),
             state: RwLock::new(SlotState::Active { key, store, disk }),
         });
-        self.active.fetch_add(1, SeqCst);
-        slots.insert(id, slot.clone());
+        slots.live.insert(id, slot.clone());
         Ok(EnclaveHandle {
             slot,
             #[cfg(test)]
             pause: None,
         })
     }
+    /// Repeated calls return the original result while it is among the latest
+    /// 256 shutdowns. After eviction the ID is available for a new slot.
     pub fn shutdown_enclave(&self, id: &EnclaveId) -> Res<ShutdownReceipt> {
-        use SlotState::*;
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = slots.get(id).ok_or(E::NotFound)?.clone();
+        let Some(slot) = slots.live.get(id).cloned() else {
+            return slots.retired.get(id).cloned().unwrap_or(Err(E::NotFound));
+        };
         slot.closing.store(true, SeqCst);
         drop(slots);
+        self.shutdown_slot(id, &slot)
+    }
+
+    // Always release the table lock before waiting for a slot's writer.
+    fn shutdown_slot(&self, id: &EnclaveId, slot: &EnclaveSlot) -> Res<ShutdownReceipt> {
+        use SlotState::*;
         let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
-        match &*state {
-            Wiped(receipt) => return Ok(receipt.clone()),
-            WipeFailed(reason) => return Err(E::OsCallFailed("wipe", reason.clone())),
-            Active { .. } => (),
+        if let Finished(result) = &*state {
+            return result.clone();
         }
-        let interrupted = WipeFailed("shutdown interrupted".into());
+        let interrupted = Finished(Err(E::OsCallFailed("wipe", "shutdown interrupted".into())));
         let Active { key, store, disk } = std::mem::replace(&mut *state, interrupted) else {
             unreachable!()
         };
@@ -137,13 +164,11 @@ impl EnclaveManager {
             files_wiped: report.files_wiped,
             bytes_overwritten: report.bytes_overwritten,
         });
-        *state = match &result {
-            Ok(receipt) => {
-                self.active.fetch_sub(1, SeqCst);
-                Wiped(receipt.clone())
-            }
-            Err(e) => WipeFailed(e.to_string()),
-        };
+        *state = Finished(result.clone());
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retire(id, result.clone());
         drop(state);
         tracing::info!(enclave_id = %id, key_id = slot.key_id.as_str(),
             files_wiped = report.files_wiped, bytes_overwritten = report.bytes_overwritten,
@@ -153,13 +178,17 @@ impl EnclaveManager {
     }
     pub fn shutdown_all(&self) -> Vec<(EnclaveId, Res<ShutdownReceipt>)> {
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in slots.values() {
+        // Pin the selected slots. An ID can be reused after its result expires.
+        let live = slots.live.clone();
+        for slot in live.values() {
             slot.closing.store(true, SeqCst);
         }
-        let ids: Vec<_> = slots.keys().cloned().collect();
         drop(slots);
-        ids.iter()
-            .map(|id| (id.clone(), self.shutdown_enclave(id)))
+        live.into_iter()
+            .map(|(id, slot)| {
+                let result = self.shutdown_slot(&id, &slot);
+                (id, result)
+            })
             .collect()
     }
 }
@@ -178,7 +207,7 @@ mod disk {
     use crate::enclave::{store::ENCLAVE_LOCK_FILE_NAME as LOCK, wipe::*};
     use nix::errno::Errno;
     use nix::fcntl::{fcntl, openat, FcntlArg::F_DUPFD_CLOEXEC, OFlag as F, AT_FDCWD};
-    use nix::sys::stat::{fstat, fstatat, mkdirat, Mode};
+    use nix::sys::stat::{fstat, fstatat, mkdirat, FileStat, Mode};
     use nix::unistd::{
         geteuid, unlinkat,
         UnlinkatFlags::{NoRemoveDir, RemoveDir},
@@ -190,7 +219,11 @@ mod disk {
         os::fd::{FromRawFd, OwnedFd},
     };
     const SAFE: F = F::O_NOFOLLOW.union(F::O_CLOEXEC);
-    pub(super) struct Root(OwnedFd);
+    pub(super) struct Root {
+        fd: OwnedFd,
+        #[cfg(test)]
+        pub(super) before_store: Option<Box<dyn Fn() -> Res<()> + Send + Sync>>,
+    }
     pub(super) struct SlotDisk {
         fd: OwnedFd,
         slot_id: FileIdentity,
@@ -199,8 +232,13 @@ mod disk {
     fn io(e: std::io::Error) -> E {
         E::OsCallFailed("enclave slot", e.to_string())
     }
-    fn private(fd: impl AsFd, mode: libc::mode_t) -> Res<()> {
-        let s = fstat(fd)?;
+    fn check_home(s: FileStat) -> Res<()> {
+        if s.st_uid != geteuid().as_raw() || s.st_mode & 0o7002 != 0 {
+            return Err(E::UnsafeSlot("unsafe Home"));
+        }
+        Ok(())
+    }
+    fn private(s: FileStat, mode: libc::mode_t) -> Res<()> {
         if s.st_uid != geteuid().as_raw() || s.st_mode & 0o7777 != mode {
             return Err(E::UnsafeSlot("require private owner and mode"));
         }
@@ -228,32 +266,41 @@ mod disk {
             }
             let flags = SAFE | F::O_DIRECTORY;
             let home = openat(AT_FDCWD, &data, flags, Mode::empty())?;
-            let s = fstat(&home)?;
-            if s.st_uid != geteuid().as_raw() || s.st_mode & 0o7002 != 0 {
-                return Err(E::UnsafeSlot("unsafe Home"));
-            }
+            check_home(fstat(&home)?)?;
             match mkdirat(&home, "enclaves", Mode::S_IRWXU) {
                 Ok(()) | Err(Errno::EEXIST) => (),
                 Err(e) => return Err(e.into()),
             }
             let root = openat(&home, "enclaves", flags, Mode::empty())?;
-            private(&root, 0o700)?;
-            Ok(Self(root))
+            private(fstat(&root)?, 0o700)?;
+            Ok(Self {
+                fd: root,
+                #[cfg(test)]
+                before_store: None,
+            })
         }
         pub(super) fn create(&self, id: &EnclaveId) -> Res<(EnclaveStore, SlotDisk)> {
-            private(&self.0, 0o700)?;
+            private(fstat(&self.fd)?, 0o700)?;
             let name = id.as_str();
-            mkdirat(&self.0, name, Mode::S_IRWXU)?;
-            let dir = openat(&self.0, name, SAFE | F::O_DIRECTORY, Mode::empty()).map(File::from);
+            mkdirat(&self.fd, name, Mode::S_IRWXU)?;
+            let dir = openat(&self.fd, name, SAFE | F::O_DIRECTORY, Mode::empty()).map(File::from);
+            self.finish_create(id, dir)
+        }
+        fn finish_create(
+            &self,
+            id: &EnclaveId,
+            dir: nix::Result<File>,
+        ) -> Res<(EnclaveStore, SlotDisk)> {
+            let name = id.as_str();
             let result = dir
                 .as_ref()
                 .map_err(|e| E::from(*e))
                 .and_then(|fd| self.activate(id, fd));
-            if result.is_err() {
-                if let Ok(fd) = &dir {
-                    same(&self.0, name, fd)?;
+            // Only the pinned entry is ours to remove. Keep the original error.
+            if let Ok(fd) = &dir {
+                if result.is_err() && same(&self.fd, name, fd).is_ok() {
+                    let _ = unlinkat(&self.fd, name, RemoveDir);
                 }
-                unlinkat(&self.0, name, RemoveDir)?;
             }
             let (store, slot_id, lock_file) = result?;
             let disk = SlotDisk {
@@ -264,12 +311,12 @@ mod disk {
             Ok((store, disk))
         }
         fn activate(&self, id: &EnclaveId, fd: &File) -> Res<(EnclaveStore, FileIdentity, File)> {
-            private(fd, 0o700)?;
+            private(fstat(fd)?, 0o700)?;
             let slot_id = FileIdentity::of(&fd.metadata().map_err(io)?);
             let flags = SAFE | F::O_RDWR | F::O_CREAT | F::O_EXCL;
             let file = openat(fd, LOCK, flags, Mode::from_bits_truncate(0o600))?;
             let result: Res<_> = (|| {
-                private(&file, 0o600)?;
+                private(fstat(&file)?, 0o600)?;
                 let dup = fcntl(&file, F_DUPFD_CLOEXEC(3))?;
                 // SAFETY: fcntl returned a fresh descriptor owned by this File.
                 let lock_file = unsafe { File::from_raw_fd(dup) };
@@ -279,18 +326,50 @@ mod disk {
                 let path = format!("/proc/self/fd/{}/.", std::os::fd::AsRawFd::as_raw_fd(fd));
                 #[cfg(target_os = "macos")]
                 let path = format!("/.vol/{}/{}", slot_id.device, slot_id.inode);
+                #[cfg(test)]
+                if let Some(hook) = &self.before_store {
+                    hook()?;
+                }
                 let store = EnclaveStore::open(id.clone(), Path::new(&path))?;
                 same(fd, LOCK, &file)?;
-                same(&self.0, id.as_str(), fd)?;
+                same(&self.fd, id.as_str(), fd)?;
                 Ok((store, lock_file))
             })();
-            if result.is_err() {
-                same(fd, LOCK, &file)?;
-                unlinkat(fd, LOCK, NoRemoveDir)?;
+            if result.is_err() && same(fd, LOCK, &file).is_ok() {
+                let _ = unlinkat(fd, LOCK, NoRemoveDir);
             }
             result.map(|(store, lock_file)| (store, slot_id, lock_file))
         }
     }
+    #[cfg(test)]
+    #[test]
+    fn foreign_owner_refused_even_with_private_mode() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut stat = fstat(File::open(home.path())?)?;
+        stat.st_mode = libc::S_IFDIR | 0o700;
+        // Model a different owner without requiring chown privileges.
+        stat.st_uid = geteuid().as_raw().wrapping_add(1);
+        assert_eq!(check_home(stat), Err(E::UnsafeSlot("unsafe Home")));
+        assert_eq!(
+            private(stat, 0o700),
+            Err(E::UnsafeSlot("require private owner and mode"))
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn failed_open_preserves_unpinned_directory() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = Root::open(home.path())?;
+        let slot = home.path().join("enclaves/unopened");
+        std::fs::create_dir(&slot)?;
+        let result = root.finish_create(&EnclaveId::parse("unopened")?, Err(Errno::EACCES));
+        assert_eq!(result.err(), Some(E::from(Errno::EACCES)));
+        assert!(slot.is_dir());
+        Ok(())
+    }
+
     impl SlotDisk {
         pub(super) fn wipe(self, root: &Root, id: &EnclaveId, report: &mut WipeReport) -> Res<()> {
             *report =
@@ -299,7 +378,7 @@ mod disk {
                 })?;
             let name = CString::new(id.as_str()).map_err(|_| E::InvalidEnclaveId)?;
             let lock = c".enclave-live.lock";
-            finalize_and_verify_slot_removal(&root.0, self.fd, &name, lock, self.lock_file)
+            finalize_and_verify_slot_removal(&root.fd, self.fd, &name, lock, self.lock_file)
         }
     }
 }
@@ -311,6 +390,14 @@ mod disk {
 ))]
 mod disk {
     use super::*;
+    #[cfg(test)]
+    #[test]
+    fn unsupported_platform_refuses_manager() {
+        assert!(matches!(
+            EnclaveManager::new(Path::new(".")),
+            Err(E::UnsupportedPlatform)
+        ));
+    }
     pub(super) struct Root;
     pub(super) struct SlotDisk;
     impl Root {
@@ -336,7 +423,194 @@ mod disk {
 mod tests {
     use super::*;
     use crate::enclave::{key::imp::tests::KEY_TEST_LOCK, store::ENCLAVE_LOCK_FILE_NAME};
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::{fs::File, io::ErrorKind, sync::mpsc, time::Duration};
+
+    #[test]
+    fn refuses_homes_in_principal_trees() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for tree in ["Users", "UsersAI", "uSeRs", "uSeRsAi"] {
+            let home = dir.path().join(tree).join("person/home");
+            std::fs::create_dir_all(&home)?;
+            assert!(
+                matches!(
+                    EnclaveManager::new(&home),
+                    Err(E::UnsafeSlot("require Home data root"))
+                ),
+                "{tree}"
+            );
+            assert!(!home.join("enclaves").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unsafe_home_mode() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o777))?;
+        assert!(matches!(
+            EnclaveManager::new(home.path()),
+            Err(E::UnsafeSlot("unsafe Home"))
+        ));
+        assert!(!home.path().join("enclaves").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn requires_private_root_at_open_and_create() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        let root = home.path().join("enclaves");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
+        assert!(matches!(
+            EnclaveManager::new(home.path()),
+            Err(E::UnsafeSlot("require private owner and mode"))
+        ));
+        assert!(matches!(
+            manager.create_enclave(EnclaveId::parse("unsafe")?),
+            Err(E::UnsafeSlot("require private owner and mode"))
+        ));
+        assert!(!root.join("unsafe").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_symlinked_enclaves_root() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o700))?;
+        symlink(target.path(), home.path().join("enclaves"))?;
+        assert!(matches!(
+            EnclaveManager::new(home.path()),
+            Err(E::UnsafeSlot("invalid path component"))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn activation_failure_rolls_back_and_allows_retry() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let mut manager = EnclaveManager::new(home.path())?;
+        let id = EnclaveId::parse("retry")?;
+        manager.root.before_store = Some(Box::new(|| Err(E::KeyEntropyInvalid)));
+        assert!(matches!(
+            manager.create_enclave(id.clone()),
+            Err(E::KeyEntropyInvalid)
+        ));
+        assert!(!home.path().join("enclaves/retry").try_exists()?);
+        assert_eq!(manager.shutdown_enclave(&id), Err(E::NotFound));
+        manager.root.before_store = None;
+        manager.create_enclave(id.clone())?;
+        manager.shutdown_enclave(&id)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_preserves_activation_error_and_replacement() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let mut manager = EnclaveManager::new(home.path())?;
+        for name in ["lock-changed", "occupied", "replaced"] {
+            let path = home.path().join("enclaves").join(name);
+            let slot = path.clone();
+            manager.root.before_store = Some(Box::new(move || {
+                if name == "lock-changed" {
+                    let lock = slot.join(ENCLAVE_LOCK_FILE_NAME);
+                    std::fs::remove_file(&lock).unwrap();
+                    std::fs::write(lock, b"replacement").unwrap();
+                } else if name == "occupied" {
+                    std::fs::create_dir(slot.join("child")).unwrap();
+                } else {
+                    std::fs::rename(&slot, slot.with_file_name("moved")).unwrap();
+                    std::fs::create_dir(&slot).unwrap();
+                }
+                Err(E::KeyEntropyInvalid)
+            }));
+            assert!(matches!(
+                manager.create_enclave(EnclaveId::parse(name)?),
+                Err(E::KeyEntropyInvalid)
+            ));
+            assert!(path.is_dir());
+            if name == "lock-changed" {
+                assert_eq!(
+                    std::fs::read(path.join(ENCLAVE_LOCK_FILE_NAME))?,
+                    b"replacement"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_releases_slots_and_replays_both_outcomes() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        for name in ["good", "bad"] {
+            let id = EnclaveId::parse(name)?;
+            let handle = manager.create_enclave(id.clone())?;
+            let slot = Arc::downgrade(&handle.slot);
+            drop(handle);
+            if name == "bad" {
+                std::fs::rename(home.path().join("enclaves/bad"), home.path().join("moved"))?;
+            }
+            let result = manager.shutdown_enclave(&id);
+            assert_eq!(result.is_ok(), name == "good");
+            assert!(slot.upgrade().is_none());
+            assert_eq!(manager.shutdown_enclave(&id), result);
+            assert!(matches!(
+                manager.create_enclave(id),
+                Err(E::UnsafeSlot("duplicate enclave id"))
+            ));
+        }
+        assert!(manager.shutdown_all().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_history_evicts_oldest_across_success_and_failure() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        let first = EnclaveId::parse("z-first")?;
+        let stale = manager.create_enclave(first.clone())?;
+        let receipt = manager.shutdown_enclave(&first)?;
+        let failed = EnclaveId::parse("y-failed")?;
+        manager.create_enclave(failed.clone())?;
+        std::fs::rename(
+            home.path().join("enclaves/y-failed"),
+            home.path().join("moved"),
+        )?;
+        std::fs::create_dir(home.path().join("enclaves/y-failed"))?;
+        let failure = manager.shutdown_enclave(&failed);
+        assert!(matches!(failure, Err(E::UnsafeSlot(_))));
+        for i in 0..254 {
+            let id = EnclaveId::parse(&format!("slot{i}"))?;
+            manager.create_enclave(id.clone())?;
+            manager.shutdown_enclave(&id)?;
+        }
+        assert_eq!(manager.shutdown_enclave(&first)?, receipt);
+        let next = EnclaveId::parse("next")?;
+        manager.create_enclave(next.clone())?;
+        let newest = manager.shutdown_enclave(&next)?;
+        assert_eq!(manager.shutdown_enclave(&first), Err(E::NotFound));
+        assert_eq!(manager.shutdown_enclave(&failed), failure);
+        manager.create_enclave(first.clone())?;
+        assert_eq!(stale.list_files(), Err(E::Closed));
+        assert_ne!(manager.shutdown_enclave(&first)?.key_id, receipt.key_id);
+        assert_eq!(manager.shutdown_enclave(&failed), Err(E::NotFound));
+        assert_eq!(manager.shutdown_enclave(&next)?, newest);
+        for i in 1..MAX_ACTIVE_ENCLAVES {
+            manager.create_enclave(EnclaveId::parse(&format!("live{i}"))?)?;
+        }
+        assert!(matches!(
+            manager.create_enclave(EnclaveId::parse("over")?),
+            Err(E::LimitExceeded(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn shutdown_waits_for_inflight_write_and_leaves_zero_files() -> anyhow::Result<()> {
