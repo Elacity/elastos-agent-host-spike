@@ -492,14 +492,14 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
-        "enforce_managed_runtime_revocations",
+        "post_enforce_revocations",
         "bearer_auth",
         1,
         mark(
             "home-own",
             "Home bearer",
             "Home",
-            "Home holds the shell token it attached to the managed Runtime; the managed Runtime revocation sweep authenticates with that Home bearer",
+            "Home uses the shell token from the managed Home or agent Runtime to request its revocation sweep",
         ),
     ),
     row(
@@ -515,6 +515,13 @@ fn rows() -> Vec<HeldRow> {
         "require_carried_home_launch_token",
         1,
         mark("home-own", "freshly minted launch token", "Home page", "The Home page checks the launch token it just minted"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_runtime.rs",
+        "launch_runtime_backed_home_target",
+        "issue_home_projection_launch_token_with_context",
+        1,
+        mark("home-own", "installed app launch", "Home page", "Home issues a launch grant for the active bundle and sends it to the managed Runtime"),
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
@@ -1480,7 +1487,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime_control.rs",
-        "ensure_managed_runtime",
+        "stamp_managed_runtime",
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "A managed runtime uses this device's DID"),

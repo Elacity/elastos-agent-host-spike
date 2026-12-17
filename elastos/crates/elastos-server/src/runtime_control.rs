@@ -1689,17 +1689,27 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
         return;
     }
     let source = include_str!("runtime_control.rs");
-    let start = source
-        .find("async fn ensure_managed_runtime(")
-        .expect("unix ensure_managed_runtime");
-    let body = &source[start..];
+    // Stop at each top-level closing brace so this test cannot match its own needles.
+    let function = |signature: &str| {
+        source
+            .split_once(signature)
+            .and_then(|(_, rest)| rest.split_once("\n}"))
+            .unwrap_or_else(|| panic!("missing function {signature}"))
+            .0
+    };
+    let stamp = function("\nfn stamp_managed_runtime(");
+    assert!(
+        stamp.contains("load_or_create_did(data_dir)?"),
+        "stamp_managed_runtime must load the device identity"
+    );
+    let body = function("\nasync fn ensure_managed_runtime(");
     let pos = |needle: &str| {
         body.find(needle)
             .unwrap_or_else(|| panic!("ensure_managed_runtime lost {needle}"))
     };
     let door = pos("checked_running_runtime(data_dir)");
     let lock = pos("acquire_managed_runtime_start_lock(data_dir)?");
-    let identity = pos("load_or_create_did(data_dir)?");
+    let identity = pos("stamp_managed_runtime(data_dir, &admitted, allow_resources)?");
     let prerequisite = pos("prerequisites not installed");
     let ready = pos("StartWait::Ready");
     let persist = pos("persist_private_copy()");
