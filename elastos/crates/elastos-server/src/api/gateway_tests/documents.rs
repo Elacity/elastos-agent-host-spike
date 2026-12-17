@@ -567,7 +567,7 @@ async fn test_viewer_gateway_routes_list_and_serve_viewer_bound_capsules() {
         .unwrap();
     assert_eq!(wrong_viewer.status(), StatusCode::UNAUTHORIZED);
 
-    let documents_library = app
+    let non_viewer = app
         .oneshot(
             test_browser_request("localhost:61180", "null")
                 .uri("/api/viewers/documents/library")
@@ -577,7 +577,7 @@ async fn test_viewer_gateway_routes_list_and_serve_viewer_bound_capsules() {
         )
         .await
         .unwrap();
-    assert_eq!(documents_library.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(non_viewer.status(), StatusCode::NOT_FOUND);
 }
 
 #[cfg(unix)]

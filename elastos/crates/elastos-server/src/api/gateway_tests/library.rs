@@ -1445,7 +1445,7 @@ async fn test_library_chunked_upload_session_writes_object_and_emits_receipt() {
 }
 
 #[tokio::test]
-async fn test_documents_bus_v2_viewer_lists_library_and_unknown_object_stays_missing() {
+async fn test_documents_component_refuses_viewer_library_route() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
@@ -1457,42 +1457,26 @@ async fn test_documents_bus_v2_viewer_lists_library_and_unknown_object_stays_mis
         include_str!("../../../../../../capsules/documents/capsule.json"),
     )
     .unwrap();
-
-    let library = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .uri("/api/viewers/documents/library")
-                .header("x-elastos-home-token", &token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(library.status(), StatusCode::OK);
-    let library_body = axum::body::to_bytes(library.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let library_payload: serde_json::Value = serde_json::from_slice(&library_body).unwrap();
-    assert_eq!(library_payload["items"], serde_json::json!([]));
-
-    let missing = app
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .uri(
-                    "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsers%2Fself%2Fnote.md",
-                )
-                .header("x-elastos-home-token", &token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    let missing_body = axum::body::to_bytes(missing.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(missing_body.as_ref(), b"library object not found");
+    for path in [
+        "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsers%2Fself%2Fnote.md",
+        "/api/viewers/documents/library",
+        "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsers%2Fself%2Fnote.md&raw=true",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri(path)
+                    .header("x-elastos-home-token", &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, "viewer capsule not found", "{path}");
+    }
 }
 
 #[tokio::test]

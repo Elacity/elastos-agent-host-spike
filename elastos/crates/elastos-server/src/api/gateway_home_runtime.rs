@@ -398,6 +398,12 @@ pub(super) fn home_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary>
 pub(super) fn home_targets_from_catalog(
     catalog: &CapsuleCatalogResponse,
 ) -> Vec<HomeTargetSummary> {
+    let viewers: BTreeMap<_, _> = catalog
+        .capsules
+        .iter()
+        .filter(|capsule| capsule.role == CapsuleRole::Viewer)
+        .map(|viewer| (viewer.name.as_str(), viewer))
+        .collect();
     let mut targets = catalog
         .capsules
         .iter()
@@ -405,9 +411,14 @@ pub(super) fn home_targets_from_catalog(
         .filter(|capsule| capsule.role != CapsuleRole::Shell)
         .filter(|capsule| is_home_visible_target(&capsule.name))
         .filter_map(|capsule| {
+            let executable = if capsule.role == CapsuleRole::Content {
+                *viewers.get(capsule.viewer.as_deref()?)?
+            } else {
+                capsule
+            };
             let typed_frame = crate::api::browser_capsules::is_typed_frame_contract(
-                capsule.runtime_abi.as_ref(),
-                capsule.bus_contract.as_deref(),
+                executable.runtime_abi.as_ref(),
+                executable.bus_contract.as_deref(),
             );
             Some(HomeTargetSummary {
                 target: capsule.launch_target.clone()?,
@@ -503,16 +514,10 @@ fn home_browser_targets(
 }
 
 fn home_viewer_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
-    let typed_viewers: Vec<String> =
-        crate::api::browser_capsules::list_launchable_browser_capsules(data_dir)
-            .into_iter()
-            .filter(|capsule| capsule.role == CapsuleRole::Viewer && capsule.typed_frame)
-            .map(|capsule| capsule.name)
-            .collect();
     let mut targets = crate::api::browser_capsules::list_all_viewer_bound_capsules(data_dir)
         .into_iter()
         .map(|capsule| {
-            let typed_frame = typed_viewers.contains(&capsule.viewer);
+            let typed_frame = capsule.viewer_typed_frame;
             let viewer_title = app_shell_title(&capsule.viewer);
             let icon =
                 capsule_icon_variants(&capsule.name, &capsule.entrypoint, capsule.icon.as_deref());

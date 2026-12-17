@@ -11814,6 +11814,118 @@ async fn test_home_launch_validates_shell_targets() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
+#[test]
+fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _state = test_state(data);
+    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
+    for targets in [home_launch_targets(data), home_targets(data)] {
+        let note = targets.iter().find(|t| t.target == "sample-note").unwrap();
+        assert_eq!(note.viewer.as_deref(), Some("documents"));
+        assert_eq!(note.attach_kind, "component");
+        assert!(note.route.is_empty());
+        let game = targets.iter().find(|t| t.target == "gba-ucity").unwrap();
+        assert_eq!(game.attach_kind, "iframe");
+        assert_eq!(game.route, "/apps/gba-emulator/?capsule=gba-ucity");
+    }
+}
+
+#[cfg(unix)]
+fn install_bus_v2_home_gui(data: &std::path::Path) {
+    let dir = data.join("capsules/home-gui");
+    std::fs::remove_dir_all(dir.join("browser")).unwrap();
+    let manifest = json!({
+        "schema": "elastos.capsule/v1", "name": "home-gui", "version": "0.1.0",
+        "author": "elastos", "role": "shell", "type": "wasm",
+        "runtime_abi": "elastos.component/v1", "execution": "component",
+        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "entrypoint": "home-gui.wasm"
+    });
+    std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bus_v2_home_gui_is_selectable_without_a_web_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let app = gateway_router(test_state(data));
+    install_bus_v2_home_gui(data);
+    let token = passkey_authority(data).home_token;
+    let origin = "http://localhost:61180";
+    let uri = "/api/apps/home/active-shell";
+    let (status, summary) = home_test_get_json(&app, uri, &token, origin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["active"], HOME_GUI_SHELL_ID);
+    assert!(summary["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == HOME_GUI_SHELL_ID
+            && c["route"] == HOME_ROUTE
+            && c["launchable"] == true));
+    let select = json!({"active": HOME_GUI_SHELL_ID});
+    let (status, saved) = home_test_post_json(&app, uri, &token, origin, select.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["active"], HOME_GUI_SHELL_ID);
+    std::fs::remove_file(data.join("capsules/home-gui/home-gui.wasm")).unwrap();
+    let refused = app
+        .oneshot(
+            test_browser_request("localhost:61180", origin)
+                .method("POST")
+                .uri(uri)
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(select.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bus_v2_shell_and_viewer_launch_require_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_home_gui(data);
+    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID];
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["assistant"]);
+    for target in targets {
+        let refusal =
+            home_launch_refusal_before_token(state.clone(), target, StatusCode::FORBIDDEN).await;
+        assert_eq!(refusal["code"], "capsule_admission_refused");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{target} is not in the signed release")),
+            "{refusal}"
+        );
+    }
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &targets);
+    let app = gateway_router(state);
+    let token = granted_home_app_token(data);
+    for target in targets {
+        let (status, launch) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &token,
+            "http://localhost:61180",
+            json!({"target": target}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{launch}");
+        assert_eq!(launch["target"], target);
+        assert_eq!(launch["attach_kind"], "component");
+        assert_eq!(launch["route"], "");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_window_policy_survives_discovery_catalog_and_home_launch() {

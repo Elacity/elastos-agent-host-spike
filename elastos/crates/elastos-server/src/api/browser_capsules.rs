@@ -60,6 +60,7 @@ pub(crate) struct ViewerBoundCapsule {
     pub window_policy: Option<elastos_common::CapsuleWindowPolicy>,
     pub description: Option<String>,
     pub viewer: String,
+    pub viewer_typed_frame: bool,
     pub entrypoint: String,
     pub storage: Vec<String>,
     /// Capsule-relative icon directory as declared in the manifest.
@@ -617,6 +618,7 @@ pub(crate) fn list_viewer_bound_capsules(data_dir: &Path, viewer: &str) -> Vec<V
         return Vec::new();
     };
     let window_policy = viewer_manifest.window_policy;
+    let viewer_typed_frame = viewer_manifest.is_component_capsule();
     let mut capsules = BTreeMap::new();
     let installed_root = installed_capsules_root(data_dir);
     for manifest in list_active_capsule_manifests(data_dir) {
@@ -635,6 +637,7 @@ pub(crate) fn list_viewer_bound_capsules(data_dir: &Path, viewer: &str) -> Vec<V
                 window_policy,
                 description: manifest.description,
                 viewer: viewer.to_string(),
+                viewer_typed_frame,
                 entrypoint: manifest.entrypoint,
                 storage: manifest.permissions.storage,
                 icon: manifest.icon,
@@ -680,6 +683,7 @@ pub(crate) fn resolve_viewer_bound_capsule(
             window_policy: viewer_manifest.window_policy,
             description: manifest.description,
             viewer: viewer.to_string(),
+            viewer_typed_frame: viewer_manifest.is_component_capsule(),
             entrypoint: manifest.entrypoint,
             storage: manifest.permissions.storage,
             icon: manifest.icon,
@@ -806,7 +810,12 @@ fn launchable_viewer_manifest(data_dir: &Path, viewer: &str) -> Option<CapsuleMa
 }
 
 fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
-    launchable_viewer_manifest(data_dir, viewer).is_some()
+    // The viewer HTTP handlers require a web projection even when Home
+    // can launch the same role as a component.
+    matches!(
+        resolve_browser_capsule(data_dir, viewer),
+        Ok(capsule) if capsule.manifest.role == CapsuleRole::Viewer
+    )
 }
 
 fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsule> {
@@ -843,6 +852,19 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn removed_web_projection_roots_return_named_404() {
+        assert!(REMOVED_WEB_PROJECTIONS.contains(&"documents"));
+        for &app in REMOVED_WEB_PROJECTIONS {
+            let response = serve_browser_app_root(AxumPath(app.to_owned())).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{app}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, format!("web_projection_removed: {app}"));
+        }
+    }
 
     #[tokio::test]
     async fn component_capsule_web_path_is_named_404() {
@@ -2978,6 +3000,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} must be launchable"));
             assert!(capsule.typed_frame, "{name}");
         }
+        assert!(!is_viewer_capsule(data_dir.path(), "bus-viewer"));
+        assert!(
+            resolve_viewer_bound_capsule(data_dir.path(), "bus-content", "bus-viewer").is_some()
+        );
         let bound = list_viewer_bound_capsules(data_dir.path(), "bus-viewer");
         assert!(
             bound.iter().any(|capsule| capsule.name == "bus-content"),
@@ -3001,6 +3027,9 @@ mod tests {
                 .join("capsules/bus-viewer/bus-viewer.component.wasm"),
         )
         .unwrap();
+        assert!(
+            resolve_viewer_bound_capsule(data_dir.path(), "bus-content", "bus-viewer").is_none()
+        );
         assert!(
             list_viewer_bound_capsules(data_dir.path(), "bus-viewer").is_empty(),
             "content stays unbound when the viewer component entrypoint is missing"
