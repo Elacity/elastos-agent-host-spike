@@ -1218,6 +1218,11 @@ fn sign_out_session_inner(
             ..AuditEventInput::default()
         }),
     );
+    crate::home_key_custody::lock_home_if_no_active_human_sessions(
+        &state.data_dir,
+        &auth_data_dir,
+        Some(context.principal_id()),
+    )?;
     let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
@@ -4304,13 +4309,6 @@ pub(crate) fn agent_key_open(
     let root = crate::auth::principal_stored_localhost_root(Some(data_dir), owner_id).ok()?;
     let owner = crate::auth::load_principal_root_protection(data_dir, owner_id, &root).ok()??;
     let archive = recovery_archive_from_protection(&owner)?;
-    let path =
-        elastos_common::localhost::rooted_localhost_fs_path(data_dir, "ElastOS/System/Auth")?
-            .join("recovery-archive.key");
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() != 32 {
-        return None;
-    }
     let kit = crate::auth::recovery_kit_from_archive(data_dir, archive).ok()?;
     crate::auth::verify_recovery_kit_material(&kit).ok()?;
     if kit.principal_id != owner.principal_id
@@ -4725,6 +4723,7 @@ async fn passkey_register_complete_inner(
             &grant.proof_binding_id,
             input.response.as_ref(),
         );
+        crate::home_key_custody::seal_initial_home_kek(&state.data_dir)?;
         return passkey_response_for_grant(state, grant);
     }
     drop(manager);
@@ -4864,7 +4863,7 @@ async fn passkey_authenticate_complete_inner(
     let origin = outcome.origin.clone();
     let user_verified = outcome.user_verified;
     drop(manager);
-    issue_named_passkey_session_grant(
+    let response = issue_named_passkey_session_grant(
         state,
         &outcome.user_id,
         &credential,
@@ -4872,7 +4871,9 @@ async fn passkey_authenticate_complete_inner(
         user_verified,
         "passkey authentication verified and session granted",
         None,
-    )
+    )?;
+    crate::home_key_custody::unseal_after_passkey_sign_in(&state.data_dir);
+    Ok(response)
 }
 
 #[derive(Debug)]

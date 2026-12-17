@@ -909,6 +909,15 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
             post(super::auth_gateway::sign_out_session),
         )
         .route(
+            "/api/auth/home/lock-status",
+            get(super::home_lock_gateway::lock_status),
+        )
+        .route(
+            "/api/auth/home/unlock",
+            post(super::home_lock_gateway::unlock),
+        )
+        .route("/api/auth/home/lock", post(super::home_lock_gateway::lock))
+        .route(
             "/api/auth/sessions/refresh",
             post(super::auth_gateway::refresh_session),
         )

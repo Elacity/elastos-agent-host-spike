@@ -160,7 +160,9 @@ fn sign_in_route(path: &str, method: &Method) -> bool {
                     | "/api/auth/wallet/cancel"
                     | "/api/auth/owner-recovery/begin"
                     | "/api/auth/owner-recovery/complete"
+                    | "/api/auth/home/unlock"
             )
+            | ("GET", "/api/auth/home/lock-status")
     )
 }
 

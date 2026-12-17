@@ -137,6 +137,10 @@ impl WrappedHomeKeyEnvelopeV1 {
         key.copy_from_slice(&raw);
         Ok(key)
     }
+
+    pub(crate) fn passphrase_backend(&self) -> bool {
+        self.kek_backend == "passphrase" && self.kdf_params.as_deref() == Some(KDF)
+    }
 }
 
 #[derive(Debug)]
@@ -255,6 +259,133 @@ impl HomeKeyVault {
     }
 }
 
+pub(crate) fn seal_initial_home_kek(_dir: &Path) -> Result<()> {
+    match probe_platform_kek() {
+        PlatformKekAvailability::Unavailable => {
+            tracing::debug!("platform Home key unavailable");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn unseal_after_passkey_sign_in(dir: &Path) {
+    if HomeKeyVault::is_unlocked(dir) {
+        return;
+    }
+    match probe_platform_kek() {
+        PlatformKekAvailability::Unavailable => {
+            tracing::debug!("passkey sign-in left the Home locked");
+        }
+    }
+}
+
+pub(crate) fn idle_secs(configured: Option<&str>) -> u64 {
+    let default = crate::auth::AUTH_SESSION_TTL_SECS;
+    match configured.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => match value.parse::<u64>() {
+            Ok(secs) if (1..=default).contains(&secs) => secs,
+            _ => default,
+        },
+        None => default,
+    }
+}
+
+pub(crate) fn session_within_idle(expires_at: u64, revoked: bool, now: u64, idle: u64) -> bool {
+    if revoked || expires_at <= now {
+        return false;
+    }
+    let last_activity = expires_at.saturating_sub(crate::auth::AUTH_SESSION_TTL_SECS);
+    now.saturating_sub(last_activity) < idle
+}
+
+fn active_human_session(dir: &Path, now: u64, idle: u64) -> Result<bool> {
+    let Some(root) =
+        elastos_common::localhost::rooted_localhost_fs_path(dir, "ElastOS/System/Auth")
+    else {
+        anyhow::bail!("invalid auth state root");
+    };
+    match std::fs::symlink_metadata(root.join("auth-state.json")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => anyhow::bail!("auth state is not a regular file"),
+        Err(err) => return Err(err.into()),
+    }
+    let state = crate::auth::load_auth_state(dir)?;
+    Ok(state.sessions.iter().any(|session| {
+        session_within_idle(
+            session.grant.expires_at,
+            session.revoked_at.is_some(),
+            now,
+            idle,
+        ) && state.principals.iter().any(|principal| {
+            principal.principal_id == session.grant.principal_id
+                && principal.kind == crate::auth::PrincipalKind::Human
+                && principal.retired_at.is_none()
+        })
+    }))
+}
+
+pub(crate) fn lock_and_record(dir: &Path, principal: Option<&str>, reason: &str) -> Result<bool> {
+    let was_unlocked = HomeKeyVault::is_unlocked(dir);
+    HomeKeyVault::lock(dir);
+    if was_unlocked {
+        record_home_audit(dir, "auth.home.locked", principal, reason)?;
+    }
+    Ok(was_unlocked)
+}
+
+pub(crate) fn lock_home_if_no_active_human_sessions(
+    vault_dir: &Path,
+    sessions_dir: &Path,
+    principal: Option<&str>,
+) -> Result<bool> {
+    let now = crate::auth::now_ts();
+    let idle = idle_secs(std::env::var("ELASTOS_HOME_LOCK_IDLE_SECS").ok().as_deref());
+    let consider = |dir: &Path| match active_human_session(dir, now, idle) {
+        Ok(active) => Ok(active),
+        Err(error) => {
+            HomeKeyVault::lock(vault_dir);
+            Err(error)
+        }
+    };
+    if consider(sessions_dir)?
+        || (home_key(vault_dir) != home_key(sessions_dir) && consider(vault_dir)?)
+    {
+        return Ok(false);
+    }
+    lock_and_record(vault_dir, principal, "no active human session")
+}
+
+pub(crate) fn record_home_audit(
+    dir: &Path,
+    event_type: &str,
+    principal: Option<&str>,
+    reason: &str,
+) -> Result<()> {
+    let mut id = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+    crate::auth::append_audit_event(
+        dir,
+        elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: format!("audit:{}", hex::encode(id)),
+            event_type: event_type.to_string(),
+            principal_id: principal
+                .filter(|value| !value.is_empty() && value.len() <= 256)
+                .map(str::to_string),
+            proof_binding_id: None,
+            session_id: None,
+            challenge_id: None,
+            capsule_id: None,
+            result: "ok".to_string(),
+            reason: reason.to_string(),
+            occurred_at: crate::auth::now_ts(),
+            signer_did: None,
+            signature: None,
+        },
+    )
+}
+
 #[cfg(test)]
 #[cfg(feature = "passphrase-unlock")]
 #[test]
@@ -280,4 +411,21 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     assert!(!HomeKeyVault::is_unlocked(dir));
     assert!(HomeKeyVault::archive_key(dir).is_err_and(|err| err.is::<HomeLockedError>()));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn idle_window_follows_the_session_ttl_unless_a_shorter_value_is_configured() {
+    let ttl = crate::auth::AUTH_SESSION_TTL_SECS;
+    assert_eq!(idle_secs(None), ttl);
+    assert_eq!(idle_secs(Some("30")), 30);
+    assert_eq!(idle_secs(Some("0")), ttl);
+    assert_eq!(idle_secs(Some("nope")), ttl);
+    assert_eq!(idle_secs(Some("999999999")), ttl);
+    let expires_at = 500_000u64;
+    let activity = expires_at - ttl;
+    assert!(session_within_idle(expires_at, false, activity + 30, 60));
+    assert!(!session_within_idle(expires_at, false, activity + 60, 60));
+    assert!(!session_within_idle(expires_at, false, expires_at, ttl));
+    assert!(!session_within_idle(expires_at, true, activity + 1, ttl));
 }

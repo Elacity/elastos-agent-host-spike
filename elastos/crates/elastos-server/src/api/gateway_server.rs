@@ -256,6 +256,16 @@ pub(super) async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
+    let was_unlocked = crate::HomeKeyVault::is_unlocked(&data_dir);
+    crate::HomeKeyVault::lock(&data_dir);
+    if was_unlocked {
+        let _ = crate::home_key_custody::record_home_audit(
+            &data_dir,
+            "auth.home.locked",
+            None,
+            "gateway shutdown",
+        );
+    }
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();

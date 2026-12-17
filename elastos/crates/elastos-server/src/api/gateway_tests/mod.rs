@@ -1445,6 +1445,8 @@ mod gba;
 mod home_agent;
 mod home_authority_inventory;
 mod home_held_authority;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod home_lock;
 pub(in crate::api) mod home_system;
 mod inbox_audit_rows;
 mod inspect;
