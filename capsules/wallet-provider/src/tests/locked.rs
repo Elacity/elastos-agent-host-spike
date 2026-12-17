@@ -594,6 +594,33 @@ fn pipe_limits_lines_and_recovers_at_next_newline() {
 }
 
 #[test]
+fn drained_oversized_line_is_wiped_before_the_next_line() {
+    use std::io::Read;
+    super::super::DRAINED_LINE_CLEARED.with(|flag| flag.set(None));
+    let status = r#"{"op":"status"}"#;
+    let mut input = vec![b' '; 1_048_577];
+    input.extend(b"SECRET-KEY\n");
+    input.extend(status.as_bytes());
+    input.push(b'\n');
+    let mut input = input.as_slice();
+    let mut replies = Vec::new();
+    serve(
+        |buf| input.read(buf),
+        |response| {
+            replies.push(response);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        super::super::DRAINED_LINE_CLEARED.with(|flag| flag.get()),
+        Some(true)
+    );
+    assert_code(replies.remove(0), "request_too_large");
+    assert!(replies.remove(0).is_ok());
+}
+
+#[test]
 fn export_set_wipes_temporary_keys_on_drop() {
     let dir = tempfile::tempdir().unwrap();
     let mut wallet = init_provider(dir.path());

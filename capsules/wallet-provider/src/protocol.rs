@@ -40,20 +40,11 @@ thread_local! {
 }
 
 pub(super) fn wipe_recovery_keys(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            if let Some(Value::String(key)) = fields.get_mut("private_key_hex") {
-                key.zeroize();
-                #[cfg(test)]
-                if key.is_empty() {
-                    WIPED_KEYS.set(WIPED_KEYS.get() + 1);
-                }
-            }
-            fields.values_mut().for_each(wipe_recovery_keys);
-        }
-        Value::Array(items) => items.iter_mut().for_each(wipe_recovery_keys),
-        _ => {}
-    }
+    let wiped = elastos_wallet_contract::wipe_recovery_keys(value);
+    #[cfg(test)]
+    WIPED_KEYS.set(WIPED_KEYS.get() + wiped);
+    #[cfg(not(test))]
+    let _ = wiped;
 }
 
 pub(super) struct RecoverySet(pub(super) ManagedRecoverySetV1);

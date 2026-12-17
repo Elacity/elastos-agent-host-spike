@@ -107,23 +107,23 @@ fn request_approval_uses_the_runtime_request_identity_and_replays_exactly() {
     }
     assert_eq!(provider.store.approval_requests.len(), 1);
 
-    let mut substituted = match operation {
+    let mut substituted = match &operation {
         WalletProviderOperationV2::RequestApproval {
             account_id,
             chain_namespace,
             intent,
             resource,
-            reason: _,
             payload,
             expires_at,
+            ..
         } => WalletProviderOperationV2::RequestApproval {
-            account_id,
-            chain_namespace,
-            intent,
-            resource,
+            account_id: account_id.clone(),
+            chain_namespace: chain_namespace.clone(),
+            intent: intent.clone(),
+            resource: resource.clone(),
             reason: "Substituted approval".into(),
-            payload,
-            expires_at,
+            payload: payload.clone(),
+            expires_at: *expires_at,
         },
         _ => unreachable!(),
     };

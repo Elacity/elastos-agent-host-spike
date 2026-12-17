@@ -3189,13 +3189,15 @@ fn full_bundle_wallet_recovery_keys(
     recovery_set
         .keys
         .into_iter()
-        .map(|entry| {
-            let mut recovery_key = entry.recovery_key;
-            let object = recovery_key
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("managed recovery key must be an object"))?;
+        .map(|mut entry| {
+            // The entry clears its key on drop, so take the value the bundle returns.
+            let mut recovery_key = std::mem::take(&mut entry.recovery_key);
+            let Some(object) = recovery_key.as_object_mut() else {
+                elastos_wallet_contract::wipe_recovery_keys(&mut recovery_key);
+                return Err(anyhow::anyhow!("managed recovery key must be an object"));
+            };
             object.insert("account_id".to_string(), json!(entry.account_id));
-            if let Some(label) = entry.label {
+            if let Some(label) = entry.label.take() {
                 object.insert("label".to_string(), json!(label));
             }
             Ok(recovery_key)

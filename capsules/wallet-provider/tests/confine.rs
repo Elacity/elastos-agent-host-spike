@@ -2369,8 +2369,8 @@ fn confined_provider_serves_wallet_operations_under_its_root() {
 /// The calls that name no granted resource answer under the profile and leave
 /// the wallet directory as the setup left it.
 ///
-/// `status`, `shutdown`, `wallet_contract list_accounts`, `default_account`
-/// and `list_approvals` name no granted resource: after `init`,
+/// `status`, `lock`, `unlock`, `shutdown`, `wallet_contract list_accounts`,
+/// `default_account` and `list_approvals` name no granted resource: after `init`,
 /// `create_managed_account`, `set_default_account` and one pending
 /// `request_approval`, the wallet directory holds only the store,
 /// `wallet-state.json`, and each call leaves those names and those bytes
@@ -2393,8 +2393,8 @@ fn confined_provider_serves_wallet_operations_under_its_root() {
 /// did not leave. WP139 and WP140 both plant in `status`, the first call, and
 /// WP145 plants in `shutdown`, the last, so the three registered plants for
 /// this case reach its first and its last call only; a regression in
-/// `list_accounts`, `default_account` or `list_approvals` alone would fail
-/// this case with no plant of its own.
+/// `list_accounts`, `default_account`, `list_approvals`, `lock` or `unlock`
+/// alone would fail this case with no plant of its own.
 #[test]
 fn no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged() {
     if !sandbox_available(std::env::consts::OS, Path::new(SANDBOX_EXEC)) {
@@ -2557,6 +2557,41 @@ fn no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged() {
         approvals[0]["status"].as_str(),
         Some("pending"),
         "list_approvals must answer the request as still pending: {data}"
+    );
+
+    let lock = provider.send(&json!({ "op": "lock" }));
+    let watched = unchanged(&root, "lock", &setup);
+    assert!(watched.is_ok(), "{}", watched.unwrap_err());
+    assert_eq!(
+        lock,
+        json!({ "status": "ok" }),
+        "lock must answer status only, with no data field"
+    );
+    let status = provider.send(&json!({ "op": "status" }));
+    let watched = unchanged(&root, "status after lock", &setup);
+    assert!(watched.is_ok(), "{}", watched.unwrap_err());
+    assert_eq!(
+        status["data"]["locked"], true,
+        "lock must clear the storage key: {status}"
+    );
+
+    let unlock = provider.send(&json!({
+        "op": "unlock",
+        "storage_key_hex": "42".repeat(32)
+    }));
+    let watched = unchanged(&root, "unlock", &setup);
+    assert!(watched.is_ok(), "{}", watched.unwrap_err());
+    assert_eq!(
+        unlock,
+        json!({ "status": "ok" }),
+        "unlock must answer status only, with no data field"
+    );
+    let status = provider.send(&json!({ "op": "status" }));
+    let watched = unchanged(&root, "status after unlock", &setup);
+    assert!(watched.is_ok(), "{}", watched.unwrap_err());
+    assert_eq!(
+        status["data"]["locked"], false,
+        "unlock must restore the storage key: {status}"
     );
 
     let shutdown = provider.shutdown();

@@ -1528,11 +1528,11 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
                 .filter_map(|request| {
                     let bytes = serde_json::to_vec(&request["request"]).ok()?;
                     let request = WalletProviderRequestV2::decode_at(&bytes, now_ts()).ok()?;
-                    match request.operation {
+                    match &request.operation {
                         WalletProviderOperationV2::CompleteConnectorHandoff {
                             transaction_hash,
                             ..
-                        } => transaction_hash,
+                        } => transaction_hash.clone(),
                         _ => None,
                     }
                 })

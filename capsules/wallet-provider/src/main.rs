@@ -1172,6 +1172,12 @@ fn parse_line(line: &mut [u8]) -> serde_json::Result<Request> {
     request
 }
 
+#[cfg(test)]
+thread_local! {
+    static DRAINED_LINE_CLEARED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn serve(
     mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
     mut reply: impl FnMut(Response) -> io::Result<()>,
@@ -1207,6 +1213,13 @@ fn serve(
             let line = &mut buf[start..pos];
             start = pos + 1;
             if draining {
+                line.zeroize();
+                #[cfg(test)]
+                DRAINED_LINE_CLEARED.with(|flag| {
+                    if flag.get().is_none() {
+                        flag.set(Some(line.iter().all(|byte| *byte == 0)));
+                    }
+                });
                 draining = false;
                 continue;
             }
