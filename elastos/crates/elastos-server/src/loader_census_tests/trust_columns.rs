@@ -1543,6 +1543,13 @@ fn caller_paths() -> Vec<CallerPath> {
             ),
         },
         CallerPath {
+            row_file: runtime,
+            row_function: "register_protected_content_decrypt_provider",
+            caller_file: "elastos-server/src/server_infra/managed/issuer.rs",
+            caller_function: "register_decrypt_provider",
+            check: Some("self.decrypt_selection(home)).await??".into()),
+        },
+        CallerPath {
             row_file: infra,
             row_function: "register_availability_provider_plane",
             caller_file: infra,
@@ -1885,6 +1892,19 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
     // matching expression elsewhere in the same function cannot stand in for
     // a changed site.
     for (file, function, expression, expected) in [
+        // Managed registration takes the path and issuer from this check.
+        (
+            "elastos-server/src/server_infra/managed/issuer.rs",
+            "decrypt_selection",
+            "setup::verify_installed_component_start(&root, PROVIDER, &path)?".to_string(),
+            1,
+        ),
+        (
+            "elastos-server/src/server_infra/managed/issuer.rs",
+            "decrypt_selection",
+            "helper.signed_checksum()? == trust.helper_cid".to_string(),
+            1,
+        ),
         (
             "elastos-server/src/main.rs",
             "open_browser",

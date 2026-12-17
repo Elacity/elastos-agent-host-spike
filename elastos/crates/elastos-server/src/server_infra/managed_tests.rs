@@ -800,7 +800,15 @@ fn matching_marker_cannot_repair_missing_roots_or_bypass_auth() {
     }
     let (next, _home) = request_startup(root, &did);
     let prepared = next.prepare("fixture").unwrap();
+    // The prototype spend audit can open its lock during prepare. Remove only
+    // that lock so any other Auth write fails before the second root check.
+    let auth_dir = root.join("ElastOS/System/Auth");
+    if cfg!(feature = "prototype-agents") && auth_dir.try_exists().unwrap() {
+        fs::remove_file(auth_dir.join("audit-chain-required.json.lock")).unwrap();
+        fs::remove_dir(&auth_dir).unwrap();
+    }
     fs::remove_dir(root.join("Local")).unwrap();
+    assert!(!auth_dir.try_exists().unwrap());
     assert!(prepared.serve_identity().is_err());
     assert!(!root.join("Local").try_exists().unwrap());
     assert!(!root.join("ElastOS/System/Auth").try_exists().unwrap());
