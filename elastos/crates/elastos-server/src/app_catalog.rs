@@ -10,7 +10,11 @@ use elastos_bundle_identity::{CheckedBundle, LabCid};
 use elastos_common::localhost::{publisher_artifacts_path, publisher_root_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 const SCHEMA: &str = "elastos.capsule.catalog/v1";
 const DOMAIN: &str = "elastos.capsule.catalog.v1";
@@ -48,6 +52,16 @@ pub struct CatalogAppEntry {
 }
 
 pub fn verify_catalog_envelope(bytes: &[u8]) -> Result<AppCatalogPayload> {
+    Ok(verify_catalog(bytes)?.payload)
+}
+
+struct VerifiedCatalog {
+    payload: AppCatalogPayload,
+    // CID to the signed notice's position and reason.
+    withdrawals: HashMap<String, (usize, String)>,
+}
+
+fn verify_catalog(bytes: &[u8]) -> Result<VerifiedCatalog> {
     ensure!(bytes.len() <= MAX_CATALOG_BYTES, "Catalog is too large");
     let policy = SignaturePolicy {
         required: &["ed25519"],
@@ -69,14 +83,19 @@ pub fn verify_catalog_envelope(bytes: &[u8]) -> Result<AppCatalogPayload> {
         catalog.revocations.len() <= MAX_REVOCATIONS,
         "Too many withdrawals"
     );
-    let mut revoked = HashSet::new();
-    for envelope in &catalog.revocations {
+    let mut withdrawals = HashMap::new();
+    for (index, envelope) in catalog.revocations.iter().enumerate() {
         let notice = verify_revocation_envelope(envelope)?;
         ensure!(
             notice.publisher_did == catalog.publisher_did,
             "Another publisher signed a withdrawal"
         );
-        revoked.insert(notice.revoked_cid);
+        ensure!(
+            withdrawals
+                .insert(notice.revoked_cid, (index, notice.reason))
+                .is_none(),
+            "Duplicate withdrawal"
+        );
     }
     let mut names = HashSet::new();
     for entry in &catalog.entries {
@@ -90,13 +109,16 @@ pub fn verify_catalog_envelope(bytes: &[u8]) -> Result<AppCatalogPayload> {
             cid.parse::<LabCid>()?;
         }
         ensure!(
-            !revoked.contains(&entry.bundle_cid),
+            !withdrawals.contains_key(&entry.bundle_cid),
             "This app version was revoked"
         );
         ensure!(
             entry.archive_size > 0
                 && entry.archive_sha256.len() == 64
-                && entry.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                && entry
+                    .archive_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 && !entry.archive_path.is_empty()
                 && !entry.archive_path.starts_with('.')
                 && entry
@@ -106,7 +128,10 @@ pub fn verify_catalog_envelope(bytes: &[u8]) -> Result<AppCatalogPayload> {
             "Invalid catalog archive"
         );
     }
-    Ok(catalog)
+    Ok(VerifiedCatalog {
+        payload: catalog,
+        withdrawals,
+    })
 }
 
 // Open each component relative to the previous directory. Only a missing
@@ -172,6 +197,7 @@ struct PendingArchive {
 
 fn publish(
     data: &Path,
+    withdrawal: Option<(&str, &str)>,
     edit: impl FnOnce(&PublisherKey, &mut AppCatalogPayload) -> Result<Option<PendingArchive>>,
 ) -> Result<AppCatalogPayload> {
     static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
@@ -189,17 +215,33 @@ fn publish(
         Some(bytes) => {
             let saved: CatalogState = serde_json::from_slice(&bytes)?;
             let signed = serde_json::to_vec(&saved.envelope)?;
-            let catalog = verify_catalog_envelope(&signed)?;
+            let VerifiedCatalog {
+                payload: mut catalog,
+                withdrawals,
+            } = verify_catalog(&signed)?;
             ensure!(
                 catalog.sequence == saved.sequence && catalog.publisher_did == key.did(),
                 "Catalog state differs from publisher"
             );
-            if let Some(old) = public.filter(|old| old != &signed) {
-                let previous = verify_catalog_envelope(&old)?;
+            if let Some(old) = public.as_ref().filter(|old| *old != &signed) {
+                let previous = verify_catalog_envelope(old)?;
                 ensure!(
                     previous.publisher_did == key.did() && previous.sequence < saved.sequence,
                     "Published catalog conflicts with state"
                 );
+            }
+            if let Some((cid, reason)) = withdrawal {
+                if let Some((index, previous)) = withdrawals.get(cid) {
+                    if previous == reason {
+                        // The private rename committed this withdrawal. Finish only
+                        // the public rename, even if the sequence is exhausted.
+                        if public.as_ref() != Some(&signed) {
+                            custody::write_secret_bytes_atomic(&root.join(FILE), &signed)?;
+                        }
+                        return Ok(catalog);
+                    }
+                    catalog.revocations.remove(*index);
+                }
             }
             catalog
         }
@@ -256,7 +298,7 @@ fn archive(bundle: &CheckedBundle) -> Result<Vec<u8>> {
 }
 
 pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPayload> {
-    publish(data, |key, catalog| {
+    publish(data, None, |key, catalog| {
         let scratch = tempfile::tempdir_in(data.join("publisher"))?;
         let signed = sign_bundle(data, folder, Some(&scratch.path().join("signature.json")))?;
         let bundle = crate::stage_cmd::bundle_for_signing(folder)?;
@@ -302,7 +344,7 @@ pub fn publish_catalog_revocation(
     cid: &str,
     reason: &str,
 ) -> Result<AppCatalogPayload> {
-    publish(data, |key, catalog| {
+    publish(data, Some((cid, reason)), |key, catalog| {
         let payload = RevocationPayload {
             schema: "elastos.capsule.revocation/v1".into(),
             publisher_did: key.did().into(),
@@ -325,13 +367,7 @@ mod tests {
     use crate::bundle_admission::tests::{signed, CID_A, CID_B};
     use crate::signature_envelope::MAX_ENVELOPE_BYTES;
 
-    #[test]
-    fn recovers_withdrawal_between_catalog_writes() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let data = home.path();
-        publish(data, |_, _| Ok(None))?;
-        let public = publisher_root_path(data).join(FILE);
-        let before = fs::read(&public)?;
+    fn interrupt_after_private_write(data: &Path) {
         // Stop immediately after the private rename and directory sync.
         custody::AUTH_STATE_WRITE_HOOKS
             .get_or_init(Default::default)
@@ -341,6 +377,16 @@ mod tests {
                 data.join("publisher/catalog-state.json"),
                 Box::new(|_| anyhow::bail!("interrupted after private write")),
             );
+    }
+
+    #[test]
+    fn recovers_withdrawal_between_catalog_writes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish(data, None, |_, _| Ok(None))?;
+        let public = publisher_root_path(data).join(FILE);
+        let before = fs::read(&public)?;
+        interrupt_after_private_write(data);
         let err = publish_catalog_revocation(data, CID_A, "Withdrawn").unwrap_err();
         assert_eq!(err.to_string(), "interrupted after private write");
         assert_eq!(fs::read(&public)?, before);
@@ -395,7 +441,7 @@ mod tests {
     fn full_catalog_round_trips_through_private_state() -> Result<()> {
         let home = tempfile::tempdir()?;
         let data = home.path();
-        publish(data, |key, catalog| {
+        publish(data, None, |key, catalog| {
             for i in 0..48 {
                 catalog.entries.push(CatalogAppEntry {
                     name: format!("app-{i}"),
@@ -426,7 +472,7 @@ mod tests {
         fs::write(&file, &bytes)?;
         assert!(catalog_bytes(data).is_err());
         fs::write(file, &bytes[..MAX_ENVELOPE_BYTES])?;
-        let err = publish(data, |_, catalog| {
+        let err = publish(data, None, |_, catalog| {
             let mut extra = catalog.entries[1].clone();
             extra.name = "extra".into();
             catalog.entries[0].bundle_signature_json = extra.bundle_signature_json.clone();
@@ -442,19 +488,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn catalog_withdrawal_count_fits_the_signed_envelope() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let data = home.path();
-        let cid = |i| {
-            cid::Cid::new_v1(
-                0x55,
-                cid::multihash::Multihash::wrap(0x12, &[i; 32]).unwrap(),
-            )
-            .to_string()
-        };
-        let catalog = publish(data, |key, catalog| {
-            for i in 0..64 {
+    fn cid(i: u8) -> String {
+        cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::wrap(0x12, &[i; 32]).unwrap(),
+        )
+        .to_string()
+    }
+
+    fn publish_withdrawals(data: &Path, count: u8) -> Result<AppCatalogPayload> {
+        publish(data, None, |key, catalog| {
+            for i in 0..count {
                 catalog
                     .revocations
                     .push(crate::bundle_start_tests::withdrawal(
@@ -463,7 +507,63 @@ mod tests {
                     ));
             }
             Ok(None)
-        })?;
+        })
+    }
+
+    #[test]
+    fn retry_interrupted_64th_revocation_preserves_signed_catalog() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish_withdrawals(data, 63)?;
+        let before = catalog_bytes(data)?.unwrap();
+        let state = data.join("publisher/catalog-state.json");
+        let withdraw = || publish_catalog_revocation(data, &cid(63), "Withdrawn");
+        interrupt_after_private_write(data);
+        assert_eq!(
+            withdraw().unwrap_err().to_string(),
+            "interrupted after private write"
+        );
+        assert_eq!(catalog_bytes(data)?.unwrap(), before);
+        let saved = fs::read(&state)?;
+        let committed: CatalogState = serde_json::from_slice(&saved)?;
+        let signed = serde_json::to_vec(&committed.envelope)?;
+
+        // Recover the missing public write, then repeat with both files current.
+        for _ in 0..2 {
+            let catalog = withdraw()?;
+            assert_eq!(catalog.sequence, committed.sequence);
+            assert_eq!(catalog.revocations.len(), 64);
+            assert_eq!(
+                verify_revocation_envelope(&catalog.revocations[63])?.revoked_cid,
+                cid(63)
+            );
+            assert_eq!(catalog_bytes(data)?.unwrap(), signed);
+            assert_eq!(fs::read(&state)?, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_reason_replaces_the_existing_withdrawal() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish_catalog_revocation(data, CID_A, "Withdrawn")?;
+        publish_catalog_revocation(data, CID_A, "Superseded")?;
+        let catalog = verify_catalog_envelope(&catalog_bytes(data)?.unwrap())?;
+        assert_eq!(catalog.sequence, 2);
+        assert_eq!(catalog.revocations.len(), 1);
+        let notice = verify_revocation_envelope(&catalog.revocations[0])?;
+        assert_eq!(notice.revoked_cid, CID_A);
+        assert_eq!(notice.sequence, 2);
+        assert_eq!(notice.reason, "Superseded");
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_withdrawal_count_fits_the_signed_envelope() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let catalog = publish_withdrawals(data, 64)?;
         assert_eq!(catalog.revocations.len(), 64);
         let err = publish_catalog_revocation(data, &cid(64), "Withdrawn").unwrap_err();
         assert_eq!(err.to_string(), "Too many withdrawals");

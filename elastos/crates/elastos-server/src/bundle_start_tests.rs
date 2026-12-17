@@ -11500,6 +11500,8 @@ fn app_catalog_checks_signer_and_each_revocation() -> anyhow::Result<()> {
     payload["sequence"] = json!(1);
     payload["revocations"] = json!([withdrawal(&other, cid)]);
     assert!(check(&payload).is_err());
+    payload["revocations"] = json!([withdrawal(&publisher, cid), withdrawal(&publisher, cid)]);
+    assert!(check(&payload).is_err());
     payload["revocations"] = json!([withdrawal(&publisher, cid)]);
     check(&payload)?;
     payload["revocations"][0]["signatures"][0]["sig"] = json!("bad");
@@ -11516,6 +11518,7 @@ fn app_catalog_checks_signer_and_each_revocation() -> anyhow::Result<()> {
     for (field, bad) in [
         ("version", json!("1")),
         ("bundle_cid", json!("bad")),
+        ("archive_sha256", json!("A".repeat(64))),
         ("requires_cids", json!(["bad"])),
         ("extra", json!(true)),
     ] {

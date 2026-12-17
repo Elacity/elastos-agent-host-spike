@@ -119,10 +119,13 @@ mod app_catalog {
         assert!(text(&missing).contains("--reason"));
         let invalid = command(home, &["catalog", "revoke", "bad-cid", "--reason", "test"]);
         assert!(!invalid.status.success(), "{}", text(&invalid));
-        let out = command(
-            home,
-            &["catalog", "revoke", &cid, "--reason", "old release"],
-        );
+        let revoke = || {
+            command(
+                home,
+                &["catalog", "revoke", &cid, "--reason", "old release"],
+            )
+        };
+        let out = revoke();
         assert!(out.status.success(), "{}", text(&out));
         let catalog: AppCatalogPayload = serde_json::from_slice(&out.stdout)?;
         assert_eq!(catalog.sequence, 2);
@@ -132,6 +135,9 @@ mod app_catalog {
         let notice: serde_json::Value = serde_json::from_slice(&payload)?;
         assert_eq!(notice["revoked_cid"], cid);
         assert_eq!(notice["reason"], "old release");
+        let retry = revoke();
+        assert!(retry.status.success(), "{}", text(&retry));
+        assert_eq!(retry.stdout, out.stdout);
         Ok(())
     }
 
