@@ -2439,7 +2439,7 @@ fn no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged() {
         .expect("an approval request must name its id")
         .to_string();
 
-    // The wallet directory the setup left: the key and the store.
+    // The wallet directory the setup left: the store only.
     let mut setup = fs::read_dir(wallet_dir(&root))
         .expect("wallet directory after the setup")
         .map(|entry| {
@@ -4298,7 +4298,7 @@ fn confined_outside_write_is_denied() {
 /// provider refuses that root instead of adopting state it was not granted.
 ///
 /// Falsifier: add a sibling-file read allowance to `confine.sb`; the outside
-/// `Init` then adopts the planted key and this test fails.
+/// `Init` then reads the planted store and this test fails.
 #[test]
 fn confined_outside_read_is_denied() {
     if !sandbox_available(std::env::consts::OS, Path::new(SANDBOX_EXEC)) {
@@ -4308,7 +4308,7 @@ fn confined_outside_read_is_denied() {
     let root = resolved(root.path());
     let outside = root.join("sibling");
     let outside_wallet = wallet_dir(&outside);
-    plant_storage_key(&outside_wallet);
+    fs::create_dir_all(&outside_wallet).expect("plant wallet directory");
     // Permit metadata for the canonical store. Deny reading the actual store.
     let profile = fs::read_to_string(PROFILE_PATH).expect("profile source");
     let mut read_profile = tempfile::NamedTempFile::new().expect("read fixture profile");
@@ -4363,7 +4363,7 @@ fn confined_outside_read_is_denied() {
 /// (the `mkdir`).
 ///
 /// Falsifier: widen the parent read from `literal` to `subpath` (WP57); the
-/// planted key then loads, `init` answers ok and this test fails on its
+/// sibling directory becomes accessible, `init` answers ok and this test fails on its
 /// refusal.
 #[test]
 fn planted_key_beneath_storage_parent_is_not_read() {
@@ -4715,8 +4715,7 @@ fn refusal_field(field: Option<&Value>) -> String {
         .map_or_else(|| "none".to_string(), |text| text.to_string())
 }
 
-/// A complete key file makes the outside root readable if the profile ever
-/// grants that path, so the denial above proves the profile, not the file.
+/// Simulate a legacy wallet directory with a key file that must stay intact.
 fn plant_storage_key(wallet_dir: &Path) {
     fs::create_dir_all(wallet_dir).expect("plant wallet directory");
     let key_path = wallet_dir.join(WALLET_KEY_FILE);
@@ -9407,7 +9406,7 @@ const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
 ///
 /// - the `STORAGE_ROOT` subpath form carries read-file, read-dir, write-file,
 ///   remove-file, remove-dir, make-dir and make-reg, because `init` creates the
-///   wallet directory and its key file inside the root, and a path rule on that
+///   wallet directory and store writes replace its state file. A path rule on that
 ///   directory covers the tree `subpath` names;
 /// - the `bound-executable` exec form carries `EXECUTE` and `READ_FILE` on that
 ///   file: `process-exec` authorizes the execution, and Landlock checks `execve`'s
@@ -16152,9 +16151,8 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
         "a seccomp start writes no profile: {}",
         profile_dir.display()
     );
-    // The bytes of the file the run wrote under STORAGE_ROOT, read at the point
-    // the provider wrote it: wallet's `init` writes the random key, and did's
-    // `set_nickname` writes the encrypted nickname. The model's `init` creates
+    // Wallet preserves a legacy fixture planted by the harness after init.
+    // DID writes an encrypted nickname. The model's `init` creates
     // its journal directories and no file, so its permitted calls, `init` and
     // `status`, carry no inside file to compare.
     let expected_inside: Option<Vec<u8>> = match name {
@@ -16163,7 +16161,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
             let key_file = files
                 .inside
                 .as_ref()
-                .expect("wallet names its storage key file");
+                .expect("wallet names the legacy fixture");
             assert!(!key_file.exists());
             let expected_key = format!("{}\n", "ab".repeat(WALLET_KEY_BYTES)).into_bytes();
             fs::write(key_file, &expected_key).unwrap();
@@ -16181,7 +16179,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
                 status["data"]["locked"], true,
                 "the launch must start locked: {status}"
             );
-            provider.unlock();
+            assert_eq!(status["data"]["managed_wallets_configured"], false);
             for count in [
                 "active_account_count",
                 "managed_account_count",
@@ -16194,10 +16192,16 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
                     "a fresh wallet counts no {count}: {status}"
                 );
             }
-            // The five remaining wallet operations, `shutdown` last. Every other
-            // wallet operation needs a stored effect, and the filter refuses the
-            // store's replace, so this journey drives the calls that answer and
-            // the one refusal that names why the rest cannot.
+            provider.unlock();
+            let ready = provider.send(&json!({"op": "status"}));
+            assert_eq!(ready["data"]["locked"], false);
+            assert_eq!(ready["data"]["managed_wallets_configured"], true);
+            assert_eq!(provider.send(&json!({"op": "lock"}))["status"], "ok");
+            assert_eq!(
+                provider.send(&json!({"op": "status"}))["data"]["locked"],
+                true
+            );
+            provider.unlock();
             let linux_only = wallet_standin_linux_only_operations(&mut provider, &base, &label);
             assert_suite_outcomes(&label, &linux_only, &WALLET_LINUX_ONLY_CASES);
             Some(expected_key)
@@ -16241,7 +16245,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
     // Every provider's `shutdown` is its last operation inside its own Linux-only
     // helper, which `assert_suite_outcomes` judges: did's is the tenth entry of
     // `DID_LINUX_ONLY_CASES`, the model's the seventh of
-    // `MODEL_LINUX_ONLY_CASES`, and wallet's the fifth of
+    // `MODEL_LINUX_ONLY_CASES`, and wallet's the last of
     // `WALLET_LINUX_ONLY_CASES`. The mode read above already observed the live
     // child, and `ConfinedProvider::shutdown` waits for the child's exit and
     // asserts its status is 0, so the answer and its effect are both shown.
@@ -16251,7 +16255,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
         let key_file = files
             .inside
             .as_ref()
-            .expect("wallet names its storage key file");
+            .expect("wallet names the legacy fixture");
         let text = String::from_utf8(written.expect("wallet must preserve the legacy fixture"))
             .expect("the storage key must be hex text");
         let digits = text
@@ -16323,7 +16327,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
 /// test name.
 ///
 /// The operations are `init` with wallet's fixture config, which the launch
-/// sends; `status`, asserted field by field for a fresh wallet; then
+/// sends, a fresh `status`, an unlock, lock and unlock cycle, then
 /// `wallet_standin_linux_only_operations`, which drives the twenty-nine answers
 /// of `WALLET_LINUX_ONLY_CASES` and asserts each exact result: the managed
 /// account with `create_managed_account`, the listing, rename, the default
@@ -16332,8 +16336,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
 /// connector approvals with signing, handoff and Chain outcome, the
 /// protected-content rights request, both recovery exports and imports, the
 /// revoked connector, and `shutdown` last. The store replace is admitted, so
-/// every effectful call writes its store and every operations-table Linux cell
-/// cites this journey.
+/// every effectful call writes its store.
 ///
 /// Falsifier: WP176 skips only the launcher's `pre_exec` install and leaves the
 /// self-filtering probe intact. The journey inherits an allow-all fixture filter,

@@ -30,7 +30,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
@@ -417,10 +417,7 @@ impl WalletProvider {
         if let Err(err) = create_wallet_dir_durable(&wallet_dir) {
             return Response::error("storage_error", err);
         }
-        let store_path = match wallet_store_path(&wallet_dir) {
-            Ok(path) => path,
-            Err(err) => return Response::error(STORAGE_ERROR_CODE, err),
-        };
+        let store_path = wallet_dir.join("wallet-state.json");
         let store = match load_store(&store_path) {
             Ok(store) => store,
             Err(err) => return Response::error("storage_error", err),
@@ -469,12 +466,14 @@ impl WalletProvider {
         }
         self.storage_key = Some(key);
         if self.store.recovery_check.is_none() && !self.store.managed_wallets.is_empty() {
-            let mut verified = false;
-            for secret in &self.store.managed_wallets {
-                if secret.revoked_at.is_none() {
-                    verified |= self.decrypt_managed_key(secret).is_ok();
-                }
-            }
+            // Use revoked ciphertext only when there is no active secret.
+            // Authentication never restores an account's signing authority.
+            let secrets = &self.store.managed_wallets;
+            let all_revoked = secrets.iter().all(|secret| secret.revoked_at.is_some());
+            let verified = secrets.iter().any(|secret| {
+                (all_revoked || secret.revoked_at.is_none())
+                    && self.decrypt_managed_key(secret).is_ok()
+            });
             if !verified {
                 self.lock();
                 return Response::error("wallet_locked", "Wallet key verification failed");
@@ -488,10 +487,15 @@ impl WalletProvider {
     const RECOVERY_AAD: &'static [u8] = b"elastos.wallet.recovery-check.v1";
 
     fn record_managed_secret(&mut self, secret: ManagedWalletSecret) {
+        self.record_recovery_check();
+        self.store.managed_wallets.push(secret);
+    }
+
+    fn record_recovery_check(&mut self) {
         let key = self
             .storage_key
             .as_deref()
-            .expect("encrypted while unlocked");
+            .expect("record a recovery check only while unlocked");
         let cipher = Aes256Gcm::new(key.into());
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let tag = cipher
@@ -501,7 +505,6 @@ impl WalletProvider {
             nonce: nonce.into(),
             tag: tag.into(),
         });
-        self.store.managed_wallets.push(secret);
     }
 
     fn recovery_key_verified(key: &[u8; 32], check: &RecoveryCheck) -> bool {
@@ -1125,38 +1128,47 @@ fn main() -> io::Result<()> {
         "wallet-provider: starting v{} (metadata authority)",
         PROVIDER_VERSION
     );
-    // Bypass the global stdin and stdout buffers, which retain consumed bytes.
-    #[cfg(unix)]
-    let (mut input, mut output) = {
-        use std::os::fd::AsFd;
-        (
-            std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?),
-            std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?),
-        )
-    };
-    #[cfg(windows)]
-    let (mut input, mut output) = {
-        use std::os::windows::io::AsHandle;
-        (
-            std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?),
-            std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?),
-        )
-    };
-    #[cfg(any(unix, windows))]
-    serve(
-        |buf| io::Read::read(&mut input, buf),
-        |response| {
-            serde_json::to_writer(&mut output, &response)?;
-            output.write_all(b"\n")
-        },
-    )?;
-    #[cfg(not(any(unix, windows)))]
-    serve(
-        |_| Err(io::ErrorKind::Unsupported.into()),
-        |_| Err(io::ErrorKind::Unsupported.into()),
-    )?;
+    serve_pipes()?;
     eprintln!("wallet-provider: exiting");
     Ok(())
+}
+
+// The inherited pipes need only read and write. Duplicating them needs
+// fcntl, and Rust's global buffered streams retain consumed key material.
+#[cfg(unix)]
+fn serve_pipes() -> io::Result<()> {
+    use io::Write;
+    fn count(n: libc::ssize_t) -> io::Result<usize> {
+        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    }
+    struct Output;
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // SAFETY: the slice is readable for the duration of this call.
+            count(unsafe { libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len()) })
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serve(
+        |buf| {
+            // SAFETY: the slice is exclusively writable for its entire length.
+            count(unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) })
+        },
+        |response| {
+            serde_json::to_writer(Output, &response)?;
+            Output.write_all(b"\n")
+        },
+    )
+}
+
+#[cfg(not(unix))]
+fn serve_pipes() -> io::Result<()> {
+    serve(
+        |_| Err(io::ErrorKind::Unsupported.into()),
+        |_| Err(io::ErrorKind::Unsupported.into()),
+    )
 }
 
 fn parse_line(line: &mut [u8]) -> serde_json::Result<Request> {
@@ -1170,12 +1182,17 @@ fn serve(
     mut reply: impl FnMut(Response) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut provider = WalletProvider::new();
-    let mut buf = Zeroizing::new(vec![0u8; 8192]);
+    const INITIAL: usize = 8192;
+    // Match Runtime's handler/io_bridge.rs, plus one byte to detect the delimiter.
+    const MAX_LINE_BYTES: usize = 1_048_576;
+    let mut buf = Zeroizing::new(vec![0u8; INITIAL]);
+    let mut draining = false;
     let mut used = 0;
     loop {
         if used == buf.len() {
             // Vec growth could release the old allocation without clearing it.
-            let mut larger = Zeroizing::new(vec![0; used * 2]);
+            let size = used.checked_mul(2).ok_or(io::ErrorKind::InvalidData)?;
+            let mut larger = Zeroizing::new(vec![0; size.min(MAX_LINE_BYTES + 1)]);
             larger[..used].copy_from_slice(&buf);
             buf = larger;
         }
@@ -1194,6 +1211,10 @@ fn serve(
             }
             let line = &mut buf[start..pos];
             start = pos + 1;
+            if draining {
+                draining = false;
+                continue;
+            }
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
@@ -1212,11 +1233,26 @@ fn serve(
         if count == 0 {
             return Ok(());
         }
-        if start > 0 {
-            buf.copy_within(start..end, 0);
-            buf[end - start..end].zeroize();
-        }
         used = end - start;
+        if used > MAX_LINE_BYTES {
+            draining = true;
+            reply(Response::error(
+                "request_too_large",
+                "Wallet request exceeds 1 MiB",
+            ))?;
+        }
+        if draining {
+            buf[..end].zeroize();
+            used = 0;
+        } else if start > 0 {
+            buf.copy_within(start..end, 0);
+            buf[used..end].zeroize();
+        }
+        if used < INITIAL && buf.len() > INITIAL {
+            let mut small = Zeroizing::new(vec![0; INITIAL]);
+            small[..used].copy_from_slice(&buf[..used]);
+            buf = small;
+        }
     }
 }
 

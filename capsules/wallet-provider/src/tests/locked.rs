@@ -121,12 +121,25 @@ fn locked() -> (tempfile::TempDir, WalletProvider, LinkedAccount) {
 
 #[test]
 fn locked_account_reports_wallet_locked() {
-    let (_dir, wallet, _) = locked();
+    let (_dir, mut wallet, _) = locked();
     let Response::Ok { data: Some(data) } = wallet.accounts(OWNER, false) else {
         panic!("list")
     };
     assert_eq!(data["accounts"][0]["signing_status"], "wallet_locked");
     assert_eq!(data["accounts"][0]["signing_available"], false);
+    for locked in [true, false, true] {
+        if locked {
+            wallet.lock();
+        } else {
+            unlock_fixture(&mut wallet);
+        }
+        let Response::Ok { data: Some(status) } = wallet.status() else {
+            panic!("status")
+        };
+        assert_eq!(status["managed_account_count"], 1);
+        assert_eq!(status["managed_wallets_configured"], !locked);
+        assert_eq!(status["locked"], locked);
+    }
 }
 
 #[test]
@@ -195,39 +208,18 @@ fn locked_export_key_precedes_lookup() {
 }
 
 #[test]
-fn legacy_store_is_read_and_updated_in_place() {
+fn init_ignores_unrelated_files_beside_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let mut wallet = init_provider(dir.path());
     let account = create(&mut wallet, true);
     let state = wallet.store_path.clone().unwrap();
     assert!(state.ends_with("wallet-state.json"));
-    let legacy = state.with_file_name("wallet-store.json");
-    fs::rename(&state, &legacy).unwrap();
+    let unrelated = state.with_file_name("unrelated.json");
+    fs::write(&unrelated, b"unrelated").unwrap();
     assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
-    assert_code(wallet.unlock("ff".repeat(32).into()), "wallet_locked");
     unlock_fixture(&mut wallet);
     assert!(wallet.managed_signing_key_for_account(&account).is_ok());
-    let added = create(&mut wallet, true);
-    assert!(!state.exists());
-    assert!(init_provider(dir.path())
-        .managed_signing_key_for_account(&added)
-        .is_ok());
-}
-
-#[test]
-fn init_refuses_ambiguous_store_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut wallet = init_provider(dir.path());
-    create(&mut wallet, true);
-    let state = wallet.store_path.clone().unwrap();
-    let legacy = state.with_file_name("wallet-store.json");
-    fs::copy(&state, &legacy).unwrap();
-    assert_code(
-        wallet.init(json!({"base_path":dir.path()})),
-        "storage_error",
-    );
-    assert!(wallet.store_path.is_none() && wallet.storage_key.is_none());
-    assert_eq!(fs::read(state).unwrap(), fs::read(legacy).unwrap());
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
 }
 
 #[test]
@@ -236,11 +228,6 @@ fn canonical_store_returns_inspection_error() {
     let file = dir.path().join("file");
     fs::write(&file, b"").unwrap();
     let state = file.join("wallet-state.json");
-    let inspect_error = fs::symlink_metadata(file.join("wallet-store.json")).unwrap_err();
-    assert_eq!(
-        wallet_store_path(&file).unwrap_err(),
-        format!("failed to inspect wallet store: {inspect_error}")
-    );
     let error = fs::symlink_metadata(&state).unwrap_err();
     assert_eq!(
         load_store(&state).unwrap_err(),
@@ -326,6 +313,9 @@ fn pipe_clears_consumed_unlock_lines_before_next_read() {
     serve(
         |buf| {
             assert!(buf.iter().all(|b| *b == 0));
+            if input.is_empty() {
+                assert_eq!(buf.len(), 8192);
+            }
             let n = input.len().min(buf.len());
             buf[..n].copy_from_slice(&input.as_bytes()[..n]);
             input.drain(..n);
@@ -358,32 +348,22 @@ fn parse_wipes_the_line_before_dispatch_even_on_error() {
 
 #[test]
 fn gcm_backends_enable_zeroize_in_the_binary() {
-    // GHASH clears temporary keys inside its constructor. It exposes no
-    // ZeroizeOnDrop marker, so check resolved production features directly.
-    let tree = std::process::Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "tree",
-            "--locked",
-            "--offline",
-            "--edges=normal",
-            "--prefix=none",
-        ])
-        .args(["--format", "{lib} {f}"])
-        .output()
-        .unwrap();
-    assert!(
-        tree.status.success(),
-        "{}",
-        String::from_utf8_lossy(&tree.stderr)
-    );
-    let graph = String::from_utf8(tree.stdout).unwrap();
-    for name in ["aes_gcm", "aes", "ghash", "polyval"] {
-        let features = graph.lines().filter_map(|line| line.split_once(' '));
+    // GHASH has no ZeroizeOnDrop marker. Pin the direct feature requests
+    // in the binary's dependency section even when tests run without Cargo.
+    let dependencies = include_str!("../../Cargo.toml")
+        .split_once("[dependencies]\n")
+        .unwrap()
+        .1
+        .split_once("\n[")
+        .unwrap()
+        .0;
+    for name in ["aes-gcm", "aes", "ghash", "polyval"] {
         assert!(
-            features
-                .filter(|(lib, _)| *lib == name)
-                .any(|(_, list)| list.split([',', ' ']).any(|f| f == "zeroize")),
+            dependencies.lines().any(|line| {
+                let declaration = line.split('#').next().unwrap();
+                declaration.starts_with(&format!("{name} = "))
+                    && declaration.contains(r#"features = ["zeroize"]"#)
+            }),
             "{name} needs zeroize in the provider binary"
         );
     }
@@ -447,5 +427,193 @@ fn single_and_batch_recovery_messages_wipe_private_key_strings() {
     assert_eq!(entries(&input), [0, 0]);
     for entry in set["keys"].as_array().unwrap() {
         assert_eq!(entry["recovery_key"]["private_key_hex"], "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_serves_with_only_inherited_descriptors() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "WALLET_TEST_INHERITED_FDS";
+    if std::env::var_os(CHILD).is_some() {
+        // Restrict only this child, after the loader and test harness have started.
+        let limit = libc::rlimit {
+            rlim_cur: 3,
+            rlim_max: 3,
+        };
+        // SAFETY: limit is a valid input and the child exits after this test.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        main().unwrap();
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::locked::provider_serves_with_only_inherited_descriptors",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"op\":\"status\"}\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"locked\":true"));
+}
+
+#[test]
+fn legacy_revoked_only_store_accepts_only_its_key_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    let account = create(&mut wallet, true);
+    assert!(wallet.revoke_account(OWNER, &account.account_id).is_ok());
+    wallet.store.recovery_check = None;
+    wallet.save().unwrap();
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert_code(wallet.unlock("ff".repeat(32).into()), "wallet_locked");
+    assert!(wallet.storage_key.is_none());
+    unlock_fixture(&mut wallet);
+    assert!(wallet
+        .managed_signing_key_for_account(&wallet.store.accounts[0])
+        .is_err());
+    assert!(!wallet
+        .export_managed_recovery_key(OWNER, &account.account_id)
+        .is_ok());
+    create(&mut wallet, true);
+}
+
+#[test]
+fn revoked_key_cannot_replace_unreadable_active_legacy_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    create(&mut wallet, true);
+    let revoked = create(&mut wallet, true);
+    assert!(wallet.revoke_account(OWNER, &revoked.account_id).is_ok());
+    wallet.store.recovery_check = None;
+    wallet.store.managed_wallets[0].ciphertext.clear();
+    wallet.save().unwrap();
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert_code(wallet.unlock("42".repeat(32).into()), "wallet_locked");
+    assert!(wallet.storage_key.is_none());
+}
+
+#[test]
+fn revoking_unlocked_legacy_account_persists_recovery_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    let account = create(&mut wallet, true);
+    wallet.store.recovery_check = None;
+    wallet.save().unwrap();
+    let mut wallet = init_provider(dir.path());
+    assert!(wallet.revoke_account(OWNER, &account.account_id).is_ok());
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert!(wallet.store.recovery_check.is_some());
+    assert_code(wallet.unlock("ff".repeat(32).into()), "wallet_locked");
+    unlock_fixture(&mut wallet);
+}
+
+#[test]
+fn pipe_limits_lines_and_recovers_at_next_newline() {
+    use std::io::Read;
+    let status = r#"{"op":"status"}"#;
+    let lines = format!(
+        "{}{status}\n{}{{\"op\":\"shutdown\"}}\n{status}",
+        " ".repeat(1_048_576 - status.len()),
+        " ".repeat(1_048_577)
+    );
+    let mut input = lines.as_bytes();
+    let mut replies = Vec::new();
+    serve(
+        |buf| input.read(buf),
+        |response| {
+            replies.push(response);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(replies.remove(0).is_ok());
+    assert_code(replies.remove(0), "request_too_large");
+    assert!(replies.remove(0).is_ok());
+}
+
+#[test]
+fn export_set_wipes_temporary_keys_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    create(&mut wallet, true);
+    create(&mut wallet, true);
+    WIPED_KEYS.set(0);
+    let response = wallet.export_managed_recovery_set(OWNER);
+    assert!(response.is_ok());
+    assert_eq!(WIPED_KEYS.get(), 2);
+}
+
+#[test]
+fn contract_export_wipes_result_before_returning_encoded_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    let account = create(&mut wallet, true);
+    let request = wallet_request(
+        &wallet_context(OWNER, "wallet"),
+        WalletProviderOperationV2::ExportManagedRecoveryKey {
+            account_id: account.account_id,
+        },
+    );
+    WIPED_KEYS.set(0);
+    let Response::Ok { data: Some(data) } = decode_and_handle_outer(
+        &mut wallet,
+        json!({
+            "op":"wallet_contract", "request":request, "_runtime_invocation":runtime_invocation_envelope()
+        }),
+    ) else {
+        panic!("contract export")
+    };
+    assert_eq!(
+        data["result"]["data"]["private_key_hex"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(WIPED_KEYS.get(), 1);
+}
+
+#[test]
+fn contract_import_wipes_decoded_single_and_batch_keys_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    create(&mut wallet, true);
+    let Response::Ok {
+        data: Some(mut data),
+    } = wallet.export_managed_recovery_set(OWNER)
+    else {
+        panic!("set")
+    };
+    let recovery_set: ManagedRecoverySetV1 = serde_json::from_value(data.0.take()).unwrap();
+    for operation in [
+        WalletProviderOperationV2::ImportManagedRecoveryKey {
+            recovery_key: recovery_set.keys[0].recovery_key.clone(),
+            label: None,
+        },
+        WalletProviderOperationV2::ImportManagedRecoverySet { recovery_set },
+    ] {
+        let target = tempfile::tempdir().unwrap();
+        let mut provider = init_provider(target.path());
+        WIPED_KEYS.set(0);
+        assert!(invoke_wallet(&mut provider, OWNER, "wallet", operation).is_ok());
+        // The outer JSON and the decoded contract each own one key.
+        assert_eq!(WIPED_KEYS.get(), 2);
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -8,27 +8,6 @@ use std::path::Path;
 const MAX_WALLET_STORE_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 const MAX_WALLET_STORAGE_KEY_BYTES: usize = 128;
-
-// A legacy store stays at its original path for both reads and writes.
-// Count even dangling symlinks as entries. The loader checks file type.
-pub(super) fn wallet_store_path(dir: &Path) -> Result<PathBuf, String> {
-    fn present(path: &Path) -> Result<bool, String> {
-        match fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(format!("failed to inspect wallet store: {err}")),
-        }
-    }
-    let state = dir.join("wallet-state.json");
-    let legacy = dir.join("wallet-store.json");
-    if !present(&legacy)? {
-        return Ok(state);
-    }
-    if present(&state)? {
-        return Err("Cannot select a unique wallet store".into());
-    }
-    Ok(legacy)
-}
 
 pub(super) fn load_store(path: &Path) -> Result<WalletStore, String> {
     Ok(load_store_if_present(path)?.unwrap_or_default())

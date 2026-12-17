@@ -29,10 +29,12 @@ sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 sha3 = "0.10"
 zeroize = { version = "1", features = ["serde"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 agent-conformance = { path = "../../lab/agent-conformance" }
 elastos-identity = { path = "../../elastos/crates/elastos-identity" }
-libc = "0.2"
 tempfile = "3"
 
 [profile.release]

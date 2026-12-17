@@ -48,7 +48,7 @@ holds that rule for encoded names.
 | `(allow file-read* (literal "/"))` | The kernel resolves every absolute path through the root directory. |
 | `(allow sysctl-read)` | The loader and the allocator read kernel facts at startup. |
 | `(allow file-read* (literal (param "STORAGE_PARENT")))` | Inspect the existing parent, and publish the parent entry of each directory the provider creates in it. |
-| `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))` | One grant owns all account, key, challenge and approval state under the wallet directory. |
+| `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))` | The provider stores accounts, encrypted signing keys, challenges and approvals in the wallet directory. |
 
 One rule, `profile_allow_table_problems`, under the test
 `every_confinement_document_lists_its_profiles_allow_rules`, holds the listed
@@ -500,14 +500,19 @@ or `none: needs no declared right` names no granted resource, so it has no
 outside case, and its cell cites only the test that shows the answer and that
 test's falsifier. The startup grants stay in "What the profile allows".
 
-This table records the wallet provider's Linux half beside its macOS half. Every
-Linux cell starts `enforced on the recorded Linux host:` and cites the wallet
-journey,
+The provider reads and writes its inherited pipes directly. Runtime supplies
+the storage key through the private `unlock` request. The provider starts
+locked, leaves any legacy `wallet-key.hex` untouched and clears the key on
+lock, shutdown or reinitialization. It limits each input line to 1 MiB.
+
+The Linux cells for `unlock` and `lock` remain `designed, not enforced`.
+Each previously verified Linux cell starts `enforced on the recorded Linux host:`
+and cites the wallet journey,
 `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list`,
 which drives twenty-nine wallet answers under the filter and asserts each
 answer exactly; a `storage` row also cites the wallet file row,
 `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root`,
-for the same file refused outside `STORAGE_ROOT`. Five operations answer more
+for the same file refused outside `STORAGE_ROOT`. Three operations answer more
 than once in the journey: `challenge` twice for the EOA and ERC-1271 proofs,
 `request_approval` three times for the approved, rejected and connector
 requests, and `link_verified_account` twice for the proof account and the
@@ -528,15 +533,15 @@ failure answers `invalid_request`; it is not an operation and gets no row.
 
 | Operation | Inputs | Outputs | Right | Effect | macOS rule and test | Linux |
 | --- | --- | --- | --- | --- | --- | --- |
-| init | `op`, `config` | ok: `status`, `data` (`provider`, `protocol_version`, `storage_configured`, `managed_wallets_configured`, `locked`, `pre_v2_approvals_rejected`). error: `status`, `code`, `message`. | `storage` | Starts locked. Uses `wallet-state.json` under `STORAGE_ROOT` for new wallets, keeps a lone `wallet-store.json` in place and refuses a root with both names. `tests/confine.rs::confined_outside_read_is_denied` checks the store boundary. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::confined_provider_serves_wallet_operations_under_its_root` shows this call creating the wallet directory under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: the read half of `tests/confine.rs::planted_key_beneath_storage_parent_is_not_read` shows a complete key beneath `STORAGE_PARENT` unread, so this call refuses that base, and its removal is WP57; the write half is the `<STORAGE_PARENT>/Fresh` case of `tests/confine.rs::confined_outside_write_is_denied`, whose removal is WP65. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
+| init | `op`, `config` | ok: `status`, `data` (`provider`, `protocol_version`, `storage_configured`, `managed_wallets_configured`, `locked`, `pre_v2_approvals_rejected`). error: `status`, `code`, `message`. | `storage` | Starts locked. Loads `wallet-state.json` under `STORAGE_ROOT`. `tests/confine.rs::confined_outside_read_is_denied` checks the store boundary. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::confined_provider_serves_wallet_operations_under_its_root` shows this call creating the wallet directory under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: the read half of `tests/confine.rs::planted_key_beneath_storage_parent_is_not_read` shows this call refusing a sibling base beneath `STORAGE_PARENT`, and its removal is WP57; the write half is the `<STORAGE_PARENT>/Fresh` case of `tests/confine.rs::confined_outside_write_is_denied`, whose removal is WP65. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
 | status | `op` | ok: `status`, `data` (`provider`, `version`, `protocol_version`, `storage_configured`, `managed_wallets_configured`, `locked`, `active_account_count`, `managed_account_count`, `pending_challenge_count`, `pending_bitcoin_challenge_count`, `pending_approval_count`, `supported_operations`). error: `status`, `code`, `message`. | none: needs no declared right | counts in-memory state; no named test shows a file read or write for this call. | `tests/confine.rs::confined_provider_serves_wallet_operations_under_its_root` shows the answer; `tests/confine.rs::no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged` shows the wallet directory after the setup is the same after this call, and WP139 and WP140, which plant in this call, are its falsifiers. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` |
-| unlock | `op`, `storage_key_hex` | ok: `{"status":"ok"}` only. error: `status`, `code`, `message`. | none: needs no declared right | Checks the stored recovery tag whenever present. Older wallets with managed secrets require a readable active secret. Each signing operation verifies its own account. | `src/main.rs::wallet_lock_cycle` | designed, not enforced |
+| unlock | `op`, `storage_key_hex` | ok: `{"status":"ok"}` only. error: `status`, `code`, `message`. | none: needs no declared right | Checks the stored recovery tag whenever present. Without a tag, verifies a managed secret if any exist. Only a wallet with all secrets revoked can use a revoked secret for this check. Revocation still prevents signing. | `src/main.rs::wallet_lock_cycle` | designed, not enforced |
 | lock | `op` | ok: `{"status":"ok"}` only. error: `status`, `code`, `message`. | none: needs no declared right | Clears the storage key and keeps account metadata available. | `src/main.rs::wallet_lock_cycle` | designed, not enforced |
 | shutdown | `op` | ok: `{"status":"ok"}` only. error: `status`, `code`, `message`. | none: needs no declared right | Clears the storage key, answers and exits. | `tests/confine.rs::bound_copy_serves_under_profile` shows the answer and a clean exit; `tests/confine.rs::no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged` shows the wallet directory after the setup is the same after this call, and WP145, which fails the final compare after this call, is its falsifier. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` |
 | wallet_contract list_accounts | `op`, `request` (`kind: list_accounts`, `params` (`include_revoked`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | none: needs no declared right | reads the in-memory store loaded at `init`; no named test shows a file read or write for this call. | `tests/confine.rs::confined_provider_serves_wallet_operations_under_its_root` shows the listing after `create_managed_account`; the store read belongs to `init`; `tests/confine.rs::no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged` shows the wallet directory after the setup is the same after this call, and the only registered plants for this test are `WP139` and `WP140` in `status` and `WP145` in `shutdown`, so a regression in this call alone fails the test with no plant of its own. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` |
 | wallet_contract create_managed_account | `op`, `request` (`kind: create_managed_account`, `params` (`chain_namespace`, `label`, `create_new`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | `storage` | writes the account and its encrypted managed key into `wallet-state.json` under `STORAGE_ROOT`; `tests/confine.rs::confined_provider_serves_wallet_operations_under_its_root` shows the account in the store under the root. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::confined_provider_serves_wallet_operations_under_its_root` shows this call writing the account and its key under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: `tests/confine.rs::account_operations_beneath_storage_parent_are_refused` shows this call refused with `not_initialized` after `Init` for a base beneath `STORAGE_PARENT` refused, and nothing created beside it, and its removal is WP88. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
 | wallet_contract link_verified_account | `op`, `request` (`kind: link_verified_account`, `params` (`proof_binding_id`, `chain_namespace`, `address`, `proof_type`, `label`, `provider_id`, `wallet_peer_name`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | `storage` | writes the account into `wallet-state.json` under `STORAGE_ROOT`; `tests/confine.rs::evm_proofs_and_link_persist_under_storage_root` shows the linked account with its proof binding in `list_accounts` after a restart. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::evm_proofs_and_link_persist_under_storage_root` shows this call writing the account and its proof binding under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: `tests/confine.rs::account_operations_beneath_storage_parent_are_refused` shows this call refused with `not_initialized` after `Init` for a base beneath `STORAGE_PARENT` refused, and nothing created beside it, and its removal is WP88. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
-| wallet_contract revoke_account | `op`, `request` (`kind: revoke_account`, `params` (`account_id`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | `storage` | writes the revoked marker into `wallet-state.json` under `STORAGE_ROOT`; `src/tests/accounts.rs::revoke_account_hides_account_by_default` shows the answer that only a successful write returns. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::account_edits_persist_under_storage_root` shows this call writing the revoked marker under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: `tests/confine.rs::account_operations_beneath_storage_parent_are_refused` shows this call refused with `not_initialized` after `Init` for a base beneath `STORAGE_PARENT` refused, and nothing created beside it, and its removal is WP88. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
+| wallet_contract revoke_account | `op`, `request` (`kind: revoke_account`, `params` (`account_id`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | `storage` | writes the revoked marker into `wallet-state.json` under `STORAGE_ROOT`. An unlocked managed revocation also saves a missing recovery tag. `src/tests/accounts.rs::revoke_account_hides_account_by_default` shows the answer that only a successful write returns. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::account_edits_persist_under_storage_root` shows this call writing the revoked marker under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: `tests/confine.rs::account_operations_beneath_storage_parent_are_refused` shows this call refused with `not_initialized` after `Init` for a base beneath `STORAGE_PARENT` refused, and nothing created beside it, and its removal is WP88. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
 | wallet_contract rename_account | `op`, `request` (`kind: rename_account`, `params` (`account_id`, `label`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | `storage` | writes the label into `wallet-state.json` under `STORAGE_ROOT`; `src/tests/accounts.rs::rename_account_updates_active_label_only` shows the answer that only a successful write returns. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::account_edits_persist_under_storage_root` shows this call writing the new label under `STORAGE_ROOT`, and its removal is WP18. nearest outside refused: `tests/confine.rs::account_operations_beneath_storage_parent_are_refused` shows this call refused with `not_initialized` after `Init` for a base beneath `STORAGE_PARENT` refused, and nothing created beside it, and its removal is WP88. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
 | wallet_contract set_default_account | `op`, `request` (`kind: set_default_account`, `params` (`chain_namespace`, `intent`, `account_id`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | `storage` | writes the default entry into `wallet-state.json` under `STORAGE_ROOT`; `src/tests/accounts.rs::default_account_is_principal_scoped_and_drives_explicit_signature_requests` shows the default after a re-init. | The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. permitted: `tests/confine.rs::account_edits_persist_under_storage_root` shows the answer that only a successful write returns, and its removal is WP18. nearest outside refused: `tests/confine.rs::account_operations_beneath_storage_parent_are_refused` shows this call refused with `not_initialized` after `Init` for a base beneath `STORAGE_PARENT` refused, and nothing created beside it, and its removal is WP88. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_wallet_file_row_is_refused_outside_storage_root` |
 | wallet_contract default_account | `op`, `request` (`kind: default_account`, `params` (`chain_namespace`, `intent`)), `_runtime_invocation` | ok: `status`, `data` (`schema`, `protocol_version`, `request_id`, `operation`, `audit_id`, `lifecycle_id`, `session_binding`, `account_binding`, `approval_binding`, `result` from `WalletProviderResponseV2`), names only. error: `status`, `code`, `message`. | none: needs no declared right | looks up the in-memory store loaded at `init`; no named test shows a file read or write for this call. | `tests/confine.rs::account_edits_persist_under_storage_root` shows the answer after `set_default_account`; the store read belongs to `init`; `tests/confine.rs::no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged` shows the wallet directory after the setup is the same after this call, and the only registered plants for this test are `WP139` and `WP140` in `status` and `WP145` in `shutdown`, so a regression in this call alone fails the test with no plant of its own. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_wallet_journey_runs_under_the_seccomp_allow_list` |
@@ -594,12 +599,10 @@ other call. On a real Linux host the wallet provider starts under that filter
 and the four denied calls answer the filter's own marker there, as
 `CONFINEMENT-LINUX.md` records with its host, kernel and per-call answers. The
 Landlock file row has a recorded run there too.
-`linux_wallet_journey_runs_under_the_seccomp_allow_list` drives every wallet
-operation under that filter and asserts each answer exactly, from
-`create_managed_account` through `shutdown`, so the operations table records
-twenty-nine answers and no cell stays at `designed, not enforced`. That is the
-whole Linux claim: namespaces, capability dropping and every other row of the
-contract remain unbuilt, so `linux` stays out of `DECLARED_CONFINED_OS`.
+The recorded `linux_wallet_journey_runs_under_the_seccomp_allow_list` run
+covers twenty-nine answers from `create_managed_account` through `shutdown`.
+It predates the lock controls. Namespaces and capability dropping remain
+outside this proof, so `linux` stays out of `DECLARED_CONFINED_OS`.
 `both_file_profiles_bind_one_storage_parameter_contract` reads the three oracles
 and supplies contract evidence, not Linux execution evidence.
 
@@ -608,8 +611,8 @@ and supplies contract evidence, not Linux execution evidence.
 `tests/confine.rs` builds the provider and runs it under this profile:
 
 - `confined_provider_serves_wallet_operations_under_its_root` drives `Init`,
-  `status`, `CreateManagedAccount` and `ListAccounts` over the real protocol and
-  checks that the account and storage key land under the wallet root.
+  `unlock`, `status`, `CreateManagedAccount` and `ListAccounts` over the real
+  protocol. It checks the stored account and the absence of a plaintext key file.
 - `account_edits_persist_under_storage_root` drives `Init` and
   `create_managed_account`, then `rename_account`, `set_default_account`,
   `default_account` and `revoke_account`, each through `ok_data`. A second
@@ -625,9 +628,9 @@ and supplies contract evidence, not Linux execution evidence.
   precreated at `Fresh` or beneath it, so the walk reaches the granted parent
   and the first ungranted step is the `mkdir`; the refusal is the create step
   itself, the base stays absent and the next `status` answers ok.
-- `confined_outside_read_is_denied` plants a complete key in a sibling wallet.
+- `confined_outside_read_is_denied` plants `wallet-state.json` in a sibling wallet.
   It adds literal fixture directory reads and file metadata reads to a copy
-  of the single profile source. These grants let `Init` reach the key open;
+  of the single profile source. These grants let `Init` reach the store open;
   the test asserts that this open is the refused operation. The fixture adds
   neither file-content reads nor writes outside the wallet grant.
 - `planted_key_beneath_storage_parent_is_not_read` plants a complete key in a
@@ -635,8 +638,7 @@ and supplies contract evidence, not Linux execution evidence.
   sends `Init` for that sibling base. Under the real profile the provider
   answers `storage_error`, the planted bytes stay unchanged and no
   `wallet-state.json` appears beside them. The provider then answers `status`
-  and serves its own root; the key it writes there differs from the planted
-  one, so it never adopted the planted key. The parent read grants the
+  and serves its own root without creating a key file. The parent read grants the
   directory itself only, so widening it to `subpath` makes this test fail; the
   write half beneath the parent is the `<STORAGE_PARENT>/Fresh` case of
   `confined_outside_write_is_denied`, which is refused at its first write.
@@ -827,9 +829,9 @@ binding is the only difference between the two runs.
   this second exec path. The test reads no file and starts no process.
 - `file_profile_contract_rejects_a_non_canonical_token` builds the same
   passing fixture and appends
-  `(allow file-read* (literal (param "READ_FIXTURE_KEY")))`. The check refuses
+  `(allow file-read* (literal (param "READ_FIXTURE_ALTERNATE")))`. The check refuses
   it with a reason that names `fixture-provider` and
-  `non-canonical parameter token READ_FIXTURE_KEY`. The test reads no file.
+  `non-canonical parameter token READ_FIXTURE_ALTERNATE`. The test reads no file.
 - `file_profile_contract_reads_strings_and_comments_as_sandbox_exec_does`
   builds the passing fixture and appends
   `(deny file-read* (literal "/x;")) (allow default)` and
@@ -991,8 +993,8 @@ Falsifier procedure (run against a temporary edit, then restore the profile):
   `both_file_profiles_bind_one_storage_parameter_contract` fails.
 - `(allow default)` in place of `(deny default)` (WP04) makes the outside
   `Init` succeed, so the outside tests fail.
-- Append `(allow file-read* (literal (param "READ_FIXTURE_KEY")))` (WP24):
-  `confined_outside_read_is_denied` fails because reading the planted key
+- Append `(allow file-read* (literal (param "READ_FIXTURE_STORE")))` (WP24):
+  `confined_outside_read_is_denied` fails because reading the planted store
   lets `Init` succeed, and
   `both_file_profiles_bind_one_storage_parameter_contract` fails because the
   token is non-canonical.

@@ -521,6 +521,13 @@ impl WalletProvider {
         {
             secret.revoked_at = Some(now);
         }
+        // Persist the verified legacy key's check with the revocation.
+        if self.storage_key.is_some()
+            && self.store.recovery_check.is_none()
+            && is_managed_proof_type(&account.proof_type)
+        {
+            self.record_recovery_check();
+        }
         self.store.default_accounts.retain(|default| {
             !(default.principal_id == principal_id && default.account_id == account_id)
         });
