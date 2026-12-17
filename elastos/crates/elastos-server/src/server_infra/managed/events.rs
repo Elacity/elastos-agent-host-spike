@@ -147,7 +147,7 @@ impl Endpoint {
             .follow(home, true)
             .await?
             .context("Community subscription unavailable")?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         super::super::managed_tests::collaboration::restore_home_handoff().await;
         Ok(Subscription {
             session,
@@ -263,7 +263,7 @@ pub(super) async fn publish(
         browser_exit,
     };
     proxy::send(channel.get_mut(), snapshot(status)).await?;
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     super::super::managed_tests::collaboration::observe(service, carrier).await;
     loop {
         let mut byte = [0];

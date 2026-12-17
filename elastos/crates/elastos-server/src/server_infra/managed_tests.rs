@@ -3461,7 +3461,7 @@ async fn legacy_carrier_home() -> anyhow::Result<()> {
     let mut service = infra.carrier_service.unwrap();
     carrier::observe(&service, &infra.provider_registry).await;
     if let Some(mut collaboration) = infra.collaboration_service {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         collaboration::observe_home(
             &infra.provider_registry,
             &collaboration,
@@ -3764,7 +3764,7 @@ pub(super) mod carrier {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub(super) mod collaboration {
     use super::*;
     use elastos_runtime::provider::Provider;
@@ -3841,15 +3841,10 @@ pub(super) mod collaboration {
             .then(refusing_peer)
     }
 
-    pub(in crate::server_infra) fn shutdown_result(
-        result: anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        result?;
-        anyhow::ensure!(
-            !FIXTURE.try_with(|f| f.fail_shutdown).unwrap_or(false),
-            "fixture collaboration shutdown failed"
-        );
-        Ok(())
+    pub(in crate::server_infra) fn before_shutdown(service: &CollaborationRuntimeService) {
+        if FIXTURE.try_with(|f| f.fail_shutdown).unwrap_or(false) {
+            service.abort_worker_for_test();
+        }
     }
 
     tokio::task_local! { static FAIL_WITHDRAWAL: (); }
@@ -4066,7 +4061,7 @@ pub(super) mod collaboration {
             let (stream, peer) = UnixStream::pair().unwrap();
             let startup = admit(&root, &did, stream).unwrap();
             let mut command = home_command(&base, peer, PROBE);
-            if !control && std::env::var_os(RESTORE).is_some() {
+            if !control && !pending && std::env::var_os(RESTORE).is_some() {
                 command.env(RESTORE, "1");
             }
             let child = command
@@ -4228,6 +4223,7 @@ pub(super) mod collaboration {
         let path = dir.path().canonicalize().unwrap();
         let root = path.as_path();
         let did = configure(root).await;
+        let mut restart_addr = None;
         for number in [1, 2] {
             let generation = NonZeroU64::new(number).unwrap();
             let home = Peer { generation, ..HOME };
@@ -4286,9 +4282,12 @@ pub(super) mod collaboration {
                 let error = served.unwrap_err();
                 assert_eq!(
                     error.to_string(),
-                    "fixture collaboration shutdown failed",
+                    "collaboration worker failed during shutdown",
                     "{error:#}"
                 );
+                assert!(error
+                    .downcast_ref::<tokio::task::JoinError>()
+                    .is_some_and(tokio::task::JoinError::is_cancelled));
             } else {
                 served.unwrap();
             }
@@ -4302,11 +4301,16 @@ pub(super) mod collaboration {
             assert_eq!(report.endpoint.is_none(), pending);
             if let Some(addr) = report.endpoint {
                 carrier::wait_for_release(addr).await;
-                fs::write(
-                    root.join("config.toml"),
-                    format!("carrier_bind_addr = '{addr}'"),
-                )
-                .unwrap();
+                if number == 1 {
+                    restart_addr = Some(addr);
+                    fs::write(
+                        root.join("config.toml"),
+                        format!("carrier_bind_addr = '{addr}'"),
+                    )
+                    .unwrap();
+                } else {
+                    assert_eq!(Some(addr), restart_addr, "restart changed the listener");
+                }
             }
         }
     }

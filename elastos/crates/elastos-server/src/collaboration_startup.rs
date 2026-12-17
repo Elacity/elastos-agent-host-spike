@@ -486,6 +486,12 @@ impl CollaborationRuntimeService {
             && worker_presence.test_shares_core_with(port.test_core())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn abort_worker_for_test(&self) {
+        // Keep the handle so shutdown observes the failed join.
+        self.task.as_ref().expect("collaboration worker").abort();
+    }
+
     /// Cancel and join the exact worker before its Carrier handle is released.
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
         let _ = self.shutdown.send(true);
