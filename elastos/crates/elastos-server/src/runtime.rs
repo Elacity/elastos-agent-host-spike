@@ -5165,6 +5165,24 @@ impl Runtime {
             .map(|started| (started.handle, started.accepted))
     }
 
+    /// Admit an installed app without loading it or exposing its component bytes.
+    pub(crate) async fn admit_app_install(
+        &self,
+        data_dir: &Path,
+        cid: &str,
+    ) -> std::result::Result<(String, CapsuleManifest), BundleRefusal> {
+        let budget = bundle_admission::BUNDLE_WALK_BUDGET;
+        let root = self
+            .admit_bundle_closure(data_dir, cid, budget, false, |_| {})
+            .await?;
+        if root.starts.bus_contract() != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+            return Err(BundleRefusal::NotAComponent(
+                "App installation requires Bus v2".into(),
+            ));
+        }
+        Ok((root.accepted.signer_did, root.starts.manifest().clone()))
+    }
+
     /// Walk and admit `cid` and every bundle it pins, under one reading of
     /// trust and one shared walk budget. When `allow_content` is false, only a
     /// `BundleKind::Program` root is admitted.
