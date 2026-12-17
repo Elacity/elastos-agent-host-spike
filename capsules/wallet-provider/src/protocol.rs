@@ -10,9 +10,15 @@ where
 
 // The contract embeds opaque recovery keys in both single and batch messages.
 // Own the JSON until it is wiped or moved to the next guarded representation.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(transparent)]
 pub(super) struct WalletJson(pub(super) Value);
+
+impl<'de> Deserialize<'de> for WalletJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        elastos_wallet_contract::WipingJson::deserialize(d).map(|json| Self(json.into_value()))
+    }
+}
 
 impl std::fmt::Debug for WalletJson {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

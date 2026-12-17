@@ -1167,9 +1167,11 @@ fn serve_pipes() -> io::Result<()> {
 }
 
 fn parse_line(line: &mut [u8]) -> serde_json::Result<Request> {
-    let request = serde_json::from_slice(line);
+    // The internally tagged enum buffers fields until it sees the tag.
+    // Borrow them from a guarded tree, including escaped strings.
+    let document = serde_json::from_slice::<Zeroizing<WalletJson>>(line);
     line.zeroize();
-    request
+    Request::deserialize(&document?.0)
 }
 
 #[cfg(test)]

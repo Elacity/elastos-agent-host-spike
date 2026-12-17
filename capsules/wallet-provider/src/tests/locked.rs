@@ -377,6 +377,30 @@ fn pipe_clears_consumed_unlock_lines_before_next_read() {
     assert_code(replies.remove(0), "invalid_request");
 }
 
+fn assert_rejected_secret_line(wire: &str, copies: usize) {
+    let mut line = wire.as_bytes().to_vec();
+    WIPED_KEYS.set(0);
+    assert!(parse_line(&mut line).is_err());
+    assert!(line.iter().all(|byte| *byte == 0));
+    assert_eq!(WIPED_KEYS.get(), copies);
+}
+
+#[test]
+fn unlock_wipes_decoded_storage_key_on_late_error() {
+    assert_rejected_secret_line(
+        r#"{"op":"unlock","storage_key_hex":"4\u0032","zzz_unknown":true}"#,
+        1, // The guarded document. The typed key is a Zeroizing<String>.
+    );
+}
+
+#[test]
+fn wallet_contract_wipes_request_on_late_error() {
+    assert_rejected_secret_line(
+        r#"{"op":"wallet_contract","request":{"recovery_key":{"mnemonic":"words"}},"zzz_unknown":true}"#,
+        2, // The guarded document and the request field decoded from it.
+    );
+}
+
 #[test]
 fn parse_wipes_the_line_before_dispatch_even_on_error() {
     for extra in ["", r#","extra":true"#] {

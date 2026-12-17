@@ -16,13 +16,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
-use zeroize::Zeroize;
 
 mod wallet_display;
 mod wallet_unicode;
+mod wiping_json;
 pub use wallet_display::{
     validate_wallet_display_fields, wallet_display_identity, WalletDisplayIdentity,
 };
+pub use wiping_json::{wipe_recovery_keys, WipingJson};
 
 /// Canonical reason when the owner dismisses an approved WalletConnect send.
 pub const WALLETCONNECT_DISMISSAL_REASON: &str =
@@ -544,21 +545,20 @@ pub struct ManagedRecoveryKeyEntryV1 {
     pub label: Option<String>,
 }
 
-// A field that fails after `recovery_key` drops this wrapper before the entry exists.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct WipingJson(Value);
-
-impl WipingJson {
-    fn into_value(mut self) -> Value {
-        std::mem::take(&mut self.0)
+// Serde normally holds each field in a local until all params decode.
+// Keep ownership with the guard until the operation takes over.
+fn deserialize_recovery_import<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(Value, Option<String>), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Params {
+        recovery_key: WipingJson,
+        #[serde(default)]
+        label: Option<String>,
     }
-}
-
-impl Drop for WipingJson {
-    fn drop(&mut self) {
-        wipe_recovery_keys(&mut self.0);
-    }
+    let params = Params::deserialize(deserializer)?;
+    Ok((params.recovery_key.into_value(), params.label))
 }
 
 #[derive(Deserialize)]
@@ -774,6 +774,7 @@ pub enum WalletProviderOperationV2 {
     ExportManagedRecoveryKey {
         account_id: String,
     },
+    #[serde(deserialize_with = "deserialize_recovery_import")]
     ImportManagedRecoveryKey {
         recovery_key: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1673,42 +1674,22 @@ fn derive_audit_id(lifecycle_id: &str, request_sha256: &str) -> ContractResult<S
 }
 
 fn tagged_hash(tag: &str, domain: &str, value: &impl Serialize) -> ContractResult<String> {
-    let mut canonical = CanonicalJson(serde_json::to_value(value)?);
-    canonical.0.sort_all_objects();
+    let mut canonical = serde_json::to_value(value)?;
+    canonical.sort_all_objects();
+    let canonical = WipingJson::from(canonical);
     let mut digest = Sha256::new();
     digest.update(domain.as_bytes());
     digest.update([0]);
-    serde_json::to_writer(JsonSink(|bytes: &[u8]| digest.update(bytes)), &canonical.0)?;
+    serde_json::to_writer(JsonSink(|bytes: &[u8]| digest.update(bytes)), &canonical)?;
     Ok(format!("{tag}:sha256:{}", hex::encode(digest.finalize())))
 }
 
-struct CanonicalJson(Value);
-
-impl Drop for CanonicalJson {
-    fn drop(&mut self) {
-        wipe_recovery_keys(&mut self.0);
-    }
-}
-
-/// Clears every `private_key_hex` string in `value` and reports how many it cleared.
-pub fn wipe_recovery_keys(value: &mut Value) -> usize {
-    match value {
-        Value::Array(items) => items.iter_mut().map(wipe_recovery_keys).sum(),
-        Value::Object(fields) => {
-            let mut wiped = 0;
-            if let Some(Value::String(key)) = fields.get_mut("private_key_hex") {
-                let occupied = !key.is_empty();
-                key.zeroize();
-                if occupied && key.is_empty() {
-                    wiped = 1;
-                    #[cfg(test)]
-                    tests::WIPED_KEYS.set(tests::WIPED_KEYS.get() + 1);
-                }
-            }
-            wiped + fields.values_mut().map(wipe_recovery_keys).sum::<usize>()
-        }
-        _ => 0,
-    }
+/// Serialize a wallet document without releasing a partially filled buffer
+/// on growth or returning an unguarded allocation on error.
+pub fn recovery_json_bytes(value: &Value) -> ContractResult<zeroize::Zeroizing<Vec<u8>>> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(json_size(value)?));
+    serde_json::to_writer(&mut *bytes, value)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2364,6 +2345,54 @@ mod tests {
         let len = serde_json::to_vec(&value).unwrap().len();
         validate_json_size("key", &value, len).unwrap();
         assert!(validate_json_size("key", &value, len - 1).is_err());
+    }
+
+    fn assert_late_rejection(value: Value, count: usize) {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(wire.rfind("private_key_hex").unwrap() < wire.find("zzz_unknown").unwrap());
+        WIPED_KEYS.set(0);
+        assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + 1).is_err());
+        let raw = WIPED_KEYS.get();
+        WIPED_KEYS.set(0);
+        assert!(WalletProviderRequestV2::decode_value_at(&value, NOW + 1).is_err());
+        assert_eq!((raw, WIPED_KEYS.get()), (count, count));
+    }
+
+    #[test]
+    fn single_import_wipes_key_before_params_are_complete() {
+        let mut value = serde_json::to_value(request(
+            WalletProviderOperationV2::ImportManagedRecoveryKey {
+                recovery_key: recovery_key(),
+                label: None,
+            },
+        ))
+        .unwrap();
+        value["operation"]["params"]["zzz_unknown"] = json!(true);
+        assert_late_rejection(value, 1);
+    }
+
+    #[test]
+    fn batch_import_wipes_nested_secrets_before_entry_is_complete() {
+        let mut value = serde_json::to_value(request(
+            WalletProviderOperationV2::ImportManagedRecoverySet {
+                recovery_set: recovery_set(),
+            },
+        ))
+        .unwrap();
+        let entry = &mut value["operation"]["params"]["recovery_set"]["keys"][0];
+        entry["recovery_key"]["nested"] =
+            json!([{"mnemonic":"words","seed":"seed","password":"pass","recovery_key":"key"}]);
+        entry["zzz_unknown"] = json!(true);
+        assert_late_rejection(value, 5);
+    }
+
+    #[test]
+    fn truncated_recovery_object_wipes_already_decoded_fields() {
+        WIPED_KEYS.set(0);
+        let wire = r#"{"kind":"import_managed_recovery_key","params":{"recovery_key":{"private_key_hex":"ab","more":["#;
+        assert!(serde_json::from_str::<WalletProviderOperationV2>(wire).is_err());
+        assert_eq!(WIPED_KEYS.get(), 1);
     }
 
     #[test]

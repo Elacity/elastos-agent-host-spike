@@ -470,11 +470,19 @@ struct WalletAccountRecoveryKeyRequest {
     step_up_token: String,
 }
 
+#[test]
+fn wallet_import_wipes_recovery_key_on_late_error() {
+    crate::api::auth_gateway::assert_recovery_rejection::<WalletAccountImportRecoveryKeyRequest>(
+        r#"{"recovery_key":{"private_key_hex":"ab"},"zzz_unknown":0}"#,
+        1,
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WalletAccountImportRecoveryKeyRequest {
-    step_up_token: String,
-    recovery_key: serde_json::Value,
+    step_up_token: crate::api::auth_gateway::RecoveryField<String>,
+    recovery_key: crate::api::auth_gateway::RecoveryJson,
     #[serde(default)]
     label: Option<String>,
 }
