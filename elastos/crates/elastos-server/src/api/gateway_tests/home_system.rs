@@ -6957,8 +6957,9 @@ async fn shared_exit_journey(turn_off: bool) {
     let (trusted_key, _) = generate_keypair();
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
-    let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    // Seed components.json before Bob's contact fixture signs it for Inbox launch.
     let mut state = test_state(right.path());
+    let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
     state.browser_internet = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
