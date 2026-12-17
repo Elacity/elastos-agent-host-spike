@@ -253,6 +253,15 @@ the same key. A legacy config may still include a `connect_ticket`. When it
 does, the ticket is a routing hint: it must be a non-empty token with no
 padding, and every endpoint in it must be that same peer. An empty or padded
 ticket is rejected.
+
+For a numbered Browser Exit, both Home owners set the same top-level string in
+their Home's `config.toml`, for example `browser_exit_number = "01-02"`, then
+restart before approval. Use two or more groups of ASCII digits with a single
+dash between groups, up to 32 bytes in total. Keep leading zeros. New approvals
+use `elastos://exit:01-02/open_stream` in this example. Both Homes also accept
+`elastos://exit/open_stream`. Existing `elastos://peer/browser-exit` approvals
+remain valid. Remove the setting and restart to use only the wire alias.
+
 Expired grants remain diagnosable as `state=expired` in provider status, but
 are excluded from discovery and rejected by `quote` / `open_stream`. The returned
 `elastos.exit.remote-carrier.discovery/v1` response is principal-scoped and lists

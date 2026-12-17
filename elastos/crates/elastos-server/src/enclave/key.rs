@@ -1,9 +1,17 @@
-//! Locked, RAM-only 256-bit enclave key primitive (`mmap` + `mlock` + `zeroize`).
+//! Locked, RAM-only 256-bit enclave key (`mmap` + `mlock` + `zeroize`).
+//!
+//! The key's only long-lived storage is the locked page, which `Drop` wipes.
+//! One SHA-256 computation of the key id can leave transient copies in the
+//! `sha2` crate's internal compression buffer on the stack and in CPU
+//! registers. No library-level hash can rule those copies out. That residual
+//! risk is accepted: this module does not rewrite SHA-256 and does not zero
+//! the stack.
 
 use super::EnclaveError;
 
-/// Length in bytes of an ephemeral enclave encryption key (AES-256).
+/// Length in bytes of an ephemeral enclave encryption key.
 pub const ENCLAVE_KEY_BYTES: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnclaveKeyId(String);
 impl EnclaveKeyId {
@@ -19,7 +27,9 @@ pub use imp::EnclaveKey;
 ))]
 mod imp {
     use std::fmt;
+    use std::mem::MaybeUninit;
     use std::ptr::{null_mut, NonNull};
+    use std::sync::atomic::{compiler_fence, Ordering};
 
     use libc::{c_void, MAP_ANON, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
     use sha2::{Digest as _, Sha256};
@@ -30,6 +40,16 @@ mod imp {
 
     const KEY_ID_BYTES: usize = 16;
     const KEY_ID_PREFIX: &[u8] = b"elastos.enclave.key-id.v1\0";
+    #[repr(C)]
+    struct KeyMaterial {
+        key: [u8; ENCLAVE_KEY_BYTES],
+        hasher: MaybeUninit<Sha256>,
+    }
+    const _: () = assert!(!std::mem::needs_drop::<Sha256>());
+    const _: () = assert!(std::mem::offset_of!(KeyMaterial, key) == 0);
+    const _: () = assert!(std::mem::offset_of!(KeyMaterial, hasher) >= ENCLAVE_KEY_BYTES);
+    const _: () = assert!(std::mem::size_of::<KeyMaterial>() <= 4096);
+    const _: () = assert!(KEY_ID_PREFIX.len() + ENCLAVE_KEY_BYTES < 64);
     #[cfg(target_os = "macos")]
     const VM_INHERIT_NONE: libc::c_int = 2;
     #[cfg(target_os = "macos")]
@@ -41,93 +61,63 @@ mod imp {
     pub struct EnclaveKey {
         ptr: NonNull<u8>,
         page_size: usize,
+        id: [u8; KEY_ID_BYTES],
     }
-    // SAFETY: Uniquely owns its private anonymous mapping. The hasher slot is zeroized in place.
+    // SAFETY: The value owns its private mapping. Moving it moves that ownership.
     unsafe impl Send for EnclaveKey {}
-    // SAFETY: Shared references do not hand out key bytes. Hasher-slot writes are serialized and wiped.
+    // SAFETY: Shared use only reads the key. The id is fixed. Drop takes `&mut self`.
     unsafe impl Sync for EnclaveKey {}
 
     impl EnclaveKey {
         pub fn generate() -> Result<Self, EnclaveError> {
-            Self::generate_with_locker(os_mlock, fill_os_entropy)
+            Self::generate_with_locker(os_mlock, fill_random)
         }
         pub fn key_id(&self) -> EnclaveKeyId {
-            assert_eq!(self.with_key_bytes(|bytes| bytes.len()), ENCLAVE_KEY_BYTES);
-            EnclaveKeyId(hex::encode(commitment(self.ptr.as_ptr(), self.page_size)))
+            EnclaveKeyId(hex::encode(self.id))
         }
         pub fn locked_bytes(&self) -> usize {
             self.page_size
         }
         pub(crate) fn with_key_bytes<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
-            // SAFETY: `self.ptr` is a live page of `self.page_size >= ENCLAVE_KEY_BYTES`.
+            // SAFETY: `self.ptr` is a live page. The first 32 bytes are
+            // `KeyMaterial`'s key field and were initialized. The callback
+            // cannot store the reference.
             f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() })
         }
         fn generate_with_locker(
             locker: impl FnOnce(*const c_void, usize) -> std::io::Result<()>,
-            fill: impl FnOnce(*mut u8) -> Result<(), EnclaveError>,
+            fill: impl FnOnce(&mut [u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError>,
         ) -> Result<Self, EnclaveError> {
-            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
-            let raw_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            let page_size = usize::try_from(raw_sz)
-                .ok()
-                .filter(|&n| n >= HASHER_OFF + std::mem::size_of::<Sha256>() && n.is_power_of_two())
-                .ok_or_else(|| EnclaveError::OsCallFailed("sysconf", os_err()))?;
-            let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON);
-            // SAFETY: Private anonymous mmap with null hint and fd -1 touches no caller memory.
-            let raw = unsafe { libc::mmap(null_mut(), page_size, prot, flags, -1, 0) };
-            let ptr = NonNull::new(raw.cast::<u8>())
-                .filter(|_| raw != MAP_FAILED)
-                .ok_or_else(|| EnclaveError::OsCallFailed("mmap", os_err()))?;
-            let raw_ptr = ptr.as_ptr().cast::<c_void>();
-            remember_mapping(raw_ptr, page_size);
-            if let Err(err) = locker(raw_ptr, page_size) {
+            let page_size = page_size()?;
+            let ptr = map_page(page_size)?;
+            let raw = ptr.as_ptr().cast::<c_void>();
+            if let Err(err) = locker(raw, page_size) {
                 let detail = err.to_string();
-                // SAFETY: `raw_ptr` and `page_size` match the `mmap` call above.
-                if unsafe { libc::munmap(raw_ptr, page_size) } != 0 {
-                    return Err(EnclaveError::OsCallFailed("munmap", os_err()));
-                }
+                unmap_owned(raw, page_size)?;
                 return Err(EnclaveError::MemoryLockFailed { detail });
             }
-            let key = Self { ptr, page_size };
-            #[cfg(target_os = "linux")]
-            for (adv, op) in [
-                (libc::MADV_DONTFORK, "madvise(MADV_DONTFORK)"),
-                (libc::MADV_DONTDUMP, "madvise(MADV_DONTDUMP)"),
-                (libc::MADV_WIPEONFORK, "madvise(MADV_WIPEONFORK)"),
-            ] {
-                // SAFETY: `raw_ptr` is a live page-aligned anonymous mapping of `page_size` bytes.
-                if unsafe { libc::madvise(raw_ptr, page_size, adv) } != 0 {
-                    return Err(EnclaveError::OsCallFailed(op, os_err()));
-                }
+            let mut key = Self {
+                ptr,
+                page_size,
+                id: [0; KEY_ID_BYTES],
+            };
+            // SAFETY: new writable page. This initializes `KeyMaterial` before a
+            // reference. The key is that struct's first field.
+            unsafe {
+                std::ptr::write_bytes(key.ptr.as_ptr(), 0, std::mem::size_of::<KeyMaterial>());
             }
-            #[cfg(target_os = "macos")]
+            deny_inheritance(raw, page_size)?;
             {
-                // SAFETY: `raw_ptr` is a live page-aligned anonymous mapping of `page_size` bytes.
-                if unsafe { minherit(raw_ptr, page_size, VM_INHERIT_NONE) } != 0 {
-                    return Err(EnclaveError::OsCallFailed(
-                        "minherit(VM_INHERIT_NONE)",
-                        os_err(),
-                    ));
-                }
+                // SAFETY: the store above initialized these 32 bytes. This borrow
+                // ends before `commitment` reads the same slot.
+                let buf = unsafe { &mut *key.ptr.as_ptr().cast::<[u8; ENCLAVE_KEY_BYTES]>() };
+                fill(buf)?;
+                reject_all_zero(buf)?;
             }
-            fill(key.ptr.as_ptr())?;
+            let page = key.ptr.as_ptr();
+            key.id = key.with_key_bytes(|bytes| commitment(page, bytes));
             Ok(key)
         }
-    }
-    fn draw_os_entropy(dest: &mut [u8]) -> Result<(), EnclaveError> {
-        // `dest` is the buffer `getrandom` fills. The residency test records it.
-        #[cfg(test)]
-        note_entropy_dest(dest);
-        getrandom::getrandom(dest)
-            .map_err(|err| EnclaveError::OsCallFailed("getrandom", err.to_string()))
-    }
-    fn fill_os_entropy(dest: *mut u8) -> Result<(), EnclaveError> {
-        // SAFETY: `generate_with_locker` calls this only after `mlock` on this
-        // key's private anonymous page. The kernel zero-fills that page, so
-        // this array is initialized and this key owns it alone.
-        let bytes = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
-        draw_os_entropy(bytes)?;
-        reject_all_zero(bytes)
     }
     impl fmt::Debug for EnclaveKey {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -140,68 +130,204 @@ mod imp {
     impl Drop for EnclaveKey {
         fn drop(&mut self) {
             let p = self.ptr.as_ptr();
-            // SAFETY: `p` is a live writable page of `self.page_size` bytes until munmap.
-            unsafe { std::slice::from_raw_parts_mut(p, self.page_size) }.zeroize();
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            observe_pre_unmap(p);
-            // SAFETY: Every `EnclaveKey` owns a dedicated `mlock`ed `mmap` page; no refs survive.
+            let n = self.page_size;
+            // SAFETY: this key owns the mapped region of `n` bytes. No reference
+            // into the page is live. The slice type is `MaybeUninit<u8>`, which
+            // has no value invariant, so the wipe does not require the bytes to
+            // be initialized and does not form a `Sha256` reference. `zeroize`
+            // writes every byte with volatile stores. The fence keeps those
+            // stores ahead of `munlock`.
+            unsafe { std::slice::from_raw_parts_mut(p.cast::<MaybeUninit<u8>>(), n) }.zeroize();
+            compiler_fence(Ordering::SeqCst);
+            #[cfg(test)]
+            note_key_wiped(p, n);
+            // SAFETY: this key owns the locked mapping, and the wipe has finished.
             unsafe {
-                let _ = libc::munlock(p.cast(), self.page_size);
-                let _ = libc::munmap(p.cast(), self.page_size);
+                let _ = libc::munlock(p.cast(), n);
             }
+            let _ = unmap_owned(p.cast(), n);
         }
     }
     fn reject_all_zero(buf: &[u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError> {
         if bool::from(buf.ct_eq(&[0u8; ENCLAVE_KEY_BYTES])) {
-            return Err(EnclaveError::KeyEntropyInvalid);
+            Err(EnclaveError::KeyEntropyInvalid)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
     fn os_err() -> String {
         std::io::Error::last_os_error().to_string()
     }
+    fn fill_random(buf: &mut [u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError> {
+        // Record the exact destination passed to the OS, without copying key bytes.
+        #[cfg(test)]
+        note_entropy_dest(buf);
+        getrandom::getrandom(buf)
+            .map_err(|err| EnclaveError::OsCallFailed("getrandom", err.to_string()))
+    }
     fn os_mlock(ptr: *const c_void, len: usize) -> std::io::Result<()> {
-        // SAFETY: `ptr` points to a live private anonymous mapping of `len` bytes.
-        (unsafe { libc::mlock(ptr, len) } == 0)
-            .then_some(())
-            .ok_or_else(std::io::Error::last_os_error)
-    }
-    const HASHER_OFF: usize = (ENCLAVE_KEY_BYTES + std::mem::align_of::<Sha256>() - 1)
-        & !(std::mem::align_of::<Sha256>() - 1);
-    struct SlotWipe(*mut u8, usize);
-    impl Drop for SlotWipe {
-        fn drop(&mut self) {
-            // SAFETY: initialized hasher slot in the live page. `Sha256` has no destructor.
-            unsafe { std::slice::from_raw_parts_mut(self.0, self.1).zeroize() };
+        // SAFETY: `ptr` is a live private anonymous mapping of `len` bytes.
+        if unsafe { libc::mlock(ptr, len) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
-    fn commitment(page: *mut u8, page_size: usize) -> [u8; KEY_ID_BYTES] {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        assert!(page_size >= HASHER_OFF + std::mem::size_of::<Sha256>());
-        // SAFETY: the slot is aligned, starts after the key, and `SlotWipe` zeroes it.
-        let slot = unsafe { page.add(HASHER_OFF).cast::<Sha256>() };
-        // SAFETY: `slot` is that aligned address. `Sha256::new` copies the IV, not the key.
-        unsafe { std::ptr::write(slot, Sha256::new()) };
-        let _wipe = SlotWipe(slot.cast(), std::mem::size_of::<Sha256>());
-        // SAFETY: the key is the first 32 bytes of `page` and does not overlap `slot`.
-        unsafe {
-            let hasher = &mut *slot;
-            hasher.update(KEY_ID_PREFIX);
-            hasher.update(std::slice::from_raw_parts(page, ENCLAVE_KEY_BYTES));
+    fn page_size() -> Result<usize, EnclaveError> {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointer and is thread-safe.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(raw)
+            .ok()
+            .filter(|&n| n >= std::mem::size_of::<KeyMaterial>() && n.is_power_of_two())
+            .ok_or_else(|| EnclaveError::OsCallFailed("sysconf", os_err()))
+    }
+    fn map_page(page_size: usize) -> Result<NonNull<u8>, EnclaveError> {
+        // SAFETY: private anonymous map, null hint, fd -1. It touches no caller memory.
+        let raw = unsafe {
+            libc::mmap(
+                null_mut(),
+                page_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .filter(|_| raw != MAP_FAILED)
+            .ok_or_else(|| EnclaveError::OsCallFailed("mmap", os_err()))?;
+        #[cfg(test)]
+        LAST_MAP.with(|cell| cell.set(Some((ptr.as_ptr() as usize, page_size))));
+        Ok(ptr)
+    }
+    fn unmap_owned(ptr: *mut c_void, len: usize) -> Result<(), EnclaveError> {
+        // SAFETY: `ptr` and `len` identify a mapping the caller still owns.
+        let rc = unsafe { libc::munmap(ptr, len) };
+        #[cfg(test)]
+        LAST_UNMAP.with(|cell| cell.set(Some((ptr as usize, len, rc))));
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(EnclaveError::OsCallFailed("munmap", os_err()))
         }
-        // SAFETY: earlier borrows have ended. `slot` still holds the hasher.
-        let digest = unsafe { (&mut *slot).finalize_reset() };
+    }
+    fn deny_inheritance(ptr: *mut c_void, len: usize) -> Result<(), EnclaveError> {
+        #[cfg(target_os = "linux")]
+        for (advice, op) in [
+            (libc::MADV_DONTFORK, "madvise(MADV_DONTFORK)"),
+            (libc::MADV_DONTDUMP, "madvise(MADV_DONTDUMP)"),
+            (libc::MADV_WIPEONFORK, "madvise(MADV_WIPEONFORK)"),
+        ] {
+            // SAFETY: `ptr` is a live page-aligned mapping of `len` bytes.
+            if unsafe { libc::madvise(ptr, len, advice) } != 0 {
+                return Err(EnclaveError::OsCallFailed(op, os_err()));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `ptr` is a live page-aligned mapping of `len` bytes.
+            if unsafe { minherit(ptr, len, VM_INHERIT_NONE) } != 0 {
+                return Err(EnclaveError::OsCallFailed(
+                    "minherit(VM_INHERIT_NONE)",
+                    os_err(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// # Safety
+    ///
+    /// `page` must be a live mapping that contains `KeyMaterial`.
+    unsafe fn hasher_slot(page: *mut u8) -> *mut MaybeUninit<Sha256> {
+        // SAFETY: the caller passes a live `KeyMaterial`. The field offset stays
+        // inside that object, so `add` does not leave it, and it does not load or store.
+        unsafe { page.add(std::mem::offset_of!(KeyMaterial, hasher)).cast() }
+    }
+    fn commitment(page: *mut u8, key: &[u8; ENCLAVE_KEY_BYTES]) -> [u8; KEY_ID_BYTES] {
         let mut id = [0u8; KEY_ID_BYTES];
-        id.copy_from_slice(&digest[..KEY_ID_BYTES]);
+        // SAFETY: `page` is the locked mapping. `page_size` accepts it only when
+        // it is at least `size_of::<KeyMaterial>()` and a power of two, so the
+        // pointer is aligned for that struct. `key` is that struct's first 32
+        // bytes. `hasher_slot` names the hasher field and does not borrow `key`;
+        // the const asserts above keep the two from overlapping. The prefix and
+        // the key fit in one SHA-256 block, so `update` copies them into that
+        // field's block buffer in the locked page. `finalize_reset` still runs
+        // `sha2` compression, which can hold the block in its internal stack
+        // buffer and in CPU registers. No library-level hash can rule those
+        // copies out. They are an accepted residual risk: the key's only
+        // long-lived storage is this locked page, which `wipe_hasher` and
+        // `Drop` wipe. This function does not rewrite SHA-256 and does not
+        // zero the stack.
+        // `assume_init_mut` is borrowed only in the inner block. That borrow
+        // ends before `wipe_hasher`. `Sha256` has no destructor, so ending the
+        // borrow without `Drop` leaks nothing.
+        unsafe {
+            let slot = &mut *hasher_slot(page);
+            slot.write(Sha256::new());
+            {
+                let hasher = slot.assume_init_mut();
+                hasher.update(KEY_ID_PREFIX);
+                hasher.update(key);
+                id.copy_from_slice(&hasher.finalize_reset()[..KEY_ID_BYTES]);
+            }
+            wipe_hasher(slot);
+        }
         id
     }
+    fn wipe_hasher(slot: &mut MaybeUninit<Sha256>) {
+        let n = std::mem::size_of::<Sha256>();
+        let bytes = slot.as_mut_ptr().cast::<u8>();
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: `slot` is the hasher field in the locked page, and the
+        // `&mut Sha256` borrow has ended. `Sha256` has no destructor
+        // (`needs_drop` is false above), so skipping `Drop` leaks nothing.
+        // `as_mut_ptr` does not form a `Sha256` reference. Each volatile store
+        // writes one byte, including padding, and does not read. The all-zero
+        // pattern is therefore not behind a live `&mut Sha256`.
+        // `MaybeUninit<Sha256>` may hold any bit pattern, including zero.
+        unsafe {
+            for i in 0..n {
+                bytes.add(i).write_volatile(0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        #[cfg(test)]
+        note_hasher_wiped(bytes, n);
+    }
+    #[cfg(test)]
+    fn note_key_wiped(ptr: *const u8, len: usize) {
+        let mut acc = 0u8;
+        let mut seen = 0usize;
+        // SAFETY: the mapping is still live. Drop's wipe stored every byte.
+        // The read does not form a reference.
+        unsafe {
+            for i in 0..len {
+                acc |= ptr.add(i).read_volatile();
+                seen += 1;
+            }
+        }
+        PRE_ZERO.with(|cell| cell.set(Some((seen, acc == 0))));
+    }
+    #[cfg(test)]
+    fn note_hasher_wiped(bytes: *const u8, n: usize) {
+        let mut acc = 0u8;
+        // SAFETY: `bytes` points at the hasher `wipe_hasher` just stored. The read
+        // does not form a reference.
+        unsafe {
+            for i in 0..n {
+                acc |= bytes.add(i).read_volatile();
+            }
+        }
+        WIPED.with(|cell| cell.set(Some(acc == 0)));
+    }
+    #[cfg(test)]
+    use std::cell::Cell;
     #[cfg(test)]
     thread_local! {
-        static LAST_PRE_UNMAP_ZERO: std::cell::Cell<Option<bool>> =
-            const { std::cell::Cell::new(None) };
-        static LAST_MAPPING: std::cell::Cell<Option<(usize, usize)>> =
-            const { std::cell::Cell::new(None) };
+        static LAST_MAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+        static LAST_UNMAP: Cell<Option<(usize, usize, i32)>> = const { Cell::new(None) };
+        static PRE_ZERO: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+        static WIPED: Cell<Option<bool>> = const { Cell::new(None) };
         static ENTROPY_BYTES: std::cell::RefCell<Vec<usize>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -222,23 +348,6 @@ mod imp {
     fn entropy_byte_addrs() -> Vec<usize> {
         ENTROPY_BYTES.with(|cell| cell.borrow().clone())
     }
-    #[cfg(test)]
-    fn remember_mapping(ptr: *mut c_void, len: usize) {
-        LAST_MAPPING.with(|cell| cell.set(Some((ptr as usize, len))));
-    }
-    #[cfg(not(test))]
-    fn remember_mapping(_ptr: *mut c_void, _len: usize) {}
-    #[cfg(test)]
-    fn observe_pre_unmap(ptr: *const u8) {
-        let mut acc = 0u8;
-        for i in 0..ENCLAVE_KEY_BYTES {
-            // SAFETY: `ptr` is the live key page, still mapped.
-            acc |= unsafe { ptr.add(i).read_volatile() };
-        }
-        LAST_PRE_UNMAP_ZERO.with(|cell| cell.set(Some(acc == 0)));
-    }
-    #[cfg(not(test))]
-    fn observe_pre_unmap(_ptr: *const u8) {}
 
     #[cfg(test)]
     mod tests {
@@ -247,40 +356,70 @@ mod imp {
         use super::*;
 
         static KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+        fn lock() -> std::sync::MutexGuard<'static, ()> {
+            KEY_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+        }
         fn gen() -> EnclaveKey {
             EnclaveKey::generate().unwrap()
         }
-        fn errno_now() -> i32 {
-            // SAFETY: libc returns this thread's errno cell.
+        fn clear_records() {
+            LAST_MAP.with(|cell| cell.set(None));
+            LAST_UNMAP.with(|cell| cell.set(None));
+        }
+        fn recorded_release() -> bool {
+            matches!(
+                (LAST_MAP.with(|cell| cell.get()), LAST_UNMAP.with(|cell| cell.get())),
+                (Some((addr, len)), Some((got, got_len, 0))) if addr == got && len == got_len
+            )
+        }
+        /// Child exit: `0` page absent, `2` page present, `3` query failed.
+        fn child_probe(addr: usize, len: usize) -> i32 {
             #[cfg(target_os = "linux")]
-            unsafe {
-                *libc::__errno_location()
+            {
+                let mut vec = 0u8;
+                // SAFETY: `vec` is live. Linux `mincore` returns ENOMEM for an unmapped
+                // range and does not load through `addr`. Errno is this thread's.
+                let (rc, err) = unsafe {
+                    let rc = libc::mincore(addr as *mut libc::c_void, len, &mut vec);
+                    (rc, *libc::__errno_location())
+                };
+                if rc == 0 {
+                    2
+                } else if err == libc::ENOMEM {
+                    0
+                } else {
+                    3
+                }
             }
             #[cfg(target_os = "macos")]
-            unsafe {
-                *libc::__error()
+            {
+                // SAFETY: Darwin checks the aligned range in the kernel. Only a
+                // hole returns ENOMEM. Read this thread's errno on failure.
+                unsafe {
+                    match libc::msync(addr as *mut c_void, len, libc::MS_ASYNC) {
+                        0 => 2,
+                        -1 if *libc::__error() == libc::ENOMEM => 0,
+                        _ => 3,
+                    }
+                }
             }
-        }
-        fn released(addr: usize, len: usize) -> bool {
-            // SAFETY: `addr` and `len` name the recorded page. A live page accepts PROT_READ.
-            let rc = unsafe { libc::mprotect(addr as *mut libc::c_void, len, libc::PROT_READ) };
-            rc != 0 && errno_now() == libc::ENOMEM
         }
         #[test]
         fn mlock_failure_refuses_key_creation() {
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            LAST_MAPPING.with(|cell| cell.set(None));
-            let fail = |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
+            let _g = lock();
+            clear_records();
+            let fail = |_: *const libc::c_void, _: usize| {
+                Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
+            };
             let mut filled = false;
-            let err = EnclaveKey::generate_with_locker(fail, |_| {
+            let err = EnclaveKey::generate_with_locker(fail, |buf| {
                 filled = true;
-                Ok(())
+                fill_random(buf)
             })
             .unwrap_err();
             assert!(!filled, "key bytes were written without a locked page");
-            let (addr, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
             assert!(
-                released(addr, len),
+                recorded_release(),
                 "failed lock did not release the mapping"
             );
             assert!(matches!(err, EnclaveError::MemoryLockFailed { .. }));
@@ -290,15 +429,45 @@ mod imp {
                 reject_all_zero(&[0; 32]),
                 Err(EnclaveError::KeyEntropyInvalid)
             );
+            clear_records();
+            let zero = EnclaveKey::generate_with_locker(os_mlock, |buf| {
+                buf.fill(0);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(zero, EnclaveError::KeyEntropyInvalid);
+            assert!(zero.to_string().contains("generated key was zero"));
+            assert!(recorded_release(), "zero key left its mapping behind");
+        }
+        fn poison_page(key: &EnclaveKey) {
+            // SAFETY: both offsets lie in the live mapping. The stores make a
+            // short wipe visible to the drop hook.
+            unsafe {
+                let p = key.ptr.as_ptr();
+                p.add(ENCLAVE_KEY_BYTES - 1).write_volatile(0xA5);
+                p.add(key.page_size - 1).write_volatile(0xA5);
+            }
+        }
+        fn write_hex(src: &[u8], dst: &mut [u8]) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for (i, byte) in src.iter().copied().enumerate() {
+                dst[i * 2] = HEX[usize::from(byte >> 4)];
+                dst[i * 2 + 1] = HEX[usize::from(byte & 0xf)];
+            }
+        }
+        fn not_in(haystack: &[u8], needle: &[u8]) -> bool {
+            haystack
+                .windows(needle.len())
+                .all(|window| window != needle)
         }
         #[test]
         fn key_bytes_are_constructed_only_in_the_locked_page() {
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            LAST_MAPPING.with(|cell| cell.set(None));
+            let _g = lock();
+            clear_records();
             clear_entropy_dest();
             let key = gen();
             let entropy = entropy_byte_addrs();
-            let (mapped, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
+            let (mapped, len) = LAST_MAP.with(|cell| cell.get()).expect("mmap recorded");
             assert_eq!(
                 entropy.len(),
                 ENCLAVE_KEY_BYTES,
@@ -324,69 +493,155 @@ mod imp {
         }
         #[test]
         fn drop_zeroizes_key_bytes_before_unmap() {
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            LAST_PRE_UNMAP_ZERO.with(|cell| cell.set(None));
+            let _g = lock();
+            PRE_ZERO.with(|cell| cell.set(None));
             let key = gen();
             assert!(key.with_key_bytes(|bytes| !bool::from(bytes.ct_eq(&[0u8; 32]))));
+            let page = key.page_size;
+            poison_page(&key);
             drop(key);
-            assert_eq!(LAST_PRE_UNMAP_ZERO.with(|cell| cell.take()), Some(true));
+            assert_eq!(PRE_ZERO.with(|cell| cell.take()), Some((page, true)));
             let res = std::panic::catch_unwind(|| {
-                let _k = gen();
+                let key = gen();
+                poison_page(&key);
                 panic!("unwind");
             });
             assert!(res.is_err());
-            assert_eq!(LAST_PRE_UNMAP_ZERO.with(|cell| cell.take()), Some(true));
+            assert_eq!(PRE_ZERO.with(|cell| cell.take()), Some((page, true)));
         }
         #[test]
         fn debug_and_key_id_never_leak_raw_key() {
             fn assert_send_sync<T: Send + Sync>() {}
             assert_send_sync::<EnclaveKey>();
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = lock();
+            WIPED.with(|cell| cell.set(None));
             let (a, b) = (gen(), gen());
+            assert_eq!(WIPED.with(|cell| cell.get()), Some(true));
             let id_a = a.key_id();
             let debug = format!("{a:?}");
+            let page = a.ptr.as_ptr();
+            let expect_id = a.with_key_bytes(|bytes| {
+                let mut id = [0u8; KEY_ID_BYTES];
+                let mut raw = [0u8; ENCLAVE_KEY_BYTES * 2];
+                // SAFETY: `page` is this key's locked mapping and was copied
+                // before this shared borrow. `bytes` covers only the first 32
+                // bytes. The hasher field starts at or after byte 32, so it
+                // does not overlap `bytes`. `assume_init_mut` ends before
+                // `wipe_hasher`. The wipe stores through `MaybeUninit` and
+                // does not leave a `&mut Sha256` over zeroed bytes. `Sha256`
+                // has no destructor.
+                unsafe {
+                    let slot = &mut *hasher_slot(page);
+                    slot.write(Sha256::new());
+                    {
+                        let hasher = slot.assume_init_mut();
+                        hasher.update(b"elastos.enclave.key-id.v1\0");
+                        hasher.update(bytes);
+                        id.copy_from_slice(&hasher.finalize_reset()[..KEY_ID_BYTES]);
+                    }
+                    wipe_hasher(slot);
+                }
+                write_hex(bytes, &mut raw);
+                let id_hex = hex::encode(id);
+                let id_head = not_in(id_hex.as_bytes(), &raw[..KEY_ID_BYTES * 2]);
+                let id_tail = not_in(id_hex.as_bytes(), &raw[KEY_ID_BYTES * 2..]);
+                let debug_head = not_in(debug.as_bytes(), &raw[..KEY_ID_BYTES * 2]);
+                let debug_tail = not_in(debug.as_bytes(), &raw[KEY_ID_BYTES * 2..]);
+                let debug_all = not_in(debug.as_bytes(), &raw);
+                zeroize::Zeroize::zeroize(&mut raw);
+                zeroize::Zeroize::zeroize(&mut id);
+                assert!(id_head);
+                assert!(id_tail);
+                assert!(debug_head);
+                assert!(debug_tail);
+                assert!(debug_all);
+                id_hex
+            });
+            assert_eq!(WIPED.with(|cell| cell.get()), Some(true));
+            assert_eq!(id_a.as_str(), expect_id);
+            assert_ne!(id_a, b.key_id());
             let expect = format!(
                 "EnclaveKey {{ key_id: {id_a:?}, locked_bytes: {} }}",
                 a.locked_bytes()
             );
-            assert!(debug == expect, "debug form");
-            assert_ne!(id_a, b.key_id());
+            assert_eq!(debug, expect);
         }
         #[test]
         fn forked_child_does_not_inherit_the_key_page() {
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = lock();
             let key = gen();
             let addr = key.ptr.as_ptr() as usize;
-            // SAFETY: `fork` copies this process. The child reads one byte, then `_exit`s.
+            let len = key.page_size;
+            assert_eq!(child_probe(addr, len), 2, "probe missed the parent's page");
+            // SAFETY: `fork` copies this thread. The child only queries the map, then `_exit`s.
             let pid = unsafe { libc::fork() };
             if pid == 0 {
-                // SAFETY: one volatile byte. No inheritance faults. `_exit` skips destructors.
-                unsafe {
-                    let _ = libc::signal(libc::SIGSEGV, libc::SIG_DFL);
-                    let byte = std::ptr::read_volatile(addr as *const u8);
-                    libc::_exit(i32::from(byte));
-                }
+                let code = child_probe(addr, len);
+                // SAFETY: `_exit` ends the child without running destructors.
+                unsafe { libc::_exit(code) };
             }
-            assert!(pid > 0);
+            assert!(pid > 0, "fork failed");
             let mut status = 0;
-            // SAFETY: `status` is a live local.
+            // SAFETY: `status` is a live local for `pid`.
             let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
             assert_eq!(waited, pid);
-            assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSEGV);
+            assert!(libc::WIFEXITED(status), "child status {status:#x}");
+            assert_eq!(libc::WEXITSTATUS(status), 0, "child still had the key page");
+            assert!(key.with_key_bytes(|bytes| !bool::from(bytes.ct_eq(&[0u8; 32]))));
             assert_eq!(key.key_id().as_str().len(), KEY_ID_BYTES * 2);
+        }
+        #[cfg(target_os = "linux")]
+        fn vm_flags(addr: usize) -> String {
+            let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut own = false;
+            for line in text.lines() {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    if own {
+                        return flags.to_string();
+                    }
+                } else if let Some((start, rest)) = line.split_once('-') {
+                    let Some((end, _)) = rest.split_once(' ') else {
+                        continue;
+                    };
+                    let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    ) else {
+                        continue;
+                    };
+                    own = addr >= start && addr < end;
+                }
+            }
+            String::new()
         }
         #[cfg(target_os = "linux")]
         #[test]
         fn key_page_is_counted_in_vmlck() {
-            let vmlck = || -> usize {
-                let s = std::fs::read_to_string("/proc/self/status").unwrap();
-                let l = s.lines().find(|l| l.starts_with("VmLck:")).unwrap();
-                let tok = l["VmLck:".len()..].split_whitespace().next().unwrap();
-                tok.parse().unwrap()
-            };
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            fn vmlck() -> usize {
+                let text = std::fs::read_to_string("/proc/self/status").unwrap();
+                let line = text
+                    .lines()
+                    .find(|line| line.starts_with("VmLck:"))
+                    .unwrap();
+                line["VmLck:".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            }
+            let _g = lock();
             let before = vmlck();
             let (a, b) = (gen(), gen());
+            for key in [&a, &b] {
+                let flags = vm_flags(key.ptr.as_ptr() as usize);
+                for flag in ["dc", "dd", "wf"] {
+                    assert!(
+                        flags.split_whitespace().any(|word| word == flag),
+                        "{flag} missing from {flags}"
+                    );
+                }
+            }
             let id_b = b.key_id();
             let kb = a.locked_bytes() / 1024;
             let both = vmlck();
@@ -398,6 +653,7 @@ mod imp {
             drop(b);
             assert_eq!(vmlck(), before);
         }
+        // macOS lock evidence is a known gap (Linux tests verify real locking).
     }
 }
 

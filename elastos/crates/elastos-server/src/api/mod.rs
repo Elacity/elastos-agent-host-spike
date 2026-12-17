@@ -27,7 +27,7 @@ pub mod middleware;
 mod model_provider_config;
 #[cfg(unix)]
 pub use model_provider_config::publish_model_offer_projection;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod model_provider_egress;
 #[cfg(unix)]
 mod model_provider_egress_decision;
