@@ -13,7 +13,7 @@ const REVOCATION_DOMAIN: &str = "elastos.capsule.revocation.v1";
 const MAX_REVOCATIONS: usize = 1024;
 const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_REASON_BYTES: usize = 256;
-const FILE: &str = "ElastOS/System/Auth/bundle-revocations.json";
+pub(crate) const FILE: &str = "ElastOS/System/Auth/bundle-revocations.json";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

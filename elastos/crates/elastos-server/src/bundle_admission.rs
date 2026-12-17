@@ -986,6 +986,8 @@ pub(crate) async fn admit_capsule(
             };
             let signature =
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+            let revocations = store_revocations(data_dir)?;
+            check_bundle_not_revoked(&revocations, cid, &signature.signer_did)?;
             admit_module_record(&walked.bundle, &signature.signer_did)?;
             let manifest = walked
                 .bundle
@@ -993,7 +995,7 @@ pub(crate) async fn admit_capsule(
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
             close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
-                trust,
+                (trust, &revocations),
                 budget_after(budget, &walked.report),
                 store,
                 RequirementRelease::UnpinnedRefused,

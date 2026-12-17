@@ -3150,6 +3150,7 @@ impl Runtime {
                 }
             }
             let admitted = admit_capsule(
+                &bundle_store,
                 CapsuleSource::ReleaseFolder(path),
                 AdmissionPolicy::Release {
                     pins: &pins,
@@ -3169,6 +3170,7 @@ impl Runtime {
         }
         let trust = self.trust_now().await;
         let admitted = admit_capsule(
+            &bundle_store,
             CapsuleSource::Folder(path),
             AdmissionPolicy::Trusted {
                 trust: &trust,
