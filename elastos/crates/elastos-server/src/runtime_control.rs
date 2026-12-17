@@ -64,7 +64,7 @@ enum ManagedRuntimeStart {
 #[cfg(any(unix, test))]
 struct ManagedRuntimeStartGuard {
     path: PathBuf,
-    _file: std::fs::File,
+    owner_token: String,
 }
 
 fn default_runtime_kind() -> String {
@@ -80,60 +80,68 @@ fn managed_runtime_start_lock_path(data_dir: &Path) -> PathBuf {
 fn acquire_managed_runtime_start_lock(data_dir: &Path) -> anyhow::Result<ManagedRuntimeStart> {
     std::fs::create_dir_all(data_dir)?;
     let path = managed_runtime_start_lock_path(data_dir);
-    match create_managed_runtime_start_marker(&path) {
-        Ok(file) => Ok(ManagedRuntimeStart::Owner(ManagedRuntimeStartGuard {
-            path,
-            _file: file,
-        })),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if managed_runtime_start_marker_is_stale(&path) {
-                let _ = std::fs::remove_file(&path);
-                let file = create_managed_runtime_start_marker(&path).map_err(|retry| {
-                    anyhow::anyhow!(
-                        "create managed runtime start lock {} after stale cleanup: {}",
-                        path.display(),
-                        retry
-                    )
-                })?;
-                return Ok(ManagedRuntimeStart::Owner(ManagedRuntimeStartGuard {
-                    path,
-                    _file: file,
-                }));
-            }
-            Ok(ManagedRuntimeStart::Waiter)
-        }
-        Err(err) => Err(anyhow::anyhow!(
-            "create managed runtime start lock {}: {}",
-            path.display(),
-            err
-        )),
+    let _edit = lock_start_marker_edits(&path)?;
+    if managed_runtime_start_marker_is_stale(&path) {
+        std::fs::remove_file(&path)?;
     }
-}
-
-#[cfg(any(unix, test))]
-fn create_managed_runtime_start_marker(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)?;
-    use std::io::Write as _;
-    writeln!(
-        file,
-        "{{\"pid\":{},\"created_at_ms\":{}}}",
+    let mut file = match std::fs::File::create_new(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(ManagedRuntimeStart::Waiter);
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "create managed runtime start lock {}: {}",
+                path.display(),
+                err
+            ))
+        }
+    };
+    // Consecutive launches can share both a process and a millisecond.
+    let owner_token = format!(
+        "{{\"pid\":{},\"created_at_ms\":{},\"owner\":\"{:032x}\"}}\n",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
             .unwrap_or_default()
-    )?;
-    Ok(file)
+            .as_millis(),
+        rand::random::<u128>()
+    );
+    use std::io::Write as _;
+    if let Err(err) = file.write_all(owner_token.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(err.into());
+    }
+    Ok(ManagedRuntimeStart::Owner(ManagedRuntimeStartGuard {
+        path,
+        owner_token,
+    }))
 }
 
-// The owner holds the start lock through setup and the whole readiness wait, so a
-// marker counts as abandoned only after that budget plus time for setup.
+// Keep this file in place across marker replacements. Hold it only while
+// editing the marker so stale takeover and compare-and-remove cannot race.
 #[cfg(any(unix, test))]
-const MANAGED_RUNTIME_START_LOCK_LIFETIME: Duration =
-    Duration::from_secs(RUNTIME_READY_TIMEOUT.as_secs() + 30);
+fn lock_start_marker_edits(path: &Path) -> anyhow::Result<crate::host_lock::FileLock> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path.with_extension("guard"))?;
+    anyhow::ensure!(file.metadata()?.is_file(), "invalid start marker guard");
+    Ok(crate::host_lock::FileLock::exclusive_within(
+        file,
+        Duration::from_secs(1),
+    )?)
+}
+
+// The owner publishes archives, runs setup and then waits for readiness.
+#[cfg(any(unix, test))]
+const MANAGED_RUNTIME_START_LOCK_LIFETIME: Duration = RUNTIME_READY_TIMEOUT
+    .saturating_add(Duration::from_secs(30))
+    .saturating_add(crate::release_closure::RUNTIME_PUBLICATION_TIMEOUT);
 
 #[cfg(any(unix, test))]
 fn managed_runtime_start_marker_is_stale(path: &Path) -> bool {
@@ -147,7 +155,15 @@ fn managed_runtime_start_marker_is_stale(path: &Path) -> bool {
 #[cfg(any(unix, test))]
 impl Drop for ManagedRuntimeStartGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let Ok(_edit) = lock_start_marker_edits(&self.path) else {
+            return;
+        };
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == self.owner_token.len() as u64)
+            && std::fs::read(&self.path).is_ok_and(|bytes| bytes == self.owner_token.as_bytes())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1987,31 +2003,103 @@ mod tests {
         assert!(matches!(exited, StartWait::Exited(1)));
     }
 
+    fn age_marker(path: &Path, age: Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_lock_covers_publication_setup_and_readiness() {
+        use crate::install_transaction::InstallationGuard;
+        use crate::release_closure::RestartArchives;
+        use crate::setup::release_closure_tests::{installed_without_archives, transport};
+        use tokio::time::{timeout, Instant};
+
+        let (home, _, served) = installed_without_archives().await;
+        let writer = InstallationGuard::acquire(&home.data).unwrap();
+        let _archives = transport::FILES
+            .scope(served, RestartArchives::prepare(&home.data))
+            .await
+            .unwrap();
+        let ManagedRuntimeStart::Owner(owner) =
+            acquire_managed_runtime_start_lock(&home.data).unwrap()
+        else {
+            panic!("first launch must own the lock");
+        };
+        tokio::time::pause();
+        let start = Instant::now();
+        let publish = RestartArchives::publish_for_runtime(&home.data);
+        tokio::pin!(publish);
+        timeout(Duration::from_secs(19), &mut publish)
+            .await
+            .expect_err("the owner is still waiting for the writer");
+        let second_launch = || {
+            assert!(matches!(
+                acquire_managed_runtime_start_lock(&home.data).unwrap(),
+                ManagedRuntimeStart::Waiter
+            ));
+        };
+        second_launch();
+        drop(writer);
+        publish.await.unwrap();
+
+        // File timestamps use wall time. Include the publication delay when
+        // simulating the end of setup and the full readiness wait.
+        let age = start.elapsed() + Duration::from_secs(30) + RUNTIME_READY_TIMEOUT;
+        age_marker(&owner.path, age);
+        second_launch();
+        drop(owner);
+        assert!(!managed_runtime_start_lock_path(&home.data).exists());
+    }
+
+    #[test]
+    fn start_lock_old_owner_leaves_the_replacement_marker_intact() {
+        let data = tempfile::tempdir().unwrap();
+        let acquire = || acquire_managed_runtime_start_lock(data.path()).unwrap();
+        let ManagedRuntimeStart::Owner(old) = acquire() else {
+            panic!("first launch must own the lock");
+        };
+        age_marker(
+            &old.path,
+            MANAGED_RUNTIME_START_LOCK_LIFETIME + Duration::from_secs(1),
+        );
+        let ManagedRuntimeStart::Owner(new) = acquire() else {
+            panic!("the expired marker must be replaced");
+        };
+        let path = managed_runtime_start_lock_path(data.path());
+        let marker = std::fs::read(&path).unwrap();
+        drop(old);
+        assert_eq!(std::fs::read(&path).unwrap(), marker);
+        assert!(matches!(acquire(), ManagedRuntimeStart::Waiter));
+        drop(new);
+        assert!(!path.exists());
+    }
+
     // A start that is still waiting for a slow Runtime keeps its lock; only a
     // marker older than the whole start is taken over.
     #[test]
     fn start_lock_outlives_a_slow_owner_and_expires_after_the_budget() {
         let data = tempfile::tempdir().unwrap();
         let path = managed_runtime_start_lock_path(data.path());
-        let age_marker = |age: Duration| {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(std::time::SystemTime::now() - age)
-                .unwrap();
-        };
         let ManagedRuntimeStart::Owner(_owner) =
             acquire_managed_runtime_start_lock(data.path()).unwrap()
         else {
             panic!("first start must own the lock");
         };
-        age_marker(RUNTIME_READY_TIMEOUT - Duration::from_secs(1));
+        age_marker(&path, RUNTIME_READY_TIMEOUT - Duration::from_secs(1));
         assert!(matches!(
             acquire_managed_runtime_start_lock(data.path()).unwrap(),
             ManagedRuntimeStart::Waiter
         ));
-        age_marker(MANAGED_RUNTIME_START_LOCK_LIFETIME + Duration::from_secs(1));
+        age_marker(
+            &path,
+            MANAGED_RUNTIME_START_LOCK_LIFETIME + Duration::from_secs(1),
+        );
         assert!(matches!(
             acquire_managed_runtime_start_lock(data.path()).unwrap(),
             ManagedRuntimeStart::Owner(_)

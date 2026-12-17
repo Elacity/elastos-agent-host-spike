@@ -7,6 +7,11 @@ use elastos_bundle_identity::{
 };
 use std::path::{Path, PathBuf};
 
+// Leave time for Home to answer a launch within the client's 30-second wait.
+#[cfg(any(unix, test))]
+pub(crate) const RUNTIME_PUBLICATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(20);
+
 // The published updater freezes the entire capsules tree until after its
 // first GET /home/. It installs the folders but does not keep the archives.
 // The gateway serves the first request from private copies. Once the writer
@@ -163,24 +168,30 @@ impl RestartArchives {
     }
 
     pub(crate) async fn publish_for_runtime(data: &Path) -> anyhow::Result<()> {
-        use tokio::time::{sleep_until, Duration, Instant};
+        use tokio::time::{sleep_until, timeout_at, Instant};
 
         // Home can answer before the old controller clears its journal and
         // releases the writer. Give both conditions one deadline. Between
         // attempts the browser can still read the private archives.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match Self::publish_once(data).await {
-                Err(error) if error.is::<crate::install_transaction::WriterUnavailable>() => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(error);
-                    }
-                    sleep_until(deadline.min(now + Self::RETRY_INTERVAL)).await;
+        let deadline = Instant::now() + RUNTIME_PUBLICATION_TIMEOUT;
+        let mut last_error = None;
+        while Instant::now() < deadline {
+            match timeout_at(deadline, Self::publish_once(data)).await {
+                Ok(Err(error)) if error.is::<crate::install_transaction::WriterUnavailable>() => {
+                    last_error = Some(error);
+                    sleep_until(deadline.min(Instant::now() + Self::RETRY_INTERVAL)).await;
                 }
-                result => return result,
+                Ok(result) => return result,
+                Err(_) => break,
             }
         }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out publishing Runtime archives",
+            )
+            .into()
+        }))
     }
 
     async fn publish_once(data: &Path) -> anyhow::Result<()> {

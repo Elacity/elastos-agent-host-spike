@@ -1703,7 +1703,7 @@ async fn an_installed_launch_does_not_take_the_installation_writer() {
 
 /// A Home upgraded from before archives were kept: a root and its dependency
 /// installed from the signed records, with no `capsules/.archives` at all.
-async fn installed_without_archives() -> (
+pub(crate) async fn installed_without_archives() -> (
     crate::installed_release::tests::Fixture,
     crate::capsule_record::Admission,
     HashMap<String, Vec<u8>>,
@@ -1847,6 +1847,74 @@ async fn runtime_publishes_after_the_installation_writer_releases() {
     }
 }
 
+fn assert_publication_deadline(elapsed: std::time::Duration) {
+    use std::time::Duration;
+    // Tokio rounds the deadline up to the next millisecond.
+    let budget = Duration::from_secs(20);
+    assert!(
+        (budget..=budget + Duration::from_millis(1)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn runtime_publication_caps_an_attempt_waiting_for_the_archive_gate() {
+    use crate::release_closure::RestartArchives;
+    use tokio::time::{timeout, Duration, Instant};
+
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let gate = RestartArchives::cutover_gate(&fs::canonicalize(&home.data).unwrap()).unwrap();
+    let _reader = gate.read().await;
+    tokio::time::pause();
+    let start = Instant::now();
+    let error = timeout(
+        Duration::from_secs(21),
+        RestartArchives::publish_for_runtime(&home.data),
+    )
+    .await
+    .expect("even the first attempt must finish within the publication budget")
+    .unwrap_err();
+    assert_publication_deadline(start.elapsed());
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|err| err.kind()),
+        Some(std::io::ErrorKind::TimedOut)
+    );
+    assert!(!home.data.join("capsules/.archives").exists());
+}
+
+#[tokio::test]
+async fn runtime_publication_skips_a_retry_that_wakes_after_the_deadline() {
+    use crate::install_transaction::InstallationGuard;
+    use crate::release_closure::RestartArchives;
+    use tokio::time::{advance, timeout, Duration};
+
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let writer = InstallationGuard::acquire(&home.data).unwrap();
+    tokio::time::pause();
+    let publish = RestartArchives::publish_for_runtime(&home.data);
+    tokio::pin!(publish);
+    timeout(Duration::from_millis(500), &mut publish)
+        .await
+        .expect_err("the writer still owns the lock");
+    // The writer released while the task was off the executor.
+    drop(writer);
+    advance(Duration::from_secs(20)).await;
+    let error = publish.await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "another writer owns the installation lock"
+    );
+    assert!(!home.data.join("capsules/.archives").exists());
+}
+
 #[tokio::test]
 async fn runtime_returns_would_block_at_the_publication_deadline() {
     check_runtime_publication_deadline(false).await;
@@ -1882,7 +1950,7 @@ async fn check_runtime_publication_deadline(journal_first: bool) {
     if journal_first {
         fs::remove_file(journal).unwrap();
     }
-    let error = timeout_at(start + Duration::from_secs(31), publish)
+    let error = timeout_at(start + Duration::from_secs(21), publish)
         .await
         .expect("one deadline for both waits")
         .unwrap_err();
@@ -1891,7 +1959,11 @@ async fn check_runtime_publication_deadline(journal_first: bool) {
         Some(std::io::ErrorKind::WouldBlock),
         "{error:#}"
     );
-    assert!(start.elapsed() >= Duration::from_secs(30), "returned early");
+    assert_eq!(
+        error.to_string(),
+        "another writer owns the installation lock"
+    );
+    assert_publication_deadline(start.elapsed());
     assert!(!home.data.join("capsules/.archives").exists());
 }
 
@@ -1993,7 +2065,7 @@ async fn restart_archives_require_a_clear_journal_and_signed_bytes() {
     let error = RestartArchives::publish_for_runtime(&home.data)
         .await
         .unwrap_err();
-    assert!(start.elapsed() >= std::time::Duration::from_secs(30));
+    assert_publication_deadline(start.elapsed());
     tokio::time::resume();
     assert!(
         format!("{error:#}").contains("requires recovery"),
