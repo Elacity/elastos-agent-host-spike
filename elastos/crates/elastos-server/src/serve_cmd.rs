@@ -44,12 +44,16 @@ pub async fn run_serve(
             crate::localhost_file_migration::prepare_localhost_files,
         )?)
     };
-    if !subordinate_host {
+    // Drop the enclave guard before the host lock on every serve exit.
+    let _enclaves = if !subordinate_host {
         // This watch follows the signed install, even when the Runtime starts from a copy.
         // A route on the serve router may admit this process: the copy stays
         // for the process lifetime, and admission hashes those bytes.
         elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
-    }
+        elastos_server::enclave::start_host_enclaves(&data_dir)
+    } else {
+        None
+    };
     let (_runtime_config, is_first_run) = bootstrap::RuntimeConfig::load(&data_dir);
     if is_first_run {
         crate::print_first_run_welcome(&data_dir);

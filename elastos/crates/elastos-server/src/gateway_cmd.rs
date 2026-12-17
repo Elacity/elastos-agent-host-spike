@@ -108,6 +108,7 @@ where
     })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
     verify_ready_after_prepare(&data_dir)?;
+    let enclaves = crate::enclave::start_host_enclaves(&data_dir);
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {
@@ -136,6 +137,7 @@ where
         on_ready,
     )
     .await;
+    drop(enclaves);
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -182,6 +184,7 @@ where
         })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway-public");
     verify_ready_after_prepare(&data_dir)?;
+    let enclaves = crate::enclave::start_host_enclaves(&data_dir);
     let components_path = data_dir.join("components.json");
     if !components_path.exists() {
         anyhow::bail!(
@@ -405,6 +408,7 @@ where
         Ok(())
     }
     .await;
+    drop(enclaves);
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }

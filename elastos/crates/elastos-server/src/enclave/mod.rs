@@ -2,13 +2,44 @@
 
 pub mod key;
 pub mod manager;
+pub mod recovery;
 pub mod store;
 pub mod wipe;
 pub use key::{EnclaveKey, EnclaveKeyId, ENCLAVE_KEY_BYTES};
 pub use manager::{EnclaveHandle, EnclaveManager, ShutdownReceipt};
+pub use recovery::{recover_abandoned_enclaves, RecoverySummary};
 pub use store::{EnclaveRelPath, EnclaveStore};
 
-use std::fmt;
+use std::{fmt, path::Path, sync::Arc};
+
+/// The primary host owns this guard inside the lifetime of its host lock.
+pub struct HostEnclaves {
+    pub manager: Arc<EnclaveManager>,
+}
+
+/// Home can still run when enclave storage is unavailable.
+pub fn start_host_enclaves(data_dir: &Path) -> Option<HostEnclaves> {
+    match EnclaveManager::new(data_dir) {
+        Ok(manager) => Some(HostEnclaves {
+            manager: Arc::new(manager),
+        }),
+        Err(e) => {
+            tracing::warn!("enclaves unavailable: {e}");
+            None
+        }
+    }
+}
+
+impl Drop for HostEnclaves {
+    fn drop(&mut self) {
+        // Close active slots even when a caller still holds a manager reference.
+        for (_, result) in self.manager.shutdown_all() {
+            if let Err(e) = result {
+                tracing::warn!("enclave shutdown failed: {e}");
+            }
+        }
+    }
+}
 
 /// Maximum length in bytes of a validated [`EnclaveId`].
 pub const MAX_ENCLAVE_ID_BYTES: usize = 64;
