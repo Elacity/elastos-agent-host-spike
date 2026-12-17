@@ -174,6 +174,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1632,6 +1633,7 @@ dependencies = [
  "ciborium",
  "curve25519-dalek",
  "ed25519-dalek",
+ "elastos-module-record",
  "hex",
  "hkdf",
  "libc",
@@ -1653,6 +1655,24 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "elastos-module-record"
+version = "2.0.2"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "elastos-module-record-guest"
+version = "2.0.2"
+dependencies = [
+ "elastos-module-record",
 ]
 
 [[package]]
@@ -2100,6 +2120,7 @@ dependencies = [
 name = "exit-provider"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "url",

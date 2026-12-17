@@ -60,3 +60,16 @@ impl BrowserVmSeedIdentity {
         Ok(())
     }
 }
+
+/// A Linux Home can also own a separate capsule kernel in bin. Prefer the
+/// Browser alias even when broken, so only an absent alias uses the old layout.
+pub fn boot_path(data: &Path, platform: &str, file: &str) -> std::path::PathBuf {
+    let alias = data.join("browser-vm").join(file);
+    if platform.starts_with("linux")
+        && !matches!(alias.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        alias
+    } else {
+        data.join("bin").join(file)
+    }
+}

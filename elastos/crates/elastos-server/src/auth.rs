@@ -39,9 +39,6 @@ use crate::auth_state_files::{
 };
 use crate::host_lock::FileLock;
 
-#[cfg(any(unix, test))]
-use crate::auth_state_files::set_secret_file_permissions;
-
 pub(crate) mod envelope_bound;
 mod object_adapter;
 pub(crate) use object_adapter::{
@@ -130,9 +127,10 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod reads;
+#[cfg(unix)]
+pub(crate) mod recovery_archive_custody;
 #[cfg(all(test, unix))]
 use reads::stored_principal_kind;
-use reads::validate_principal_root_object_binding_in_state;
 pub use reads::{
     active_passkey_principals, ensure_recovered_root_reassignable, guest_registration_enabled,
     is_auth_session_active, list_passkey_principals, load_active_session_grant,
@@ -142,6 +140,7 @@ pub(crate) use reads::{
     confirmed_initial_profile_name, load_owner_principals, owner_setup_pending,
     principal_stored_localhost_root, stored_principal_record,
 };
+use reads::{scan_principal_root_with_protection, validate_principal_root_object_binding_in_state};
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -4964,30 +4963,12 @@ fn recovery_archive_key_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-pub fn load_or_create_recovery_archive_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
-    let path = recovery_archive_key_path(data_dir)?;
-    if path.is_file() {
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {path:?}"))?;
-        if bytes.len() != 32 {
-            anyhow::bail!("invalid recovery archive key");
-        }
-        set_secret_file_permissions(&path)?;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(key);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
-    std::fs::write(&path, key)?;
-    set_secret_file_permissions(&path)?;
-    Ok(key)
-}
+pub use recovery_archive_custody::load_or_create_recovery_archive_key;
 
 #[cfg(not(unix))]
-pub fn load_or_create_recovery_archive_key(_data_dir: &Path) -> anyhow::Result<[u8; 32]> {
+pub fn load_or_create_recovery_archive_key(
+    _data_dir: &Path,
+) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
     Err(unsupported_on_this_platform())
 }
 
@@ -5925,7 +5906,7 @@ fn plant_principal_kind(
         record["localhost_root"] = serde_json::json!(root);
     }
     std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    set_secret_file_permissions(&path).unwrap();
+    crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
     invalidate_verified_auth_state_cache(data_dir);
 }
 
@@ -7564,11 +7545,11 @@ pub(crate) fn recovery_archive_from_kit(
     let archive_key = load_or_create_recovery_archive_key(data_dir)?;
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let bytes = serde_json::to_vec(kit)?;
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(kit)?);
     Ok(PrincipalRootRecoveryArchiveV1 {
         cipher: kit.crypto.cipher.clone(),
         nonce: b64_url(&nonce),
-        encrypted_recovery_kit: encrypt_aes256_gcm_bytes(&archive_key, &nonce, &bytes)?,
+        encrypted_recovery_kit: encrypt_aes256_gcm_bytes(archive_key.as_ref(), &nonce, &bytes)?,
         created_at: kit.created_at,
     })
 }
@@ -7586,7 +7567,8 @@ pub(crate) fn recovery_kit_from_archive(
         anyhow::bail!("recovery kit archive nonce must be 12 bytes");
     }
     let ciphertext = b64_url_decode(&archive.encrypted_recovery_kit)?;
-    let plaintext = decrypt_aes256_gcm_bytes(&archive_key, &nonce, &ciphertext)?;
+    let raw = decrypt_aes256_gcm_bytes(&archive_key[..], &nonce, &ciphertext)?;
+    let plaintext = zeroize::Zeroizing::new(raw);
     serde_json::from_slice(&plaintext).map_err(Into::into)
 }
 
@@ -8214,7 +8196,8 @@ pub(crate) fn attach_recovery_archive(
     protection: &mut PrincipalRootProtectionV1,
     kit: &RecoveryKitV1,
 ) -> anyhow::Result<bool> {
-    let created = !recovery_archive_key_path(data_dir)?.is_file();
+    let path = recovery_archive_key_path(data_dir)?;
+    let created = !path.with_extension("key.enc").try_exists()? && !path.is_file();
     let archive = recovery_archive_from_kit(data_dir, kit)?;
     protection
         .protectors
@@ -9112,12 +9095,7 @@ pub(crate) fn principal_root_data_key_from_protection(
     {
         return open_agent_root_data_key(data_dir, protection);
     }
-    let archive = protection
-        .protectors
-        .iter()
-        .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
-        .and_then(|protector| protector.archive.as_ref())
-        .ok_or_else(|| anyhow!("principal-root protection has no recoverable data key archive"))?;
+    let archive = reads::recovery_kit_archive(protection)?;
     let kit = recovery_kit_from_archive(data_dir, archive)?;
     verify_recovery_kit_material(&kit)?;
     if kit.principal_id != protection.principal_id
@@ -9234,8 +9212,10 @@ pub(crate) enum PrincipalRootScanMode {
     /// Report: plaintext (including files over 16 MiB with no label) and
     /// damaged or unchecked files. Selects nothing.
     Readiness,
-    /// Select whole-bytes plaintext for migration within the migration
-    /// limits, refusing by name a file over a limit.
+    #[cfg(unix)]
+    /// The wrapped Home key passed structural checks while the vault was locked.
+    LockedReadiness,
+    /// Select whole plaintext files for migration. Refuse files over a limit by name.
     Plan,
 }
 
@@ -9362,45 +9342,6 @@ fn principal_root_plaintext_total_refusal(localhost_root: &str, object_uri: &str
          try again; then move them back and try again.",
         principal_root_home_relative_path(localhost_root, object_uri),
     )
-}
-
-/// Scans under a root's stored protection. When the root holds envelopes,
-/// its key archive must also open, once per scan, as before.
-fn scan_principal_root_with_protection(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
-    protection: Option<&PrincipalRootProtectionV1>,
-    mode: PrincipalRootScanMode,
-) -> anyhow::Result<PrincipalRootScan> {
-    let declared_kind = match protection {
-        Some(stored) if stored_principal_record(data_dir, principal_id)?.is_none() => {
-            if stored.principal_id != principal_id
-                || stored.localhost_root != localhost_root
-                || !stored.localhost_root.starts_with("localhost://Users/")
-            {
-                anyhow::bail!(
-                    "record-less stored protection requires its own localhost://Users/ root"
-                );
-            }
-            Some(PrincipalKind::Human)
-        }
-        _ => None,
-    };
-    let scan = scan_declared_principal_root_objects(
-        data_dir,
-        principal_id,
-        localhost_root,
-        inventory,
-        protection.map(|protection| protection.data_key_id.as_str()),
-        mode,
-        declared_kind,
-    )?;
-    if let Some(protection) = protection.filter(|_| scan.encrypted > 0) {
-        principal_root_data_key_from_protection(data_dir, protection)?;
-    }
-    Ok(scan)
 }
 
 /// Activation commits a key binding, so it refuses the first damaged file.
@@ -10399,7 +10340,7 @@ pub(crate) fn encrypt_aes256_gcm_bytes_with_aad(
     Ok(b64_url(&ciphertext))
 }
 
-fn decrypt_aes256_gcm_bytes_with_aad(
+pub(crate) fn decrypt_aes256_gcm_bytes_with_aad(
     key: &[u8],
     nonce: &[u8],
     ciphertext: &[u8],
@@ -12702,7 +12643,7 @@ pub(crate) mod valid_agent {
 fn write_auth_state_value(data_dir: &Path, value: &Value) {
     let path = auth_state_path(data_dir).unwrap();
     std::fs::write(&path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
-    set_secret_file_permissions(&path).unwrap();
+    crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
     invalidate_verified_auth_state_cache(data_dir);
 }
 
