@@ -90,6 +90,8 @@ jobs:
     name: source-gate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      cc2_builder: ${{ steps.cc2.outputs.status }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -111,6 +113,15 @@ jobs:
       # scripts/test-source-gate.sh owns the list; the local pre-push gate runs it too.
       - name: product data contracts
         run: ./scripts/test-source-gate.sh product-data
+      # The product data gate validates both the status and its digest.
+      - name: CC-2 builder availability
+        id: cc2
+        run: |
+          status=$(jq -er '.builder_image_status' tools/capsule-builder/builder-pin.json)
+          if [ "$status" = not-built ]; then
+            echo "::notice title=CC-2 skipped::builder-pin.json reports builder_image_status=not-built"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: local pre-push gate behavior
         run: ./scripts/test-source-gate.sh prepush
       - name: product UI source proofs
@@ -764,6 +775,81 @@ jobs:
         run: |
           cargo fmt -- --check
           cargo test --locked
+
+  # The Studio runner hook admits only this repository's spike/agent-host queue.
+  # Build both receipts from that same queued commit and the same locked guest.
+  cc2-repro-linux:
+    name: cc2-repro-linux
+    needs: source-gate
+    if: github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-') && needs.source-gate.outputs.cc2_builder == 'built'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps: &cc2_steps
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      - name: Pull the pinned CC-2 builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(jq -er '.builder_image' tools/capsule-builder/builder-pin.json)
+          if [[ ! "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected a digest-pinned builder_image in builder-pin.json"
+            exit 1
+          fi
+          # Match the hermetic build's choice of local image store.
+          engine=docker
+          command -v docker >/dev/null || engine=podman
+          "$engine" pull --platform=linux/amd64 "$image"
+      - name: Build the locked Bus v2 scaffold and check its CID
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cc2-target"
+          (cd elastos && cargo build --locked -p elastos-server --bin elastos)
+          cli="$CARGO_TARGET_DIR/debug/elastos"
+          guest=elastos-bus-v2-conformance
+          "$cli" init "$guest" --type bus2
+          cp elastos/tests/fixtures/components/bus-v2/Cargo.lock "$guest/"
+          cargo fetch --locked --manifest-path "$guest/Cargo.toml"
+          scripts/cc2-cross-os-cid-check.sh build --elastos "$cli" --scaffold "$guest" \
+            --out-receipt "$RUNNER_TEMP/receipt.json"
+      - name: Upload CC-2 receipt
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: ${{ github.job }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+
+  cc2-repro-macos:
+    name: cc2-repro-macos
+    needs: source-gate
+    if: github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-') && needs.source-gate.outputs.cc2_builder == 'built'
+    runs-on: [self-hosted, macOS, ARM64, studio-macos]
+    timeout-minutes: 60
+    steps: *cc2_steps
+
+  cc2-repro-compare:
+    name: cc2-repro-compare
+    needs: [cc2-repro-linux, cc2-repro-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Download both CC-2 receipts
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: cc2-repro-*
+          path: ${{ runner.temp }}
+      - name: Require identical CIDs and component digests
+        run: |
+          scripts/cc2-cross-os-cid-check.sh compare \
+            "$RUNNER_TEMP/cc2-repro-macos/receipt.json" "$RUNNER_TEMP/cc2-repro-linux/receipt.json"
 
   test-elastos:
     name: test-elastos
@@ -2774,11 +2860,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, musl-check-linux, musl-check-linux-arm64]
+    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-repro-macos, cc2-repro-compare]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
           NEEDS: ${{ toJSON(needs) }}
+          CC2_QUEUE: ${{ github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-') }}
           SPARK_PULL_REQUEST: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/') }}
           POST_MERGE: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
@@ -2810,6 +2897,9 @@ jobs:
           # it. An empty answer, a missing answer, or any other word does not skip it.
           if (os.environ["PULL_REQUEST"] == "true" or os.environ["POST_MERGE"] == "true") and needs.get("archive-viewer-paths", {}).get("outputs", {}).get("run") == "false":
               may_skip.add("archive-viewer-parser")
+          builder = needs["source-gate"]["outputs"].get("cc2_builder")
+          if builder == "not-built" or os.environ["CC2_QUEUE"] != "true":
+              may_skip.update(("cc2-repro-linux", "cc2-repro-macos", "cc2-repro-compare"))
           failed = [f"{job}: {need['result']}" for job, need in sorted(needs.items())
                     if need["result"] != "success" and not (need["result"] == "skipped" and job in may_skip)]
           for line in failed:

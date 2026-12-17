@@ -90,6 +90,7 @@ bootstrap omits the Runtime DID. The default bootstrap requires caller authority
 | Command family | Class | Included behavior |
 | --- | --- | --- |
 | `elastos keys generate`, `elastos keys node-id` | Self-contained | `generate` writes a keypair. `node-id` loads or creates the local Runtime device identity and prints its DID. |
+| `elastos capsule build [--hermetic]` | Self-contained | Builds a [Bus v2 bundle](CAPSULE_AUTHORING.md#build-a-bus-v2-bundle) and reports its CID. Reads no Runtime coordinates. `--hermetic` uses a pinned local builder image and compiles offline. |
 | `elastos sign` | Self-contained | Validates and signs a local capsule manifest and entrypoint. |
 | `elastos verify` | Self-contained | Verifies a local capsule signature. With `--cid`, it fetches and verifies provenance through the content provider. |
 | `elastos sign-payload` | Self-contained | Reads bytes from stdin and writes a domain-separated Ed25519 signature and signer DID as JSON. |
