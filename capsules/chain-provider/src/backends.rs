@@ -42,6 +42,15 @@ const EVM_RPC_RATE_LIMIT_MAX_RETRY_AFTER_SECS: u64 = 2;
 /// How long an origin that stayed rate-limited is asked last.
 pub(super) const RATE_LIMITED_ORIGIN_COOLDOWN_SECS: u64 = 60;
 
+/// Chain's Linux fence admits timed futex waits. A thread sleep can call
+/// clock_nanosleep instead. Keep waiting across spurious wakeups.
+pub(super) fn wait_for_retry(delay: Duration) {
+    let lock = Mutex::new(());
+    let (_guard, _) = std::sync::Condvar::new()
+        .wait_timeout_while(lock.lock().unwrap(), delay, |_| true)
+        .unwrap();
+}
+
 /// The wait before retry `retry` (0-based): the source's own `Retry-After`
 /// when it asks for at most two seconds, else the bounded backoff.
 fn rate_limit_wait(retry_after_secs: Option<u64>, retry: usize) -> Duration {
