@@ -93,6 +93,17 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
     !is_interactive_frontdoor_command(argv)
 }
 
+#[derive(Subcommand, Debug)]
+enum CatalogCommand {
+    #[command(flatten)]
+    Publisher(capsule_publish_cmd::CatalogCommand),
+    /// Fetch a trusted publisher's updates and withdrawals over Carrier
+    Refresh {
+        #[arg(long)]
+        publisher: String,
+    },
+}
+
 #[derive(Parser)]
 #[command(name = "elastos")]
 #[command(about = "ElastOS - sovereign Home and runtime\n\n\
@@ -214,9 +225,9 @@ enum Commands {
         path: PathBuf,
     },
 
-    /// Publish app versions and withdrawals with the publisher key
+    /// Publish or refresh signed app catalogs
     #[command(subcommand)]
-    Catalog(capsule_publish_cmd::CatalogCommand),
+    Catalog(CatalogCommand),
 
     /// Publish a signed runtime release
     #[command(name = "publish-release", hide = true)]
@@ -1539,7 +1550,25 @@ async fn run() -> anyhow::Result<()> {
             return trust_cmd::run_verify(path, public_key, cid, provenance).await;
         }
 
-        Commands::Catalog(cmd) => return capsule_publish_cmd::run_catalog(cmd),
+        Commands::Catalog(CatalogCommand::Publisher(cmd)) => {
+            return capsule_publish_cmd::run_catalog(cmd)
+        }
+        Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
+            let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
+            let sources = sources::load_trusted_sources(&dir)?;
+            let source = sources
+                .sources
+                .iter()
+                .find(|s| s.publisher_dids.contains(&publisher))
+                .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?;
+            let runtime = create_runtime(dir.join("storage")).await?;
+            let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
+                &runtime, &dir, &publisher, source,
+            )
+            .await?;
+            println!("{}", serde_json::json!({"sequence": sequence}));
+            return Ok(());
+        }
 
         Commands::Publish { path } => {
             return capsule_publish_cmd::run_publish(path).await;

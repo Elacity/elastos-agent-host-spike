@@ -2593,6 +2593,20 @@ pub async fn record_home_revocations(
     Ok(stopped)
 }
 
+/// A surviving child may have missed a stop between the durable write and
+/// the gateway exit. Attach to it without starting a new Runtime.
+pub(super) fn sweep_on_gateway_start(data_dir: &FsPath) {
+    let dir = data_dir.to_owned();
+    tokio::spawn(async move {
+        if !crate::host_lock::process_holds_host_lock(&dir) {
+            return;
+        }
+        if let Err(error) = enforce_managed_runtime_revocations(&dir).await {
+            tracing::warn!(%error, "Could not reconcile Home revocations at startup");
+        }
+    });
+}
+
 pub(super) async fn enforce_managed_runtime_revocations(
     data_dir: &FsPath,
 ) -> anyhow::Result<Vec<String>> {
