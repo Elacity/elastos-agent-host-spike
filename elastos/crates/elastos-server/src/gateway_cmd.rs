@@ -15,40 +15,57 @@ use crate::{
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 
-/// A source Home that opted into dev_mode records its loopback Carrier
-/// address so a second Home on this machine can pin that publisher.
-/// A public address is not written.
+/// The host lock covers both the loopback receipt and its removal on exit.
+/// Clear a previous crash's receipt even when this start has no endpoint.
 async fn record_dev_mode_loopback_carrier(
     data_dir: &Path,
-    carrier: &Option<crate::carrier::CarrierRuntimeService>,
-) {
-    if !crate::setup::source_home_dev_mode(data_dir) {
-        return;
+    carrier: Option<&crate::carrier::CarrierRuntimeService>,
+) -> Option<tempfile::TempPath> {
+    let path = data_dir.join("dev-carrier.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, "Could not clear the previous dev Carrier receipt");
+            return None;
+        }
     }
-    let Some(endpoint) = carrier.as_ref().and_then(|service| service.endpoint()) else {
-        return;
-    };
+    if !crate::setup::source_home_dev_mode(data_dir) {
+        return None;
+    }
+    let endpoint = carrier?.endpoint()?;
     let mut watcher = endpoint.watch_addr();
     for _ in 0..40 {
-        let addr = watcher.get();
-        let loopback = addr.addrs.iter().any(|transport| {
-            matches!(
-                transport,
-                iroh::TransportAddr::Ip(socket) if socket.ip().is_loopback()
-            )
-        });
-        if loopback {
-            let body = serde_json::json!({
-                "node_id": endpoint.id().to_string(),
-                "connect_ticket": crate::carrier::local_carrier_connect_ticket(&endpoint),
-            });
-            if let Ok(bytes) = serde_json::to_vec(&body) {
-                let _ = std::fs::write(data_dir.join("dev-carrier.json"), bytes);
+        match write_dev_carrier_receipt(&path, watcher.get()) {
+            Ok(Some(receipt)) => return Some(receipt),
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            Err(error) => {
+                tracing::warn!(%error, "Could not write the dev Carrier receipt");
+                return None;
             }
-            return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    None
+}
+
+fn write_dev_carrier_receipt(
+    path: &Path,
+    mut addr: iroh::EndpointAddr,
+) -> anyhow::Result<Option<tempfile::TempPath>> {
+    addr.addrs.retain(|transport| {
+        matches!(transport, iroh::TransportAddr::Ip(socket) if socket.ip().is_loopback())
+    });
+    if addr.addrs.is_empty() {
+        return Ok(None);
+    }
+    let ticket = serde_json::to_vec(&serde_json::json!({"topic":null, "endpoints":[addr]}))?;
+    let body = serde_json::json!({
+        "node_id": addr.id.to_string(),
+        "connect_ticket": data_encoding::BASE32_NOPAD.encode(&ticket).to_ascii_lowercase(),
+    });
+    let receipt = tempfile::TempPath::try_from_path(path)?;
+    crate::auth_state_files::write_secret_json_atomic(&receipt, &body)?;
+    Ok(Some(receipt))
 }
 
 pub struct GatewayControlPlane {
@@ -156,7 +173,7 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
-    record_dev_mode_loopback_carrier(&data_dir, &carrier_service).await;
+    let _dev_receipt = record_dev_mode_loopback_carrier(&data_dir, carrier_service.as_ref()).await;
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
@@ -694,6 +711,69 @@ mod tests {
     use tokio::sync::Mutex;
 
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_carrier_receipt_contains_only_loopback_routes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dev-carrier.json");
+        let id = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let other = iroh::EndpointAddr::new(id)
+            .with_ip_addr("10.0.0.1:4242".parse()?)
+            .with_ip_addr("192.0.2.1:4242".parse()?)
+            .with_relay_url("https://relay.example/".parse()?);
+        assert!(write_dev_carrier_receipt(&path, other.clone())?.is_none());
+        assert!(!path.exists());
+        let local = iroh::EndpointAddr::new(id)
+            .with_ip_addr("127.0.0.1:4242".parse()?)
+            .with_ip_addr("[::1]:4242".parse()?);
+        let receipt =
+            write_dev_carrier_receipt(&path, other.with_addrs(local.addrs.clone()))?.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(body["node_id"], id.to_string());
+        assert_eq!(
+            crate::carrier::decode_ticket_endpoints(body["connect_ticket"].as_str().unwrap()),
+            vec![local]
+        );
+        drop(receipt);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_carrier_receipt_replaces_links_with_a_private_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dev-carrier.json");
+        let target = dir.path().join("other");
+        std::fs::write(&target, b"unchanged")?;
+        symlink(&target, &path)?;
+        let addr = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[42; 32]).public())
+            .with_ip_addr("127.0.0.1:4242".parse()?);
+        let _previous = write_dev_carrier_receipt(&path, addr.clone())?.unwrap();
+        assert_eq!(std::fs::read(target)?, b"unchanged");
+        let metadata = path.symlink_metadata()?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let old = dir.path().join("previous");
+        std::fs::hard_link(&path, &old)?;
+        let original = std::fs::read(&old)?;
+        let _current =
+            write_dev_carrier_receipt(&path, addr.with_ip_addr("[::1]:4243".parse()?))?.unwrap();
+        assert_eq!(std::fs::read(old)?, original);
+        assert_ne!(std::fs::read(path)?, original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_discards_stale_dev_carrier_receipt_without_an_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = dir.path().join("dev-carrier.json");
+        std::fs::write(&receipt, b"stale").unwrap();
+        let _receipt = record_dev_mode_loopback_carrier(dir.path(), None).await;
+        assert!(!receipt.exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

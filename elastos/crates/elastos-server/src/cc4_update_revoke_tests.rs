@@ -173,12 +173,10 @@ async fn install(data: &Path, rt: &Runtime, remote: &Path, old: &CatalogAppEntry
 
 #[tokio::test]
 async fn update_revoke_and_restart() -> Result<()> {
-    match std::env::var("CC4_PROCESS") {
-        Ok(role) => Box::pin(process(&role)).await,
-        Err(_) if std::env::var_os("CC4_RESTART_DIR").is_some() => {
-            Box::pin(restarted_process()).await
-        }
-        Err(_) => Box::pin(journey()).await,
+    if std::env::var_os("CC4_RESTART_DIR").is_some() {
+        Box::pin(restarted_process()).await
+    } else {
+        Box::pin(journey()).await
     }
 }
 
@@ -222,9 +220,7 @@ fn prove_restarted_home(data: &Path, cid: &str) -> Result<()> {
             "--nocapture",
         ])
         .env("CC4_RESTART_DIR", data)
-        .env("CC4_RESTART_CID", cid)
-        .env_remove("CC4_PROCESS")
-        .env_remove("CC4_PUBLISHER");
+        .env("CC4_RESTART_CID", cid);
     let output = child.output()?;
     anyhow::ensure!(
         output.status.success(),
@@ -522,8 +518,32 @@ async fn revoked_slot_refuses_a_signed_folder() -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn running_with_stored_withdrawal(data: &Path) -> Result<(Arc<Runtime>, String)> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let (rt, key, _, _) = homes(remote, data).await?;
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    let (app, shell, _, _) = server(&rt, data, None).await;
+    let reply = APP_RUNTIME.scope((app, shell), open(data)).await?;
+    let id = reply["output"]["capsule_id"].as_str().unwrap().to_owned();
+    wait_capsule_running(&rt, &id).await;
+    record_revocations(data, &[withdrawal(key.signing_key(), &old.bundle_cid)])?;
+    assert!(rt.get_capsule(&id).await.unwrap().ended_at.is_none());
+    Ok((rt, id))
+}
+
 #[tokio::test]
 async fn catalog_refresh_stops_revoked_agent_on_another_process_plane() -> Result<()> {
+    assert_agent_plane_stop(false).await
+}
+
+#[tokio::test]
+async fn gateway_start_stops_revoked_agent_on_another_process_plane() -> Result<()> {
+    assert_agent_plane_stop(true).await
+}
+
+async fn assert_agent_plane_stop(restart: bool) -> Result<()> {
     use crate::api::agent_plane;
     use crate::api::server::{build_router, ServerConfig};
     use crate::runtime_control::{write_runtime_coords, RuntimeCoords};
@@ -639,183 +659,47 @@ async fn catalog_refresh_stops_revoked_agent_on_another_process_plane() -> Resul
     };
     write_runtime_coords(&agent_plane::coords_path(data), &coords)?;
     assert!(agent_plane::watched_runtimes(data).is_empty());
-    publish_catalog_revocation(remote, &old.bundle_cid, "Withdrawn")?;
-    CATALOG_LOOPBACK
-        .scope(
-            remote.to_owned(),
-            refresh_publisher_catalog(&cli, data, key.did(), &source),
-        )
-        .await?;
+    let catalog = publish_catalog_revocation(remote, &old.bundle_cid, "Withdrawn")?;
+    if restart {
+        record_revocations(data, &catalog.revocations)?;
+        let addr = "127.0.0.1:0";
+        let _lock = crate::host_lock::start_host_for_agents(data, "gateway", addr, |_| Ok(()))?;
+        let gateway = start_gateway_server_with_ready(
+            addr,
+            None,
+            Default::default(),
+            data.into(),
+            data.into(),
+            None,
+        );
+        let wait_for_stop = async {
+            while agent
+                .get_capsule(handle.id.as_str())
+                .await
+                .unwrap()
+                .ended_at
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        };
+        tokio::select! {
+            result = gateway => anyhow::bail!("gateway exited during startup: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_stop) => {
+                anyhow::ensure!(result.is_ok(), "startup left the revoked agent running");
+            }
+        }
+    } else {
+        CATALOG_LOOPBACK
+            .scope(
+                remote.to_owned(),
+                refresh_publisher_catalog(&cli, data, key.did(), &source),
+            )
+            .await?;
+    }
     let row = agent.get_capsule(handle.id.as_str()).await.unwrap();
     assert_eq!(row.cause.as_deref(), Some("revoked"), "{row:?}");
     assert!(row.ended_at.is_some(), "{row:?}");
     assert!(agent_plane::coords_path(data).is_file());
-    Ok(())
-}
-
-// The integration driver starts this test executable for each Home role.
-// Keep test keys, passkey provisioning and Runtime setup out of the product CLI.
-async fn process(role: &str) -> Result<()> {
-    use crate::{carrier, runtime_control::*, sources::*};
-    let data = default_data_dir();
-    let remote = std::path::PathBuf::from(std::env::var_os("CC4_PUBLISHER").unwrap());
-    anyhow::ensure!(data != remote && data.join("cc4-fixture").is_file());
-    let ready = || fs::write(data.join(format!("{role}.ready")), []);
-    let addr = "127.0.0.1:0";
-    if role == "gateway" {
-        let _lock = crate::host_lock::start_host_for_agents(&data, "gateway", addr, |_| Ok(()))?;
-        return start_gateway_server_with_ready(
-            addr,
-            None,
-            Default::default(),
-            data.clone(),
-            data,
-            Some(|url| {
-                let dir = default_data_dir();
-                fs::write(dir.join("gateway.ready"), []).unwrap();
-                fs::write(dir.join("gateway.url"), url).unwrap();
-            }),
-        )
-        .await;
-    }
-    if role == "publisher" {
-        let key = open_publisher_key(&remote)?;
-        let entry = publish(&remote, "0.1.0", false)?;
-        let signed = withdrawal(key.signing_key(), &entry.bundle_cid);
-        fs::write(remote.join("withdrawal.json"), serde_json::to_vec(&signed)?)?;
-        let (device, did) = elastos_identity::load_or_create_did(&remote)?;
-        let node = carrier::start_carrier_node_with_registry_bound(
-            &device,
-            &did,
-            remote,
-            None,
-            Some(addr.parse()?),
-            &[],
-        )
-        .await?;
-        carrier::tests::wait_for_direct_endpoint_addr(&node.endpoint).await;
-        let mut config = TrustedSourcesConfig::empty();
-        let ticket = carrier::local_carrier_connect_ticket(&node.endpoint);
-        let source = serde_json::from_value(json!({
-            "name": "publisher", "publisher_dids": [key.did()],
-            "publisher_node_id": node.endpoint.id().to_string(), "connect_ticket": ticket
-        }))?;
-        let routes = carrier::source_carrier_addrs(&source);
-        assert!(!routes.is_empty() && routes.iter().all(|a| a.starts_with("127.0.0.1:")));
-        config.upsert_source(source);
-        save_trusted_sources(&data, &config)?;
-        fs::write(
-            data.join("config.toml"),
-            format!(
-                "[[trusted_publishers]]\ndid={:?}\nfingerprint={:?}\napproved_at=1\n",
-                key.did(),
-                key.fingerprint()
-            ),
-        )?;
-        ready()?;
-        return std::future::pending().await;
-    }
-    if role == "serve" {
-        let rt = runtime(&data).await?;
-        let file = publisher_root_path(&remote).join("app-catalog.json");
-        let old = crate::app_catalog::verify_catalog_envelope(&fs::read(file)?)?
-            .entries
-            .remove(0);
-        install(&data, &rt, &remote, &old).await?;
-        let config = data.join("config.toml");
-        let existing = fs::read_to_string(&config)?;
-        if !existing.starts_with("dev_mode") {
-            fs::write(&config, format!("dev_mode = true\n{existing}"))?;
-        }
-        let secret = hex::encode(rand::random::<[u8; 32]>());
-        let (app, _shell, _, _) = server(&rt, &data, Some(secret.clone())).await;
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let local = listener.local_addr()?;
-        let stamp = managed_home_reuse_stamp(&data)?;
-        let coords = serde_json::from_value(json!({
-            "pid": std::process::id(),
-            "runtime_kind": RUNTIME_KIND_MANAGED_HOME,
-            "api_url": format!("http://{local}"),
-            "attach_secret": secret,
-            "binary_sha256": stamp.binary_sha256,
-            "policy_sha256": stamp.policy_sha256,
-            "dependency_sha256": stamp.dependency_sha256,
-        }))?;
-        write_runtime_coords(&home_runtime_coord_path(&data), &coords)?;
-        let grant = auth::load_auth_state(&data)?.sessions[0].grant.clone();
-        fs::write(
-            data.join("home-gui.token"),
-            test_app_token(&data, "home-gui", &grant)?,
-        )?;
-        std::env::set_var(
-            crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
-            &data,
-        );
-        let client = crate::tls_provider::reqwest_client_builder()
-            .timeout(std::time::Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://{local}/api/health");
-        let served = tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut up = false;
-        for _ in 0..100 {
-            if client
-                .get(&health)
-                .send()
-                .await
-                .ok()
-                .is_some_and(|response| response.status().is_success())
-            {
-                up = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        anyhow::ensure!(up, "home runtime did not accept connections");
-        ready()?;
-        served.await??;
-        return Ok(());
-    }
-    let rt = runtime(&data).await?;
-    if role == "initial" {
-        let file = publisher_root_path(&remote).join("app-catalog.json");
-        let old = crate::app_catalog::verify_catalog_envelope(&fs::read(file)?)?
-            .entries
-            .remove(0);
-        install(&data, &rt, &remote, &old).await?;
-    }
-    let secret = hex::encode(rand::random::<[u8; 32]>());
-    let (app, shell, _, _) = server(&rt, &data, Some(secret.clone())).await;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let coords = serde_json::from_value(
-        json!({"pid":std::process::id(),"runtime_kind":RUNTIME_KIND_MANAGED_HOME,
-        "api_url":format!("http://{}",listener.local_addr()?),"attach_secret":secret}),
-    )?;
-    write_runtime_coords(&home_runtime_coord_path(&data), &coords)?;
-    let result = APP_RUNTIME.scope((app.clone(), shell), open(&data)).await?;
-    let installed = list_installed_apps(&data)?.remove(0);
-    if role == "restart" {
-        assert_eq!(result["code"], "bundle_revoked");
-        let user = &auth::load_auth_state(&data)?.sessions[0].grant.principal_id;
-        let who = Some(BridgePrincipal::for_test(user));
-        let err = rt
-            .start_resident_by_bundle(&data, &installed.active_cid, who)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "bundle_revoked");
-        return state(&data, false);
-    }
-    let id = result["output"]["capsule_id"].as_str().unwrap();
-    wait_capsule_running(&rt, id).await;
-    let row = rt.get_capsule(id).await.unwrap();
-    assert_eq!(row.bundle_cid.as_ref(), Some(&installed.active_cid));
-    state(&data, role == "initial")?;
-    if role == "initial" {
-        // Simulate a gateway exit after durable recording and before the POST.
-        let signed = serde_json::from_slice(&fs::read(remote.join("withdrawal.json"))?)?;
-        record_revocations(&data, &[signed])?;
-    }
-    ready()?;
-    axum::serve(listener, app).await?;
     Ok(())
 }

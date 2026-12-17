@@ -7,6 +7,7 @@ use anyhow::{ensure, Context, Result};
 use elastos_server::{
     app_catalog::AppCatalogPayload,
     app_install::{install_or_update_staged_app, list_installed_apps},
+    auth,
     publisher_key::open_publisher_key,
     runtime::Runtime,
     runtime_control::{attach_to_runtime, home_runtime_coord_path},
@@ -417,7 +418,7 @@ fn set_env(key: &'static str, value: &str) -> RestoredEnv {
     RestoredEnv { key, previous }
 }
 
-fn owner_home_token(dir: &Path) -> Result<String> {
+fn owner_token(dir: &Path, app: &str) -> Result<String> {
     // A proofless device token is Home's own shell. An installed app needs the
     // owner's proof-bound session, which the Home CLI mint already signs.
     static MINT: Mutex<()> = Mutex::new(());
@@ -471,12 +472,52 @@ fn owner_home_token(dir: &Path) -> Result<String> {
         &principal.proof_binding_id,
     );
     let _grant = set_env("ELASTOS_HOME_CLI_AUTH_CONTEXT_GRANT_ID", &grant_id);
-    elastos_server::api::gateway::issue_gateway_owned_home_cli_launch_token(dir, "home")?
+    elastos_server::api::gateway::issue_gateway_owned_home_cli_launch_token(dir, app)?
         .context("owner session did not mint a Home token")
 }
 
+async fn save_protected_draft(origin: &str, dir: &Path) -> Result<impl Fn(&Path) -> Result<()>> {
+    // The owner's first Profile save activates root protection in the gateway.
+    let response = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()?
+        .post(format!("{origin}/api/apps/people/profile"))
+        .header("origin", "null")
+        .header("x-elastos-home-token", owner_token(dir, "people")?)
+        .json(&json!({"display_name":"Notes Owner"}))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "Profile setup failed: {}",
+        response.status()
+    );
+    let session = auth::load_active_session_grant(dir, "auth:notes-owner", auth::now_ts())?;
+    let owner = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
+    ensure!(owner.principal_id == session.principal_id);
+    let user = owner.principal_id;
+    let root = owner.localhost_root;
+    let uri = format!("{root}/.AppData/notes-app/state.json");
+    let path =
+        elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).context("notes path")?;
+    let draft = br#"{"draft":"first note"}"#;
+    ensure!(auth::load_principal_root_protection(dir, &user, &root)?.is_some());
+    auth::write_principal_root_object(dir, &user, &root, &uri, &path, draft)?;
+    let sealed = fs::read(&path)?;
+    ensure!(!sealed.windows(draft.len()).any(|bytes| bytes == draft));
+    Ok(move |dir: &Path| {
+        ensure!(fs::read(&path)? == sealed, "protected draft changed");
+        ensure!(
+            auth::read_principal_root_object(dir, &user, &root, &uri, &path)? == draft,
+            "the owner could not recover the original draft"
+        );
+        Ok(())
+    })
+}
+
 async fn launch(origin: &str, dir: &Path, target: &str) -> Result<(u16, Value)> {
-    let token = owner_home_token(dir)?;
+    let token = owner_token(dir, "home")?;
     let host = origin.trim_start_matches("http://");
     let client = elastos_server::tls_provider::reqwest_client_builder()
         .no_proxy()
@@ -498,7 +539,7 @@ async fn launch(origin: &str, dir: &Path, target: &str) -> Result<(u16, Value)> 
     Ok((status, body))
 }
 
-async fn running(dir: &Path, cid: &str) -> Result<()> {
+async fn runtime_capsule(dir: &Path, cid: &str, status: &str) -> Result<String> {
     let coords = serde_json::from_slice(&fs::read(home_runtime_coord_path(dir))?)?;
     let shell = attach_to_runtime(&coords).await?.shell_token;
     let client = elastos_server::tls_provider::reqwest_client_builder()
@@ -514,52 +555,18 @@ async fn running(dir: &Path, cid: &str) -> Result<()> {
                 .error_for_status()?
                 .json()
                 .await?;
-            if listed["capsules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|capsule| capsule["bundle_cid"] == cid && capsule["status"] == "running")
-            {
-                return Ok::<_, anyhow::Error>(());
+            if let Some(row) = listed["capsules"].as_array().unwrap().iter().find(|row| {
+                row["bundle_cid"] == cid
+                    && row["status"] == status
+                    && (status != "stopped" || row["cause"] == "revoked")
+            }) {
+                return Ok(row["id"].as_str().context("missing capsule id")?.to_owned());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await?
-}
-
-async fn stopped(dir: &Path, cid: &str) -> Result<()> {
-    let coords = serde_json::from_slice(&fs::read(home_runtime_coord_path(dir))?)?;
-    let shell = attach_to_runtime(&coords).await?.shell_token;
-    let client = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
-        .build()?;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let listed: Value = client
-                .get(format!("{}/api/capsules", coords.api_url))
-                .bearer_auth(&shell)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            if listed["capsules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|capsule| {
-                    capsule["bundle_cid"] == cid
-                        && capsule["cause"] == "revoked"
-                        && capsule["status"] == "stopped"
-                })
-            {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await?
+    .await
+    .with_context(|| format!("waiting for {cid} to be {status}"))?
 }
 
 #[tokio::test]
@@ -573,7 +580,9 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
         "launch {status} {body}\n{}",
         gateway.log.lock().unwrap()
     );
-    running(&lab.dir, &lab.cid).await?;
+    runtime_capsule(&lab.dir, &lab.cid, "running").await?;
+    let check_draft = save_protected_draft(&origin, &lab.dir).await?;
+    check_draft(&lab.dir)?;
     let folder = notes_folder(&lab.remote, "0.2.0")?;
     let published = run(elastos(lab.publisher_home.path())
         .args(["catalog", "publish"])
@@ -593,7 +602,8 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     );
     let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
     ensure!(status == 200, "updated launch {status} {body}");
-    running(&lab.dir, &updated.active_cid).await?;
+    runtime_capsule(&lab.dir, &updated.active_cid, "running").await?;
+    check_draft(&lab.dir)?;
     run(elastos(lab.publisher_home.path()).args([
         "catalog",
         "revoke",
@@ -608,7 +618,7 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
         &lab.did,
     ]))?;
     ensure!(refreshed["sequence"] == 3, "{refreshed}");
-    stopped(&lab.dir, &updated.active_cid).await?;
+    runtime_capsule(&lab.dir, &updated.active_cid, "stopped").await?;
     drop(gateway);
     fs::remove_file(home_runtime_coord_path(&lab.dir)).ok();
     gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
@@ -616,6 +626,7 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
     ensure!(status == 403, "revoked launch {status} {body}");
     ensure!(body["code"] == "bundle_revoked", "{body}");
+    check_draft(&lab.dir)?;
     Ok(())
 }
 
@@ -632,6 +643,86 @@ async fn installed_app_launches_through_the_gateway_runtime_http_path() -> Resul
     );
     let id = body["capsule_id"].as_str().unwrap_or("");
     ensure!(!id.is_empty(), "{body}");
-    running(&lab.dir, &lab.cid).await?;
+    ensure!(runtime_capsule(&lab.dir, &lab.cid, "running").await? == id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> Result<()> {
+    use elastos_server::runtime_control::{
+        read_runtime_coords, RuntimeCoords, RUNTIME_KIND_MANAGED_HOME,
+    };
+    let lab = lab().await?;
+    let home = lab.consumer_home.path();
+    let dir = &lab.dir;
+    let gateway = start_gateway(home, dir)?;
+    // A gateway-owned child's watchdog exits with its owner. The fixture owns
+    // this managed serve process so it can outlive the first gateway.
+    let path = home_runtime_coord_path(dir);
+    let mut child = elastos(home)
+        .args(["serve", "--addr", &format!("127.0.0.1:{}", free_port())])
+        .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+        .env("ELASTOS_RUNTIME_KIND", RUNTIME_KIND_MANAGED_HOME)
+        .env("ELASTOS_RUNTIME_COORDS_FILE", &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let mut runtime = Held {
+        log: pump(&mut child),
+        child,
+        data: dir.clone(),
+    };
+    wait_log(&mut runtime, "Attach commands", Duration::from_secs(90))?;
+    let coords = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            runtime.still_running()?;
+            if let Some(coords) = read_runtime_coords(&path).await {
+                return Ok::<_, anyhow::Error>(coords);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("waiting for managed Home to accept connections")??;
+    ensure!(coords.pid == runtime.child.id() && coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME);
+    let shell = attach_to_runtime(&coords).await?.shell_token;
+    let grant = owner_token(dir, &format!("bundle:{}", lab.cid))?;
+    let started: Value = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()?
+        .post(format!("{}/api/capsules", coords.api_url))
+        .bearer_auth(shell)
+        .json(&json!({"bundle_cid": lab.cid, "launch_grant": grant}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let id = runtime_capsule(dir, &lab.cid, "running").await?;
+    ensure!(started["id"] == id);
+    // Keep the Runtime out of reach during the durable refresh. Only the
+    // replacement gateway can send the missed stop.
+    let offline = dir.join("offline-coords.json");
+    fs::rename(&path, &offline)?;
+    drop(gateway);
+    run(elastos(lab.publisher_home.path()).args([
+        "catalog",
+        "revoke",
+        &lab.cid,
+        "--reason",
+        "Withdrawn",
+    ]))?;
+    let refreshed = run(elastos(home).args(["catalog", "refresh", "--publisher", &lab.did]))?;
+    ensure!(refreshed["sequence"] == 2);
+    fs::rename(&offline, &path)?;
+    ensure!(runtime_capsule(dir, &lab.cid, "running").await? == id);
+    let _restarted = start_gateway(home, dir)?;
+    ensure!(runtime_capsule(dir, &lab.cid, "stopped").await? == id);
+    runtime.still_running()?;
+    let after: RuntimeCoords = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(after == coords, "gateway replaced the surviving Runtime");
     Ok(())
 }

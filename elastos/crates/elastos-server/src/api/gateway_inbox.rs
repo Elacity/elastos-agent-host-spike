@@ -870,7 +870,6 @@ async fn dispatch_inbox_action(
         .await;
     }
     if let Some(cid) = action_id.strip_prefix("app-update-approve:") {
-        provider_install_owner(&state.data_dir, launch)?;
         let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
         let runtime = app_admission_runtime(&dir).await?;
         provider_install_owner(&state.data_dir, launch)?;

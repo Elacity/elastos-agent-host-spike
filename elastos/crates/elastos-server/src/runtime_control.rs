@@ -1314,24 +1314,6 @@ fn stamp_managed_runtime(
     })
 }
 
-#[cfg(all(unix, test))]
-pub(crate) struct ManagedHomeReuseStamp {
-    pub(crate) binary_sha256: String,
-    pub(crate) policy_sha256: String,
-    pub(crate) dependency_sha256: String,
-}
-
-#[cfg(all(unix, test))]
-pub(crate) fn managed_home_reuse_stamp(data_dir: &Path) -> anyhow::Result<ManagedHomeReuseStamp> {
-    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
-    let stamp = stamp_managed_runtime(data_dir, &admitted, managed_home_allow_resources())?;
-    Ok(ManagedHomeReuseStamp {
-        binary_sha256: stamp.binary_sha256,
-        policy_sha256: stamp.policy_sha256,
-        dependency_sha256: stamp.dependency_sha256,
-    })
-}
-
 fn runtime_notices_enabled() -> bool {
     std::env::var("ELASTOS_QUIET_RUNTIME_NOTICES")
         .ok()

@@ -11238,6 +11238,26 @@ async fn installed_app_requires_approval_for_new_actions_and_refuses_older_versi
 }
 
 #[cfg(unix)]
+async fn post_notes_install(
+    router: &axum::Router,
+    token: &str,
+    body: serde_json::Value,
+) -> anyhow::Result<(StatusCode, String)> {
+    let request = Request::post("/api/home/apps/install")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("referer", "http://localhost/home/")
+        .header("x-elastos-home-token", token)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))?;
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_installs_it(
 ) -> anyhow::Result<()> {
@@ -11248,31 +11268,10 @@ async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_instal
     let wide = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
     write_approved_publishers_config(&data, &[&publisher]);
     let router = notes_gateway(&data, &current).await?;
-    let install = |body: serde_json::Value| {
-        let router = router.clone();
-        let data = data.clone();
-        async move {
-            let state = crate::auth::load_auth_state(&data)?;
-            let grant = &state.sessions.last().unwrap().grant;
-            let token = crate::api::gateway::test_app_token(&data, "home", grant)?;
-            let request = Request::builder()
-                .method("POST")
-                .uri("/api/home/apps/install")
-                .header("host", "localhost")
-                .header("origin", "http://localhost")
-                .header("sec-fetch-site", "same-origin")
-                .header("referer", "http://localhost/home/")
-                .header("x-elastos-home-token", token)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))?;
-            let response = router.oneshot(request).await?;
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into());
-            Ok::<_, anyhow::Error>((status, parsed))
-        }
-    };
+    let state = crate::auth::load_auth_state(&data)?;
+    let grant = &state.sessions.last().unwrap().grant;
+    let token = crate::api::gateway::test_app_token(&data, "home", grant)?;
+    let install = |body| post_notes_install(&router, &token, body);
     let (status, body) = install(serde_json::json!({"cid": &wide})).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(notes_summary(&data)["active_cid"], current);
@@ -11313,6 +11312,17 @@ async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_instal
     assert_eq!(notes_summary(&data)["update_pending"], true);
     let (status, body) =
         install(serde_json::json!({"cid": &wider, "approve_pending": true})).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(notes_summary(&data)["active_cid"], wide);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let (status, body) = notes_request(
+        &router,
+        &data,
+        "inbox",
+        "/api/apps/inbox/actions",
+        serde_json::json!({"action_id": format!("app-update-approve:{wider}")}),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(notes_summary(&data)["active_cid"], wider);
     assert_eq!(notes_summary(&data)["version"], "0.3.0");
@@ -11388,6 +11398,17 @@ async fn widened_app_update_inbox_refuses_wallet_guest_and_agent_until_passkey_s
         wallet.apps.push("inbox".into());
         crate::auth::renew_session_grant(&data, wallet.clone())?;
     }
+    let home_token = crate::api::gateway::test_app_token(&data, "home", &wallet)?;
+    let (status, body) = post_notes_install(
+        &router,
+        &home_token,
+        serde_json::json!({"cid": &wide, "approve_pending": true}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("approve_pending"), "{body}");
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
     let wallet_token = crate::api::gateway::test_app_token(&data, "inbox", &wallet)?;
     let guest = crate::auth::store_test_human_principal(&data, "person:local:notes-guest");
     let guest_grant = session_grant(&guest.principal_id, &guest.proof_binding_id);

@@ -2581,6 +2581,10 @@ pub async fn record_home_revocations(
     notices: &[crate::signature_envelope::EnvelopeV1],
 ) -> anyhow::Result<Vec<String>> {
     crate::bundle_revocation::record_revocations(data_dir, notices)?;
+    enforce_home_revocations(data_dir).await
+}
+
+async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<String>> {
     let planes = crate::api::agent_plane::watched_runtimes(data_dir);
     let dial_remote = planes.is_empty();
     let agents = planes
@@ -2644,7 +2648,7 @@ pub(super) fn sweep_on_gateway_start(data_dir: &FsPath) {
         if !crate::host_lock::process_holds_host_lock(&dir) {
             return;
         }
-        if let Err(error) = enforce_managed_runtime_revocations(&dir).await {
+        if let Err(error) = enforce_home_revocations(&dir).await {
             tracing::warn!(%error, "Could not reconcile Home revocations at startup");
         }
     });
@@ -2721,6 +2725,33 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_sweeps_the_watched_retiring_runtime() -> anyhow::Result<()> {
+        use crate::api::agent_plane;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _lock =
+            crate::host_lock::start_host_for_agents(dir, "gateway", "127.0.0.1:0", |_| Ok(()))?;
+        let (rt, id) = crate::cc4_update_revoke_tests::running_with_stored_withdrawal(dir).await?;
+        agent_plane::plant_retiring_runtime(dir, rt.clone());
+        sweep_on_gateway_start(dir);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = rt.get_capsule(&id).await.unwrap();
+                if row.ended_at.is_some() {
+                    assert_eq!(row.cause.as_deref(), Some("revoked"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("startup left the watched app running");
+        agent_plane::release_idle_retiring(dir).await;
+        Ok(())
+    }
 
     #[test]
     fn plain_text_runtime_refusal_keeps_the_runtime_words() {
