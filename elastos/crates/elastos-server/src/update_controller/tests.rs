@@ -10089,6 +10089,30 @@ fn repair_source() -> crate::sources::TrustedSource {
     serde_json::from_value(json!({"name": "fixture"})).unwrap()
 }
 
+// Linux keeps the parent-death signal on the thread that crossed exec.
+// The test harness runs the test on a new thread whose setting starts at zero.
+#[cfg(target_os = "linux")]
+fn parent_death_signal_at_startup() -> libc::c_int {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static SIGNAL: AtomicI32 = AtomicI32::new(-1);
+
+    // SAFETY: This test-only ELF initializer has the C startup ABI. It only
+    // reads the kernel setting and stores it without using the Rust runtime.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static CAPTURE: extern "C" fn() = capture;
+
+    extern "C" fn capture() {
+        let mut signal: libc::c_int = 0;
+        if unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut signal) } == 0 {
+            SIGNAL.store(signal, Ordering::Relaxed);
+        }
+    }
+
+    SIGNAL.load(Ordering::Relaxed)
+}
+
 #[tokio::test]
 async fn signed_archive_repair_restart_keeps_the_controller_watch() {
     use elastos_common::process_lifetime::ParentLifetime;
@@ -10108,14 +10132,7 @@ async fn signed_archive_repair_restart_keeps_the_controller_watch() {
             panic!("restart returned without replacing the image");
         }
         #[cfg(target_os = "linux")]
-        {
-            let mut death_signal: libc::c_int = 0;
-            assert_eq!(
-                unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut death_signal) },
-                0
-            );
-            assert_eq!(death_signal, libc::SIGTERM);
-        }
+        assert_eq!(parent_death_signal_at_startup(), libc::SIGTERM);
         watch_parent().unwrap();
         fs::write(ready, b"watching").unwrap();
         tokio::time::timeout(Duration::from_secs(5), terminate.recv())
