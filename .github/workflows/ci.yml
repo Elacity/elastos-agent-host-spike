@@ -557,6 +557,8 @@ jobs:
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported home_kek_platform::platform::unsupported_refuses_seal_and_unseal -- --exact 2>&1 | tee unsupported-os-home-kek.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-home-kek.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-agent-launch.log
       - name: Rust compile cache statistics
@@ -646,7 +648,12 @@ jobs:
         #   home_kek_platform::platform::tests::keychain_prompts_stay_off_only_during_the_call
         #   home_kek_platform::platform::tests::keychain_round_trip_isolates_homes_and_deletes_on_drop
         #   home_kek_platform::platform::tests::updated_binary_reads_the_keychain_item_with_prompts_disabled
+        #   home_kek_platform::platform::tests::store_home_key_returns_the_access_replacement_error
+        #   home_kek_platform::platform::tests::stored_home_key_clears_the_partition_stamp
         #   home_key_custody::macos_keychain_is_available
+        #   auth::recovery_archive_custody::crash_after_pending_envelope_before_keychain_store_still_unlocks
+        #   auth::recovery_archive_custody::crash_after_keychain_store_before_envelope_rename_still_unlocks
+        #   auth::recovery_archive_custody::orphan_keychain_item_without_envelope_still_unlocks
         timeout-minutes: 45
         working-directory: elastos
         env:
@@ -976,6 +983,8 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           for name in \
+            home_key_custody::macos_keychain_backend_does_not_require_passphrase_unlock \
+            auth::recovery_archive_custody::tests::restart_after_item_insert_before_rename \
             auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \

@@ -199,10 +199,19 @@ fn wrapped_key_authenticates_the_home_did() -> Result<()> {
     let envelope = Envelope::wrap((PURPOSE, "did:example:home"), [5; 16], &kek, &key)?;
     assert!(envelope.open("did:example:home", &kek)? == key);
     let err = envelope.open("did:example:other", &kek).err().unwrap();
-    assert_eq!(
-        err.to_string(),
-        "wrong Home passphrase or corrupted wrapped key"
-    );
+    assert_eq!(err.to_string(), "cannot open the wrapped Home key");
+    assert!(!err.to_string().contains("passphrase"));
+    let keychain = Envelope::wrap_named(
+        "macos-keychain",
+        (PURPOSE, "did:example:home"),
+        [5; 16],
+        &kek,
+        &key,
+    )?;
+    let keychain_err = keychain
+        .open("did:example:home", &Key::new([1; 32]))
+        .unwrap_err();
+    assert_eq!(keychain_err.to_string(), "cannot open the wrapped Home key");
     Ok(())
 }
 
@@ -257,12 +266,8 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     assert_eq!(json.as_object().unwrap().len(), 8);
     assert!(json["schema"] == "elastos.home.wrapped-key/v1");
     assert!(json["key_purpose"] == "recovery-archive");
-    if json["kek_backend"] == "macos-keychain" {
-        assert!(json["kdf_params"].is_null());
-    } else {
-        assert!(json["kek_backend"] == "passphrase");
-        assert!(json["kdf_params"] == "argon2id:v=19,m=19456,t=2,p=1,len=32");
-    }
+    assert!(json["kek_backend"] == "passphrase");
+    assert!(json["kdf_params"] == "argon2id:v=19,m=19456,t=2,p=1,len=32");
     assert!(json["key_fingerprint"] == hex::encode(Sha256::digest(key)));
     assert_eq!(json["salt"].as_array().unwrap().len(), 16);
     assert_eq!(json["nonce"].as_array().unwrap().len(), 12);
@@ -335,5 +340,258 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
         .arg("object_helper_refuses_vault_unlock_and_public_raw_key")
         .status()?;
     assert!(status.success());
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn leftover_pending_envelope_promotes_on_unlock() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    let _item = HomeKekItemGuard::arm(dir);
+    let phrase = Zeroizing::new("twelve chars".to_owned());
+    let salt = [5; 16];
+    let kek = phrase.clone().derive_passphrase_kek(&salt)?;
+    let archive = Key::new([7; 32]);
+    let envelope = Envelope::wrap_named("passphrase", (PURPOSE, &did), salt, &kek, &archive)?;
+    let plain = recovery_archive_key_path(dir)?;
+    fs::create_dir_all(plain.parent().unwrap())?;
+    let enc = plain.with_extension("key.enc");
+    let pending = pending_envelope_path(&enc);
+    write_secret_json_atomic(&pending, &envelope)?;
+    HomeKeyVault::unlock_with_kek(dir, phrase)?;
+    assert!(HomeKeyVault::archive_key(dir)? == archive);
+    assert!(enc.exists() && !pending.exists());
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn leftover_partial_envelope_temp_does_not_block_unlock() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let _item = HomeKekItemGuard::arm(dir);
+    let plain = recovery_archive_key_path(dir)?;
+    fs::create_dir_all(plain.parent().unwrap())?;
+    let enc = plain.with_extension("key.enc");
+    let pending = pending_envelope_path(&enc);
+    let partial = enc.with_file_name(".recovery-archive.key.enc.1.2.tmp");
+    // The pending name is published atomically. Its unfinished write uses
+    // the writer's own temporary name, with a second leading dot.
+    let partial_pending = enc.with_file_name("..recovery-archive.key.enc.pending.1.2.tmp");
+    fs::write(&partial_pending, b"{")?;
+    fs::write(&partial, b"{")?;
+    unlock_home(dir)?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(enc.exists() && !pending.exists() && !partial.exists() && !partial_pending.exists());
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+fn pending_keychain_home() -> Result<(tempfile::TempDir, PathBuf)> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    let plain = recovery_archive_key_path(dir)?;
+    fs::create_dir_all(plain.parent().unwrap())?;
+    let pending = pending_envelope_path(&plain.with_extension("key.enc"));
+    let envelope = Envelope::wrap_named(
+        "macos-keychain",
+        (PURPOSE, &did),
+        [5; 16],
+        &Key::new([9; 32]),
+        &Key::new([7; 32]),
+    )?;
+    write_secret_json_atomic(&pending, &envelope)?;
+    Ok((home, pending))
+}
+
+#[test]
+fn pending_archive_blocks_plaintext_creation() -> Result<()> {
+    let (home, pending) = pending_keychain_home()?;
+    let dir = home.path();
+    let read = load_or_create_recovery_archive_key(dir);
+    assert!(read.is_err_and(|error| error.is::<HomeLockedError>()));
+    assert!(pending.exists() && !recovery_archive_key_path(dir)?.exists());
+    Ok(())
+}
+
+#[test]
+fn pending_archive_refuses_backend_change() -> Result<()> {
+    let (home, pending) = pending_keychain_home()?;
+    let dir = home.path();
+    let before = fs::read(&pending)?;
+    let result = unlock_home(dir);
+    HomeKeyVault::lock(dir);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Home key backend does not match the envelope"
+    );
+    assert_eq!(fs::read(pending)?, before);
+    assert!(!recovery_archive_key_path(dir)?
+        .with_extension("key.enc")
+        .exists());
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SealPoint {
+    Pending,
+    Stored,
+    Renamed,
+}
+
+thread_local! {
+    static INTERRUPT: std::cell::Cell<Option<SealPoint>> = const { std::cell::Cell::new(None) };
+    static ITEM: std::cell::RefCell<Option<Key>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn interrupt_next_seal(point: SealPoint) {
+    INTERRUPT.set(Some(point));
+}
+
+pub(super) fn interrupt_if_requested(point: SealPoint) -> Result<()> {
+    if INTERRUPT.get() == Some(point) {
+        INTERRUPT.set(None);
+        anyhow::bail!(match point {
+            SealPoint::Pending => "interrupted after pending envelope write",
+            SealPoint::Stored => "interrupted after keychain store",
+            SealPoint::Renamed => "interrupted after envelope rename",
+        });
+    }
+    Ok(())
+}
+
+// Only the store is simulated. These tests exercise the real directory lock,
+// atomic writes, envelope authentication, vault publication and restart.
+struct StoredKey;
+impl HomeKekBackend for StoredKey {
+    fn kek_backend_name(&self) -> &'static str {
+        "macos-keychain"
+    }
+    fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+        panic!("unexpected KDF")
+    }
+    fn home_kek(self, _: &str, _: &[u8; 16], creating: bool) -> Result<Key> {
+        if creating {
+            assert!(ITEM.with_borrow(Option::is_none));
+            Ok(Key::new([9; 32]))
+        } else {
+            ITEM.with_borrow(Clone::clone).context("missing test item")
+        }
+    }
+    fn stored_kek(&self, _: &str) -> Result<Option<Key>> {
+        Ok(ITEM.with_borrow(Clone::clone))
+    }
+    fn commit_kek(_: &str, key: &Key) -> Result<()> {
+        ITEM.with_borrow_mut(|item| {
+            assert!(item.get_or_insert_with(|| key.clone()) == key);
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn unlock_uses_the_supplied_keychain_backend() -> Result<()> {
+    let (home, pending) = pending_keychain_home()?;
+    let dir = home.path();
+    fs::rename(
+        pending,
+        recovery_archive_key_path(dir)?.with_extension("key.enc"),
+    )?;
+    ITEM.replace(Some(Key::new([9; 32])));
+    HomeKeyVault::unlock_with_kek(dir, StoredKey)?;
+    assert!(HomeKeyVault::archive_key(dir)? == Key::new([7; 32]));
+    HomeKeyVault::lock(dir);
+    ITEM.take();
+    Ok(())
+}
+
+fn check_interrupted_seal(point: SealPoint) -> Result<()> {
+    for migrated in [true, false] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let did = elastos_identity::load_or_create_did(dir)?.1;
+        let plain = recovery_archive_key_path(dir)?;
+        let enc = plain.with_extension("key.enc");
+        let pending = pending_envelope_path(&enc);
+        let original = migrated
+            .then(|| load_or_create_recovery_archive_key(dir))
+            .transpose()?;
+        interrupt_next_seal(point);
+        let error = HomeKeyVault::unlock_with_kek(dir, StoredKey).unwrap_err();
+        assert!(error.to_string().starts_with("interrupted after"));
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        assert_eq!(pending.exists(), point != SealPoint::Renamed);
+        assert_eq!(enc.exists(), point == SealPoint::Renamed);
+        let item = ITEM.with_borrow(Clone::clone);
+        assert_eq!(item.is_some(), point != SealPoint::Pending);
+        let file = if enc.exists() { &enc } else { &pending };
+        let staged = fs::read(file)?;
+        assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+        assert_eq!(plain.exists(), migrated);
+        HomeKeyVault::unlock_with_kek(dir, StoredKey)?;
+        assert!(!pending.exists() && enc.exists());
+        let key = HomeKeyVault::archive_key(dir)?;
+        if let Some(kek) = item {
+            assert!(staged == fs::read(&enc)?);
+            assert!(Envelope::read(&enc, PURPOSE)?.open(&did, &kek)? == key);
+        }
+        if let Some(original) = original {
+            assert!(original == key);
+        }
+        HomeKeyVault::lock(dir);
+        HomeKeyVault::unlock_with_kek(dir, StoredKey)?;
+        assert!(HomeKeyVault::archive_key(dir)? == key);
+        HomeKeyVault::lock(dir);
+        ITEM.take();
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_before_item_insert() -> Result<()> {
+    check_interrupted_seal(SealPoint::Pending)
+}
+#[test]
+fn restart_after_item_insert_before_rename() -> Result<()> {
+    check_interrupted_seal(SealPoint::Stored)
+}
+#[test]
+fn restart_after_rename_before_publication() -> Result<()> {
+    check_interrupted_seal(SealPoint::Renamed)
+}
+
+#[test]
+fn first_seal_reuses_orphan_without_replacing_it() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    ITEM.replace(Some(Key::new([4; 32])));
+    HomeKeyVault::unlock_with_kek(dir, StoredKey)?;
+    assert!(HomeKeyVault::archive_key(dir)? == original);
+    HomeKeyVault::lock(dir);
+    assert!(ITEM.take() == Some(Key::new([4; 32])));
+    Ok(())
+}
+
+#[test]
+fn pending_authentication_error_preserves_both_files() -> Result<()> {
+    let (home, pending) = pending_keychain_home()?;
+    let dir = home.path();
+    let plain = recovery_archive_key_path(dir)?;
+    write_secret_bytes_atomic(&plain, &[8; 32])?;
+    let before = fs::read(&pending)?;
+    for id in [4, 9] {
+        ITEM.replace(Some(Key::new([id; 32])));
+        assert!(HomeKeyVault::unlock_with_kek(dir, StoredKey).is_err());
+        assert!(!HomeKeyVault::is_unlocked(dir) && !plain.with_extension("key.enc").exists());
+        assert!(fs::read(&pending)? == before && fs::read(&plain)? == [8; 32]);
+    }
+    ITEM.take();
     Ok(())
 }
