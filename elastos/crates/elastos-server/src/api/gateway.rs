@@ -1434,8 +1434,24 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
             post(home_wallet_connector_bitcoin_link_verify),
         )
         .route(
+            "/api/apps/wallet/wallet/approvals/:request_id/review",
+            get(wallet_app_approval_review),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/approvals/:request_id/review",
+            post(home_tx_review::<false>),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/approvals/:request_id/confirm",
+            post(home_tx_review::<true>),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/approvals/:request_id/check",
+            post(home_wallet_connector_approval_handoff::<true>),
+        )
+        .route(
             "/api/apps/home/wallet-connector/approvals/:request_id/handoff",
-            post(home_wallet_connector_approval_handoff),
+            post(home_wallet_connector_approval_handoff::<false>),
         )
         .route(
             "/api/apps/home/wallet-connector/approvals/:request_id/complete",
@@ -2098,6 +2114,7 @@ fn system_error_response(err: anyhow::Error) -> Response {
     } else if text.contains("model retirement pending")
         || text.contains("model activation pending")
         || text.contains("selection_unavailable")
+        || text == CONFIRM_IN_HOME_FIRST
     {
         StatusCode::CONFLICT
     } else if text.contains("nickname must")
