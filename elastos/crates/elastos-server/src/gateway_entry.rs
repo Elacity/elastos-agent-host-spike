@@ -47,7 +47,9 @@ pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
         Some(browser_home_ready_callback(no_open)),
     )
     .await;
-    elastos_server::update_controller::restart_home_after_signed_archive_repair()?;
+    if served.is_ok() {
+        elastos_server::update_controller::restart_home_after_signed_archive_repair()?;
+    }
     served
 }
 
@@ -182,6 +184,16 @@ mod tests {
                 cutover_child();
                 return;
             }
+            run_object_cutover(false);
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_controller_held_copy_restarts_with_object_provider_after_archive_repair() {
+            run_object_cutover(true);
+        }
+
+        fn run_object_cutover(held_copy: bool) {
             let root = tempfile::tempdir().unwrap();
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let root_path = fs::canonicalize(root.path()).unwrap();
@@ -202,7 +214,19 @@ mod tests {
                 elastos_server::HeldInstallationLock::acquire(runtime.parent().unwrap()).unwrap();
             let absent = root_path.join("object-absent");
             let present = root_path.join("object-present");
-            let mut child = Command::new(&runtime)
+            let held = held_copy.then(|| {
+                let checksum = format!("sha256:{}", identity_of_file(&runtime).0);
+                let image =
+                    elastos_server::setup::verified_executable::VerifiedExecutable::prepare(
+                        &runtime, &checksum,
+                    )
+                    .unwrap();
+                assert_ne!(image.exec_path(), runtime);
+                image
+            });
+            let mut command =
+                Command::new(held.as_ref().map_or(&*runtime, |image| image.exec_path()));
+            command
                 .args(["--exact", TEST, "--nocapture"])
                 .env("HOME", &root_path)
                 .env("XDG_DATA_HOME", &root_path)
@@ -214,9 +238,11 @@ mod tests {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .process_group(0)
-                .spawn()
-                .unwrap();
+                .process_group(0);
+            if let Some(image) = &held {
+                image.attach_std(&mut command, false).unwrap();
+            }
+            let mut child = command.spawn().unwrap();
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
             let stdout_task = std::thread::spawn(move || read_pipe(stdout));

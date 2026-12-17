@@ -549,6 +549,16 @@ fn a_controller_opened_home_repairs_a_v2_provider_and_keeps_user_data() {
         repaired_controller_home_keeps_the_user_document();
         return;
     }
+    check_controller_provider_repair(false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_controller_held_copy_repairs_the_signed_archive_at_the_install_path() {
+    check_controller_provider_repair(true);
+}
+
+fn check_controller_provider_repair(held_copy: bool) {
     let mut fixture = Fixture::bound_to(&std::env::current_exe().unwrap());
     let (binary, archive, archive_cid, binary_cid) =
         install_signed_localhost_provider(&mut fixture);
@@ -574,7 +584,21 @@ fn a_controller_opened_home_repairs_a_v2_provider_and_keeps_user_data() {
     let binary_path = root.path().join("binary.bin");
     fs::write(&archive_path, &archive).unwrap();
     fs::write(&binary_path, V2_PROVIDER_SCRIPT).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let held = held_copy.then(|| {
+        let checksum = format!("sha256:{}", fixture.binary_sha256());
+        let image = crate::setup::verified_executable::VerifiedExecutable::prepare(
+            &fixture.binary,
+            &checksum,
+        )
+        .unwrap();
+        assert_ne!(image.exec_path(), fixture.binary);
+        image
+    });
+    let mut command = std::process::Command::new(
+        held.as_ref()
+            .map_or(fixture.binary.as_path(), |image| image.exec_path()),
+    );
+    command
         .args(["--exact", V2_PROVIDER_REPAIR_TEST, "--nocapture"])
         .env("HOME", root.path())
         .env("XDG_DATA_HOME", root.path())
@@ -583,9 +607,11 @@ fn a_controller_opened_home_repairs_a_v2_provider_and_keeps_user_data() {
         .env("V2_ARCHIVE_CID", &archive_cid)
         .env("V2_ARCHIVE_PATH", &archive_path)
         .env("V2_BINARY_CID", &binary_cid)
-        .env("V2_BINARY_PATH", &binary_path)
-        .output()
-        .unwrap();
+        .env("V2_BINARY_PATH", &binary_path);
+    if let Some(image) = &held {
+        image.attach_std(&mut command, false).unwrap();
+    }
+    let output = command.output().unwrap();
     let reported = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

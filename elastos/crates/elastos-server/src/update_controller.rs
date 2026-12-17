@@ -135,6 +135,30 @@ fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> O
     (installed == current).then_some(current)
 }
 
+fn browser_home_runtime(
+    data: &Path,
+    source: &TrustedSource,
+    opened_by_controller: bool,
+) -> Result<Option<PathBuf>> {
+    let direct = installed_runtime(&source.install_path, std::env::current_exe());
+    if direct.is_some() || !opened_by_controller {
+        return Ok(direct);
+    }
+    // The controller can launch a private copy. The installation still owns
+    // the journal and lock. Check the claimed generation and signed bytes.
+    let running = crate::running_executable::RunningExecutable::current()?;
+    if !running.is_held_copy() {
+        return Ok(None);
+    }
+    let (installed, digest) = crate::binaries::signed_runtime_install(data)?
+        .context("Controller Home needs a signed Runtime installation")?;
+    anyhow::ensure!(
+        installed == fs::canonicalize(&source.install_path)? && running.sha256 == digest,
+        "Controller Home does not match the signed Runtime installation"
+    );
+    Ok(Some(installed))
+}
+
 // The installer owns this marker. The trusted source and the device key may
 // both be missing, so neither can determine whether a root is managed.
 #[cfg(unix)]
@@ -943,7 +967,7 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
-    let Some(binary) = installed_runtime(&source.install_path, std::env::current_exe()) else {
+    let Some(binary) = browser_home_runtime(&data, &source, opened_by_controller)? else {
         return Ok(());
     };
     let data = fs::canonicalize(data)?;
@@ -1075,19 +1099,43 @@ struct SignedArchiveRepairRestart {
     checksum: String,
 }
 
-static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<Option<SignedArchiveRepairRestart>> =
-    std::sync::Mutex::new(None);
+struct HomeRestart {
+    #[cfg(unix)]
+    armed: bool,
+    restart: Option<SignedArchiveRepairRestart>,
+}
+
+static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
+    std::sync::Mutex::new(HomeRestart {
+        #[cfg(unix)]
+        armed: false,
+        restart: None,
+    });
 
 static SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(unix)]
-static HOME_RESTART_SIGNAL_ARMED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+impl HomeRestart {
+    // Signal once when both the gateway and the repaired Home are ready.
+    fn signal_if_ready(&mut self) -> Result<()> {
+        if self.armed && self.restart.is_some() {
+            if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            self.armed = false;
+        }
+        Ok(())
+    }
+}
 
 /// The gateway has registered its SIGTERM handler. Repair may ask it to stop.
 #[cfg(unix)]
-pub(crate) fn arm_home_restart_signal() {
-    HOME_RESTART_SIGNAL_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn arm_home_restart_signal() -> Result<()> {
+    let mut state = SIGNED_ARCHIVE_REPAIR_RESTART
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.armed = true;
+    state.signal_if_ready()
 }
 
 /// Home-ready wait plus the post-journal lock attempts. The v2 controller
@@ -1200,18 +1248,14 @@ fn request_home_restart_after_archive_repair(
         let mut slot = SIGNED_ARCHIVE_REPAIR_RESTART
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *slot = Some(SignedArchiveRepairRestart {
+        slot.restart = Some(SignedArchiveRepairRestart {
             binary: binary.to_path_buf(),
             checksum,
         });
+        #[cfg(unix)]
+        slot.signal_if_ready()?;
     }
     SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY.notify_waiters();
-    #[cfg(unix)]
-    if HOME_RESTART_SIGNAL_ARMED.load(std::sync::atomic::Ordering::SeqCst)
-        && unsafe { libc::kill(std::process::id() as i32, libc::SIGTERM) } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
     Ok(())
 }
 
@@ -1225,7 +1269,7 @@ pub fn restart_home_after_signed_archive_repair() -> Result<()> {
         let mut slot = SIGNED_ARCHIVE_REPAIR_RESTART
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        slot.take()
+        slot.restart.take()
     };
     let Some(plan) = plan else {
         return Ok(());
@@ -1235,15 +1279,25 @@ pub fn restart_home_after_signed_archive_repair() -> Result<()> {
 
 #[cfg(unix)]
 fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Result<()> {
-    // In place: the restarted process must still be the installed runtime.
-    // A private copy would make current_exe disagree with the trusted source,
-    // and macOS would reap that copy once its lock closed on exec.
+    // Keep the installed path across exec. A private copy's lock closes on exec.
     let prepared =
         crate::setup::verified_executable::VerifiedExecutable::prepare_in_place(binary, checksum)?;
     let mut command = std::process::Command::new(prepared.exec_path());
     command
         .args(std::env::args_os().skip(1))
         .env(HOME_ARCHIVE_REPAIR_RESTARTED, "1");
+    // watch_parent marked the pipe close-on-exec. Pass it to the new image
+    // and cover the Linux loader until the new watcher takes ownership.
+    elastos_common::process_lifetime::ParentLifetime::configure_inherited(&mut command)?;
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     prepared.attach_std(&mut command, false)?;
     let error = command.exec();
     Err(error).context("Home could not restart after signed archive repair")
@@ -1265,6 +1319,7 @@ pub(crate) async fn wait_for_signed_archive_repair_restart() {
         if SIGNED_ARCHIVE_REPAIR_RESTART
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .restart
             .is_some()
         {
             return;

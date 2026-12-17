@@ -10025,6 +10025,111 @@ fn repair_source() -> crate::sources::TrustedSource {
     serde_json::from_value(json!({"name": "fixture"})).unwrap()
 }
 
+#[tokio::test]
+async fn signed_archive_repair_restart_keeps_the_controller_watch() {
+    use elastos_common::process_lifetime::ParentLifetime;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    const READY: &str = "ELASTOS_TEST_RESTART_WATCH_READY";
+    let executable = std::env::current_exe().unwrap();
+    if let Some(ready) = std::env::var_os(READY) {
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        if std::env::var_os(HOME_ARCHIVE_REPAIR_RESTARTED).is_none() {
+            watch_parent().unwrap();
+            let digest = crate::running_executable::RunningExecutable::current()
+                .unwrap()
+                .sha256;
+            restart_home_host_after_archive_repair(&executable, &format!("sha256:{digest}"))
+                .unwrap();
+            panic!("restart returned without replacing the image");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut death_signal: libc::c_int = 0;
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut death_signal) },
+                0
+            );
+            assert_eq!(death_signal, libc::SIGTERM);
+        }
+        watch_parent().unwrap();
+        fs::write(ready, b"watching").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), terminate.recv())
+            .await
+            .expect("restarted Home missed controller exit")
+            .unwrap();
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let ready = root.path().join("watch-ready");
+    let lifetime = ParentLifetime::new().unwrap();
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args([
+            "--exact",
+            "update_controller::tests::signed_archive_repair_restart_keeps_the_controller_watch",
+            "--nocapture",
+        ])
+        .env(READY, &ready)
+        .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+        .kill_on_drop(true);
+    lifetime.configure(command.as_std_mut()).unwrap();
+    let mut child = command.spawn().unwrap();
+    wait_for_fixture("Home did not restart", || {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "Home exited before restart"
+        );
+        ready.exists()
+    })
+    .await;
+    drop(lifetime);
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn signed_archive_repair_queued_before_arming_signals_home() {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    // Isolate the process-wide restart slot and SIGTERM from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_EARLY_REPAIR";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update_controller::tests::signed_archive_repair_queued_before_arming_signals_home",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let sources = load_trusted_sources(&fixture.data).unwrap();
+    let source = sources.default_source().unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    request_home_restart_after_archive_repair(
+        &fixture.data,
+        Path::new(&source.install_path),
+        source,
+    )
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), terminate.recv())
+            .await
+            .is_err()
+    );
+    arm_home_restart_signal().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), terminate.recv())
+        .await
+        .expect("arming missed the queued repair restart")
+        .unwrap();
+}
+
 #[test]
 fn signed_archive_repair_budget_covers_home_ready_and_the_lock_wait() {
     assert_eq!(READY_TIMEOUT, std::time::Duration::from_secs(120));
