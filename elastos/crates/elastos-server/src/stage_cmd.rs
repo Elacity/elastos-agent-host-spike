@@ -47,9 +47,11 @@ pub struct Staged {
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
-        .map(|bundle| bundle.cid().to_string())
-        .map_err(walk_refusal)
+    bundle_for_signing(folder).map(|bundle| bundle.cid().to_string())
+}
+
+pub(crate) fn bundle_for_signing(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
 }
 
 /// A legacy Component folder selects a staged bundle by its walked CID.

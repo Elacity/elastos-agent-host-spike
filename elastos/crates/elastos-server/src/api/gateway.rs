@@ -945,9 +945,19 @@ pub fn gateway_router(state: GatewayState) -> Router {
     gateway_router_with_api_url(state, "http://localhost".to_string())
 }
 
-async fn serve_app_catalog(State(state): State<GatewayState>) -> Response {
-    match tokio::task::spawn_blocking(move || crate::app_catalog::catalog_bytes(&state.data_dir))
-        .await
+async fn serve_app_catalog(
+    State(state): State<GatewayState>,
+    Extension(gate): Extension<ReleaseReadGate>,
+) -> Response {
+    let Ok(permit) = gate.blocking_reads.try_acquire_owned() else {
+        tracing::warn!("App catalog read limit reached");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::app_catalog::catalog_bytes(&state.data_dir)
+    })
+    .await
     {
         Ok(Ok(Some(bytes))) => (
             [
@@ -957,7 +967,15 @@ async fn serve_app_catalog(State(state): State<GatewayState>) -> Response {
             bytes,
         )
             .into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::error!("Cannot read app catalog: {err:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(err) => {
+            tracing::error!("App catalog read task failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
