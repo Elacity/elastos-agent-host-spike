@@ -51,6 +51,160 @@ fn gateway_router(state: GatewayState) -> Router {
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_installed_capsule_without_signed_records() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path();
+    let state = test_state(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["assistant"]);
+    crate::setup::verify_installed_launch_closure(data, "assistant")
+        .await
+        .unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::record_release_fields(&key, Vec::new());
+    crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
+    let token = granted_home_app_token(data);
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"target":"assistant"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let refusal: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(refusal["code"], "capsule_admission_refused");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("no signed capsule record for assistant"),
+        "{refusal}"
+    );
+}
+
+#[cfg(unix)]
+async fn home_launch_refusal_before_token(
+    state: GatewayState,
+    target: &str,
+    expected: StatusCode,
+) -> Value {
+    let data = state.data_dir.clone();
+    let token = granted_home_app_token(&data);
+    let signatures = super::gateway_home_token::home_launch_signature_calls_for_test;
+    let before = signatures(&data);
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": target }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{target}");
+    assert_eq!(signatures(&data), before, "{target} signed a launch token");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_local_app_and_viewer_outside_the_signed_release() {
+    for (target, local) in [
+        (LIBRARY_CAPSULE_ID, LIBRARY_CAPSULE_ID),
+        ("gba-ucity", GBA_EMULATOR_CAPSULE_ID),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let state = test_state_without_source_mode(data);
+        // The game is signed. Its viewer and the standalone app are local only.
+        crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["gba-ucity"]);
+        assert!(data
+            .join("capsules")
+            .join(local)
+            .join("capsule.json")
+            .is_file());
+        assert!(!crate::setup::capsule_component_has_release_identity(
+            data, local
+        ));
+        let refusal = home_launch_refusal_before_token(state, target, StatusCode::FORBIDDEN).await;
+        assert_eq!(refusal["code"], "capsule_admission_refused");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{local} is not in the signed release")),
+            "{refusal}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_routes_only_local_component_frames_to_runtime_admission() {
+    let mut home = crate::installed_release::tests::Fixture::new();
+    test_state_without_source_mode(&home.data);
+    home.bind_components_with_records(true);
+    let data = &home.data;
+    let path = data.join("capsules/documents/capsule.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let viewer = home_launch_target(data, "documents").unwrap();
+    let local = ensure_home_target_package(data, "documents", false)
+        .await
+        .unwrap_err();
+    assert!(!runtime_owns_local_frame(Some(&viewer), &local));
+
+    manifest["role"] = json!("app");
+    std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let frame = home_launch_target(data, "documents").unwrap();
+    assert!(runtime_owns_local_frame(Some(&frame), &local), "{local:#}");
+    assert!(
+        crate::setup::admit_browser_capsule_folder(data, "documents")
+            .await
+            .is_err()
+    );
+
+    // A changed release is a refusal even for an otherwise eligible frame.
+    std::fs::write(data.join("components.json"), b"{}").unwrap();
+    let changed = ensure_home_target_package(data, "documents", false)
+        .await
+        .unwrap_err();
+    assert!(!runtime_owns_local_frame(Some(&frame), &changed));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_reports_package_refusal_for_an_unavailable_platform() {
+    let home = tempfile::tempdir().unwrap();
+    let state = test_state_without_source_mode(home.path());
+    activate_test_capsule(home.path(), "unavailable");
+    let refusal =
+        home_launch_refusal_before_token(state, "unavailable", StatusCode::CONFLICT).await;
+    assert_eq!(refusal["code"], "launch_package_refused");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("capsule component 'unavailable' is not available for"),
+        "{refusal}"
+    );
+}
+
 // Real CIDs that pass cid crate validation
 const TEST_CIDV0: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const TEST_CIDV1: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
@@ -175,7 +329,20 @@ fn granted_browser_internet(data: &std::path::Path) -> Arc<BrowserInternetServic
 }
 
 fn test_state(cache_dir: &std::path::Path) -> GatewayState {
+    gateway_state_from_seed(cache_dir, true)
+}
+
+/// Publisher-trust proves a refused approval writes no config. That caller
+/// does not opt the Home into source mode.
+fn test_state_without_source_mode(cache_dir: &std::path::Path) -> GatewayState {
+    gateway_state_from_seed(cache_dir, false)
+}
+
+fn gateway_state_from_seed(cache_dir: &std::path::Path, source_mode: bool) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
+    if source_mode {
+        opt_in_source_dev_mode(cache_dir);
+    }
     GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
@@ -472,7 +639,7 @@ async fn direct_delivery_profile_preflight_keeps_the_released_header_names_and_a
 }
 
 async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     crate::provider_claims::replace_builtin(
         &registry,
@@ -507,7 +674,7 @@ async fn library_test_state_without_content(cache_dir: &std::path::Path) -> Gate
 }
 
 async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("content", Arc::new(MockContentProvider))
@@ -537,7 +704,7 @@ async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> Ga
 }
 
 async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider(
@@ -634,7 +801,7 @@ impl Provider for UnmountedWebSpaceProvider {
 }
 
 async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     crate::provider_claims::replace_builtin(&registry, "test", Arc::new(UnmountedWebSpaceProvider))
         .await
@@ -657,7 +824,7 @@ async fn library_test_state_with_content(
     cache_dir: &std::path::Path,
     with_content: bool,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     if with_content {
         registry
@@ -690,7 +857,7 @@ async fn library_test_state_with_content(
 }
 
 async fn chain_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("chain", Arc::new(MockChainProvider))
@@ -711,7 +878,7 @@ async fn chain_test_state(cache_dir: &std::path::Path) -> GatewayState {
 }
 
 async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("content", Arc::new(MockContentProvider))
@@ -732,7 +899,7 @@ async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
 }
 
 async fn net_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -753,7 +920,7 @@ async fn net_test_state(cache_dir: &std::path::Path) -> GatewayState {
 }
 
 async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -903,7 +1070,7 @@ async fn browser_engine_reconciliation_test_state(
     BrowserCloseCallRecorder,
     BrowserReconciliationCallRecorder,
 ) {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1001,7 +1168,7 @@ async fn browser_engine_cleanup_test_state(
     exit_close: Option<MockExitClosePlan>,
     ownership: Option<Arc<MockBrowserOwnershipCounts>>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1060,7 +1227,7 @@ async fn browser_engine_cleanup_test_state(
 }
 
 async fn browser_engine_policy_blocked_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1112,7 +1279,7 @@ async fn browser_engine_remote_carrier_exit_test_state_with_close_failures(
     close_calls: BrowserCloseCallRecorder,
     close_failures: usize,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1171,7 +1338,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
     close_calls: BrowserCloseCallRecorder,
     close_failures: usize,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1217,7 +1384,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
 }
 
 async fn malformed_browser_summary_test_state(cache_dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     install_linux_arm64_browser_setup(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1254,7 +1421,7 @@ async fn browser_engine_attached_test_state_with_relay(
     relay_ipc_path: Option<String>,
     install_image: bool,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     if install_image {
         install_browser_home_fixture(cache_dir);
     }
@@ -1305,7 +1472,19 @@ async fn wallet_test_state_with_provider(
 async fn wallet_test_state_with_observer(
     cache_dir: &std::path::Path,
 ) -> (GatewayState, Arc<RecordingWalletProvider>) {
-    wallet_test_state_with_recording_provider(cache_dir, MockWalletProvider::default()).await
+    let fixture =
+        wallet_test_state_with_recording_provider(cache_dir, MockWalletProvider::default()).await;
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        cache_dir,
+        &[
+            SYSTEM_CAPSULE_ID,
+            "wallet",
+            "wallet-metamask",
+            "wallet-unisat",
+        ],
+    );
+    fixture
 }
 
 async fn wallet_test_state_with_recording_provider(
@@ -1321,7 +1500,7 @@ async fn wallet_test_state_with_shared_provider(
     cache_dir: &std::path::Path,
     provider: Arc<dyn Provider>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("wallet", provider)
@@ -1373,7 +1552,7 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
     cache_dir: &std::path::Path,
     wallet_provider: Arc<dyn Provider>,
 ) -> GatewayState {
-    seed_test_browser_capsules(cache_dir);
+    seed_source_browser_capsules(cache_dir);
     // The mock private store here cannot export a CAR, so a mint's public
     // metadata step is stood in; the `public_` creator-tail tests clear it.
     crate::public_metadata_publisher::test_seams::stand_in(cache_dir);
@@ -1468,6 +1647,8 @@ mod recovery;
 #[cfg(unix)]
 mod remote_engine;
 mod remote_model;
+#[cfg(unix)]
+mod resident_launch;
 mod room;
 mod s5_fences;
 #[cfg(test)]

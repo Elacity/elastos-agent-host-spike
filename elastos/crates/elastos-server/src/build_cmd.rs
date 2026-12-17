@@ -1,4 +1,4 @@
-//! `elastos build-capsule`: build a Bus v2 capsule without a Runtime checkout.
+//! Build a Bus v2 capsule as a clean bundle or write the legacy component in place.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,10 +14,54 @@ const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
 
+pub struct BuildOptions {
+    pub dir: PathBuf,
+    pub out: Option<PathBuf>,
+    pub json: bool,
+}
+
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let dir = dir.canonicalize()?;
-    let entry = checked_entry(&dir)?;
-    contained_output(&dir, &entry)?;
+    let (manifest, _) = checked_entry(&dir)?;
+    let entry = Path::new(&manifest.entrypoint);
+    contained_output(&dir, entry)?;
+    let component = build_component(&dir)?;
+    let out = write_component(&dir, entry, &component)?;
+    println!(
+        "{}  {}",
+        hex::encode(Sha256::digest(&component)),
+        out.display()
+    );
+    Ok(())
+}
+
+pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
+    let dir = options.dir.canonicalize()?;
+    let out = options.out.unwrap_or_else(|| dir.join("dist/bundle"));
+    if options.json && out.to_str().is_none() {
+        anyhow::bail!("JSON output requires a UTF-8 bundle path");
+    }
+    let (manifest, bytes) = checked_entry(&dir)?;
+    // Check before Cargo and again at assembly in case the path changed.
+    checked_bundle_path(&dir, &out)?;
+    // The entrypoint is relative to the fresh bundle, not the source tree.
+    entry_parts(Path::new(&manifest.entrypoint))?;
+    let component = build_component(&dir)?;
+    let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
+    if options.json {
+        let receipt = serde_json::json!({
+            "bundle_cid": cid,
+            "bundle_dir": out,
+            "component_sha256": hex::encode(Sha256::digest(&component)),
+        });
+        println!("{receipt}");
+    } else {
+        println!("bundle_cid: {cid}\nbundle_dir: {}", out.display());
+    }
+    Ok(())
+}
+
+fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
     // A missing file is a contract mismatch. Permission errors and other I/O
@@ -30,13 +74,13 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
             anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
         }
     }
-    let cdylib = one_cdylib(&dir)?;
+    let cdylib = one_cdylib(dir)?;
     let scratch = tempfile::tempdir()?;
     let target_dir = scratch.path().canonicalize()?;
-    if target_dir.starts_with(&dir) {
+    if target_dir.starts_with(dir) {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
-    let built = cargo(&dir)
+    let built = cargo(dir)
         .args([
             "build",
             "--locked",
@@ -61,14 +105,182 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
         .join(format!("{cdylib}.wasm"));
     let core = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
-    let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
-    let out = write_component(&dir, &entry, &component)?;
-    println!(
-        "{}  {}",
-        hex::encode(Sha256::digest(&component)),
-        out.display()
+    encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))
+}
+
+/// Open each relative directory through its parent's handle. A source icon
+/// and a staged file both stay under their respective roots.
+#[cfg(unix)]
+fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs::File> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{mkdirat, Mode};
+
+    let mut parts = entry_parts(path)?;
+    let leaf = parts.pop().expect("entry_parts requires a file name");
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+    let directory = flags | OFlag::O_DIRECTORY | OFlag::O_RDONLY;
+    let mut parent = open(root, directory, Mode::empty())?;
+    for part in parts {
+        if create {
+            match mkdirat(&parent, part.as_os_str(), Mode::S_IRWXU) {
+                Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        parent = openat(&parent, part.as_os_str(), directory, Mode::empty())?;
+    }
+    let access = if create {
+        OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY
+    } else {
+        OFlag::O_RDONLY
+    };
+    Ok(openat(
+        &parent,
+        leaf.as_os_str(),
+        flags | access,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?
+    .into())
+}
+
+#[cfg(not(unix))]
+fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs::File> {
+    if create {
+        let file = contained_output(root, path)?;
+        create_missing_parents(root, path, "bundle file")?;
+        return Ok(open_created(&file)?);
+    }
+
+    #[cfg(windows)]
+    {
+        use elastos_bundle_identity::{entry_kind, EntryKind};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_SHARE_READ: u32 = 1;
+
+        // Keep directories open without write/delete sharing until the icon is open.
+        // Inspect each handle itself, including any reparse point at the leaf.
+        let mut parts = entry_parts(path)?;
+        let leaf = parts.pop().expect("entry_parts requires a file name");
+        let mut cursor = root.to_owned();
+        let mut parents = Vec::new();
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        for part in parts {
+            cursor.push(part);
+            let parent = options.open(&cursor)?;
+            anyhow::ensure!(
+                entry_kind(&parent.metadata()?) == EntryKind::Directory,
+                "invalid icon directory {}",
+                cursor.display()
+            );
+            parents.push(parent);
+        }
+        let icon = options.open(cursor.join(leaf))?;
+        anyhow::ensure!(
+            entry_kind(&icon.metadata()?) == EntryKind::RegularFile,
+            "{} is not a regular file",
+            path.display()
+        );
+        Ok(icon)
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("this platform cannot open icons without following links")
+}
+
+/// Check the original traversal before resolving aliases or creating parents.
+/// Only the dedicated distribution directory may be inside the source tree.
+fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    anyhow::ensure!(
+        out.file_name().is_some(),
+        "expected a bundle directory name"
     );
-    Ok(())
+    let path: PathBuf = std::env::current_dir()?.join(out).components().collect();
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if is_symlink(ancestor)? {
+            // macOS routes /tmp and /var (including $TMPDIR) through /private.
+            #[cfg(target_os = "macos")]
+            if matches!(ancestor.to_str(), Some("/tmp" | "/var"))
+                && ancestor.canonicalize()?
+                    == Path::new("/private").join(ancestor.file_name().unwrap())
+            {
+                continue;
+            }
+            anyhow::bail!("bundle path {} contains a symlink", out.display());
+        }
+    }
+    let mut base = path.parent().unwrap();
+    while !base.try_exists()? {
+        base = base
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing bundle parent"))?;
+    }
+    let relative = path.strip_prefix(base)?;
+    entry_parts(relative).map_err(|_| anyhow::anyhow!("invalid bundle path {}", out.display()))?;
+    let root = base.canonicalize()?;
+    let dest = root.join(relative);
+    if dest.starts_with(dir) && dest != dir.join("dist/bundle") {
+        anyhow::bail!("choose a bundle directory outside the capsule or use dist/bundle");
+    }
+    if dest.try_exists()? {
+        anyhow::bail!("bundle directory {} already exists", out.display());
+    }
+    Ok((root, relative.to_owned()))
+}
+
+fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
+    let (root, relative) = checked_bundle_path(dir, out)?;
+    create_missing_parents(&root, &relative, "bundle destination")?;
+    Ok(root.join(relative))
+}
+
+fn assemble_clean_bundle(
+    dir: &Path,
+    manifest: &CapsuleManifest,
+    manifest_bytes: &[u8],
+    component_bytes: &[u8],
+    out_dir: &Path,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
+    use std::io::{Read, Write};
+
+    let dest = bundle_destination(dir, out_dir)?;
+    let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
+    let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
+    for (path, bytes) in [
+        ("capsule.json", manifest_bytes),
+        (&manifest.entrypoint, component_bytes),
+    ] {
+        left = left
+            .checked_sub(bytes.len() as u64)
+            .context("bundle exceeds byte budget")?;
+        bundle_file(staging.path(), Path::new(path), true)?.write_all(bytes)?;
+    }
+    if let Some(icon) = &manifest.icon {
+        for size in [32, 64, 128, 256] {
+            let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
+            let file = bundle_file(dir, &path, false)
+                .with_context(|| format!("cannot open icon {}", path.display()))?;
+            let meta = file.metadata()?;
+            anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+            left = left
+                .checked_sub(meta.len())
+                .context("bundle exceeds byte budget")?;
+            let mut output = bundle_file(staging.path(), &path, true)?;
+            let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut output)?;
+            anyhow::ensure!(copied == meta.len(), "icon size changed during build");
+        }
+    }
+    let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
+    std::fs::rename(staging.path(), dest)?;
+    let _ = staging.keep();
+    Ok(cid)
 }
 
 /// Reads at most one byte past the embedded Bus v2 WIT.
@@ -111,7 +323,7 @@ fn wit_not_file() -> std::io::Error {
     )
 }
 
-fn checked_entry(dir: &Path) -> anyhow::Result<PathBuf> {
+fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
     let bytes = elastos_common::capsule_manifest_file::read(&dir.join("capsule.json"))?;
     let manifest: CapsuleManifest = serde_json::from_slice(&bytes)?;
     if manifest.runtime_abi != Some(CapsuleRuntimeAbi::ElastosComponentV1) {
@@ -136,7 +348,7 @@ fn checked_entry(dir: &Path) -> anyhow::Result<PathBuf> {
         );
     }
     manifest.validate().map_err(anyhow::Error::msg)?;
-    Ok(entry.to_path_buf())
+    Ok((manifest, bytes))
 }
 
 /// The entrypoint resolved under `dir`. A symlink on that path can point
@@ -247,7 +459,7 @@ fn parent_stays_inside(dir: &Path, entry: &Path, out: &Path) -> anyhow::Result<P
     Ok(out.to_path_buf())
 }
 
-fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
+fn create_missing_parents(dir: &Path, entry: &Path, label: &str) -> anyhow::Result<()> {
     let parts = entry_parts(entry)?;
     let mut cursor = dir.to_path_buf();
     for name in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -255,8 +467,9 @@ fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 anyhow::bail!(
-                    "entrypoint {} is a symlink; refusing to write outside the capsule directory",
-                    entry.display()
+                    "{label} {} has a symlink or non-directory parent {}",
+                    dir.join(entry).display(),
+                    cursor.display()
                 );
             }
             Ok(_) => {}
@@ -264,7 +477,13 @@ fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
                 if let Err(create_err) = std::fs::create_dir(&cursor) {
                     match std::fs::symlink_metadata(&cursor) {
                         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-                        _ => return Err(create_err.into()),
+                        _ => {
+                            return Err(anyhow::Error::new(create_err).context(format!(
+                                "cannot create parent {} for {label} {}",
+                                cursor.display(),
+                                dir.join(entry).display()
+                            )));
+                        }
                     }
                 }
             }
@@ -276,7 +495,7 @@ fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
 
 fn write_component(dir: &Path, entry: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     contained_output(dir, entry)?;
-    create_missing_parents(dir, entry)?;
+    create_missing_parents(dir, entry, "entrypoint")?;
     let out = contained_output(dir, entry)?;
     write_without_following(&out, bytes)?;
     Ok(out)
@@ -730,6 +949,260 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_build_cli_prints_the_selected_bundle_receipt() {
+        use clap::Parser;
+        use sha2::{Digest, Sha256};
+
+        const CHILD: &str = "ELASTOS_TEST_BUNDLE_CLI_ARGS";
+        if let Ok(args) = std::env::var(CHILD) {
+            let args: Vec<String> = serde_json::from_str(&args).unwrap();
+            println!(); // Separate the receipt from the test harness prefix.
+            crate::run_cli(crate::Cli::try_parse_from(args).unwrap())
+                .await
+                .unwrap();
+            return;
+        }
+
+        for (custom, json) in [(false, false), (true, false), (false, true), (true, true)] {
+            with_fake_cargo(&bus_v2_core(), |project| {
+                let dir = project.canonicalize().unwrap();
+                let stray = dir.join("hello.component.wasm");
+                std::os::unix::fs::symlink("capsule.json", &stray).unwrap();
+                let mut args = vec!["elastos", "capsule", "build", dir.to_str().unwrap()];
+                let out = if custom {
+                    dir.with_file_name("out")
+                } else {
+                    dir.join("dist/bundle")
+                };
+                if custom {
+                    args.extend(["--out", out.to_str().unwrap()]);
+                }
+                if json {
+                    args.push("--json");
+                }
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .arg("build_cmd::tests::capsule_build_cli_prints_the_selected_bundle_receipt")
+                    .args(["--exact", "--nocapture"])
+                    .env(CHILD, serde_json::to_string(&args).unwrap())
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{args:?}: {result:?}");
+                assert!(stray.is_symlink());
+                let cid = elastos_server::stage_cmd::bundle_cid(&out).unwrap();
+                let stdout = String::from_utf8(result.stdout).unwrap();
+                if json {
+                    let receipt: serde_json::Value = stdout
+                        .lines()
+                        .find_map(|line| serde_json::from_str(line).ok())
+                        .expect("JSON receipt");
+                    assert_eq!(receipt["bundle_cid"], cid);
+                    assert_eq!(receipt["bundle_dir"], out.to_str().unwrap());
+                    let component = std::fs::read(out.join("hello.component.wasm")).unwrap();
+                    assert_eq!(
+                        receipt["component_sha256"],
+                        hex::encode(Sha256::digest(component))
+                    );
+                } else {
+                    assert!(
+                        stdout.contains(&format!(
+                            "bundle_cid: {cid}\nbundle_dir: {}\n",
+                            out.display()
+                        )),
+                        "{stdout}"
+                    );
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid() {
+        use sha2::{Digest, Sha256};
+
+        const CHILD: &str = "ELASTOS_TEST_BUNDLE_PROJECT";
+        if let Some(project) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(project);
+            println!(); // End the test harness prefix in single-threaded runs.
+            super::run_with_options(super::BuildOptions {
+                out: Some(dir.with_file_name("out")),
+                dir,
+                json: true,
+            })
+            .unwrap();
+            return;
+        }
+        with_fake_cargo(&bus_v2_core(), |project| {
+            let project = project.canonicalize().unwrap();
+            let out = project.with_file_name("out");
+            std::fs::write(project.join(".DS_Store"), b"stray").unwrap();
+            std::fs::write(project.join("src/extra.txt"), b"extra").unwrap();
+            let manifest = std::fs::read(project.join("capsule.json")).unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .arg("build_cmd::tests::capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid")
+                .args(["--exact", "--nocapture"])
+                .env(CHILD, &project)
+                .env("ELASTOS_TEST_PLANT", "manifest")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(
+                out.join("capsule.json").is_file(),
+                "missing bundle manifest"
+            );
+            assert_eq!(std::fs::read(out.join("capsule.json")).unwrap(), manifest);
+            assert_ne!(
+                std::fs::read(project.join("capsule.json")).unwrap(),
+                manifest
+            );
+            let component = std::fs::read(out.join("hello.component.wasm")).unwrap();
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+            assert!(!project.join("hello.component.wasm").exists());
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let receipt: serde_json::Value = stdout
+                .lines()
+                .find_map(|line| serde_json::from_str(line).ok())
+                .expect("JSON receipt");
+            assert_eq!(
+                receipt["bundle_cid"],
+                elastos_server::stage_cmd::bundle_cid(&out).unwrap()
+            );
+            assert_eq!(receipt["bundle_dir"], out.to_str().unwrap());
+            assert_eq!(
+                receipt["component_sha256"],
+                hex::encode(Sha256::digest(component))
+            );
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn default_bundle_keeps_only_declared_icons_and_nested_component() {
+        with_set_home(
+            "ELASTOS_TEST_DEFAULT_BUNDLE_CHILD",
+            "build_cmd::tests::default_bundle_keeps_only_declared_icons_and_nested_component",
+            check_default_bundle,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_default_bundle() {
+        use std::fs;
+        with_fake_cargo(&bus_v2_core(), |dir| {
+            let path = dir.join("capsule.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            manifest["entrypoint"] = "nested/hello.component.wasm".into();
+            manifest["icon"] = "nested/icons".into();
+            fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let icons = dir.join("nested/icons");
+            fs::create_dir_all(&icons).unwrap();
+            fs::write(icons.join("other.png"), b"extra").unwrap();
+            let build = || {
+                super::run_with_options(super::BuildOptions {
+                    dir: dir.to_owned(),
+                    out: None,
+                    json: false,
+                })
+            };
+            let out = dir.join("dist/bundle");
+            let first = icons.join("icon-32.png");
+            for size in [64, 128, 256] {
+                fs::write(icons.join(format!("icon-{size}.png")), size.to_string()).unwrap();
+            }
+            std::os::unix::fs::symlink("other.png", &first).unwrap();
+            let err = build().unwrap_err().to_string();
+            assert!(err.contains("icon-32.png"), "{err}");
+            assert!(!out.exists());
+            fs::remove_file(&first).unwrap();
+            fs::File::create(&first)
+                .unwrap()
+                .set_len(elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes)
+                .unwrap();
+            assert!(build().unwrap_err().to_string().contains("byte budget"));
+            assert!(!out.exists());
+            fs::write(first, b"32").unwrap();
+            let stray = dir.join("nested/hello.component.wasm");
+            fs::create_dir(&stray).unwrap();
+            build().unwrap();
+            assert!(stray.is_dir());
+            assert!(out.join("nested/hello.component.wasm").is_file());
+            let copied = out.join("nested/icons");
+            assert_eq!(fs::read_dir(&copied).unwrap().count(), 4);
+            for size in [32, 64, 128, 256] {
+                let file = copied.join(format!("icon-{size}.png"));
+                assert_eq!(fs::read_to_string(file).unwrap(), size.to_string());
+            }
+            // A repeat build must refuse the existing bundle before Cargo metadata.
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            assert!(build().unwrap_err().to_string().contains("already exists"));
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_destination_accepts_mac_temp_paths_outside_the_source() {
+        for base in [PathBuf::from("/tmp"), std::env::temp_dir()] {
+            let temp = tempfile::tempdir_in(&base).unwrap();
+            let root = base.join(temp.path().file_name().unwrap());
+            let source = root.join("source");
+            std::fs::create_dir(&source).unwrap();
+            let dir = source.canonicalize().unwrap();
+            assert_eq!(
+                super::bundle_destination(&dir, &root.join("out")).unwrap(),
+                root.canonicalize().unwrap().join("out")
+            );
+            assert!(super::bundle_destination(&dir, &source.join("out")).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_parent_replaced_after_validation_names_the_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let out = root.join("new/bundle");
+        let (base, relative) = super::checked_bundle_path(&root.join("source"), &out).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("new")).unwrap();
+        let err = super::create_missing_parents(&base, &relative, "bundle destination")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("bundle destination {}", out.display())),
+            "{err}"
+        );
+        assert!(!err.contains("entrypoint"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_destination_refuses_source_paths_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("source");
+        std::fs::create_dir(&dir).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        for out in [&dir, &dir.join("src/out"), &link, &link.join("missing/out")] {
+            assert!(super::bundle_destination(&dir, out).is_err());
+        }
+        assert!(!dir.join("src").exists());
+        assert!(!root.join("missing").exists());
+    }
+
+    #[test]
+    fn componentize_core_on_bus_v2_core_matches_pinned_sha256() {
+        use sha2::{Digest, Sha256};
+        let bytes =
+            super::encode::componentize_core(&bus_v2_core(), Some(super::ELASTOS_BUS_V2_CONTRACT))
+                .unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(bytes)),
+            "4adde8c6d527c46eea38035de58ce95e70f63e8dacd2e8947a7fa013852012ed"
+        );
+    }
+
     fn bus_v2_core() -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/components/bus-v2/bus-v2-core.wasm");
@@ -909,6 +1382,9 @@ def require_build_rustflags():
 def plant_during_build(capsule):
     plant = os.environ.get("ELASTOS_TEST_PLANT", "")
     if not plant:
+        return
+    if plant == "manifest":
+        (capsule / "capsule.json").write_bytes(b"{}")
         return
     entry = os.environ.get("ELASTOS_TEST_ENTRY", "")
     entry_path = Path(entry)
