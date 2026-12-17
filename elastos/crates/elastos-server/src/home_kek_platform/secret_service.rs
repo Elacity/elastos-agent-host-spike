@@ -23,6 +23,7 @@ enum Operation<'a> {
     Probe,
     Access(&'a str, Option<&'a Key>),
     Lookup(&'a str),
+    Commit(&'a str, &'a Key),
     Remove(&'a str),
 }
 
@@ -41,6 +42,7 @@ async fn perform(store: &mut impl Collection, op: Operation<'_>) -> Result<Optio
     let (did, new) = match op {
         Probe => return Ok(None),
         Access(did, key) => (did, key),
+        Commit(did, key) => (did, Some(key)),
         Lookup(did) | Remove(did) => (did, None),
     };
     elastos_identity::decode_did_key(did)?;
@@ -64,6 +66,12 @@ async fn perform(store: &mut impl Collection, op: Operation<'_>) -> Result<Optio
         let item = items.first().context("missing Home key")?;
         return Ok(Some(store.read(item).await?));
     };
+    // Only a retry under the Auth directory lock may reuse an existing item.
+    if let (Commit(..), Some(item)) = (op, items.first()) {
+        let stored = store.read(item).await?;
+        ensure!(bool::from(key.ct_eq(&*stored)), "wrong Home key");
+        return Ok(Some(stored));
+    }
     ensure!(items.is_empty(), "Home key already exists");
     let created = store.create(attrs.clone(), key).await?;
     // A concurrent insert must not publish an ambiguous envelope.
@@ -142,7 +150,9 @@ mod tests {
             availability(perform(&mut store, Probe).await),
             PlatformKekAvailability::Available
         );
-        perform(&mut store, Access(a, Some(&first))).await?;
+        perform(&mut store, Commit(a, &first)).await?;
+        perform(&mut store, Commit(a, &first)).await?;
+        assert!(perform(&mut store, Commit(a, &second)).await.is_err());
         perform(&mut store, Access(b, Some(&second))).await?;
         assert!(perform(&mut store, Access(a, Some(&second))).await.is_err());
         assert!(perform(&mut store, Access(a, None)).await? == Some(first));
@@ -184,7 +194,12 @@ mod tests {
         assert!(perform(&mut store, Lookup(did)).await?.is_none());
         perform(&mut store, Access(did, Some(&key))).await?;
         store.duplicate = true;
-        for op in [Lookup(did), Access(did, None), Remove(did)] {
+        for op in [
+            Lookup(did),
+            Access(did, None),
+            Commit(did, &key),
+            Remove(did),
+        ] {
             assert!(perform(&mut store, op)
                 .await
                 .unwrap_err()

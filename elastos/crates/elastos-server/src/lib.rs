@@ -93,6 +93,10 @@ pub use home_kek_platform::{
 };
 #[cfg(unix)]
 pub(crate) mod home_key_custody;
+#[cfg(all(unix, not(target_os = "linux")))]
+pub use home_key_custody::MacosKeychainKek;
+#[cfg(target_os = "linux")]
+pub use home_key_custody::PlatformKek as LinuxSecretServiceKek;
 #[cfg(unix)]
 pub use home_key_custody::{
     probe_platform_kek, seal_or_unseal_platform_kek, HomeKekBackend, HomeKeyVault,

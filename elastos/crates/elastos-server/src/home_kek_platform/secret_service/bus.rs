@@ -156,6 +156,11 @@ pub fn seal_or_unseal_platform_kek(did: &str, new: Option<&Key>) -> Result<Key> 
     run(Operation::Access(did, new))?.context("missing Home key")
 }
 
+pub(crate) fn commit_platform_kek(did: &str, key: &Key) -> Result<()> {
+    run(Operation::Commit(did, key))?.context("missing Home key")?;
+    Ok(())
+}
+
 pub(crate) fn remove_home_kek(did: &str) -> Result<()> {
     run(Operation::Remove(did)).map(|_| ())
 }
