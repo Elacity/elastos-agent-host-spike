@@ -1001,6 +1001,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_test_icon_provider_capsule(data_dir: &Path, name: &str, icon: &str) {
         activate_test_capsule(data_dir, name);
         let capsule_dir = data_dir.join("capsules").join(name);
@@ -1752,9 +1753,12 @@ mod tests {
     // stand-in's header map, read out of its source line by line, to the
     // response the production path builds; a drift on either side fails here
     // naming the header. A plant may point `KT2_STAND_IN` at a copy.
+    #[cfg(unix)]
     const STAND_IN_TEST_HOST: &str = "localhost:61180";
+    #[cfg(unix)]
     const STAND_IN_DOCUMENT: &str = "index.html";
 
+    #[cfg(unix)]
     fn stand_in_source_path() -> PathBuf {
         std::env::var_os("KT2_STAND_IN")
             .map(PathBuf::from)
@@ -1764,6 +1768,7 @@ mod tests {
             })
     }
 
+    #[cfg(unix)]
     fn stand_in_line_index(lines: &[&str], wanted: &str, context: &str) -> usize {
         lines
             .iter()
@@ -1772,6 +1777,7 @@ mod tests {
     }
 
     /// One JavaScript string literal, without escapes (the stand-in has none).
+    #[cfg(unix)]
     fn stand_in_string(expression: &str, context: &str) -> String {
         let expression = expression.trim();
         let quote = expression
@@ -1791,6 +1797,7 @@ mod tests {
     }
 
     /// `"key": value,` from one line of a literal object map.
+    #[cfg(unix)]
     fn stand_in_entry(line: &str) -> (&str, &str) {
         let line = line.trim().trim_end_matches(',');
         let (key, value) = line
@@ -1799,6 +1806,7 @@ mod tests {
         (key.trim(), value.trim())
     }
 
+    #[cfg(unix)]
     fn stand_in_quoted_entries(body: &str, entries: &mut Vec<(String, String)>, context: &str) {
         for entry in body.split(',') {
             let (key, value) = stand_in_entry(entry);
@@ -1810,6 +1818,7 @@ mod tests {
     }
 
     /// A template literal: plain text plus `${origin}` and `${request.headers.host}`.
+    #[cfg(unix)]
     fn stand_in_template(expression: &str, origin: &str, host: &str, context: &str) -> String {
         let expression = expression.trim();
         let body = expression
@@ -1844,6 +1853,7 @@ mod tests {
     }
 
     /// `types[name.split(".").pop()]` for the served document.
+    #[cfg(unix)]
     fn stand_in_types_lookup(lines: &[&str], document: &str) -> String {
         let line = lines
             .iter()
@@ -1875,6 +1885,7 @@ mod tests {
     /// declared. Anywhere in the stand-in, `name[...] =`, `name.x =`, a bare
     /// `name =`, `delete name...` or `Object.assign(name` fails here by name, so
     /// the pin cannot read one value while another is served.
+    #[cfg(unix)]
     fn stand_in_never_mutated(lines: &[&str], name: &str, context: &str) {
         let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
         let declaration = format!("const {name} =");
@@ -1923,6 +1934,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn stand_in_spread(
         lines: &[&str],
         name: &str,
@@ -1956,6 +1968,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn stand_in_header_map(source: &str, origin: &str, host: &str) -> Vec<(String, String)> {
         let lines: Vec<&str> = source.lines().collect();
         let start = stand_in_line_index(&lines, "const headers = {", "stand-in header map");
@@ -2024,6 +2037,7 @@ mod tests {
     /// as the template the pin substitutes, and never writes it again. The stand-in
     /// never calls `setHeader`, `appendHeader` or `setHeaders`, which would add a
     /// header to the document that the map does not show.
+    #[cfg(unix)]
     fn stand_in_origin_and_setters(lines: &[&str]) {
         let origin = "const origin = `http://${request.headers.host}`;";
         let declared = lines
@@ -2057,6 +2071,7 @@ mod tests {
     /// variable only in the literal, the one CSP assignment and that call. Any
     /// other write to the map, or a different map handed to `writeHead`, fails
     /// here by name, so the pin cannot miss a later change.
+    #[cfg(unix)]
     fn stand_in_headers_written_once(lines: &[&str], start: usize, assignment: &str) {
         let served = "response.writeHead(200, headers);";
         let end = start
@@ -2098,6 +2113,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stand_in_headers_match_the_served_browser_capsule_headers() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2175,6 +2191,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn trusted_shell_documents_allow_only_the_home_host_to_embed_them() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2207,6 +2224,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn home_cli_tls_document_allows_only_its_same_origin_input_socket() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2250,6 +2268,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn viewer_documents_keep_their_stricter_policy_on_each_document_route() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2301,6 +2320,7 @@ mod tests {
         assert!(canonical_browser_capsule_route(HOME_ROUTE).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn browser_capsule_assets_can_load_in_an_opaque_frame() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2346,6 +2366,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn declared_content_icons_are_servable_without_launching_the_content_capsule() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2375,6 +2396,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn declared_provider_icons_are_servable_and_nothing_else_is() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2546,6 +2568,7 @@ mod tests {
         assert_eq!(escape_file_response.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn walletconnect_serves_exact_pinned_sdk_without_exposing_capsule_root() {
         use super::super::gateway::{

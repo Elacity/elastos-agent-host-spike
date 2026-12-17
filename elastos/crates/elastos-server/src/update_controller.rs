@@ -2431,9 +2431,8 @@ fn controller_lease_held(_: &Path) -> bool {
     false
 }
 
-/// A 2.0.2 controller can also own the next System update in the same
-/// session. Identify the controller by its signed receipt, not the version
-/// of the most recently installed Home.
+/// Controllers through 2.0.2 freeze capsules without their archives. A controller
+/// can own several updates in one session, so use its signed receipt for the version.
 #[cfg(unix)]
 pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
     let path = data.join(DIRECTORY).join(RECEIPT);
@@ -2441,9 +2440,13 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
         return Ok(false);
     }
     let receipt: Receipt = read_private_json(&path)?;
-    if receipt.trusted_source.installed_version != "2.0.2"
-        || !InstallTransaction::has_pending_recovery(&receipt.binary)
-    {
+    let freezes_without_archives =
+        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
+            version
+                .cmp_precedence(&semver::Version::new(2, 0, 2))
+                .is_le()
+        });
+    if !freezes_without_archives || !InstallTransaction::has_pending_recovery(&receipt.binary) {
         return Ok(false);
     }
     anyhow::ensure!(

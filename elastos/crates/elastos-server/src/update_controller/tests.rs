@@ -209,8 +209,12 @@ fn raw_cid(bytes: &[u8]) -> String {
 }
 
 fn signed_release(binary_hash: &str) -> Vec<u8> {
+    signed_release_for_version(binary_hash, "0.7.0")
+}
+
+fn signed_release_for_version(binary_hash: &str, version: &str) -> Vec<u8> {
     let mut payload = json!({
-        "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable", "platforms": {}
+        "schema": "elastos.release/v1", "version": version, "channel": "stable", "platforms": {}
     });
     payload["platforms"][crate::update::detect_release_platform()] =
         json!({"binary": {"sha256": binary_hash}});
@@ -609,6 +613,38 @@ fn ordinary_admission_refuses_invalid_installation_authority_without_writes() {
 }
 
 #[test]
+fn restart_archives_cover_controllers_through_2_0_2() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let path = fixture.directory.join(RECEIPT);
+    let mut receipt: Receipt = read_private_json(&path).unwrap();
+    let writer = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    writer.commit_checked(|| Ok(())).unwrap();
+    writer.claim_start(false).unwrap();
+
+    for (version, expected) in [
+        ("2.0.1", true),
+        ("2.0.2-rc.4", true),
+        ("2.0.2", true),
+        ("2.0.3", false),
+        ("3.0.0", false),
+    ] {
+        receipt.trusted_source.installed_version = version.into();
+        receipt.signed_controller_release = BASE64.encode(signed_release_for_version(
+            &receipt.controller_sha256,
+            version,
+        ));
+        write_private(&path, &receipt).unwrap();
+        assert_eq!(
+            needs_restart_archives(&fixture.data).unwrap(),
+            expected,
+            "{version}"
+        );
+    }
+}
+
+#[test]
 fn restart_archives_require_the_published_controller_and_a_pending_update() {
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release();
@@ -617,12 +653,10 @@ fn restart_archives_require_the_published_controller_and_a_pending_update() {
     let current: Receipt = read_private_json(&path).unwrap();
     let mut legacy = current.clone();
     legacy.trusted_source.installed_version = "2.0.2".into();
-    let mut release: Value =
-        serde_json::from_slice(&BASE64.decode(&current.signed_controller_release).unwrap())
-            .unwrap();
-    release["payload"]["version"] = json!("2.0.2");
-    legacy.signed_controller_release =
-        BASE64.encode(signed(release["payload"].take(), "elastos.release.v1"));
+    legacy.signed_controller_release = BASE64.encode(signed_release_for_version(
+        &legacy.controller_sha256,
+        "2.0.2",
+    ));
     write_private(&path, &legacy).unwrap();
     assert!(!needs_restart_archives(&fixture.data).unwrap());
 
@@ -631,7 +665,7 @@ fn restart_archives_require_the_published_controller_and_a_pending_update() {
     writer.claim_start(false).unwrap();
     assert!(needs_restart_archives(&fixture.data).unwrap());
     write_private(&path, &current).unwrap();
-    assert!(!needs_restart_archives(&fixture.data).unwrap());
+    assert!(needs_restart_archives(&fixture.data).unwrap());
     legacy.signed_controller_release = current.signed_controller_release;
     write_private(&path, &legacy).unwrap();
     assert!(needs_restart_archives(&fixture.data).is_err());

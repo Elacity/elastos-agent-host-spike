@@ -214,7 +214,6 @@ async fn content_sandbox_site_files_and_admitted_bundle_preserve_provenance() {
     let dir = tempfile::tempdir().unwrap();
     write_content_fixture(&my_website_root_path(dir.path()));
     let state = content_fixture_state(dir.path()).await;
-    #[cfg(unix)]
     crate::setup::release_closure_tests::sign_installed_route_capsules(
         dir.path(),
         &[HOME_CAPSULE_ID],
