@@ -5957,7 +5957,7 @@ mod tests {
 
     #[cfg(unix)]
     fn test_gateway_state(data_dir: &std::path::Path) -> GatewayState {
-        #[cfg(all(unix, feature = "passphrase-unlock"))]
+        #[cfg(unix)]
         crate::auth::recovery_archive_custody::unlock_fixture(data_dir);
         GatewayState {
             provider_registry: None,
@@ -9701,7 +9701,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_kit_import_consumes_matching_did_recovery_proof() {
         let temp = tempfile::tempdir().unwrap();
-        #[cfg(feature = "passphrase-unlock")]
+        #[cfg(unix)]
         crate::auth::recovery_archive_custody::unlock_fixture(temp.path());
         let state = did_recovery_test_gateway_state(temp.path(), true).await;
         seed_test_passkey_principal(

@@ -590,6 +590,26 @@ impl ObjectProviderRequest {
             | Self::CloseViewer { principal_id, .. } => principal_id,
         }
     }
+
+    fn runtime_coordinator_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish { .. }
+                | Self::PublishProgress { .. }
+                | Self::Unpublish { .. }
+                | Self::Repair { .. }
+                | Self::DiscardProtection { .. }
+                | Self::UnfinishedProtections { .. }
+                | Self::ListRuntimeCustody { .. }
+                | Self::ImportRuntimeCustody { .. }
+                | Self::Buy { .. }
+                | Self::BuyOffer { .. }
+                | Self::DownloadOwnedCopy { .. }
+                | Self::OpenViewer { .. }
+                | Self::ReadViewer { .. }
+                | Self::CloseViewer { .. }
+        )
+    }
 }
 
 impl ObjectProviderRequest {
@@ -949,11 +969,18 @@ pub fn bind_object_bridge(
         .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
 }
 
+const RUNTIME_COORDINATOR_ONLY: &str =
+    "library content operation requires Runtime content coordinator";
+
+#[cfg(any(unix, test))]
 fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
     use crate::auth::{self, ResolvedPrincipalRoot};
     use ObjectProviderRequest as Op;
     let mut request: Value = serde_json::from_str(line)?;
     let op = Op::deserialize(&request)?;
+    if op.runtime_coordinator_only() {
+        bail!(RUNTIME_COORDINATOR_ONLY);
+    }
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
@@ -1046,27 +1073,13 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Va
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = match request {
-        ObjectProviderRequest::Publish { .. }
-        | ObjectProviderRequest::PublishProgress { .. }
-        | ObjectProviderRequest::Unpublish { .. }
-        | ObjectProviderRequest::Repair { .. }
-        | ObjectProviderRequest::DiscardProtection { .. }
-        | ObjectProviderRequest::UnfinishedProtections { .. }
-        | ObjectProviderRequest::ListRuntimeCustody { .. }
-        | ObjectProviderRequest::ImportRuntimeCustody { .. }
-        | ObjectProviderRequest::Buy { .. }
-        | ObjectProviderRequest::BuyOffer { .. }
-        | ObjectProviderRequest::DownloadOwnedCopy { .. }
-        | ObjectProviderRequest::OpenViewer { .. }
-        | ObjectProviderRequest::ReadViewer { .. }
-        | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
-            "library content operation requires Runtime content coordinator"
-        )),
-        request => context.and_then(|mut context| {
+    let result = if request.runtime_coordinator_only() {
+        Err(anyhow!(RUNTIME_COORDINATOR_ONLY))
+    } else {
+        context.and_then(|mut context| {
             context.authority.bind(key)?;
             handle_library_request_in_context(data_dir, &context, request)
-        }),
+        })
     };
 
     match result {
@@ -10983,6 +10996,32 @@ fn bounded_error_detail(mut detail: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn coordinator_object_op_is_refused_before_the_archive_key_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let principal = "person:local:coordinator";
+        let protection = crate::auth::store_test_principal_root_protection(dir.path(), principal);
+        crate::HomeKeyVault::lock(dir.path());
+        let response = super::test_object_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "publish",
+                "principal_id": principal,
+                "uri": format!("{}/note.txt", protection.localhost_root)
+            }),
+        );
+        assert_ne!(response["code"], "home_locked", "{response}");
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Runtime content coordinator"),
+            "{response}"
+        );
+        assert!(!crate::HomeKeyVault::is_unlocked(dir.path()));
+    }
+
     /// A minted item must land on the shelf its own kind lives on, and every
     /// shelf named here must be reachable from the sidebar -- an item filed
     /// into a folder that is not a Library root is an item the creator cannot

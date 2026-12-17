@@ -179,6 +179,17 @@ impl HomeKeyVault {
         Self::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".into()))
     }
 
+    /// Test builds without passphrase unlock still need a vault so protected-root
+    /// fixtures can open a wrapped key. This does not derive a passphrase.
+    #[cfg(all(test, not(feature = "passphrase-unlock")))]
+    pub(crate) fn install_for_test(dir: &Path, kek: Key, archive: Key) -> Result<()> {
+        VAULTS
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?
+            .insert(home_key(dir), Box::new(HomeKeyVault { _kek: kek, archive }));
+        Ok(())
+    }
+
     /// Serialize the scan and its commit with lock and unlock. A locked
     /// scan leaves one retry per task, even if startup is repeated.
     pub(crate) fn run_startup(
@@ -201,6 +212,15 @@ impl HomeKeyVault {
             }
             result => result,
         }
+    }
+
+    /// The installed Home opens its archive key with the owner's passphrase.
+    /// A new Home gets a wrapped key. A legacy plaintext key is migrated.
+    /// Nothing here writes `recovery-archive.key`.
+    pub fn unlock_home(dir: &Path, passphrase: Zeroizing<String>) -> Result<()> {
+        let trimmed = Zeroizing::new(passphrase.trim().to_owned());
+        anyhow::ensure!(trimmed.chars().count() >= 12, "use at least 12 characters");
+        Self::unlock_with_kek(dir, trimmed)
     }
 
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {

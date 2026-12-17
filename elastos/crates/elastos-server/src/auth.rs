@@ -12833,7 +12833,7 @@ pub(crate) fn store_test_principal_root_protection_for(
         instructions: vec!["Test recovery kit.".to_string()],
     };
     verify_recovery_kit_material(&kit).unwrap();
-    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[cfg(unix)]
     recovery_archive_custody::unlock_fixture(data_dir);
     let archive = recovery_archive_from_kit(data_dir, &kit).unwrap();
     let protection = PrincipalRootProtectionV1 {

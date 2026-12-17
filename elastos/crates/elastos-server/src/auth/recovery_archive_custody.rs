@@ -86,6 +86,63 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
 }
 
 #[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn installed_home_unlock_opens_archive_without_plaintext() -> Result<()> {
+    let (mut protection, kit) = crate::api::auth_gateway::unarchived_test_kit()?;
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    assert!(attach_recovery_archive(dir, &mut protection, &kit).is_err());
+    assert!(!plain.try_exists()?);
+    HomeKeyVault::unlock_home(dir, zeroize::Zeroizing::new("twelve chars".into()))?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(!plain.try_exists()?);
+    assert!(plain.with_extension("key.enc").is_file());
+    attach_recovery_archive(dir, &mut protection, &kit)?;
+    assert!(protection.protectors[0].archive.is_some());
+    assert!(!plain.try_exists()?);
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn installed_home_unlock_migrates_legacy_plaintext_key() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let original = plant_legacy_key(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    HomeKeyVault::unlock_home(dir, zeroize::Zeroizing::new("twelve chars".into()))?;
+    assert!(!plain.try_exists()?);
+    assert!(plain.with_extension("key.enc").is_file());
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "passphrase-unlock"))]
+#[test]
+fn fixture_archive_opens_without_passphrase_feature() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let protection = crate::auth::store_test_principal_root_protection(dir, "person:local:fixture");
+    let plain = recovery_archive_key_path(dir)?;
+    assert!(!plain.try_exists()?);
+    assert!(plain.with_extension("key.enc").is_file());
+    let opened = load_or_create_recovery_archive_key(dir)?;
+    let kit = crate::auth::recovery_kit_from_archive(
+        dir,
+        protection.protectors[0].archive.as_ref().unwrap(),
+    )?;
+    assert_eq!(kit.principal_id, "person:local:fixture");
+    assert!(opened.len() == 32);
+    Ok(())
+}
+
+#[cfg(test)]
 #[test]
 fn fresh_locked_home_refuses_archive_attach_without_plaintext() -> Result<()> {
     check_locked_attach(false)
@@ -236,11 +293,38 @@ fn plant_legacy_key(dir: &Path) -> Result<Key> {
     Ok(key)
 }
 
-#[cfg(all(test, feature = "passphrase-unlock"))]
+#[cfg(all(test, not(feature = "passphrase-unlock")))]
+fn install_wrapped_fixture(dir: &Path) -> Result<()> {
+    let did = elastos_identity::load_existing_did(dir)?.1;
+    let path = recovery_archive_key_path(dir)?;
+    let guard = lock_directory(dir, &path)?;
+    let enc = path.with_extension("key.enc");
+    let kek = Key::new([4; 32]);
+    let key = if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
+        Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?
+    } else {
+        let key = key_for_first_unlock(&path)?;
+        let salt = [5u8; 16];
+        write_secret_json_atomic(&enc, &Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?)?;
+        let verified = Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?;
+        ensure!(
+            bool::from(key.ct_eq(&*verified)),
+            "the saved key differs from the recovery archive key"
+        );
+        key
+    };
+    drop(guard);
+    HomeKeyVault::install_for_test(dir, kek, key)
+}
+
+#[cfg(test)]
 pub(crate) fn unlock_fixture(dir: &Path) {
     if !HomeKeyVault::is_unlocked(dir) {
         elastos_identity::load_or_create_did(dir).unwrap();
+        #[cfg(feature = "passphrase-unlock")]
         HomeKeyVault::unlock_for_test(dir).unwrap();
+        #[cfg(not(feature = "passphrase-unlock"))]
+        install_wrapped_fixture(dir).unwrap();
     }
 }
 

@@ -62,3 +62,72 @@ pub fn run_emergency(cmd: EmergencyCommand) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[derive(Subcommand)]
+pub enum SecurityCommand {
+    /// Show whether this Home's archive key is open
+    Status,
+    /// Open this Home's archive key. The passphrase is read from stdin.
+    Unlock,
+    /// Close this Home's archive key
+    Lock,
+    /// Wrap a new or legacy archive key. The passphrase is read from stdin.
+    #[command(name = "wrap-keys")]
+    WrapKeys,
+}
+
+pub fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+        anyhow::bail!("Home archive key commands run on Unix");
+    }
+    #[cfg(unix)]
+    {
+        let data_dir = elastos_server::sources::default_data_dir();
+        match cmd {
+            SecurityCommand::Status => security_status(&data_dir),
+            SecurityCommand::Lock => security_lock(&data_dir),
+            SecurityCommand::Unlock | SecurityCommand::WrapKeys => security_unlock(&data_dir),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn security_status(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    if elastos_server::HomeKeyVault::is_unlocked(data_dir) {
+        println!("Home archive key is unlocked.");
+    } else {
+        println!("Home archive key is locked.");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn security_lock(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    elastos_server::HomeKeyVault::lock(data_dir);
+    println!("Home archive key is locked.");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn security_unlock(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let passphrase = read_home_passphrase()?;
+    elastos_server::HomeKeyVault::unlock_home(data_dir, passphrase)?;
+    println!("Home archive key is unlocked.");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_home_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use std::io::{BufRead, Write};
+    use zeroize::Zeroize;
+
+    eprint!("Type the Home passphrase, then press Enter: ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let passphrase = zeroize::Zeroizing::new(line.trim().to_owned());
+    line.zeroize();
+    Ok(passphrase)
+}
