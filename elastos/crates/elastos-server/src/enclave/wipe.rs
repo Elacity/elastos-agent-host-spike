@@ -26,8 +26,9 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{openat, AtFlags, OFlag as F};
     use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
-    use nix::unistd::UnlinkatFlags::{NoRemoveDir, RemoveDir};
+    use nix::unistd::UnlinkatFlags::{self, NoRemoveDir, RemoveDir};
     use nix::unistd::{fsync, ftruncate, geteuid, unlinkat};
+    use std::ffi::CString;
     use std::os::unix::fs::FileExt;
     use E::WipeVerificationFailed as Failed;
 
@@ -84,42 +85,102 @@ mod imp {
     fn entries(dir: &OwnedFd) -> nix::Result<nix::dir::Dir> {
         nix::dir::Dir::from_fd(open(dir, c".", F::O_RDONLY | F::O_DIRECTORY)?)
     }
-    fn walk(dir: &OwnedFd, depth: usize, report: &mut WipeReport) -> Res<()> {
-        for entry in entries(dir)? {
+    #[cfg(test)]
+    thread_local! {
+        static OPEN_DIR_STREAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static UNLINKED_DURING_READDIR: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+    #[cfg(test)]
+    struct OpenDirStream;
+    #[cfg(test)]
+    impl OpenDirStream {
+        fn new() -> Self {
+            OPEN_DIR_STREAMS.with(|open| open.set(open.get() + 1));
+            Self
+        }
+    }
+    #[cfg(test)]
+    impl Drop for OpenDirStream {
+        fn drop(&mut self) {
+            OPEN_DIR_STREAMS.with(|open| open.set(open.get() - 1));
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn take_unlinked_during_readdir() -> bool {
+        UNLINKED_DURING_READDIR.with(|flag| flag.replace(false))
+    }
+    fn remove_name(dir: &OwnedFd, name: &CStr, flags: UnlinkatFlags) -> Res<()> {
+        #[cfg(test)]
+        if OPEN_DIR_STREAMS.with(|open| open.get() > 0) {
+            UNLINKED_DURING_READDIR.with(|flag| flag.set(true));
+        }
+        Ok(unlinkat(dir, name, flags)?)
+    }
+    // POSIX leaves later readdir results unspecified after unlink. Read at most
+    // this many names, drop that stream, then wipe those names.
+    const BATCH: usize = 64;
+    fn batch(dir: &OwnedFd) -> Res<Vec<CString>> {
+        let mut names = Vec::new();
+        let mut listing = entries(dir)?.into_iter();
+        #[cfg(test)]
+        let open = OpenDirStream::new();
+        while names.len() < BATCH {
+            let Some(entry) = listing.next() else {
+                break;
+            };
             let entry = entry?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let s = fstatat(dir, name, NOFOLLOW)?;
-            let id = identity(&s);
-            if depth == 0 && name.to_bytes() == LOCK.as_bytes() {
-                verify(&s, id, libc::S_IFREG)?;
-                continue;
+            names.push(name.to_owned());
+        }
+        drop(listing);
+        #[cfg(test)]
+        drop(open);
+        Ok(names)
+    }
+    fn walk(dir: &OwnedFd, depth: usize, report: &mut WipeReport) -> Res<()> {
+        loop {
+            let names = batch(dir)?;
+            let mut removed = false;
+            for name in &names {
+                let name = name.as_c_str();
+                let s = fstatat(dir, name, NOFOLLOW)?;
+                let id = identity(&s);
+                if depth == 0 && name.to_bytes() == LOCK.as_bytes() {
+                    verify(&s, id, libc::S_IFREG)?;
+                    continue;
+                }
+                let flags = match s.st_mode & libc::S_IFMT {
+                    libc::S_IFREG => {
+                        let file = File::from(open(dir, name, F::O_RDWR)?);
+                        report.bytes_overwritten += overwrite(&file, id)?;
+                        report.files_wiped += 1;
+                        NoRemoveDir
+                    }
+                    libc::S_IFDIR if depth == MAX_ENCLAVE_DIR_DEPTH => return Err(E::InvalidPath),
+                    libc::S_IFDIR => {
+                        let child = open(dir, name, F::O_RDONLY | F::O_DIRECTORY)?;
+                        verify(&fstat(&child)?, id, libc::S_IFDIR)?;
+                        walk(&child, depth + 1, report)?;
+                        RemoveDir
+                    }
+                    _ => {
+                        report.anomaly = true;
+                        NoRemoveDir
+                    }
+                };
+                if identity(&fstatat(dir, name, NOFOLLOW)?) != id {
+                    return Err(Failed);
+                }
+                remove_name(dir, name, flags)?;
+                removed = true;
             }
-            let flags = match s.st_mode & libc::S_IFMT {
-                libc::S_IFREG => {
-                    let file = File::from(open(dir, name, F::O_RDWR)?);
-                    report.bytes_overwritten += overwrite(&file, id)?;
-                    report.files_wiped += 1;
-                    NoRemoveDir
-                }
-                libc::S_IFDIR if depth == MAX_ENCLAVE_DIR_DEPTH => return Err(E::InvalidPath),
-                libc::S_IFDIR => {
-                    let child = open(dir, name, F::O_RDONLY | F::O_DIRECTORY)?;
-                    verify(&fstat(&child)?, id, libc::S_IFDIR)?;
-                    walk(&child, depth + 1, report)?;
-                    RemoveDir
-                }
-                _ => {
-                    report.anomaly = true;
-                    NoRemoveDir
-                }
-            };
-            if identity(&fstatat(dir, name, NOFOLLOW)?) != id {
-                return Err(Failed);
+            if !removed {
+                break;
             }
-            unlinkat(dir, name, flags)?;
         }
         Ok(fsync(dir)?)
     }
@@ -217,6 +278,51 @@ mod imp {
     ) -> Res<()> {
         Err(E::UnsupportedPlatform)
     }
+
+    #[cfg(test)]
+    fn refused_fd() -> OwnedFd {
+        tempfile::tempfile().unwrap().into()
+    }
+
+    #[cfg(test)]
+    fn refused_identity() -> FileIdentity {
+        #[cfg(unix)]
+        {
+            FileIdentity {
+                device: 0,
+                inode: 0,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            (0, 0)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unsupported_platform_refuses_wipe_enclave_slot_contents() {
+        let root = refused_fd();
+        let err = wipe_enclave_slot_contents(&root, refused_identity(), ".enclave-live.lock")
+            .unwrap_err();
+        assert_eq!(err, E::UnsupportedPlatform);
+        assert!(err.to_string().contains("unsupported OS"));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unsupported_platform_refuses_finalize_and_verify_slot_removal() {
+        let err = finalize_and_verify_slot_removal(
+            &refused_fd(),
+            refused_fd(),
+            c"a",
+            c".enclave-live.lock",
+            tempfile::tempfile().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, E::UnsupportedPlatform);
+        assert!(err.to_string().contains("unsupported OS"));
+    }
 }
 
 #[cfg(all(
@@ -301,6 +407,50 @@ mod tests {
             }
             assert_eq!(finish(&root, fd, lock), Err(E::WipeVerificationFailed));
         }
+        Ok(())
+    }
+
+    // 320 names in the slot, 65 in one child, and 80 in a grandchild. Each of
+    // those directories is larger than one 64-name batch.
+    #[test]
+    fn wipe_removes_several_hundred_files_and_nested_directories() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let slot_path = tmp.path().join("a");
+        let mut files = 1usize;
+        let mut bytes = fs::metadata(slot_path.join("d/x"))?.len();
+        for n in 0..320 {
+            fs::write(slot_path.join(format!("f{n:04}")), [1])?;
+            files += 1;
+            bytes += 1;
+        }
+        let wide = slot_path.join("wide");
+        fs::create_dir(&wide)?;
+        for n in 0..65 {
+            fs::write(wide.join(format!("w{n:04}")), [2, 2])?;
+            files += 1;
+            bytes += 2;
+        }
+        let nested = slot_path.join("nest/deep");
+        fs::create_dir_all(&nested)?;
+        for n in 0..80 {
+            fs::write(nested.join(format!("n{n:04}")), [3, 3, 3])?;
+            files += 1;
+            bytes += 3;
+        }
+        fs::create_dir(slot_path.join("empty"))?;
+        let _ = imp::take_unlinked_during_readdir();
+        let report = wipe_enclave_slot_contents(&fd, id, LOCK)?;
+        assert!(
+            !imp::take_unlinked_during_readdir(),
+            "a name was unlinked while its directory stream was still open"
+        );
+        assert_eq!(report.files_wiped, files);
+        assert_eq!(report.bytes_overwritten, bytes);
+        assert!(!report.anomaly);
+        finish(&root, fd, lock)?;
+        let err = fs::symlink_metadata(&slot_path).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
         Ok(())
     }
 }
