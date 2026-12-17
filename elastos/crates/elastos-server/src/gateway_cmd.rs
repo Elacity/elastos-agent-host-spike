@@ -137,7 +137,6 @@ where
         on_ready,
     )
     .await;
-    drop(enclaves);
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -146,7 +145,7 @@ where
     }
     drop(shutdown_registry);
     drop(approved_provider_runtime);
-    finish_gateway_result(
+    let result = finish_gateway_result(
         server_result,
         &mut collaboration_service,
         &mut carrier_service,
@@ -156,7 +155,9 @@ where
             data_dir: &data_dir,
         }),
     )
-    .await
+    .await;
+    drop(enclaves);
+    result
 }
 
 async fn run_gateway_public<F, Fut, P>(
@@ -408,7 +409,6 @@ where
         Ok(())
     }
     .await;
-    drop(enclaves);
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -417,13 +417,15 @@ where
     }
     drop(provider_registry);
     drop(approved_provider_runtime);
-    finish_gateway_result(
+    let result = finish_gateway_result(
         run_result,
         &mut collaboration_service,
         &mut carrier_service,
         None,
     )
-    .await
+    .await;
+    drop(enclaves);
+    result
 }
 
 /// The Home gateway's public IPFS supervisor, with what its stop needs.

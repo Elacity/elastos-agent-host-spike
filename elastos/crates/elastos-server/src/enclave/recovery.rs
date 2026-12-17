@@ -32,7 +32,7 @@ mod imp {
     use super::*;
     use crate::enclave::{store::ENCLAVE_LOCK_FILE_NAME as LOCK, wipe::*};
     use nix::errno::Errno;
-    use nix::fcntl::{openat, AtFlags, OFlag as F, AT_FDCWD};
+    use nix::fcntl::{openat, AtFlags, OFlag as F};
     use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
     use nix::unistd::{fsync, geteuid, unlinkat, UnlinkatFlags::NoRemoveDir};
     use std::ffi::CStr;
@@ -123,16 +123,9 @@ mod imp {
     /// failure leaves the other entries eligible for recovery.
     pub fn recover_abandoned_enclaves(data_dir: &Path) -> Res<RecoverySummary> {
         let mut summary = RecoverySummary::default();
-        let root = match openat(AT_FDCWD, &data_dir.join("enclaves"), DIR, Mode::empty()) {
-            Err(Errno::ENOENT) => return Ok(summary),
-            result => result?,
+        let Some(root) = crate::enclave::manager::disk::recovery_root(data_dir)? else {
+            return Ok(summary);
         };
-        let s = fstat(&root)?;
-        if s.st_uid != geteuid().as_raw() || s.st_mode & 0o7777 != 0o700 {
-            return Err(E::UnsafeSlot(
-                "enclaves must belong to the Home owner with mode 0700",
-            ));
-        }
         for entry in nix::dir::Dir::openat(&root, c".", DIR, Mode::empty())? {
             let entry = entry?;
             let name = entry.file_name();
@@ -157,6 +150,46 @@ mod imp {
             fs,
             os::unix::fs::{symlink, PermissionsExt},
         };
+
+        #[test]
+        fn idle_home_never_creates_enclave_storage() -> anyhow::Result<()> {
+            let home = tempfile::tempdir()?;
+            let _host = acquire_host_process_lock(home.path(), "serve", "fixture")?;
+            let enclaves = start_host_enclaves(home.path()).unwrap();
+            let root = home.path().join("enclaves");
+            assert!(!root.try_exists()?);
+            drop(enclaves);
+            assert!(!root.try_exists()?);
+            Ok(())
+        }
+
+        fn check_refusal(home: &Path, expected: E) -> anyhow::Result<()> {
+            let root = home.join("enclaves");
+            let keep = root.join("partial/data");
+            fs::create_dir_all(root.join("partial"))?;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            fs::write(&keep, b"untouched")?;
+            assert_eq!(recover_abandoned_enclaves(home), Err(expected));
+            assert_eq!(fs::read(keep)?, b"untouched");
+            Ok(())
+        }
+
+        #[test]
+        fn recovery_refuses_unsafe_home_mode() -> anyhow::Result<()> {
+            let home = tempfile::tempdir()?;
+            fs::set_permissions(home.path(), fs::Permissions::from_mode(0o777))?;
+            check_refusal(home.path(), E::UnsafeSlot("unsafe Home"))
+        }
+
+        #[test]
+        fn recovery_refuses_principal_homes() -> anyhow::Result<()> {
+            let dir = tempfile::tempdir()?;
+            for tree in ["Users", "UsersAI", "uSeRs", "uSeRsAi"] {
+                let home = dir.path().join(tree).join("person/home");
+                check_refusal(&home, E::UnsafeSlot("require Home data root"))?;
+            }
+            Ok(())
+        }
 
         #[test]
         fn absent_or_unsafe_root_preserves_home_and_allows_start() -> anyhow::Result<()> {
@@ -213,6 +246,10 @@ mod imp {
             assert!(handle.list_files()?.is_empty());
             drop(enclaves);
             assert_eq!(handle.list_files(), Err(E::Closed));
+            assert!(matches!(
+                manager.create_enclave(EnclaveId::parse("after-drop")?),
+                Err(E::Closed)
+            ));
             assert_eq!(fs::read_dir(root)?.count(), 1);
             Ok(())
         }

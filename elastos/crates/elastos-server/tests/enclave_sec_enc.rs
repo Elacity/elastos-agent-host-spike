@@ -17,14 +17,10 @@ use std::{
 };
 
 const SECRET: &[u8] = b"foreign enclave plaintext sentinel";
-fn subprocess(home: &Path) -> anyhow::Result<Command> {
+fn subprocess(home: &Path, test: &str) -> anyhow::Result<Command> {
     let mut cmd = Command::new(env::current_exe()?);
-    cmd.args([
-        "--exact",
-        std::thread::current().name().unwrap(),
-        "--nocapture",
-    ])
-    .env("ENCLAVE_TEST_HOME", home);
+    cmd.args(["--exact", test, "--nocapture"])
+        .env("ENCLAVE_TEST_HOME", home);
     Ok(cmd)
 }
 
@@ -37,7 +33,8 @@ impl Drop for Owner {
 }
 impl Owner {
     fn start(home: &Path, name: &str) -> anyhow::Result<Self> {
-        let mut child = subprocess(home)?
+        let test = stringify!(killed_enclave_is_wiped_on_host_restart_while_live_enclave_survives);
+        let mut child = subprocess(home, test)?
             .env("ENCLAVE_TEST_ID", name)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -85,7 +82,14 @@ fn killed_enclave_is_wiped_on_host_restart_while_live_enclave_survives() -> anyh
     }
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let crash = Owner::start(home, "enc-crash")?;
+    // Some single-threaded runners call the test from a thread named "main".
+    let crash = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn_scoped(scope, || Owner::start(home, "enc-crash"))?
+            .join()
+            .unwrap()
+    })?;
     let mut live = Owner::start(home, "enc-live")?;
     let dead = home.join("enclaves/enc-crash");
     let survivor = home.join("enclaves/enc-live");
@@ -132,7 +136,8 @@ fn rlimit_memlock_zero_refuses_enclave_creation_in_subprocess() -> anyhow::Resul
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
-    assert!(subprocess(tmp.path())?.status()?.success());
-    assert_eq!(fs::read_dir(tmp.path().join("enclaves"))?.count(), 0);
+    let test = stringify!(rlimit_memlock_zero_refuses_enclave_creation_in_subprocess);
+    assert!(subprocess(tmp.path(), test)?.status()?.success());
+    assert!(!tmp.path().join("enclaves").try_exists()?);
     Ok(())
 }

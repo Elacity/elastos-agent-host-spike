@@ -76,6 +76,7 @@ impl EnclaveHandle {
 
 #[derive(Default)]
 struct Slots {
+    closed: bool,
     live: BTreeMap<EnclaveId, Arc<EnclaveSlot>>,
     retired: BTreeMap<EnclaveId, Res<ShutdownReceipt>>,
     order: VecDeque<EnclaveId>,
@@ -111,6 +112,9 @@ impl EnclaveManager {
     pub fn create_enclave(&self, id: EnclaveId) -> Res<EnclaveHandle> {
         // Hold the reservation through publication. Only successful wipes return capacity.
         let mut slots = self.slots.lock().map_err(|_| E::Closed)?;
+        if slots.closed {
+            return Err(E::Closed);
+        }
         if slots.live.contains_key(&id) || slots.retired.contains_key(&id) {
             return Err(E::UnsafeSlot("duplicate enclave id"));
         }
@@ -176,9 +180,10 @@ impl EnclaveManager {
             "enclave shutdown");
         result
     }
+    /// Permanently close admission and wipe every slot published before closure.
     pub fn shutdown_all(&self) -> Vec<(EnclaveId, Res<ShutdownReceipt>)> {
-        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        // Pin the selected slots. An ID can be reused after its result expires.
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.closed = true;
         let live = slots.live.clone();
         for slot in live.values() {
             slot.closing.store(true, SeqCst);
@@ -202,7 +207,7 @@ impl Drop for EnclaveManager {
     any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "linux", target_os = "macos")
 ))]
-mod disk {
+pub(super) mod disk {
     use super::*;
     use crate::enclave::{store::ENCLAVE_LOCK_FILE_NAME as LOCK, wipe::*};
     use nix::errno::Errno;
@@ -213,6 +218,7 @@ mod disk {
         UnlinkatFlags::{NoRemoveDir, RemoveDir},
     };
     use std::os::fd::AsFd;
+    use std::sync::OnceLock;
     use std::{
         ffi::CString,
         fs::File,
@@ -220,7 +226,8 @@ mod disk {
     };
     const SAFE: F = F::O_NOFOLLOW.union(F::O_CLOEXEC);
     pub(super) struct Root {
-        fd: OwnedFd,
+        home: OwnedFd,
+        fd: OnceLock<OwnedFd>,
         #[cfg(test)]
         pub(super) before_store: Option<Box<dyn Fn() -> Res<()> + Send + Sync>>,
     }
@@ -252,6 +259,14 @@ mod disk {
         }
         Ok(())
     }
+    pub(in crate::enclave) fn recovery_root(data: &Path) -> Res<Option<OwnedFd>> {
+        Ok(Root::open(data)?.fd.into_inner())
+    }
+    fn open_enclaves(home: &OwnedFd) -> Res<OwnedFd> {
+        let fd = openat(home, "enclaves", SAFE | F::O_DIRECTORY, Mode::empty())?;
+        private(fstat(&fd)?, 0o700)?;
+        Ok(fd)
+    }
     impl Root {
         pub(super) fn open(data: &Path) -> Res<Self> {
             let data = data.canonicalize().map_err(io)?;
@@ -267,23 +282,38 @@ mod disk {
             let flags = SAFE | F::O_DIRECTORY;
             let home = openat(AT_FDCWD, &data, flags, Mode::empty())?;
             check_home(fstat(&home)?)?;
-            match mkdirat(&home, "enclaves", Mode::S_IRWXU) {
-                Ok(()) | Err(Errno::EEXIST) => (),
-                Err(e) => return Err(e.into()),
-            }
-            let root = openat(&home, "enclaves", flags, Mode::empty())?;
-            private(fstat(&root)?, 0o700)?;
+            let fd = match open_enclaves(&home) {
+                Ok(root) => OnceLock::from(root),
+                Err(E::NotFound) => OnceLock::new(),
+                Err(e) => return Err(e),
+            };
             Ok(Self {
-                fd: root,
+                home,
+                fd,
                 #[cfg(test)]
                 before_store: None,
             })
         }
+        fn pinned(&self) -> Res<&OwnedFd> {
+            self.fd.get().ok_or(E::NotFound)
+        }
         pub(super) fn create(&self, id: &EnclaveId) -> Res<(EnclaveStore, SlotDisk)> {
-            private(fstat(&self.fd)?, 0o700)?;
+            check_home(fstat(&self.home)?)?;
+            // Creation holds the slots lock. Pin only a successfully opened root
+            // so a failed first attempt can be retried.
+            if self.fd.get().is_none() {
+                match mkdirat(&self.home, "enclaves", Mode::S_IRWXU) {
+                    Ok(()) | Err(Errno::EEXIST) => (),
+                    Err(e) => return Err(e.into()),
+                }
+                let root = open_enclaves(&self.home)?;
+                self.fd.get_or_init(|| root);
+            }
+            let root = self.pinned()?;
+            private(fstat(root)?, 0o700)?;
             let name = id.as_str();
-            mkdirat(&self.fd, name, Mode::S_IRWXU)?;
-            let dir = openat(&self.fd, name, SAFE | F::O_DIRECTORY, Mode::empty()).map(File::from);
+            mkdirat(root, name, Mode::S_IRWXU)?;
+            let dir = openat(root, name, SAFE | F::O_DIRECTORY, Mode::empty()).map(File::from);
             self.finish_create(id, dir)
         }
         fn finish_create(
@@ -298,8 +328,9 @@ mod disk {
                 .and_then(|fd| self.activate(id, fd));
             // Only the pinned entry is ours to remove. Keep the original error.
             if let Ok(fd) = &dir {
-                if result.is_err() && same(&self.fd, name, fd).is_ok() {
-                    let _ = unlinkat(&self.fd, name, RemoveDir);
+                let root = self.pinned()?;
+                if result.is_err() && same(root, name, fd).is_ok() {
+                    let _ = unlinkat(root, name, RemoveDir);
                 }
             }
             let (store, slot_id, lock_file) = result?;
@@ -332,7 +363,7 @@ mod disk {
                 }
                 let store = EnclaveStore::open(id.clone(), Path::new(&path))?;
                 same(fd, LOCK, &file)?;
-                same(&self.fd, id.as_str(), fd)?;
+                same(self.pinned()?, id.as_str(), fd)?;
                 Ok((store, lock_file))
             })();
             if result.is_err() && same(fd, LOCK, &file).is_ok() {
@@ -363,7 +394,7 @@ mod disk {
         let home = tempfile::tempdir()?;
         let root = Root::open(home.path())?;
         let slot = home.path().join("enclaves/unopened");
-        std::fs::create_dir(&slot)?;
+        std::fs::create_dir_all(&slot)?;
         let result = root.finish_create(&EnclaveId::parse("unopened")?, Err(Errno::EACCES));
         assert_eq!(result.err(), Some(E::from(Errno::EACCES)));
         assert!(slot.is_dir());
@@ -378,7 +409,7 @@ mod disk {
                 })?;
             let name = CString::new(id.as_str()).map_err(|_| E::InvalidEnclaveId)?;
             let lock = c".enclave-live.lock";
-            finalize_and_verify_slot_removal(&root.fd, self.fd, &name, lock, self.lock_file)
+            finalize_and_verify_slot_removal(root.pinned()?, self.fd, &name, lock, self.lock_file)
         }
     }
 }
@@ -457,20 +488,39 @@ mod tests {
     }
 
     #[test]
-    fn requires_private_root_at_open_and_create() -> anyhow::Result<()> {
+    fn first_create_rechecks_home_mode() -> anyhow::Result<()> {
         let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir()?;
         let manager = EnclaveManager::new(home.path())?;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o777))?;
+        assert!(matches!(
+            manager.create_enclave(EnclaveId::parse("late")?),
+            Err(E::UnsafeSlot("unsafe Home"))
+        ));
+        assert!(!home.path().join("enclaves").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn requires_private_root_at_open_and_create() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let lazy = EnclaveManager::new(home.path())?;
         let root = home.path().join("enclaves");
+        std::fs::create_dir(&root)?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let manager = EnclaveManager::new(home.path())?;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
         assert!(matches!(
             EnclaveManager::new(home.path()),
             Err(E::UnsafeSlot("require private owner and mode"))
         ));
-        assert!(matches!(
-            manager.create_enclave(EnclaveId::parse("unsafe")?),
-            Err(E::UnsafeSlot("require private owner and mode"))
-        ));
+        for instance in [&manager, &lazy] {
+            assert!(matches!(
+                instance.create_enclave(EnclaveId::parse("unsafe")?),
+                Err(E::UnsafeSlot("require private owner and mode"))
+            ));
+        }
         assert!(!root.join("unsafe").try_exists()?);
         Ok(())
     }
@@ -609,6 +659,45 @@ mod tests {
             manager.create_enclave(EnclaveId::parse("over")?),
             Err(E::LimitExceeded(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_all_refuses_later_creation() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        assert!(manager.shutdown_all().is_empty());
+        assert!(matches!(
+            manager.create_enclave(EnclaveId::parse("late")?),
+            Err(E::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn creation_during_shutdown_cannot_escape_the_wipe() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        let handle = manager.create_enclave(EnclaveId::parse("busy")?)?;
+        // Hold shutdown at the first wipe, after it has selected the live slots.
+        let busy = handle.slot.state.read().unwrap();
+        let late = EnclaveId::parse("late")?;
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| manager.shutdown_all());
+            while !handle.slot.closing.load(SeqCst) && !stop.is_finished() {
+                std::thread::yield_now();
+            }
+            let result = manager.create_enclave(late);
+            drop(busy);
+            let results = stop.join().unwrap();
+            assert!(matches!(result, Err(E::Closed)));
+            assert_eq!(results.len(), 1);
+            assert!(results[0].1.is_ok());
+        });
+        assert_eq!(handle.list_files(), Err(E::Closed));
+        assert_eq!(std::fs::read_dir(home.path().join("enclaves"))?.count(), 0);
         Ok(())
     }
 
