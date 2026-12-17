@@ -820,7 +820,7 @@ jobs:
     # in the queue, lint, musl-check-linux and source-home-linux stay x86-64.
     runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    timeout-minutes: 90  # main runs take 45-55 min; 60 cancelled good runs (29 Nov)
+    timeout-minutes: 120  # 90 cancelled good runs (16 Dec, #2138, #2197)
     needs: fork-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -1872,8 +1872,11 @@ jobs:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y iproute2 iptables iputils-ping
+            # Ubuntu sources only, with the script's retries and mirror fallback.
+            # A bare apt-get update also reads the runner image's Microsoft list
+            # and exits 100 when packages.microsoft.com returns 403.
+            CI_APT_PACKAGES='iproute2 iptables iputils-ping' \
+              bash scripts/ci-apt-prerequisites.sh
           fi
           scripts/ci-installed-journeys.sh two-home-messages
       # Homes and the Community node update at different times, so a release
