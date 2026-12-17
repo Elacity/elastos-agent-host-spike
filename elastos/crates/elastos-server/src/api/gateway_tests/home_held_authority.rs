@@ -1098,6 +1098,13 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "Home network identity", "Home", "Carrier exit signs with this device"),
     ),
     row(
+        "elastos-server/src/carrier_exit.rs",
+        "sign_service_message",
+        "load_existing_did",
+        1,
+        mark("runtime-own", "device signing key", "Home", "Runtime signs the Services message through the checked installed identity instead of Home"),
+    ),
+    row(
         "elastos-server/src/collaboration_presence_grant.rs",
         "set_presence_grant",
         "capability_manager.grant",

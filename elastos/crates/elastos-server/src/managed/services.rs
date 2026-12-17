@@ -52,7 +52,7 @@ impl<'a> ServiceHandoff<'a> {
         ServicePermit::new(self, expected)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture(context: ServiceContext<'a>) -> Self {
         Self(context)
     }
@@ -81,7 +81,7 @@ impl<'a> ServicePermit<'a> {
         Ok(self.context)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture_call(&self) -> ServiceCall {
         ServiceCall {
             home: self.context.home,

@@ -29,15 +29,29 @@ pub(crate) fn sign_service_message<'a>(
     #[cfg(test)]
     let data_dir = {
         crate::managed::SERVICE_OPENS.set(crate::managed::SERVICE_OPENS.get() + 1);
-        if crate::managed::DENY_SERVICE_KEY.get() {
+        let home = identity.is_none();
+        if home {
+            crate::managed::HOME_SERVICE_OPENS.set(crate::managed::HOME_SERVICE_OPENS.get() + 1);
+        }
+        // The fault denies the Home signer: legacy calls carry no admitted
+        // Runtime identity. Runtime's own checked identity load stays
+        // available, so a denied Home path fails before delivery.
+        if home && crate::managed::DENY_SERVICE_KEY.get() {
             std::path::Path::new("unavailable-service-identity")
         } else {
             data_dir
         }
     };
-    let (key, did) =
+    // The managed Runtime signing path reads the key through the checked
+    // existing-identity store, which keeps the identity lock, ownership,
+    // link and credential checks. Legacy Home callers keep the raw
+    // signing-key read.
+    let (key, did) = if identity.is_some() {
+        elastos_identity::load_existing_did(data_dir)?
+    } else {
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
-            .context("Services requires the existing Runtime signing identity")?;
+            .context("Services requires the existing Runtime signing identity")?
+    };
     if let Some(expected) = identity {
         let peer = super::did_to_public_key(&did).context("invalid Services identity")?;
         anyhow::ensure!(
