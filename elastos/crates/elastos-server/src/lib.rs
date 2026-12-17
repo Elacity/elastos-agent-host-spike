@@ -25,6 +25,8 @@ pub mod carrier;
 #[cfg(test)]
 mod carrier_contract_tests;
 pub mod carrier_service;
+#[cfg(test)]
+mod cc4_update_revoke_tests;
 pub mod collaboration_carrier;
 pub mod collaboration_config;
 pub(crate) mod collaboration_contact_store;
