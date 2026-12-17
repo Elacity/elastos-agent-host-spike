@@ -25,11 +25,19 @@ pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
     let port = elastos_server::update_controller::BROWSER_HOME_PORT;
     // The controller checks before it starts Home; a source Home and an update
     // restart are checked here, after the earlier Home has stopped.
-    elastos_server::update_controller::refuse_browser_home_port_in_use(
-        &elastos_server::sources::default_data_dir(),
-        port,
-    )?;
-    elastos_server::gateway_cmd::run_gateway_direct_with_ready(
+    // The cutover probe returns before the listen socket, so it does not need
+    // this port. Release builds have no probe.
+    #[cfg(all(debug_assertions, unix))]
+    let object_probe = std::env::var_os("ELASTOS_CUTOVER_OBJECT_PROBE").is_some();
+    #[cfg(not(all(debug_assertions, unix)))]
+    let object_probe = false;
+    if !object_probe {
+        elastos_server::update_controller::refuse_browser_home_port_in_use(
+            &elastos_server::sources::default_data_dir(),
+            port,
+        )?;
+    }
+    let served = elastos_server::gateway_cmd::run_gateway_direct_with_ready(
         format!("localhost:{port}"),
         false,
         None,
@@ -38,7 +46,9 @@ pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
         crate::localhost_file_migration::prepare_localhost_files,
         Some(browser_home_ready_callback(no_open)),
     )
-    .await
+    .await;
+    elastos_server::update_controller::restart_home_after_signed_archive_repair()?;
+    served
 }
 
 fn browser_home_ready_callback(no_open: bool) -> fn(&str) {
@@ -147,5 +157,626 @@ mod tests {
             };
             assert_eq!(*opened, expected);
         });
+    }
+
+    #[cfg(all(unix, debug_assertions))]
+    mod object_cutover {
+        use sha2::Digest as _;
+        use std::fs::{self, File};
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::process::CommandExt;
+        use std::path::{Path, PathBuf};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const TEST: &str = "gateway_entry::tests::object_cutover::a_v2_cutover_home_registers_object_provider_after_archive_repair";
+        const CHILD: &str = "ELASTOS_OBJECT_CUTOVER_CHILD";
+        const PROBE: &str = "ELASTOS_CUTOVER_OBJECT_PROBE";
+        const DOCUMENT: &[u8] = b"upgrade-document";
+        const GENERATION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        #[test]
+        fn a_v2_cutover_home_registers_object_provider_after_archive_repair() {
+            if std::env::var_os(CHILD).is_some() {
+                cutover_child();
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let root_path = fs::canonicalize(root.path()).unwrap();
+            let runtime = root_path.join("runtime-under-test");
+            fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+            let data = isolated_data(&root_path);
+            install_object_home(&data, &runtime);
+            let saved = root_path.join("saved-archives");
+            copy_tree(&data.join("capsules/.archives"), &saved);
+            fs::remove_dir_all(data.join("capsules/.archives")).unwrap();
+            let document = data.join("Documents/upgrade.txt");
+            fs::create_dir_all(document.parent().unwrap()).unwrap();
+            fs::write(&document, DOCUMENT).unwrap();
+            tighten_dirs(&root_path);
+            write_claimed_journal(&runtime, &data);
+            let lock =
+                elastos_server::HeldInstallationLock::acquire(runtime.parent().unwrap()).unwrap();
+            let absent = root_path.join("object-absent");
+            let present = root_path.join("object-present");
+            let mut child = Command::new(&runtime)
+                .args(["--exact", TEST, "--nocapture"])
+                .env("HOME", &root_path)
+                .env("XDG_DATA_HOME", &root_path)
+                .env("ELASTOS_UPDATE_CONTROLLER_HOST", "1")
+                .env("ELASTOS_UPDATE_GENERATION", GENERATION)
+                .env(CHILD, "1")
+                .env(PROBE, &root_path)
+                .env_remove("ELASTOS_HOME_ARCHIVE_REPAIR_RESTARTED")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let stdout_task = std::thread::spawn(move || read_pipe(stdout));
+            let stderr_task = std::thread::spawn(move || read_pipe(stderr));
+            if let Err(message) = wait_for_file(&absent, &mut child, Duration::from_secs(180)) {
+                fail_child(&mut child, stdout_task, stderr_task, &message);
+            }
+            assert!(absent.is_file(), "first boot registered object-provider");
+            assert!(
+                !present.is_file(),
+                "object-provider was present before repair"
+            );
+            copy_tree(&saved, &data.join("capsules/.archives"));
+            tighten_dirs(&data);
+            fs::remove_file(
+                runtime
+                    .parent()
+                    .unwrap()
+                    .join(".elastos.update-journal.json"),
+            )
+            .unwrap();
+            drop(lock);
+            if let Err(message) = wait_for_file(&present, &mut child, Duration::from_secs(180)) {
+                fail_child(&mut child, stdout_task, stderr_task, &message);
+            }
+            let status = match wait_for_exit(&mut child, Duration::from_secs(60)) {
+                Ok(status) => status,
+                Err(message) => fail_child(&mut child, stdout_task, stderr_task, &message),
+            };
+            reap_group(child.id());
+            let reported = format!(
+                "{}{}",
+                String::from_utf8_lossy(&stdout_task.join().unwrap()),
+                String::from_utf8_lossy(&stderr_task.join().unwrap())
+            );
+            assert!(
+                status.success() && present.is_file(),
+                "object-provider was not registered after archive repair\n{reported}"
+            );
+            assert_eq!(fs::read(&document).unwrap(), DOCUMENT);
+        }
+
+        fn cutover_child() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime
+                .block_on(super::super::run_browser_home(true))
+                .unwrap_or_else(|error| panic!("{error:#}"));
+        }
+
+        fn fail_child(
+            child: &mut std::process::Child,
+            stdout_task: std::thread::JoinHandle<Vec<u8>>,
+            stderr_task: std::thread::JoinHandle<Vec<u8>>,
+            message: &str,
+        ) -> ! {
+            reap_group(child.id());
+            let _ = child.wait();
+            let reported = format!(
+                "{}{}",
+                String::from_utf8_lossy(&stdout_task.join().unwrap()),
+                String::from_utf8_lossy(&stderr_task.join().unwrap())
+            );
+            panic!("{message}\n{reported}");
+        }
+
+        fn read_pipe(mut pipe: impl Read) -> Vec<u8> {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        }
+
+        fn wait_for_file(
+            path: &Path,
+            child: &mut std::process::Child,
+            budget: Duration,
+        ) -> Result<(), String> {
+            let deadline = Instant::now() + budget;
+            loop {
+                if path.is_file() {
+                    return Ok(());
+                }
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Err(format!(
+                        "cutover Home exited ({status}) before {}",
+                        path.display()
+                    ));
+                }
+                if Instant::now() > deadline {
+                    return Err(format!("timed out waiting for {}", path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn wait_for_exit(
+            child: &mut std::process::Child,
+            budget: Duration,
+        ) -> Result<std::process::ExitStatus, String> {
+            let deadline = Instant::now() + budget;
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Ok(status);
+                }
+                if Instant::now() > deadline {
+                    return Err("timed out waiting for the restarted Home to exit".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn reap_group(pid: u32) {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+
+        fn isolated_data(root: &Path) -> PathBuf {
+            if cfg!(target_os = "macos") {
+                root.join("Library/Application Support/elastos")
+            } else {
+                root.join("elastos")
+            }
+        }
+
+        fn install_object_home(data: &Path, runtime: &Path) {
+            fs::create_dir_all(data).unwrap();
+            let probe = compile_object_probe(data);
+            let folder = data.join("capsules/object-provider");
+            fs::create_dir_all(&folder).unwrap();
+            let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../../capsules/object-provider/capsule.json"
+            ))
+            .unwrap();
+            manifest["requires"] = serde_json::json!([]);
+            fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            for (name, bytes) in [
+                ("icons/icon-32.png", &b"png"[..]),
+                ("icons/icon-64.png", &b"png"[..]),
+                ("icons/icon-128.png", &b"png"[..]),
+                ("icons/icon-256.png", &b"png"[..]),
+            ] {
+                let path = folder.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+            let archive = pack_tree(&folder, "pkg");
+            let (archive_sha, archive_cid, archive_size) = identity_of_bytes(&archive);
+            let cache = data.join("capsules/.archives");
+            fs::create_dir_all(&cache).unwrap();
+            fs::write(cache.join(&archive_sha), &archive).unwrap();
+            fs::write(folder.join(".elastos-cid"), format!("{archive_cid}\n")).unwrap();
+            fs::write(
+                folder.join(".elastos-artifact-sha256"),
+                format!("{archive_sha}\n"),
+            )
+            .unwrap();
+            let bundle = elastos_server::stage_cmd::bundle_cid(&folder).unwrap();
+            let (probe_sha, probe_cid, probe_size) = identity_of_file(&probe);
+            let (runtime_sha, runtime_cid, runtime_size) = identity_of_file(runtime);
+            let platform = elastos_server::setup::detect_platform();
+            let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+            let signer = elastos_server::crypto::encode_signing_key_did(&key);
+            let components = serde_json::json!({
+                "schema": "elastos.components/v1",
+                "capsules": {},
+                "profiles": {},
+                "external": {"object-provider": {
+                    "version": "0.2.0",
+                    "install_path": "bin/object-provider",
+                    "provider_runtime": {
+                        "role": "provider",
+                        "substrate": "native",
+                        "runtime_abi": "elastos.provider-stdio/v1",
+                        "execution": "native-provider",
+                        "provides": "elastos://object/*"
+                    },
+                    "platforms": {(&platform): {
+                        "release_path": "object-provider",
+                        "install_path": "bin/object-provider",
+                        "checksum": format!("sha256:{probe_sha}"),
+                        "cid": probe_cid,
+                        "size": probe_size
+                    }},
+                    "capsule_metadata": {
+                        "install_path": "capsules/object-provider",
+                        "platforms": {"*": {
+                            "release_path": "object-provider-capsule.tar.gz",
+                            "extract_path": "pkg",
+                            "checksum": format!("sha256:{archive_sha}"),
+                            "cid": archive_cid,
+                            "size": archive_size,
+                            "bundle_cid": bundle
+                        }}
+                    }
+                }}
+            });
+            let components_bytes = serde_json::to_vec(&components).unwrap();
+            let (components_sha, components_cid, components_size) =
+                identity_of_bytes(&components_bytes);
+            fs::write(data.join("components.json"), &components_bytes).unwrap();
+            let records = capsule_records(&CapsuleRows {
+                key: &key,
+                signer: &signer,
+                platform: &platform,
+                probe_sha: &probe_sha,
+                probe_cid: &probe_cid,
+                probe_size,
+                archive_sha: &archive_sha,
+                archive_cid: &archive_cid,
+                archive_size,
+                bundle: &bundle,
+            });
+            let mut release_payload = serde_json::json!({
+                "schema": "elastos.release/v1",
+                "version": "0.7.0",
+                "channel": "stable",
+                "platforms": {(elastos_server::update::detect_release_platform()): {
+                    "binary": {"cid": runtime_cid, "sha256": runtime_sha, "size": runtime_size},
+                    "components": {
+                        "cid": components_cid,
+                        "sha256": components_sha,
+                        "size": components_size
+                    }
+                }}
+            });
+            release_payload
+                .as_object_mut()
+                .unwrap()
+                .extend(records.as_object().unwrap().clone());
+            let release = signed(&key, release_payload, "elastos.release.v1");
+            let (release_sha, release_cid, _) = identity_of_bytes(&release);
+            let head = signed(
+                &key,
+                serde_json::json!({
+                    "schema": "elastos.release.head/v1",
+                    "version": "0.7.0",
+                    "channel": "stable",
+                    "latest_release_cid": release_cid,
+                    "release_sha256": release_sha
+                }),
+                "elastos.release.head.v1",
+            );
+            let (_, head_cid, _) = identity_of_bytes(&head);
+            use elastos_common::localhost::{
+                publisher_release_head_path, publisher_release_manifest_path,
+            };
+            let head_path = publisher_release_head_path(data);
+            fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+            fs::write(&head_path, &head).unwrap();
+            fs::write(publisher_release_manifest_path(data), &release).unwrap();
+            fs::write(
+                data.join("sources.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": "elastos.trusted-sources/v1",
+                    "default_source": "fixture",
+                    "sources": [{
+                        "name": "fixture",
+                        "publisher_dids": [signer],
+                        "channel": "stable",
+                    "installed_version": "0.7.0",
+                    "install_path": runtime.display().to_string(),
+                        "head_cid": head_cid
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        struct CapsuleRows<'a> {
+            key: &'a ed25519_dalek::SigningKey,
+            signer: &'a str,
+            platform: &'a str,
+            probe_sha: &'a str,
+            probe_cid: &'a str,
+            probe_size: u64,
+            archive_sha: &'a str,
+            archive_cid: &'a str,
+            archive_size: u64,
+            bundle: &'a str,
+        }
+
+        fn capsule_records(rows: &CapsuleRows<'_>) -> serde_json::Value {
+            // A binary row has no folder CID. Admission uses this syntactic pin.
+            const BINARY_BUNDLE: &str =
+                "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu";
+            let specs = [
+                (
+                    rows.platform,
+                    rows.probe_sha,
+                    rows.probe_cid,
+                    rows.probe_size,
+                    "object-provider",
+                    BINARY_BUNDLE,
+                ),
+                (
+                    "*",
+                    rows.archive_sha,
+                    rows.archive_cid,
+                    rows.archive_size,
+                    "object-provider-capsule.tar.gz",
+                    rows.bundle,
+                ),
+            ];
+            let mut v2 = Vec::new();
+            for (row_platform, sha, cid, size, release_path, bundle) in specs {
+                let payload = serde_json::json!({
+                    "schema": "elastos.capsule.record/v2",
+                    "name": "object-provider",
+                    "platform": row_platform,
+                    "capsule_version": "0.2.0",
+                    "sha256": sha,
+                    "size": size,
+                    "cid": cid,
+                    "bundle_cid": bundle,
+                    "release_path": release_path,
+                    "signer_did": rows.signer
+                });
+                v2.push(
+                    serde_json::from_slice::<serde_json::Value>(&signed(
+                        rows.key,
+                        payload,
+                        "elastos.capsule.record.v2",
+                    ))
+                    .unwrap(),
+                );
+            }
+            let v1: Vec<_> = v2
+                .iter()
+                .map(|envelope| {
+                    let mut payload = envelope["payload"].clone();
+                    payload.as_object_mut().unwrap().remove("bundle_cid");
+                    payload["schema"] = serde_json::json!("elastos.capsule.record/v1");
+                    serde_json::from_slice::<serde_json::Value>(&signed(
+                        rows.key,
+                        payload,
+                        "elastos.capsule.record.v1",
+                    ))
+                    .unwrap()
+                })
+                .collect();
+            serde_json::json!({"capsule_records": v1, "capsule_records_v2": v2})
+        }
+
+        fn signed(
+            key: &ed25519_dalek::SigningKey,
+            payload: serde_json::Value,
+            domain: &str,
+        ) -> Vec<u8> {
+            let (signature, signer_did) = elastos_server::crypto::domain_separated_sign(
+                key,
+                domain,
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            serde_json::to_vec(&serde_json::json!({
+                "payload": payload,
+                "signature": signature,
+                "signer_did": signer_did
+            }))
+            .unwrap()
+        }
+
+        fn compile_object_probe(data: &Path) -> PathBuf {
+            let source = data.join("object-probe.rs");
+            let probe = data.join("bin/object-provider");
+            fs::create_dir_all(probe.parent().unwrap()).unwrap();
+            fs::write(&source, OBJECT_PROBE_SOURCE).unwrap();
+            let built = Command::new("rustc")
+                .args(["--edition", "2021", "-o"])
+                .arg(&probe)
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "object probe build failed: {}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_file(&source);
+            probe
+        }
+
+        const OBJECT_PROBE_SOURCE: &str = r##"
+use std::io::{self, BufRead as _, Write as _};
+
+fn main() {
+    let mut stdout = io::stdout().lock();
+    let reply = concat!(
+        r#"{"status":"ok","data":{"provider":"object-provider","#,
+        r#""protocol_version":"elastos.provider-stdio/v1"}}"#
+    );
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        writeln!(stdout, "{reply}").unwrap();
+        let _ = stdout.flush();
+        if line.contains("shutdown") {
+            break;
+        }
+    }
+}
+"##;
+
+        fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut archive = tar::Builder::new(encoder);
+            fn add(
+                archive: &mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+                dir: &Path,
+                prefix: &str,
+            ) {
+                let mut entries: Vec<_> = fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .collect();
+                entries.sort_by_key(|entry| entry.file_name());
+                for entry in entries {
+                    let path = entry.path();
+                    let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+                    if path.is_dir() {
+                        add(archive, &path, &name);
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(bytes.len() as u64);
+                        header.set_mode(0o644);
+                        header.set_cksum();
+                        archive
+                            .append_data(&mut header, &name, bytes.as_slice())
+                            .unwrap();
+                    }
+                }
+            }
+            add(&mut archive, dir, prefix);
+            archive.into_inner().unwrap().finish().unwrap()
+        }
+
+        fn identity_of_file(path: &Path) -> (String, String, u64) {
+            let mut file = File::open(path).unwrap();
+            let mut hasher = sha2::Sha256::new();
+            let mut buffer = [0u8; 1024 * 1024];
+            let mut size = 0u64;
+            loop {
+                let read = file.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                size += read as u64;
+            }
+            let digest = hasher.finalize();
+            (hex::encode(digest), cid_of_digest(digest.as_slice()), size)
+        }
+
+        fn identity_of_bytes(bytes: &[u8]) -> (String, String, u64) {
+            let digest = sha2::Sha256::digest(bytes);
+            (
+                hex::encode(digest),
+                cid_of_digest(digest.as_slice()),
+                bytes.len() as u64,
+            )
+        }
+
+        fn cid_of_digest(digest: &[u8]) -> String {
+            cid::Cid::new_v1(
+                0x55,
+                cid::multihash::Multihash::<64>::wrap(0x12, digest).unwrap(),
+            )
+            .to_string()
+        }
+
+        fn write_claimed_journal(runtime: &Path, data: &Path) {
+            use elastos_common::localhost::{
+                publisher_release_head_path, publisher_release_manifest_path,
+            };
+            let data = fs::canonicalize(data).unwrap();
+            let runtime_hash = identity_of_file(runtime).0;
+            let runtime_mode = fs::metadata(runtime).unwrap().mode() & 0o777;
+            let files = [
+                ("components", data.join("components.json")),
+                ("sources", data.join("sources.json")),
+                ("release_head", publisher_release_head_path(&data)),
+                ("release_manifest", publisher_release_manifest_path(&data)),
+            ];
+            let mut entries = vec![journal_entry("runtime_binary", &runtime_hash, runtime_mode)];
+            for (id, path) in files {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                let (hash, _, _) = identity_of_file(&path);
+                entries.push(journal_entry(id, &hash, 0o600));
+            }
+            let journal = serde_json::json!({
+                "schema": "elastos.install-transaction/v4",
+                "transaction_id": "a".repeat(32),
+                "data_dir": data.display().to_string(),
+                "binary_basename": runtime.file_name().unwrap().to_string_lossy(),
+                "phase": "committed",
+                "entries": entries,
+                "restart": {
+                    "plan": {
+                        "request_id": "c".repeat(32),
+                        "controller_sha256": runtime_hash,
+                        "launch_plan_sha256": runtime_hash,
+                        "support_sha256": runtime_hash,
+                        "previous_version": "0.7.0",
+                        "candidate_version": "0.7.1",
+                        "previous_binary_sha256": runtime_hash
+                    },
+                    "phase": "candidate_start_claimed",
+                    "generation": GENERATION,
+                    "pid": null,
+                    "process_start": null
+                }
+            });
+            let path = runtime
+                .parent()
+                .unwrap()
+                .join(".elastos.update-journal.json");
+            fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        fn journal_entry(id: &str, hash: &str, mode: u32) -> serde_json::Value {
+            serde_json::json!({
+                "id": id,
+                "original_sha256": hash,
+                "original_mode": mode,
+                "staged_sha256": hash,
+                "staged_mode": mode
+            })
+        }
+
+        fn copy_tree(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let dest = to.join(entry.file_name());
+                if entry.path().is_dir() {
+                    copy_tree(&entry.path(), &dest);
+                } else {
+                    fs::copy(entry.path(), dest).unwrap();
+                }
+            }
+        }
+
+        fn tighten_dirs(root: &Path) {
+            if root.is_dir() {
+                fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+                for entry in fs::read_dir(root).unwrap() {
+                    tighten_dirs(&entry.unwrap().path());
+                }
+            }
+        }
     }
 }

@@ -1053,6 +1053,50 @@ const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 /// After the journal is gone, the updater may still be dropping its lock.
 const SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS: u32 = 200;
 
+const SIGNED_ARCHIVE_REPAIR_STOPPED: &str =
+    "signed archive repair stopped waiting for the update journal";
+
+const HOME_ARCHIVE_REPAIR_RESTARTED: &str = "ELASTOS_HOME_ARCHIVE_REPAIR_RESTARTED";
+
+/// The update journal is still present, so archive repair cannot take the lock.
+#[derive(Debug)]
+struct SignedArchiveJournalPending;
+
+impl std::fmt::Display for SignedArchiveJournalPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("signed archive repair waits until the update journal is clear")
+    }
+}
+
+impl std::error::Error for SignedArchiveJournalPending {}
+
+struct SignedArchiveRepairRestart {
+    binary: PathBuf,
+    checksum: String,
+}
+
+static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<Option<SignedArchiveRepairRestart>> =
+    std::sync::Mutex::new(None);
+
+static SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(unix)]
+static HOME_RESTART_SIGNAL_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The gateway has registered its SIGTERM handler. Repair may ask it to stop.
+#[cfg(unix)]
+pub(crate) fn arm_home_restart_signal() {
+    HOME_RESTART_SIGNAL_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Home-ready wait plus the post-journal lock attempts. The v2 controller
+/// keeps the journal until this Home is ready, so a shorter budget gives up
+/// before that clear and leaves the providers unregistered.
+fn signed_archive_repair_budget() -> Duration {
+    READY_TIMEOUT + SIGNED_ARCHIVE_REPAIR_POLL * SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS
+}
+
 /// Repairs signed capsule archives once the update journal is gone.
 ///
 /// The controller-opened Home calls this after `finish_restart` clears the
@@ -1065,10 +1109,9 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     binary: &Path,
     source: &TrustedSource,
 ) -> Result<()> {
-    anyhow::ensure!(
-        !crate::install_transaction::InstallTransaction::has_pending_recovery(binary),
-        "signed archive repair waits until the update journal is clear"
-    );
+    if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+        return Err(SignedArchiveJournalPending.into());
+    }
     repair_installed_support(data, binary, source).await
 }
 
@@ -1091,15 +1134,36 @@ async fn repair_signed_archives_when_journal_clears(
     binary: &Path,
     source: &TrustedSource,
 ) -> Result<()> {
+    repair_signed_archives_until(
+        data,
+        binary,
+        source,
+        tokio::time::Instant::now() + signed_archive_repair_budget(),
+    )
+    .await
+}
+
+async fn repair_signed_archives_until(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
     let mut lock_attempts = 0u32;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("{SIGNED_ARCHIVE_REPAIR_STOPPED}");
+        }
         if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
             lock_attempts = 0;
             tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
             continue;
         }
         match repair_signed_archives_after_cutover(data, binary, source).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                request_home_restart_after_archive_repair(data, binary, source)?;
+                return Ok(());
+            }
             Err(error) if signed_archive_repair_should_wait(&error) => {
                 if !crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
                     lock_attempts = lock_attempts.saturating_add(1);
@@ -1114,18 +1178,125 @@ async fn repair_signed_archives_when_journal_clears(
     }
 }
 
+/// Typed wait causes only. A lock message, a journal sentence, or any
+/// `WouldBlock` elsewhere in the chain is a real failure.
 fn signed_archive_repair_should_wait(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let text = cause.to_string();
-        text.contains("another writer owns the installation lock")
-            || text.contains("signed archive repair waits until the update journal is clear")
-            || text.contains(
-                "An interrupted update requires its original recovery owner before installed-input migration.",
-            )
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
-    })
+    error.is::<crate::install_transaction::InstallationLockBusy>()
+        || error.is::<SignedArchiveJournalPending>()
+        || error.is::<crate::installed_release::PendingRecoveryOwner>()
+}
+
+fn request_home_restart_after_archive_repair(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<()> {
+    if std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let installed = crate::installed_release::read_without_migration(data, binary, source)?;
+    let checksum = format!("sha256:{}", installed.binary_sha256);
+    {
+        let mut slot = SIGNED_ARCHIVE_REPAIR_RESTART
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(SignedArchiveRepairRestart {
+            binary: binary.to_path_buf(),
+            checksum,
+        });
+    }
+    SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY.notify_waiters();
+    #[cfg(unix)]
+    if HOME_RESTART_SIGNAL_ARMED.load(std::sync::atomic::Ordering::SeqCst)
+        && unsafe { libc::kill(std::process::id() as i32, libc::SIGTERM) } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Exec the admitted Home once, in this process, after archive repair.
+///
+/// Boot already refused the native providers. The next image admits them.
+/// The same pid keeps the v2 controller from treating the hop as a stop.
+/// Returns only when no restart is pending or exec fails.
+pub fn restart_home_after_signed_archive_repair() -> Result<()> {
+    let plan = {
+        let mut slot = SIGNED_ARCHIVE_REPAIR_RESTART
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        slot.take()
+    };
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+    restart_home_host_after_archive_repair(&plan.binary, &plan.checksum)
+}
+
+#[cfg(unix)]
+fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Result<()> {
+    // In place: the restarted process must still be the installed runtime.
+    // A private copy would make current_exe disagree with the trusted source,
+    // and macOS would reap that copy once its lock closed on exec.
+    let prepared =
+        crate::setup::verified_executable::VerifiedExecutable::prepare_in_place(binary, checksum)?;
+    let mut command = std::process::Command::new(prepared.exec_path());
+    command
+        .args(std::env::args_os().skip(1))
+        .env(HOME_ARCHIVE_REPAIR_RESTARTED, "1");
+    prepared.attach_std(&mut command, false)?;
+    let error = command.exec();
+    Err(error).context("Home could not restart after signed archive repair")
+}
+
+#[cfg(windows)]
+fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Result<()> {
+    let _ = (binary, checksum);
+    Err(unsupported_windows(
+        "Home restart after signed archive repair",
+    ))
+}
+
+#[cfg(all(debug_assertions, unix))]
+pub(crate) async fn wait_for_signed_archive_repair_restart() {
+    loop {
+        let notified = SIGNED_ARCHIVE_REPAIR_RESTART_NOTIFY.notified();
+        tokio::pin!(notified);
+        if SIGNED_ARCHIVE_REPAIR_RESTART
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Debug builds record whether this boot registered object-provider, then
+/// return before the listen socket. Release builds omit the probe.
+#[cfg(all(debug_assertions, unix))]
+pub(crate) async fn cutover_object_probe_handled(
+    registry: &elastos_runtime::provider::ProviderRegistry,
+) -> Result<bool> {
+    let Some(dir) = std::env::var_os("ELASTOS_CUTOVER_OBJECT_PROBE") else {
+        return Ok(false);
+    };
+    let present = registry
+        .registration_for_uri("elastos://object/*")
+        .await
+        .is_some();
+    let marker = PathBuf::from(dir).join(if present {
+        "object-present"
+    } else {
+        "object-absent"
+    });
+    fs::write(&marker, b"1")
+        .with_context(|| format!("record object provider probe {}", marker.display()))?;
+    if !present {
+        wait_for_signed_archive_repair_restart().await;
+    }
+    Ok(true)
 }
 
 /// An older updater or an interrupted Undo can leave this release's support

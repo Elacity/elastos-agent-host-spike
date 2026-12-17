@@ -1150,6 +1150,15 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/update_controller.rs",
+            "restart_home_host_after_archive_repair",
+            "command",
+            "host process",
+            "checksum",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/update_controller/child.rs",
             "spawn_inner",
             "spawn()",

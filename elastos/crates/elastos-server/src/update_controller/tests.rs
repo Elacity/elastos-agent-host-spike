@@ -10020,3 +10020,124 @@ async fn managed_home_admission() {
         );
     }
 }
+
+fn repair_source() -> crate::sources::TrustedSource {
+    serde_json::from_value(json!({"name": "fixture"})).unwrap()
+}
+
+#[test]
+fn signed_archive_repair_budget_covers_home_ready_and_the_lock_wait() {
+    assert_eq!(READY_TIMEOUT, std::time::Duration::from_secs(120));
+    assert_eq!(
+        signed_archive_repair_budget(),
+        std::time::Duration::from_secs(130)
+    );
+}
+
+#[test]
+fn signed_archive_repair_waits_only_for_typed_causes() {
+    use crate::install_transaction::InstallationLockBusy;
+    use crate::installed_release::PendingRecoveryOwner;
+
+    assert!(signed_archive_repair_should_wait(&anyhow::Error::from(
+        InstallationLockBusy
+    )));
+    assert!(signed_archive_repair_should_wait(&anyhow::Error::from(
+        SignedArchiveJournalPending
+    )));
+    assert!(signed_archive_repair_should_wait(
+        &anyhow::Error::from(PendingRecoveryOwner).context("wrapped")
+    ));
+    assert!(!signed_archive_repair_should_wait(&anyhow::anyhow!(
+        "another writer owns the installation lock"
+    )));
+    assert!(!signed_archive_repair_should_wait(&anyhow::anyhow!(
+        "signed archive repair waits until the update journal is clear"
+    )));
+    assert!(!signed_archive_repair_should_wait(&anyhow::Error::from(
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy")
+    )));
+}
+
+#[test]
+fn installation_lock_busy_is_not_an_io_error() {
+    use crate::install_transaction::{InstallationGuard, InstallationLockBusy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let held = InstallationGuard::acquire(&path).unwrap();
+    let error = match InstallationGuard::acquire(&path) {
+        Ok(_second) => panic!("second installation writer acquired the lock"),
+        Err(error) => error,
+    };
+    assert!(error.is::<InstallationLockBusy>(), "{error:#}");
+    assert!(error.downcast_ref::<std::io::Error>().is_none());
+    assert!(error
+        .to_string()
+        .contains("another writer owns the installation lock"));
+    drop(held);
+}
+
+struct RestoreMode(PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[tokio::test]
+async fn signed_archive_repair_stops_while_the_journal_file_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = root.join("elastos");
+    fs::write(root.join(".elastos.update-journal.json"), b"{}\n").unwrap();
+    let started = std::time::Instant::now();
+    let error = repair_signed_archives_until(
+        &root,
+        &binary,
+        &repair_source(),
+        tokio::time::Instant::now() + std::time::Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("signed archive repair stopped waiting for the update journal"),
+        "{error:#}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn signed_archive_repair_stops_when_journal_metadata_stays_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join(".elastos.update-journal.json"), b"{}\n").unwrap();
+    let restore = RestoreMode(root.clone());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let started = std::time::Instant::now();
+    let error = repair_signed_archives_until(
+        &root,
+        &root.join("elastos"),
+        &repair_source(),
+        tokio::time::Instant::now() + std::time::Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    drop(restore);
+    assert!(
+        error
+            .to_string()
+            .contains("signed archive repair stopped waiting for the update journal"),
+        "{error:#}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        crate::install_transaction::InstallTransaction::has_pending_recovery(&root.join("elastos"))
+    );
+}

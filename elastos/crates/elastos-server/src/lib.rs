@@ -101,6 +101,8 @@ pub use host_trust::capture_at_startup as capture_host_trust_at_startup;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
+#[cfg(all(debug_assertions, unix))]
+pub use install_transaction::HeldInstallationLock;
 pub(crate) mod installed_release;
 pub mod ipfs;
 #[cfg(test)]

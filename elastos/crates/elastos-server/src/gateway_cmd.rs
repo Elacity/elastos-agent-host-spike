@@ -118,6 +118,10 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    #[cfg(all(debug_assertions, unix))]
+    if crate::update_controller::cutover_object_probe_handled(&provider_registry).await? {
+        return Ok(());
+    }
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });

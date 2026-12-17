@@ -82,6 +82,9 @@ pub(crate) async fn start_gateway_server_with_ready(
     data_dir: PathBuf,
     on_ready: Option<fn(&str)>,
 ) -> anyhow::Result<()> {
+    let shutdown = shutdown_signal()?;
+    #[cfg(unix)]
+    crate::update_controller::arm_home_restart_signal();
     start_gateway_server_with_shutdown(
         addr,
         provider_registry,
@@ -89,7 +92,7 @@ pub(crate) async fn start_gateway_server_with_ready(
         cache_dir,
         data_dir,
         on_ready,
-        shutdown_signal()?,
+        shutdown,
     )
     .await
 }

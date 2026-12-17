@@ -1390,6 +1390,17 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/update_controller.rs",
+            function: "restart_home_host_after_archive_repair",
+            call: "command",
+            class: "other",
+            checks: "checksum",
+            trust_root: own_command_trust_root(),
+            verified_when: update_runtime_verified_when(),
+            evidence: ["Command::new(", "prepared.exec_path())"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/update_controller/child.rs",
             function: "spawn_inner",
             call: "spawn()",
@@ -2386,13 +2397,16 @@ fn trust_column_counts_and_chokepoint_queue() {
     // on both operating systems. Length stays 139. other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
+    // Signed archive repair adds one checked Home restart command. Unix records
+    // it as other / release-signature / at-every-start. Windows records other /
+    // none and the update-runtime unsupported text, so it also joins to_gate.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 142);
+    assert_eq!(columns.len(), 143);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&69));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&39));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&21));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
@@ -2405,11 +2419,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&31));
-        assert_eq!(roots.get("release-signature"), Some(&68));
+        assert_eq!(roots.get("release-signature"), Some(&69));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("none"), Some(&45));
         assert_eq!(roots.get("release-signature"), Some(&55));
     }
     assert_eq!(
@@ -2424,7 +2438,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&85));
+    assert_eq!(times.get("at-every-start"), Some(&86));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&72));
@@ -2434,7 +2448,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         );
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
-        assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
+        assert_eq!(times.get(update_runtime_verified_when()), Some(&6));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
@@ -2442,7 +2456,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     assert_eq!(to_gate, 16);
     #[cfg(windows)]
-    assert_eq!(to_gate, 21);
+    assert_eq!(to_gate, 22);
 }
 
 #[test]

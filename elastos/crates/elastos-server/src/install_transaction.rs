@@ -25,6 +25,36 @@ pub(crate) use support::validate_support_path;
 
 const INSTALL_LOCK: &str = ".elastos.install.lock";
 const JOURNAL: &str = ".elastos.update-journal.json";
+
+/// `InstallationGuard::acquire` lost the race for `.elastos.install.lock`.
+///
+/// The display text stays the sentence callers already match. Waiters use this
+/// type. A different lock error is not this race.
+#[derive(Debug)]
+pub(crate) struct InstallationLockBusy;
+
+impl std::fmt::Display for InstallationLockBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("another writer owns the installation lock")
+    }
+}
+
+impl std::error::Error for InstallationLockBusy {}
+
+/// The cutover test holds the updater's installation lock until repair may run.
+#[cfg(all(debug_assertions, unix))]
+pub struct HeldInstallationLock {
+    _guard: InstallationGuard,
+}
+
+#[cfg(all(debug_assertions, unix))]
+impl HeldInstallationLock {
+    pub fn acquire(binary_parent: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            _guard: InstallationGuard::acquire(binary_parent)?,
+        })
+    }
+}
 const JOURNAL_TMP: &str = ".elastos.update-journal.tmp";
 const STAGE: &str = ".elastos.update-stage";
 const ROLLBACK: &str = ".elastos.update-rollback";
@@ -183,8 +213,15 @@ impl InstallationGuard {
             .open(&lock_path)
             .context("open installation lock")?;
         check_file(&lock, &lock_path, true)?;
-        let lock = crate::host_lock::FileLock::try_exclusive(lock)
-            .context("another writer owns the installation lock")?;
+        let lock = match crate::host_lock::FileLock::try_exclusive(lock) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(InstallationLockBusy.into());
+            }
+            Err(error) => {
+                return Err(error).context("installation lock could not be acquired");
+            }
+        };
         Ok(Self {
             _lock: lock,
             binary_parent: binary_parent.to_path_buf(),
