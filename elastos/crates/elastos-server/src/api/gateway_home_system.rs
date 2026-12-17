@@ -7501,7 +7501,14 @@ fn home_active_shell_candidates_from_catalog(
         .filter(|capsule| capsule.name != HOME_CAPSULE_ID)
         .filter(|capsule| is_trusted_home_shell_id(&capsule.name))
     {
-        let Some(catalog_route) = capsule.route.clone() else {
+        let catalog_route = if let Some(route) = capsule.route.clone() {
+            route
+        } else if crate::api::browser_capsules::is_typed_frame_contract(
+            capsule.runtime_abi.as_ref(),
+            capsule.bus_contract.as_deref(),
+        ) {
+            String::new()
+        } else {
             continue;
         };
         let capsule_name = capsule.name.clone();

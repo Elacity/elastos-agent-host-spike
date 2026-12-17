@@ -16,6 +16,7 @@ use super::gateway::{
     GatewayState, HOME_CAPSULE_ID, HOME_ROUTE,
 };
 
+const REMOVED_WEB_PROJECTIONS: &[&str] = &["documents"];
 const BROWSER_CAPSULE_CACHE_CONTROL: &str = "no-store";
 const BROWSER_VERSIONED_ASSET_CACHE_CONTROL: &str = "private, max-age=60, must-revalidate";
 const BROWSER_CAPSULE_COOP: &str = "same-origin";
@@ -110,8 +111,8 @@ pub async fn serve_home_asset(
 }
 
 pub async fn serve_browser_app_root(AxumPath(app): AxumPath<String>) -> Response {
-    if app == "documents" {
-        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    if REMOVED_WEB_PROJECTIONS.contains(&app.as_str()) {
+        return removed_web_projection_response(&app);
     }
     if app == "home-agent" {
         return Redirect::to(&format!("{HOME_ROUTE}#")).into_response();
@@ -225,11 +226,11 @@ async fn serve_browser_capsule_asset(
     requested_path: Option<&str>,
     raw_query: Option<&str>,
 ) -> Response {
-    if app == "documents"
+    if REMOVED_WEB_PROJECTIONS.contains(&app)
         && requested_path
             .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
     {
-        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+        return removed_web_projection_response(app);
     }
     if !super::gateway::capsule_is_offered_async(data_dir, app).await {
         return (StatusCode::NOT_FOUND, "Browser capsule not found").into_response();
@@ -578,7 +579,7 @@ pub(super) fn list_launchable_browser_capsules_for(
             );
         let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
             Ok(capsule) => capsule.manifest,
-            Err(_) if manifest_typed_frame && manifest.role != CapsuleRole::Shell => {
+            Err(_) if manifest_typed_frame => {
                 let Some(dir) = installed_active_capsule_dir(data_dir, &manifest.name) else {
                     continue;
                 };
@@ -612,13 +613,10 @@ pub(super) fn list_launchable_browser_capsules_for(
 }
 
 pub(crate) fn list_viewer_bound_capsules(data_dir: &Path, viewer: &str) -> Vec<ViewerBoundCapsule> {
-    let Ok(viewer_capsule) = resolve_browser_capsule(data_dir, viewer) else {
+    let Some(viewer_manifest) = launchable_viewer_manifest(data_dir, viewer) else {
         return Vec::new();
     };
-    if viewer_capsule.manifest.role != CapsuleRole::Viewer {
-        return Vec::new();
-    }
-    let window_policy = viewer_capsule.manifest.window_policy;
+    let window_policy = viewer_manifest.window_policy;
     let mut capsules = BTreeMap::new();
     let installed_root = installed_capsules_root(data_dir);
     for manifest in list_active_capsule_manifests(data_dir) {
@@ -671,16 +669,15 @@ pub(crate) fn resolve_viewer_bound_capsule(
 ) -> Option<ViewerBoundCapsule> {
     let candidate = installed_active_capsule_dir(data_dir, name)?;
     let manifest = load_capsule_manifest(&candidate, name)?;
-    let viewer_capsule = resolve_browser_capsule(data_dir, viewer).ok()?;
+    let viewer_manifest = launchable_viewer_manifest(data_dir, viewer)?;
     if manifest.role == CapsuleRole::Content
         && manifest.capsule_type == CapsuleType::Data
         && manifest.viewer.as_deref() == Some(viewer)
         && candidate.join(&manifest.entrypoint).is_file()
-        && viewer_capsule.manifest.role == CapsuleRole::Viewer
     {
         return Some(ViewerBoundCapsule {
             name: manifest.name,
-            window_policy: viewer_capsule.manifest.window_policy,
+            window_policy: viewer_manifest.window_policy,
             description: manifest.description,
             viewer: viewer.to_string(),
             entrypoint: manifest.entrypoint,
@@ -784,11 +781,32 @@ async fn strict_declared_content_icon_path(
     }
 }
 
-fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
-    matches!(
-        resolve_browser_capsule(data_dir, viewer),
-        Ok(capsule) if capsule.manifest.role == CapsuleRole::Viewer
+fn removed_web_projection_response(app: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        format!("web_projection_removed: {app}"),
     )
+        .into_response()
+}
+
+fn launchable_viewer_manifest(data_dir: &Path, viewer: &str) -> Option<CapsuleManifest> {
+    let dir = installed_active_capsule_dir(data_dir, viewer)?;
+    let manifest = load_capsule_manifest(&dir, viewer)?;
+    if manifest.role != CapsuleRole::Viewer {
+        return None;
+    }
+    if manifest.is_component_capsule() {
+        let ready = is_typed_frame_contract(
+            manifest.runtime_abi.as_ref(),
+            manifest.bus_contract.as_deref(),
+        ) && dir.join(&manifest.entrypoint).is_file();
+        return ready.then_some(manifest);
+    }
+    load_browser_capsule(&dir, viewer).map(|capsule| capsule.manifest)
+}
+
+fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
+    launchable_viewer_manifest(data_dir, viewer).is_some()
 }
 
 fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsule> {
@@ -959,6 +977,33 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(capsule_dir.join(entrypoint), "rom-data").unwrap();
+    }
+
+    fn write_test_bus_v2_component(data_dir: &Path, name: &str, role: &str) {
+        activate_test_capsule(data_dir, name);
+        let capsule_dir = data_dir.join("capsules").join(name);
+        fs::create_dir_all(&capsule_dir).unwrap();
+        let entrypoint = format!("{name}.component.wasm");
+        fs::write(
+            capsule_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": name,
+                "version": "0.1.0",
+                "description": format!("Bus v2 {role}"),
+                "author": "elastos",
+                "role": role,
+                "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
+                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "execution": "component",
+                "entrypoint": entrypoint
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(capsule_dir.join(entrypoint), b"\0asm").unwrap();
     }
 
     fn write_test_icon_content_capsule(
@@ -2910,5 +2955,55 @@ mod tests {
         assert!(names.contains(&"viewer-surface".to_string()));
         assert!(!names.contains(&"provider-surface".to_string()));
         assert!(!names.contains(&"content-surface".to_string()));
+    }
+
+    #[test]
+    fn bus_v2_shell_and_viewer_are_launchable_with_bound_content() {
+        let data_dir = tempfile::tempdir().unwrap();
+        write_test_bus_v2_component(data_dir.path(), "bus-shell", "shell");
+        write_test_bus_v2_component(data_dir.path(), "bus-viewer", "viewer");
+        write_test_viewer_capsule(
+            data_dir.path(),
+            "bus-content",
+            "bus-viewer",
+            "game.gba",
+            "Bound content",
+        );
+
+        let listed = list_launchable_browser_capsules_for(data_dir.path(), "darwin-arm64");
+        for name in ["bus-shell", "bus-viewer"] {
+            let capsule = listed
+                .iter()
+                .find(|capsule| capsule.name == name)
+                .unwrap_or_else(|| panic!("{name} must be launchable"));
+            assert!(capsule.typed_frame, "{name}");
+        }
+        let bound = list_viewer_bound_capsules(data_dir.path(), "bus-viewer");
+        assert!(
+            bound.iter().any(|capsule| capsule.name == "bus-content"),
+            "content bound to a Bus v2 viewer must be listed"
+        );
+
+        let shell_wasm = data_dir
+            .path()
+            .join("capsules/bus-shell/bus-shell.component.wasm");
+        fs::remove_file(&shell_wasm).unwrap();
+        assert!(
+            !list_launchable_browser_capsules_for(data_dir.path(), "darwin-arm64")
+                .iter()
+                .any(|capsule| capsule.name == "bus-shell"),
+            "a Bus v2 shell without its component entrypoint is not launchable"
+        );
+        fs::write(&shell_wasm, b"\0asm").unwrap();
+        fs::remove_file(
+            data_dir
+                .path()
+                .join("capsules/bus-viewer/bus-viewer.component.wasm"),
+        )
+        .unwrap();
+        assert!(
+            list_viewer_bound_capsules(data_dir.path(), "bus-viewer").is_empty(),
+            "content stays unbound when the viewer component entrypoint is missing"
+        );
     }
 }

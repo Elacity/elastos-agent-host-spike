@@ -503,22 +503,33 @@ fn home_browser_targets(
 }
 
 fn home_viewer_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
+    let typed_viewers: Vec<String> =
+        crate::api::browser_capsules::list_launchable_browser_capsules(data_dir)
+            .into_iter()
+            .filter(|capsule| capsule.role == CapsuleRole::Viewer && capsule.typed_frame)
+            .map(|capsule| capsule.name)
+            .collect();
     let mut targets = crate::api::browser_capsules::list_all_viewer_bound_capsules(data_dir)
         .into_iter()
         .map(|capsule| {
+            let typed_frame = typed_viewers.contains(&capsule.viewer);
             let viewer_title = app_shell_title(&capsule.viewer);
             let icon =
                 capsule_icon_variants(&capsule.name, &capsule.entrypoint, capsule.icon.as_deref());
             HomeTargetSummary {
                 window_policy: capsule.window_policy,
-                route: format!("/apps/{}/?capsule={}", capsule.viewer, capsule.name),
+                route: if typed_frame {
+                    String::new()
+                } else {
+                    format!("/apps/{}/?capsule={}", capsule.viewer, capsule.name)
+                },
                 title: viewer_object_shell_title(&capsule.name, capsule.description.as_deref()),
                 description: viewer_object_shell_description(
                     &capsule.viewer,
                     capsule.description.as_deref(),
                 ),
                 target: capsule.name,
-                attach_kind: "iframe".to_string(),
+                attach_kind: home_attach_kind(typed_frame),
                 role: CapsuleRole::Content,
                 target_kind: HomeTargetKind::Object,
                 // A content capsule may ship its own icon; when it does not,
