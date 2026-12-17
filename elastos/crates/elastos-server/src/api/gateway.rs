@@ -275,6 +275,7 @@ pub(super) use gateway_home_token::{
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
     HomeLaunchContext, RequiredHomeLaunchToken,
 };
+pub(super) use gateway_home_token::{retire_device_launch_grant, verify_frame_principal};
 use gateway_home_update::*;
 
 #[cfg(test)]
@@ -1885,6 +1886,18 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
         .layer(axum::middleware::from_fn_with_state(
             state.data_dir.clone(),
             home_cli_terminal_access,
+        ))
+        .layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let keys = request.uri().path().starts_with("/api/auth/home/");
+                let mut response = next.run(request).await;
+                if keys {
+                    response
+                        .headers_mut()
+                        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+                response
+            },
         ))
 }
 

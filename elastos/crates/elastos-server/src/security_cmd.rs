@@ -94,7 +94,7 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
             struct Input<'a> {
                 passphrase: &'a str,
             }
-            let phrase = read_passphrase()?;
+            let phrase = read_passphrase().await?;
             request.json(&Input {
                 passphrase: &phrase,
             })
@@ -102,10 +102,7 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
     };
     let response = request.send().await?;
     if !response.status().is_success() {
-        anyhow::bail!(
-            "Home declined {action} ({}). Check security status and the approval in Home.",
-            response.status()
-        );
+        return Err(security_refusal(action, response).await);
     }
     let status: HomeLockStatus = response.json().await?;
     println!("{}", serde_json::to_string(&status)?);
@@ -113,7 +110,72 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+async fn security_refusal(action: &str, mut response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let mut bytes = Vec::new();
+    let reason = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= 1024 - bytes.len() => bytes.extend_from_slice(&chunk),
+            Ok(None) => {
+                break std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|text| {
+                        elastos_server::api::home_lock_gateway::is_displayable_home_lock_error(text)
+                    })
+            }
+            _ => break None,
+        }
+    };
+    let reason = reason.unwrap_or("Check security status and the approval in Home.");
+    anyhow::anyhow!("Home declined {action} ({status}). {reason}")
+}
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn security_refusal_preserves_bounded_gateway_guidance() {
+    for (status, text) in [
+        (
+            422,
+            "Run elastos security wrap-keys to wrap this Home's recovery key.",
+        ),
+        (
+            429,
+            "Too many Home unlock attempts. Try again in 60 seconds.",
+        ),
+        (
+            503,
+            "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)",
+        ),
+    ] {
+        let response = axum::http::Response::builder()
+            .status(status)
+            .body(text)
+            .unwrap();
+        let message = security_refusal("unlock", response.into())
+            .await
+            .to_string();
+        assert!(message.contains(text), "{message}");
+    }
+    for body in [
+        vec![b'x'; 1025],
+        vec![0xff, b'x'],
+        br#"{"passphrase":"private"}"#.to_vec(),
+        b"\x1b[2Jprivate".to_vec(),
+    ] {
+        let response = axum::http::Response::builder()
+            .status(503)
+            .body(body)
+            .unwrap();
+        let message = security_refusal("unlock", response.into())
+            .await
+            .to_string();
+        assert!(message.ends_with("Check security status and the approval in Home."));
+    }
+}
+
+#[cfg(unix)]
+async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     use std::io::{BufRead, IsTerminal, Read, Write};
     struct Echo(libc::termios);
     impl Drop for Echo {
@@ -127,6 +189,10 @@ fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     }
     let stdin = std::io::stdin();
     let _echo = if stdin.is_terminal() {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let terminal = tokio::io::unix::AsyncFd::new(std::io::stdin())?;
         // SAFETY: tcgetattr initializes the structure on success.
         let mut saved = std::mem::MaybeUninit::uninit();
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } != 0 {
@@ -141,6 +207,13 @@ fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
         let guard = Echo(saved);
         eprint!("Home passphrase: ");
         std::io::stderr().flush()?;
+        // Wait for a canonical line without trapping shutdown in a blocking read.
+        tokio::select! {
+            biased;
+            _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+            _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+            ready = terminal.readable() => drop(ready?),
+        }
         Some(guard)
     } else {
         None

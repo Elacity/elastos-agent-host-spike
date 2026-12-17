@@ -18,8 +18,30 @@ const PLAINTEXT_PRESENT: &str = "Run elastos security wrap-keys to wrap this Hom
 const NO_WRAPPED_KEY: &str = "This Home has no wrapped recovery key";
 const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
 const STATUS_UNAVAILABLE: &str = "Home lock status is unavailable";
+const LENGTH: &str = "Use 12 to 128 characters";
 const FAILED: &str = "Home unlock failed";
 const CHECK_FAILED: &str = "Home could not finish the key check";
+
+/// The CLI may show these gateway messages. Keep unexpected response data
+/// (including echoed request bodies) out of terminal output.
+pub fn is_displayable_home_lock_error(text: &str) -> bool {
+    matches!(
+        text,
+        OWNER_REQUIRED
+            | PLAINTEXT_PRESENT
+            | NO_WRAPPED_KEY
+            | NO_PLAINTEXT
+            | STATUS_UNAVAILABLE
+            | LENGTH
+            | FAILED
+            | CHECK_FAILED
+            | PASSPHRASE_UNLOCK_DISABLED
+    ) || text == HomeVaultPoisonedError.to_string()
+        || text
+            .strip_prefix("Too many Home unlock attempts. Try again in ")
+            .and_then(|s| s.strip_suffix(" seconds."))
+            .is_some_and(|s| s.parse::<u64>().is_ok())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,15 +126,15 @@ fn change_keys(
     );
     let (plain, enc) = archive_paths(dir)?;
     let phrase = passphrase.trim();
-    anyhow::ensure!((12..=128).contains(&phrase.chars().count()), FAILED);
+    anyhow::ensure!((12..=128).contains(&phrase.chars().count()), LENGTH);
     let key = Zeroizing::new(phrase.to_owned());
     if wrap {
-        anyhow::ensure!(regular_file_present(&plain), NO_PLAINTEXT);
+        anyhow::ensure!(regular_file_present(&plain)?, NO_PLAINTEXT);
         let owner = owner_session(dir, headers, true).map_err(|_| anyhow!(OWNER_REQUIRED))?;
         return custody::wrap(dir, key, &owner);
     }
-    if !regular_file_present(&enc) {
-        anyhow::bail!(if regular_file_present(&plain) {
+    if !regular_file_present(&enc)? {
+        anyhow::bail!(if regular_file_present(&plain)? {
             PLAINTEXT_PRESENT
         } else {
             NO_WRAPPED_KEY
@@ -136,37 +158,32 @@ fn change_keys(
 }
 
 fn refusal(error: anyhow::Error) -> Response {
-    let message = error.to_string();
-    if error.is::<HomeVaultPoisonedError>() || message == PASSPHRASE_UNLOCK_DISABLED {
+    if error.is::<custody::HomePassphraseMismatch>() {
+        return (StatusCode::UNAUTHORIZED, FAILED).into_response();
+    }
+    if error.is::<HomeVaultPoisonedError>() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            if error.is::<HomeVaultPoisonedError>() {
-                HomeVaultPoisonedError.to_string()
-            } else {
-                message
-            },
+            HomeVaultPoisonedError.to_string(),
         )
             .into_response();
     }
-    if message == OWNER_REQUIRED {
-        return (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response();
+    let message = error.to_string();
+    match message.as_str() {
+        OWNER_REQUIRED => (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response(),
+        PLAINTEXT_PRESENT | NO_WRAPPED_KEY | NO_PLAINTEXT | LENGTH => {
+            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
+        }
+        PASSPHRASE_UNLOCK_DISABLED => {
+            (StatusCode::SERVICE_UNAVAILABLE, PASSPHRASE_UNLOCK_DISABLED).into_response()
+        }
+        _ => (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response(),
     }
-    if [
-        PLAINTEXT_PRESENT,
-        NO_WRAPPED_KEY,
-        NO_PLAINTEXT,
-        CHECK_FAILED,
-    ]
-    .contains(&message.as_str())
-    {
-        return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response();
-    }
-    (StatusCode::UNAUTHORIZED, FAILED).into_response()
 }
 
 pub(crate) fn home_lock_status(dir: &Path) -> Result<HomeLockStatus> {
     let (plain, enc) = archive_paths(dir)?;
-    let legacy = regular_file_present(&plain);
+    let legacy = regular_file_present(&plain)?;
     let kek_backend = if std::fs::symlink_metadata(&enc).is_ok() {
         match custody::WrappedHomeKeyEnvelopeV1::read(&enc, "recovery-archive") {
             Ok(envelope) if envelope.passphrase_backend() => "passphrase-argon2id",
@@ -191,11 +208,11 @@ fn archive_paths(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((plain.clone(), plain.with_extension("key.enc")))
 }
 
-fn regular_file_present(path: &Path) -> bool {
-    match crate::auth_state_files::observe_optional_regular_file_identity(path, "recovery key") {
-        Ok(value) => value.is_some(),
-        Err(_) => std::fs::symlink_metadata(path).is_ok(),
-    }
+fn regular_file_present(path: &Path) -> Result<bool> {
+    Ok(
+        crate::auth_state_files::observe_optional_regular_file_identity(path, "recovery key")?
+            .is_some(),
+    )
 }
 
 fn status_response(dir: &Path) -> Response {

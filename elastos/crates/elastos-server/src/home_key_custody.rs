@@ -127,7 +127,7 @@ impl WrappedHomeKeyEnvelopeV1 {
         let bytes = self.validate_structure()?;
         let raw = Zeroizing::new(
             decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)
-                .map_err(|_| anyhow!("wrong Home passphrase or corrupted wrapped key"))?,
+                .map_err(|_| HomePassphraseMismatch)?,
         );
         ensure!(
             self.key_fingerprint == hex::encode(Sha256::digest(&raw[..])),
@@ -140,6 +140,15 @@ impl WrappedHomeKeyEnvelopeV1 {
 
     pub(crate) fn passphrase_backend(&self) -> bool {
         self.kek_backend == "passphrase" && self.kdf_params.as_deref() == Some(KDF)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HomePassphraseMismatch;
+impl std::error::Error for HomePassphraseMismatch {}
+impl std::fmt::Display for HomePassphraseMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wrong Home passphrase or corrupted wrapped key")
     }
 }
 
@@ -403,15 +412,22 @@ pub(crate) fn wrap(dir: &Path, backend: impl HomeKekBackend, owner: &str) -> Res
     // The fenced object provider still opens the original. Custody verifies
     // both keys on each retry and keeps the newly wrapped Home locked.
     drop(crate::auth::recovery_archive_custody::unlock(dir, backend)?);
-    if HomeKeyVault::remove(&home_key(dir)) {
+    let was_open = HomeKeyVault::remove(&home_key(dir));
+    let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
+    if was_open {
         record_home_audit(
-            &crate::api::gateway::home_launch_auth_data_dir(dir),
+            &auth,
             "auth.home.locked",
             Some(owner),
             "owner wrapped home keys",
         )?;
     }
-    Ok(())
+    record_home_audit(
+        &auth,
+        "auth.home.keys_wrapped",
+        Some(owner),
+        "owner wrapped home keys",
+    )
 }
 
 pub(crate) fn record_home_audit(

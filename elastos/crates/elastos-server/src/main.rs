@@ -75,6 +75,15 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "setup") {
         return std::io::stdout().is_terminal();
     }
+    // The passphrase prompt owns terminal signals even with redirected output.
+    if argv.first().is_some_and(|arg| arg == "security")
+        && matches!(
+            argv.get(1).map(String::as_str),
+            Some("unlock" | "wrap-keys")
+        )
+    {
+        return std::io::stdin().is_terminal();
+    }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return false;
     }

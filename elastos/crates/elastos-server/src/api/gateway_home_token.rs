@@ -481,15 +481,18 @@ fn with_device_grant_lock<T>(
     operation(&auth_dir)
 }
 
-impl GatewayState {
-    pub(in crate::api) fn remove_device_launch_grant(&self) -> anyhow::Result<()> {
-        with_device_grant_lock(&self.data_dir, |dir| {
-            match std::fs::remove_file(device_launch_grant_path(dir)?) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            }
-        })
+/// Setup has committed. Verification checks the permanent setup marker
+/// independently of whether the retired file could be removed.
+pub(in crate::api) fn retire_device_launch_grant(data_dir: &std::path::Path) {
+    let result = with_device_grant_lock(data_dir, |dir| {
+        match std::fs::remove_file(device_launch_grant_path(dir)?) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    });
+    if result.is_err() {
+        tracing::warn!("Could not remove the retired device launch grant");
     }
 }
 
@@ -1350,6 +1353,39 @@ pub(crate) fn require_home_token(
     headers: &HeaderMap,
 ) -> anyhow::Result<()> {
     require_home_token_context(data_dir, headers).map(|_| ())
+}
+
+/// Runtime checks the carried credential against its own trusted Home.
+pub(in crate::api) fn verify_frame_principal(
+    data_dir: &std::path::Path,
+    token: &str,
+    principal: &str,
+) -> anyhow::Result<()> {
+    let launch = require_carried_home_launch_token(data_dir, token, &[HOME_CAPSULE_ID])?;
+    refuse_agent_principal(&launch.context)?;
+    anyhow::ensure!(
+        launch.context.principal_id() == principal,
+        "different frame principal"
+    );
+    if let Some(reason) = home_frame_binding_refusal(data_dir, &launch.context) {
+        anyhow::bail!(reason);
+    }
+    Ok(())
+}
+
+/// Forward only the Home token selected by browser admission. If both
+/// credentials are present, admission verifies both and prefers the cookie.
+pub(super) fn require_frame_launch(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+) -> anyhow::Result<(HomeLaunchTokenContext, String)> {
+    let context = require_home_token_context(data_dir, headers)?;
+    let (header, cookie) =
+        home_launch_token_candidates(headers, Some(&home_session_cookie_name(headers)?))?;
+    let token = cookie
+        .or(header)
+        .ok_or_else(|| anyhow::anyhow!("missing home launch token"))?;
+    Ok((context, token))
 }
 
 pub(crate) fn require_home_token_context(

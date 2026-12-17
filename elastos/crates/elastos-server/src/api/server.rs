@@ -329,6 +329,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let attach_shells = handlers::attach::AttachShells::default();
     let attach_routes = if let Some(secret) = attach_secret {
         let attach_state = handlers::attach::AttachState {
+            data_dir: data_dir.clone(),
             session_registry: session_registry.clone(),
             secret,
             shells: attach_shells.clone(),

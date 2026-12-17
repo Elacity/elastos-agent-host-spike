@@ -488,7 +488,7 @@ async fn failed_unlock_audit_preserves_deferred_startup_for_retry() {
             }),
         );
     let unlock = || send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(GOOD));
-    assert!(!unlock().await.0.is_success());
+    assert_eq!(unlock().await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(unlock().await.0, StatusCode::OK);
@@ -547,8 +547,164 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
         assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
         if expected.is_success() {
             let status = crate::api::home_lock_gateway::home_lock_status(dir).unwrap();
+            if action == "wrap-keys" {
+                let auth = crate::auth::load_auth_state(dir).unwrap();
+                let event = auth.audit.last().unwrap();
+                assert_eq!(event.event_type, "auth.home.keys_wrapped");
+                assert!(event.signature.is_some());
+                crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
+            }
             assert_eq!(status.kek_backend, "passphrase-argon2id");
             assert!(status.legacy_plaintext_keys_present);
         }
     }
+}
+
+#[tokio::test]
+async fn unsafe_key_permissions_return_service_unavailable() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    crate::HomeKeyVault::lock(dir);
+    std::fs::set_permissions(
+        plain_key(dir).with_extension("key.enc"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let (status, text) = send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(GOOD)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!text.contains("key.enc"));
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn key_status_and_refusals_are_never_cached() {
+    let home = tempfile::tempdir().unwrap();
+    prepare(home.path());
+    for (method, path) in [
+        ("GET", "/api/auth/home/lock-status"),
+        ("POST", UNLOCK),
+        ("POST", "/api/auth/home/lock"),
+        ("POST", "/api/auth/home/wrap-keys"),
+    ] {
+        let response = gateway_router(test_state(home.path()))
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    }
+}
+
+#[tokio::test]
+async fn locked_summary_keeps_the_session_and_withholds_protected_layout() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    crate::auth::store_test_principal_root_protection(dir, &owner.principal_id);
+    let (status, _) = send(
+        dir,
+        "POST",
+        "/api/apps/home/state",
+        Some(&owner.home_token),
+        Some(r#"{"layout":{"desktopIconsVisible":false}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    crate::HomeKeyVault::lock(dir);
+    let response = gateway_router(test_state(dir))
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .uri("/api/apps/home/summary")
+                .header("x-elastos-home-token", &owner.home_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(summary["authority"]["principal_id"], owner.principal_id);
+    assert!(summary["browser_state"]["layout"].is_null());
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn owned_frame_attach_requires_the_matching_live_frame_grant() {
+    use crate::api::handlers::attach::{attach, AttachRequest, AttachState};
+    use axum::{extract::State, response::IntoResponse, Json};
+    use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
+    use std::sync::Arc;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let owner = passkey_authority(dir);
+    let guest = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+        "guest-frame",
+    );
+    let state = AttachState {
+        data_dir: Some(dir.into()),
+        session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
+        secret: "fixture".into(),
+        shells: Default::default(),
+    };
+    let request = |scope: &str, token: &str| {
+        attach(
+            State(state.clone()),
+            Json(AttachRequest {
+                secret: state.secret.clone(),
+                principal: guest.principal_id.clone(),
+                scope: scope.into(),
+                home_token: Some(token.into()),
+            }),
+        )
+    };
+    for (scope, token) in [
+        ("shell", &owner.home_token),
+        ("client", &guest.home_token),
+        ("shell", &guest.system_token),
+    ] {
+        assert_eq!(
+            request(scope, token).await.into_response().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let frame = || request("shell", &guest.home_token);
+    assert_eq!(frame().await.into_response().status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .shells
+            .frame_principal(&state.shells.frame_tokens()[0]),
+        Some(guest.principal_id.clone())
+    );
+    assert_eq!(
+        send(
+            dir,
+            "POST",
+            "/api/auth/sessions/sign-out",
+            Some(&guest.home_token),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        frame().await.into_response().status(),
+        StatusCode::FORBIDDEN
+    );
 }
