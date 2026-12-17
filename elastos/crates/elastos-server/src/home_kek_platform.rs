@@ -129,6 +129,9 @@ mod platform {
     static KEYCHAIN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
     #[cfg(test)]
+    static PROMPT_GUARD_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(test)]
     fn note_keychain_attempt() {
         assert!(
             !SecKeychain::user_interaction_allowed().expect("read Keychain prompt state"),
@@ -199,6 +202,8 @@ mod platform {
     }
 
     fn refuse_keychain_prompts() -> Result<KeychainPromptGuard> {
+        #[cfg(test)]
+        PROMPT_GUARD_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
         let mut gate = prompt_gate();
         if gate.depth == 0 {
             gate.previous = prompts_allowed()?;
@@ -244,6 +249,10 @@ mod platform {
         open_login_keychain(writing, &refuse_keychain_prompts()?)
     }
 
+    fn login_keychain_path(home: &std::path::Path) -> std::path::PathBuf {
+        home.join("Library/Keychains/login.keychain-db")
+    }
+
     #[cfg(not(test))]
     fn keychain_path() -> Result<std::path::PathBuf> {
         let mut attributes = 0;
@@ -257,7 +266,7 @@ mod platform {
         // Runtime can set HOME to a data directory. Resolve the OS account instead.
         // Pin reads and inserts to login even if the default Keychain changes.
         let user = User::from_uid(Uid::effective())?.context("missing login account")?;
-        Ok(user.dir.join("Library/Keychains/login.keychain-db"))
+        Ok(login_keychain_path(&user.dir))
     }
 
     fn open_login_keychain(writing: bool, _quiet: &KeychainPromptGuard) -> Result<SecKeychain> {
@@ -400,6 +409,18 @@ mod platform {
         Ok(access)
     }
 
+    fn check_item_result(
+        status: i32,
+        item: SecKeychainItemRef,
+        context: &'static str,
+    ) -> Result<()> {
+        if status != errSecSuccess {
+            return Err(status_error(status, context));
+        }
+        ensure!(!item.is_null(), "missing Home key item");
+        Ok(())
+    }
+
     fn insert_generic_password(
         login: &SecKeychain,
         service: &str,
@@ -440,9 +461,7 @@ mod platform {
                 &mut item,
             )
         };
-        if status != errSecSuccess {
-            return Err(status_error(status, "cannot store Home key"));
-        }
+        check_item_result(status, item, "cannot store Home key")?;
         Ok(unsafe { SecKeychainItem::wrap_under_create_rule(item) })
     }
 
@@ -570,10 +589,7 @@ mod platform {
                 &mut item,
             )
         };
-        if status != errSecSuccess {
-            return Err(status_error(status, "cannot read Home key"));
-        }
-        ensure!(!item.is_null(), "missing Home key item");
+        check_item_result(status, item, "cannot read Home key")?;
         Ok((password, unsafe {
             SecKeychainItem::wrap_under_create_rule(item)
         }))
@@ -993,6 +1009,31 @@ mod platform {
         }
 
         #[test]
+        fn login_keychain_path_uses_the_account_home() {
+            use std::path::Path;
+            for (home, expected) in [
+                (
+                    "/Users/alice",
+                    "/Users/alice/Library/Keychains/login.keychain-db",
+                ),
+                (
+                    "/Volumes/Home Data/bob",
+                    "/Volumes/Home Data/bob/Library/Keychains/login.keychain-db",
+                ),
+            ] {
+                assert_eq!(login_keychain_path(Path::new(home)), Path::new(expected));
+            }
+        }
+
+        #[test]
+        fn successful_keychain_call_requires_an_item() {
+            let error =
+                check_item_result(errSecSuccess, std::ptr::null_mut(), "cannot store Home key")
+                    .expect_err("accepted a missing item");
+            assert_eq!(error.to_string(), "missing Home key item");
+        }
+
+        #[test]
         fn login_keychain_requires_user_session_and_unlocked_access() {
             assert!(
                 keychain_path().is_err(),
@@ -1097,19 +1138,24 @@ mod platform {
                 ensure!(elastos_identity::object_helper_process());
                 let attempts = keychain_attempts();
                 ensure!(probe_platform_kek() == PlatformKekAvailability::Unavailable);
+                // A missing fixture also returns Unavailable. The helper must
+                // stop before even reading the process-wide prompt setting.
+                assert_eq!(PROMPT_GUARD_ATTEMPTS.load(Ordering::SeqCst), 0);
                 let did = homes()[0].clone();
                 for new in [None, Some(&Key::default())] {
                     let error = seal_or_unseal_platform_kek(&did, new).unwrap_err();
                     ensure!(error.to_string() == "only Runtime can access Home keys");
                 }
                 ensure!(keychain_attempts() == attempts);
+                assert_eq!(PROMPT_GUARD_ATTEMPTS.load(Ordering::SeqCst), 0);
                 return Ok(());
             }
             let output = std::process::Command::new(std::env::current_exe()?)
                 .arg0("object-provider")
                 .env("ELASTOS_OBJECT_HELPER", "1")
                 .env(MARK, "1")
-                .arg("object_helper_refuses_probe_and_seal")
+                .arg("--exact")
+                .arg("home_kek_platform::platform::tests::object_helper_refuses_probe_and_seal")
                 .output()?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
