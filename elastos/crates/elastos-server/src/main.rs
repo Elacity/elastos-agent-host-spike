@@ -673,19 +673,7 @@ enum Commands {
 #[derive(Subcommand)]
 enum CapsuleSubcommand {
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
-    Build {
-        /// Capsule directory
-        #[arg(default_value = ".")]
-        dir: PathBuf,
-
-        /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
-        #[arg(long)]
-        out: Option<PathBuf>,
-
-        /// Print bundle_cid, bundle_dir and component_sha256 as JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Build(build_cmd::BuildOptions),
 }
 
 #[derive(Subcommand)]
@@ -1774,8 +1762,8 @@ async fn run() -> anyhow::Result<()> {
             lifecycle,
             interactive,
         } => match command {
-            Some(CapsuleSubcommand::Build { dir, out, json }) => {
-                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            Some(CapsuleSubcommand::Build(options)) => {
+                build_cmd::run_with_options(options)?;
             }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
@@ -2653,6 +2641,39 @@ mod tests {
     }
 
     #[test]
+    fn capsule_build_hermetic_cli_parses_and_refuses_unpinned_image() {
+        use clap::Parser;
+
+        let args = [
+            "elastos",
+            "capsule",
+            "build",
+            "--hermetic",
+            "hello",
+            "--vendor",
+            "v",
+            "--out",
+            "out",
+        ];
+        assert!(super::Cli::try_parse_from(args).is_ok());
+        for bad in [
+            "builder:latest",
+            "builder@sha256:abcd",
+            &format!("builder@sha256:{}", "z".repeat(64)),
+            &format!("@sha256:{}", "a".repeat(64)),
+        ] {
+            assert!(
+                super::Cli::try_parse_from(args.into_iter().chain(["--builder-image", bad]))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            super::Cli::try_parse_from(["elastos", "capsule", "build", "--vendor", "v"]).is_err()
+        );
+    }
+
+    #[test]
     fn capsule_build_cli_parses_and_preserves_legacy_capsule_launch() {
         use clap::{error::ErrorKind, CommandFactory, Parser};
         use std::path::{Path, PathBuf};
@@ -2664,6 +2685,11 @@ mod tests {
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let help = help.to_string();
         assert!(help.contains("dist/bundle"), "{help}");
+        assert!(
+            help.contains("--hermetic") && help.contains("--vendor"),
+            "{help}"
+        );
+        assert!(!help.contains("--builder-image"), "{help}");
         for field in ["bundle_cid", "bundle_dir", "component_sha256"] {
             assert!(help.contains(field), "{help}");
         }
@@ -2715,7 +2741,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
-        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_ok());
     }
 
     /// G2 (r2/r3): the `run` and `capsule` parsers take no principal
