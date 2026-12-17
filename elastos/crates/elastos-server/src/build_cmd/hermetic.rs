@@ -177,8 +177,10 @@ directory = "/vendor"
                 let stat = fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
                 let kind = source_kind(stat.st_mode, &path)?;
                 let root_build_dir =
-                    relative.as_os_str().is_empty() && matches!(name, "target" | "dist" | ".git");
-                if self.entry.is_some() && (name == ".DS_Store" || root_build_dir) {
+                    relative.as_os_str().is_empty() && matches!(name, "target" | "dist");
+                if name == ".git"
+                    || (self.entry.is_some() && (name == ".DS_Store" || root_build_dir))
+                {
                     return Ok(());
                 }
                 if self.entry.as_deref() == Some(&path) {
@@ -324,6 +326,19 @@ directory = "/vendor"
         Ok(core)
     }
 
+    // "." is a byte in ordinary component text, including the Bus v2 export.
+    // Scan the absolute canonical directory of a relative host path instead.
+    fn canonical_host_path(path: &Path) -> Result<PathBuf> {
+        if path.is_absolute() {
+            return Ok(path.to_path_buf());
+        }
+        let absolute = std::path::absolute(path)
+            .with_context(|| format!("cannot resolve relative host path {}", path.display()))?;
+        absolute
+            .canonicalize()
+            .with_context(|| format!("cannot resolve relative host path {}", path.display()))
+    }
+
     pub(in crate::build_cmd) fn run_hermetic_cargo(
         dir: &Path,
         root: &Path,
@@ -340,7 +355,8 @@ directory = "/vendor"
         ];
         for key in ["CARGO_HOME", "RUSTUP_HOME", "TMPDIR"] {
             if let Some(path) = std::env::var_os(key).filter(|p| !p.is_empty()) {
-                forbidden.push(build::path_text(Path::new(&path))?);
+                let resolved = canonical_host_path(Path::new(&path))?;
+                forbidden.push(build::path_text(&resolved)?);
             }
         }
         let vendor = match vendor {
@@ -523,8 +539,11 @@ mod tests {
         fs::create_dir_all(dir.join("vendor/cc/src/target")).unwrap();
         fs::write(dir.join("vendor/cc/src/target/keep.rs"), "kept\n").unwrap();
         fs::write(dir.join("vendor/cc/.cargo-checksum.json"), "{}\n").unwrap();
+        fs::write(dir.join("src/widget/dist/.git"), "drop\n").unwrap();
+        fs::create_dir_all(dir.join("vendor/cc/.git")).unwrap();
+        fs::write(dir.join("vendor/cc/.git/HEAD"), "drop\n").unwrap();
         fs::create_dir_all(dir.join("src/widget/.git")).unwrap();
-        fs::write(dir.join("src/widget/.git/config"), "keep\n").unwrap();
+        fs::write(dir.join("src/widget/.git/config"), "drop\n").unwrap();
         for name in ["target", "dist", ".git"] {
             let path = dir.join(name);
             fs::create_dir(&path).unwrap();
@@ -551,10 +570,11 @@ mod tests {
             fs::read_to_string(dest.join("vendor/cc/.cargo-checksum.json")).unwrap(),
             "{}\n"
         );
-        assert_eq!(
-            fs::read_to_string(dest.join("src/widget/.git/config")).unwrap(),
-            "keep\n"
-        );
+        assert!(!dest.join("src/widget/.git").exists());
+        assert!(!dest.join("src/widget/dist/.git").exists());
+        assert!(!dest.join("vendor/cc/.git").exists());
+        assert!(dest.join("src/widget/dist").is_dir());
+        assert!(dest.join("vendor/cc/src/target").is_dir());
         for name in ["target", "dist", ".git", ".DS_Store"] {
             assert!(!dest.join(name).exists(), "{name} was staged");
         }

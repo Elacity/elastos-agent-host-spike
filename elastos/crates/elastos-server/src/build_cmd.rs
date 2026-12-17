@@ -1408,20 +1408,26 @@ exit 1
         let docker = bin.join("docker");
         fs::write(&docker, FAKE_DOCKER).unwrap();
         fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-        let invoke = |pin: &str| {
-            let result = Command::new(std::env::current_exe().unwrap())
+        let invoke_with = |pin: &str, extra: &[(&str, &str)]| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .arg("--exact")
                 .arg("build_cmd::tests::hermetic_build_drives_pinned_offline_container_and_emits_clean_bundle_cid")
                 .arg("--nocapture")
                 .env(CHILD, pin)
                 .env("PATH", &bin)
-                .current_dir(&root)
-                .output()
-                .unwrap();
+                .env("CARGO_HOME", ".")
+                .env_remove("PYTHONOPTIMIZE")
+                .current_dir(&root);
+            for (key, value) in extra {
+                command.env(key, value);
+            }
+            let result = command.output().unwrap();
             assert!(!bin.join("cargo.called").exists());
             assert!(!bin.join("rustc.called").exists());
             result
         };
+        let invoke = |pin: &str| invoke_with(pin, &[]);
         let refuse = |pin: &str, reason: &str| {
             let result = invoke(pin);
             assert!(
@@ -1445,6 +1451,24 @@ exit 1
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
         assert!(out.join("hello.component.wasm").is_file());
         fs::rename(&out, root.join("first")).unwrap();
+        let scan_tmp = root.join("scan-tmp");
+        fs::create_dir(&scan_tmp).unwrap();
+        let mut cargo_home_leak = bus_v2_core();
+        use wasm_encoder::Section;
+        wasm_encoder::CustomSection {
+            name: "host-path".into(),
+            data: root.as_os_str().as_encoded_bytes().into(),
+        }
+        .append_to(&mut cargo_home_leak);
+        fs::write(root.join("core.wasm"), &cargo_home_leak).unwrap();
+        let leaked = invoke_with(&image, &[("TMPDIR", scan_tmp.to_str().unwrap())]);
+        assert!(
+            !leaked.status.success()
+                && String::from_utf8_lossy(&leaked.stderr).contains("unremapped host path"),
+            "{leaked:?}"
+        );
+        assert!(!out.exists());
+        fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
         refuse("", "digest");
         refuse("builder:latest", "sha256");
         let lock = project.join("Cargo.lock");
@@ -1463,7 +1487,6 @@ exit 1
         fs::remove_file(root.join("wrong")).unwrap();
         fs::rename(&docker, bin.join("podman")).unwrap();
         let mut core = bus_v2_core();
-        use wasm_encoder::Section;
         wasm_encoder::CustomSection {
             name: "host-path".into(),
             data: root.join("hello").as_os_str().as_encoded_bytes().into(),
@@ -1586,6 +1609,9 @@ exit 1
     const FAKE_DOCKER: &str = r#"#!/usr/bin/python3
 import json, os, stat, sys
 from pathlib import Path
+if sys.flags.optimize:
+    sys.stderr.write("PYTHONOPTIMIZE disabled assert checks\n")
+    sys.exit(1)
 args = sys.argv[1:]
 image = 'registry:5000/builder@sha256:' + 'a'*64
 if args[:2] == ['image', 'inspect']:
