@@ -1703,7 +1703,7 @@ async fn an_installed_launch_does_not_take_the_installation_writer() {
 
 /// A Home upgraded from before archives were kept: a root and its dependency
 /// installed from the signed records, with no `capsules/.archives` at all.
-async fn installed_without_archives() -> (
+pub(crate) async fn installed_without_archives() -> (
     crate::installed_release::tests::Fixture,
     crate::capsule_record::Admission,
     HashMap<String, Vec<u8>>,
@@ -1713,6 +1713,453 @@ async fn installed_without_archives() -> (
     assert!(archives.is_dir());
     fs::remove_dir_all(&archives).unwrap();
     (home, admission, served)
+}
+
+#[tokio::test]
+async fn installed_launch_after_v2_cutover_accepts_a_symlinked_data_parent() {
+    let (home, _, served) = installed_without_archives().await;
+    let alias = tempfile::tempdir().unwrap();
+    let parent = alias.path().join("linked");
+    std::os::unix::fs::symlink(home.data.parent().unwrap(), &parent).unwrap();
+    let data = parent.join(home.data.file_name().unwrap());
+    let _archives = transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&data),
+        )
+        .await
+        .unwrap();
+    verify_installed_launch_closure(&data, "root")
+        .await
+        .expect("launch must find the same restart archives through a symlinked parent");
+}
+
+#[tokio::test]
+async fn concurrent_browser_assets_survive_restart_publication() {
+    use crate::release_closure::RestartArchives;
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+
+    // Pause a shell's parallel requests between admission and the asset read.
+    let mut loads = tokio::task::JoinSet::new();
+    for _ in 0..15 {
+        let data = home.data.clone();
+        loads.spawn(async move { admit_browser_capsule_folder(&data, "root").await.unwrap() });
+    }
+    let admitted = loads.join_all().await;
+    let publish = RestartArchives::publish_for_runtime(&home.data);
+    tokio::pin!(publish);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut publish).await;
+    let mut reads = tokio::task::JoinSet::new();
+    for asset in admitted {
+        let path = asset.data_dir().join("capsules/root/payload.bin");
+        reads.spawn(asset.read_asset(path));
+    }
+    for result in reads.join_all().await {
+        assert_eq!(result.unwrap(), b"root");
+    }
+    match early {
+        Ok(result) => result.unwrap(),
+        Err(_) => publish.await.unwrap(),
+    }
+    let asset = admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .unwrap();
+    let path = asset.data_dir().join("capsules/root/payload.bin");
+    assert_eq!(asset.read_asset(path).await.unwrap(), b"root");
+}
+
+#[tokio::test]
+async fn gateway_saves_restart_archives_after_the_journal_clears() {
+    use crate::install_transaction::{InstallTransaction, InstallationGuard};
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use tokio::time::{sleep, timeout, Duration};
+
+    let (home, admission, served) = installed_without_archives().await;
+    let writer = InstallationGuard::acquire(&home.data).unwrap();
+    let archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let journal = InstallTransaction::pending_recovery_path(&home.data.join("runtime")).unwrap();
+    fs::write(&journal, b"pending").unwrap();
+    let cache = home.data.join("capsules/.archives");
+    let pins = admission.pins.as_ref().unwrap();
+    let server = async {
+        sleep(Duration::from_millis(300)).await;
+        assert!(!cache.exists());
+        fs::remove_file(journal).unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert!(!cache.exists());
+        drop(writer);
+        for name in ["root", "dep"] {
+            let row = pins.resolve(name, false).unwrap();
+            let path = archive_path(&home.data, &row).unwrap();
+            while restart_copy(&path).is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+            verify_release_bytes(name, &fs::read(path).unwrap(), row.info()).unwrap();
+        }
+    };
+    timeout(Duration::from_secs(10), archives.serve(server))
+        .await
+        .expect("the running gateway must save archives without a Runtime request");
+}
+
+#[tokio::test]
+async fn runtime_publishes_after_the_installation_writer_releases() {
+    use crate::install_transaction::InstallationGuard;
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use tokio::time::{sleep, timeout, Duration};
+
+    let (home, admission, served) = installed_without_archives().await;
+    let writer = InstallationGuard::acquire(&home.data).unwrap();
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let finish_restart = async {
+        sleep(Duration::from_secs(1)).await;
+        assert!(!home.data.join("capsules/.archives").exists());
+        let asset = admit_browser_capsule_folder(&home.data, "root")
+            .await
+            .unwrap();
+        let path = asset.data_dir().join("capsules/root/payload.bin");
+        assert_eq!(asset.read_asset(path).await.unwrap(), b"root");
+        drop(writer);
+    };
+    let publish = RestartArchives::publish_for_runtime(&home.data);
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(publish, finish_restart)
+    })
+    .await
+    .expect("Home must remain readable while Runtime waits for the writer");
+    result.unwrap();
+    let pins = admission.pins.unwrap();
+    for name in ["root", "dep"] {
+        let row = pins.resolve(name, false).unwrap();
+        let path = archive_path(&home.data, &row).unwrap();
+        assert!(restart_copy(&path).is_none());
+        verify_release_bytes(name, &fs::read(path).unwrap(), row.info()).unwrap();
+    }
+}
+
+fn assert_publication_deadline(elapsed: std::time::Duration) {
+    use std::time::Duration;
+    // Tokio rounds the deadline up to the next millisecond.
+    let budget = Duration::from_secs(20);
+    assert!(
+        (budget..=budget + Duration::from_millis(1)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn runtime_publication_caps_an_attempt_waiting_for_the_archive_gate() {
+    use crate::release_closure::RestartArchives;
+    use tokio::time::{timeout, Duration, Instant};
+
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let gate = RestartArchives::cutover_gate(&fs::canonicalize(&home.data).unwrap()).unwrap();
+    let _reader = gate.read().await;
+    tokio::time::pause();
+    let start = Instant::now();
+    let error = timeout(
+        Duration::from_secs(21),
+        RestartArchives::publish_for_runtime(&home.data),
+    )
+    .await
+    .expect("even the first attempt must finish within the publication budget")
+    .unwrap_err();
+    assert_publication_deadline(start.elapsed());
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|err| err.kind()),
+        Some(std::io::ErrorKind::TimedOut)
+    );
+    assert!(!home.data.join("capsules/.archives").exists());
+}
+
+#[tokio::test]
+async fn runtime_publication_skips_a_retry_that_wakes_after_the_deadline() {
+    use crate::install_transaction::InstallationGuard;
+    use crate::release_closure::RestartArchives;
+    use tokio::time::{advance, timeout, Duration};
+
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let writer = InstallationGuard::acquire(&home.data).unwrap();
+    tokio::time::pause();
+    let publish = RestartArchives::publish_for_runtime(&home.data);
+    tokio::pin!(publish);
+    timeout(Duration::from_millis(500), &mut publish)
+        .await
+        .expect_err("the writer still owns the lock");
+    // The writer released while the task was off the executor.
+    drop(writer);
+    advance(Duration::from_secs(20)).await;
+    let error = publish.await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "another writer owns the installation lock"
+    );
+    assert!(!home.data.join("capsules/.archives").exists());
+}
+
+#[tokio::test]
+async fn runtime_returns_would_block_at_the_publication_deadline() {
+    check_runtime_publication_deadline(false).await;
+}
+
+#[tokio::test]
+async fn runtime_shares_one_publication_deadline_across_journal_and_lock() {
+    check_runtime_publication_deadline(true).await;
+}
+
+async fn check_runtime_publication_deadline(journal_first: bool) {
+    use crate::install_transaction::{InstallTransaction, InstallationGuard};
+    use crate::release_closure::RestartArchives;
+    use tokio::time::{timeout_at, Duration, Instant};
+
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let journal = InstallTransaction::pending_recovery_path(&home.data.join("runtime")).unwrap();
+    tokio::time::pause();
+    let start = Instant::now();
+    let publish = RestartArchives::publish_for_runtime(&home.data);
+    tokio::pin!(publish);
+    if journal_first {
+        fs::write(&journal, b"pending").unwrap();
+        timeout_at(start + Duration::from_secs(15), &mut publish)
+            .await
+            .expect_err("Runtime must wait while the journal is pending");
+    }
+    let _writer = InstallationGuard::acquire(&home.data).unwrap();
+    if journal_first {
+        fs::remove_file(journal).unwrap();
+    }
+    let error = timeout_at(start + Duration::from_secs(21), publish)
+        .await
+        .expect("one deadline for both waits")
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "{error:#}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "another writer owns the installation lock"
+    );
+    assert_publication_deadline(start.elapsed());
+    assert!(!home.data.join("capsules/.archives").exists());
+}
+
+#[tokio::test]
+async fn managed_runtime_admits_documents_after_v2_cutover() {
+    check_documents_after_cutover(true).await;
+}
+
+#[tokio::test]
+async fn gateway_exit_without_runtime_keeps_documents_after_v2_cutover() {
+    check_documents_after_cutover(false).await;
+}
+
+async fn check_documents_after_cutover(start_runtime: bool) {
+    use crate::release_closure::RestartArchives;
+    const CHILD_DATA: &str = "ELASTOS_TEST_CUTOVER_RUNTIME_DATA";
+    if let Some(data) = std::env::var_os(CHILD_DATA) {
+        let data = PathBuf::from(data);
+        let folder = data.join("capsules/documents");
+        verify_installed_release_capsule(&data, "documents", &folder)
+            .expect("the managed Runtime must admit Documents without restarting Home");
+        fs::write(folder.join("documents.component.wasm"), b"changed").unwrap();
+        assert!(verify_installed_release_capsule(&data, "documents", &folder).is_err());
+        println!("Documents admitted and changed folder refused");
+        return;
+    }
+
+    let manifest = serde_json::from_slice(include_bytes!(
+        "../../../../../capsules/documents/capsule.json"
+    ))
+    .unwrap();
+    let documents = pack_manifest(&manifest, &[("documents.component.wasm", b"fixture")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("documents".into(), documents.clone())],
+        &[],
+        &["documents"],
+    );
+    install_row(&home, &admission, "documents", &documents, true).await;
+    let cache = home.data.join("capsules/.archives");
+    fs::remove_dir_all(&cache).unwrap();
+    let writer = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    verify_installed_launch_closure(&home.data, "documents")
+        .await
+        .unwrap();
+    if start_runtime {
+        tokio::time::pause();
+        assert!(RestartArchives::publish_for_runtime(&home.data)
+            .await
+            .is_err());
+        tokio::time::resume();
+    }
+    assert!(!cache.exists());
+    drop(writer);
+
+    if start_runtime {
+        RestartArchives::publish_for_runtime(&home.data)
+            .await
+            .unwrap();
+    } else {
+        archives.serve(std::future::ready(())).await;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD_DATA, &home.data)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("Documents admitted and changed folder refused"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn restart_archives_require_a_clear_journal_and_signed_bytes() {
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use std::os::unix::fs::FileExt as _;
+    let (home, admission, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let journal = crate::install_transaction::InstallTransaction::pending_recovery_path(
+        &home.data.join("runtime"),
+    )
+    .unwrap();
+    fs::write(&journal, b"pending").unwrap();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let error = RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap_err();
+    assert_publication_deadline(start.elapsed());
+    tokio::time::resume();
+    assert!(
+        format!("{error:#}").contains("requires recovery"),
+        "{error:#}"
+    );
+    let cache = home.data.join("capsules/.archives");
+    assert!(!cache.exists());
+    fs::remove_file(journal).unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), &cache).unwrap();
+    assert!(RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .is_err());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    fs::remove_file(&cache).unwrap();
+
+    let pins = admission.pins.as_ref().unwrap();
+    let path = archive_path(&home.data, &pins.resolve("dep", false).unwrap()).unwrap();
+    let copy = restart_copy(&path).unwrap();
+    let mut first = [0];
+    copy.read_exact_at(&mut first, 0).unwrap();
+    copy.write_all_at(&[first[0] ^ 1], 0).unwrap();
+    let error = RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Checksum mismatch"),
+        "{error:#}"
+    );
+    assert!(!path.exists());
+    copy.write_all_at(&first, 0).unwrap();
+    RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap();
+    for name in ["root", "dep"] {
+        let row = pins.resolve(name, false).unwrap();
+        let path = archive_path(&home.data, &row).unwrap();
+        assert!(restart_copy(&path).is_none());
+        verify_release_bytes(name, &fs::read(path).unwrap(), row.info()).unwrap();
+    }
+}
+
+/// The published controller holds the writer through the first Home GET.
+/// Its candidate inherits signed folders and receipts, but no archive cache.
+#[tokio::test]
+async fn browser_admission_after_v2_cutover_preserves_installed_folders() {
+    use std::os::unix::fs::MetadataExt;
+    let (home, _, served) = installed_without_archives().await;
+    let _writer = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let root = home.data.join("capsules/root");
+    let dep = home.data.join("capsules/dep");
+    let identity = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        (meta.ino(), meta.uid(), meta.mode(), tree_snapshot(path))
+    };
+    let before = (identity(&root), identity(&dep));
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_err());
+    let archives = transport::FILES
+        .scope(served, async {
+            let archives = crate::release_closure::RestartArchives::prepare(&home.data)
+                .await
+                .unwrap();
+            let admission = admit_browser_capsule_folder(&home.data, "root")
+                .await
+                .expect("the first browser request needs the signed archives before readiness");
+            assert_eq!(
+                admission
+                    .read_asset(root.join("payload.bin"))
+                    .await
+                    .unwrap(),
+                b"root"
+            );
+            archives
+        })
+        .await;
+    assert!(!home.data.join("capsules/.archives").exists());
+    assert_eq!(before, (identity(&root), identity(&dep)));
+    fs::write(dep.join("payload.bin"), b"changed").unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_err());
+    fs::write(dep.join("payload.bin"), b"dep").unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .unwrap();
+    assert!(admitted.snapshot.admits_cache_reuse());
+    drop(archives);
+    assert!(admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .is_err());
 }
 
 /// Both a pre-archive upgrade and the old crash window leave installed
@@ -3279,6 +3726,321 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
         error.contains("bundle_release_bytes") && error.contains("dep"),
         "{error}"
     );
+}
+
+/// Seal finished route fixtures, preserving the other component rows on the
+/// Home. Pack before writing receipts because the installer adds them itself.
+pub(crate) fn sign_installed_route_capsules(data: &Path, names: &[&str]) {
+    let manifest_path = data.join("components.json");
+    let mut components: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let archives = data.join("capsules/.archives");
+    fs::create_dir_all(&archives).unwrap();
+    for name in names {
+        let path = format!("capsules/{name}");
+        let folder = data.join(&path);
+        let archive = pack_tree(&folder, "pkg");
+        let checksum = format!("{:x}", sha2::Sha256::digest(&archive));
+        let mut info: PlatformInfo = serde_json::from_value(serde_json::json!({
+            "release_path": format!("{name}-capsule.tar.gz"),
+            "extract_path": "pkg",
+            "install_path": path,
+            "checksum": format!("sha256:{checksum}"),
+            "size": archive.len(),
+            "cid": catalog_head_cid(&archive).unwrap(),
+        }))
+        .unwrap();
+        fs::write(archives.join(&checksum), archive).unwrap();
+        write_platform_cache_metadata(&info, &folder).unwrap();
+        info.extra.insert(
+            "bundle_cid".into(),
+            crate::stage_cmd::bundle_cid(&folder).unwrap().into(),
+        );
+        components["external"][name]["platforms"][detect_platform()] =
+            serde_json::to_value(info).unwrap();
+    }
+    let components = serde_json::to_vec(&components).unwrap();
+    fs::write(manifest_path, &components).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::records_matching_components(&components, &key);
+    crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
+}
+
+/// Place a release-signed fixture on disk without a launch decision. The
+/// route tests own that decision, including refusal of missing requirements.
+pub(crate) fn install_browser_admission_fixture(
+    name: &str,
+    archive: Vec<u8>,
+) -> (
+    crate::installed_release::tests::Fixture,
+    crate::capsule_record::AdmittedRow,
+) {
+    let (home, admission, _) =
+        signed_closure_fixture(&[(name.to_owned(), archive.clone())], &[], &[]);
+    let pins = admission.pins.as_ref().unwrap();
+    let row = pins.resolve(name, false).unwrap();
+    let (_temp, folder) = crate::release_closure::unpack(&archive, &row).unwrap();
+    write_recorded_receipts(&row, &folder, Some(pins)).unwrap();
+    let destination = home.data.join(row.info().install_path.as_ref().unwrap());
+    atomic_copy_dir(&folder, &destination).unwrap();
+    let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
+    atomic_write_file(&path, &archive).unwrap();
+    (home, row)
+}
+
+#[tokio::test]
+async fn browser_admission_reuses_a_snapshot_until_dependency_or_archive_changes() {
+    let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("browser".into(), root.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+    );
+    let row = install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "browser", &root, true).await;
+    // Cache reuse starts once stamps leave the current coarse tick.
+    wait_until_browser_stamps_are_stable(&home.data);
+
+    let (first, next) = tokio::join!(
+        admit_browser_capsule_folder(&home.data, "browser"),
+        admit_browser_capsule_folder(&home.data, "browser"),
+    );
+    let first = first.unwrap();
+    let next = next.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.snapshot, &next.snapshot));
+
+    let installed = home.data.join("capsules/dep/payload.bin");
+    fs::write(&installed, b"Dep").unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_err());
+    fs::write(&installed, b"dep").unwrap();
+    let repaired = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first.snapshot, &repaired.snapshot));
+
+    let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(path, bytes).unwrap();
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_err());
+}
+
+fn freshen_mtime(path: &Path) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+        .unwrap();
+    file.sync_all().unwrap();
+}
+
+/// Admit `app` while `stamped` is still in the coarse tick, and do not reuse
+/// that snapshot. A rollover retries. Reuse while the stamp is current fails.
+async fn admit_racy_without_reuse(data: &Path, app: &str, stamped: &Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "coarse tick rolled over before a racy admission of {app}"
+        );
+        freshen_mtime(stamped);
+        let first = admit_browser_capsule_folder(data, app).await.unwrap();
+        let cid = first.snapshot.bundle_cid.clone().expect("signed admission");
+        assert!(!cid.is_empty());
+        let first_arc = std::sync::Arc::clone(&first.snapshot);
+        drop(first);
+        let probe = admit_browser_capsule_folder(data, app).await.unwrap();
+        let reused = std::sync::Arc::ptr_eq(&first_arc, &probe.snapshot);
+        drop(probe);
+        drop(first_arc);
+        if !browser_stamp_in_current_coarse_tick(stamped) {
+            continue;
+        }
+        assert!(!reused, "same-tick browser admission was reused");
+        return cid;
+    }
+}
+
+fn flip_first_byte(path: &Path) {
+    use std::os::unix::fs::FileExt;
+    let original = fs::read(path).unwrap();
+    let before = fs::metadata(path).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.write_at(&[original[0] ^ 1], 0).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(path).unwrap().len(), before.len());
+}
+
+/// The signed release manifest is a release-key input, not a capsule file.
+#[tokio::test]
+async fn browser_admission_does_not_reuse_a_same_tick_release_input() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let release = elastos_common::localhost::installation_release_manifest_path(&home.data);
+    admit_racy_without_reuse(&home.data, "browser", &release).await;
+    flip_first_byte(&release);
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_err());
+}
+
+/// A same-size edit inside the current coarse tick is admitted again.
+/// One second covers a 1s filesystem and a coarse Linux ctime tick.
+/// A snapshot from that tick is not stored, so the signed bundle id still
+/// refuses the edited page. Restoring the bytes admits that same id.
+#[tokio::test]
+async fn browser_admission_rereads_when_admitted_bytes_change() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    let page = home.data.join("capsules/browser/payload.bin");
+    let original = fs::read(&page).unwrap();
+    let cid = admit_racy_without_reuse(&home.data, "browser", &page).await;
+    flip_first_byte(&page);
+    // A stored racy snapshot would now claim the new stat and the old bytes.
+    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
+    wait_until_browser_stamps_are_stable(&home.data);
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("changed bytes were admitted"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_cid_mismatch") || text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+
+    fs::write(&page, original).unwrap();
+    let repaired = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert_eq!(repaired.snapshot.bundle_cid.as_deref(), Some(cid.as_str()));
+}
+
+/// A same-tick edit of a dependency is not a cache hit on the browser page.
+/// The asset read hashes only the requested file, so the closure must be
+/// admitted again.
+#[tokio::test]
+async fn browser_admission_refuses_a_same_tick_dependency_edit() {
+    let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("browser".into(), root.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "browser", &root, true).await;
+    let dependency = home.data.join("capsules/dep/payload.bin");
+    let _ = admit_racy_without_reuse(&home.data, "browser", &dependency).await;
+    flip_first_byte(&dependency);
+    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
+    wait_until_browser_stamps_are_stable(&home.data);
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("changed dependency bytes were admitted"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_cid_mismatch") || text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+}
+
+/// Exercise the content binding on an otherwise eligible cache hit.
+#[tokio::test]
+async fn browser_admission_rechecks_closure_bytes_when_metadata_matches() {
+    let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("browser".into(), root.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(admitted.snapshot.admits_cache_reuse());
+    drop(admitted);
+
+    flip_first_byte(&home.data.join("capsules/dep/payload.bin"));
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
+    wait_until_browser_stamps_are_stable(&home.data);
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("cached admission accepted different dependency bytes"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_cid_mismatch") || text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+}
+
+/// Metadata that matches the cached stamp is not enough to serve changed bytes.
+/// An already-issued admission must check the bytes it serves, even if the
+/// file changes between admission and the asset read.
+#[tokio::test]
+async fn browser_admission_refuses_changed_asset_bytes_after_admission() {
+    use std::os::unix::fs::FileExt;
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    drop(admitted);
+
+    let page = home.data.join("capsules/browser/payload.bin");
+    let original = fs::read(&page).unwrap();
+    let before = fs::metadata(&page).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&page).unwrap();
+    file.write_at(&[original[0] ^ 1], 0).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
+    // Retrieve the issued snapshot without going through cache-hit validation.
+    let data = fs::canonicalize(&home.data).unwrap();
+    let key = (data.clone(), "browser".to_owned());
+    let snapshot = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
+        .lock()
+        .unwrap()[&key]
+        .clone();
+    let admitted = BrowserCapsuleAdmission {
+        data_dir: data,
+        snapshot,
+        cutover: None,
+    };
+    let error = admitted
+        .read_asset(fs::canonicalize(&page).unwrap())
+        .await
+        .expect_err("changed asset bytes were served");
+    let text = format!("{error:#}");
+    assert!(text.contains("asset bytes differ"), "{text}");
 }
 
 /// Install supervisor capsules in the caller's isolated Home. The native

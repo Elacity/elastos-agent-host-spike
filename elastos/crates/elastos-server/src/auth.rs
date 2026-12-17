@@ -131,7 +131,6 @@ pub(crate) mod reads;
 pub(crate) mod recovery_archive_custody;
 #[cfg(all(test, unix))]
 use reads::stored_principal_kind;
-use reads::validate_principal_root_object_binding_in_state;
 pub use reads::{
     active_passkey_principals, ensure_recovered_root_reassignable, guest_registration_enabled,
     is_auth_session_active, list_passkey_principals, load_active_session_grant,
@@ -141,6 +140,7 @@ pub(crate) use reads::{
     confirmed_initial_profile_name, load_owner_principals, owner_setup_pending,
     principal_stored_localhost_root, stored_principal_record,
 };
+use reads::{scan_principal_root_with_protection, validate_principal_root_object_binding_in_state};
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -9095,12 +9095,7 @@ pub(crate) fn principal_root_data_key_from_protection(
     {
         return open_agent_root_data_key(data_dir, protection);
     }
-    let archive = protection
-        .protectors
-        .iter()
-        .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
-        .and_then(|protector| protector.archive.as_ref())
-        .ok_or_else(|| anyhow!("principal-root protection has no recoverable data key archive"))?;
+    let archive = reads::recovery_kit_archive(protection)?;
     let kit = recovery_kit_from_archive(data_dir, archive)?;
     verify_recovery_kit_material(&kit)?;
     if kit.principal_id != protection.principal_id
@@ -9217,8 +9212,10 @@ pub(crate) enum PrincipalRootScanMode {
     /// Report: plaintext (including files over 16 MiB with no label) and
     /// damaged or unchecked files. Selects nothing.
     Readiness,
-    /// Select whole-bytes plaintext for migration within the migration
-    /// limits, refusing by name a file over a limit.
+    #[cfg(unix)]
+    /// The wrapped Home key passed structural checks while the vault was locked.
+    LockedReadiness,
+    /// Select whole plaintext files for migration. Refuse files over a limit by name.
     Plan,
 }
 
@@ -9345,45 +9342,6 @@ fn principal_root_plaintext_total_refusal(localhost_root: &str, object_uri: &str
          try again; then move them back and try again.",
         principal_root_home_relative_path(localhost_root, object_uri),
     )
-}
-
-/// Scans under a root's stored protection. When the root holds envelopes,
-/// its key archive must also open, once per scan, as before.
-fn scan_principal_root_with_protection(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
-    protection: Option<&PrincipalRootProtectionV1>,
-    mode: PrincipalRootScanMode,
-) -> anyhow::Result<PrincipalRootScan> {
-    let declared_kind = match protection {
-        Some(stored) if stored_principal_record(data_dir, principal_id)?.is_none() => {
-            if stored.principal_id != principal_id
-                || stored.localhost_root != localhost_root
-                || !stored.localhost_root.starts_with("localhost://Users/")
-            {
-                anyhow::bail!(
-                    "record-less stored protection requires its own localhost://Users/ root"
-                );
-            }
-            Some(PrincipalKind::Human)
-        }
-        _ => None,
-    };
-    let scan = scan_declared_principal_root_objects(
-        data_dir,
-        principal_id,
-        localhost_root,
-        inventory,
-        protection.map(|protection| protection.data_key_id.as_str()),
-        mode,
-        declared_kind,
-    )?;
-    if let Some(protection) = protection.filter(|_| scan.encrypted > 0) {
-        principal_root_data_key_from_protection(data_dir, protection)?;
-    }
-    Ok(scan)
 }
 
 /// Activation commits a key binding, so it refuses the first damaged file.

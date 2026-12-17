@@ -961,6 +961,7 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           for name in \
+            auth::reads::locked_startup_requires_passphrase_support \
             auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
@@ -2042,7 +2043,7 @@ jobs:
     # about 20 for the cold object-provider workspace, about 5 for chain on
     # that same target, and about 20 for the fence-row test build on the
     # localhost target once those dependencies exist.
-    timeout-minutes: 220
+    timeout-minutes: 235
     # cancel-on-failure never runs after merge, so the gate's verdict is what
     # spares about 80 macOS minutes when it fails; macOS is off the PR path.
     needs: source-gate
@@ -2093,7 +2094,7 @@ jobs:
       - name: B4-R named localhost decision tests
         # 20 Nov: the cold debug build alone took 25m04s on the hosted Mac (run 44658596104)
         # and hit the old 25-minute limit after the tests had already started passing.
-        timeout-minutes: 45
+        timeout-minutes: 60
         working-directory: elastos
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/b4r-s4-target
