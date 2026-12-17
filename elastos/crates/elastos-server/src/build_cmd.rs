@@ -64,7 +64,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     let image = if options.hermetic {
         let image = hermetic::builder_image(options.builder_image)?;
         anyhow::ensure!(
-            !is_symlink(&without_trailing_slashes(&options.dir))?,
+            !is_symlink(directory_for_nofollow(&options.dir))?,
             "capsule directory is a symlink"
         );
         Some(image)
@@ -557,28 +557,10 @@ fn write_without_following(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn without_trailing_slashes(path: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let raw = path.as_os_str().as_bytes();
-        let mut kept = raw;
-        while let Some(stripped) = kept.strip_suffix(b"/") {
-            if stripped.is_empty() {
-                break;
-            }
-            kept = stripped;
-        }
-        if kept.len() == raw.len() {
-            path.to_path_buf()
-        } else {
-            PathBuf::from(std::ffi::OsStr::from_bytes(kept))
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        path.to_path_buf()
-    }
+// A trailing slash or "/." would make the OS follow the final directory link.
+// Trim those suffixes without resolving links or collapsing "..".
+fn directory_for_nofollow(path: &Path) -> &Path {
+    path.components().as_path()
 }
 
 fn is_symlink(path: &Path) -> std::io::Result<bool> {
@@ -1340,6 +1322,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         const CHILD: &str = "ELASTOS_TEST_HERMETIC_BUILD";
+        const EXPECT_ERROR: &str = "ELASTOS_TEST_HERMETIC_INPUT_ERROR";
         if let Ok(image) = std::env::var(CHILD) {
             // 077 hides a missing chmod: config must still be 0755/0644.
             let _previous = nix::sys::stat::umask(
@@ -1370,7 +1353,12 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                 panic!("expected capsule build")
             };
             println!();
-            super::run_with_options(options).unwrap();
+            let result = super::run_with_options(options);
+            if let Ok(expected) = std::env::var(EXPECT_ERROR) {
+                assert_eq!(result.unwrap_err().to_string(), expected);
+            } else {
+                result.unwrap();
+            }
             return;
         }
 
@@ -1380,7 +1368,16 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
         let bin = root.join("bin");
         let out = root.join("out");
         let image = format!("registry:5000/builder@sha256:{}", "a".repeat(64));
-        for dir in ["bin", "deps", "hello/target", "hello/dist", "hello/.git"] {
+        for dir in [
+            "bin",
+            "deps",
+            "cargo-home",
+            "scan-tmp",
+            "home",
+            "hello/target",
+            "hello/dist",
+            "hello/.git",
+        ] {
             fs::create_dir(root.join(dir)).unwrap();
         }
         for name in [".DS_Store", "hello.component.wasm", "Cargo.lock"] {
@@ -1416,7 +1413,11 @@ exit 1
                 .arg("--nocapture")
                 .env(CHILD, pin)
                 .env("PATH", &bin)
-                .env("CARGO_HOME", ".")
+                .env("CARGO_HOME", "./cargo-home")
+                .env("TMPDIR", root.join("scan-tmp"))
+                .env("HOME", root.join("home"))
+                .env_remove("RUSTUP_HOME")
+                .env_remove(EXPECT_ERROR)
                 .env_remove("PYTHONOPTIMIZE")
                 .current_dir(&root);
             for (key, value) in extra {
@@ -1437,8 +1438,19 @@ exit 1
             );
             assert!(!out.exists());
         };
-        let result = invoke(&image);
+        let called = root.join("runtime.called");
+        let missing_input = |expected: &str| {
+            let result = invoke_with(&image, &[(EXPECT_ERROR, expected)]);
+            assert!(
+                !called.try_exists().unwrap(),
+                "runtime called for {expected}"
+            );
+            assert!(result.status.success(), "{result:?}");
+            assert!(!out.exists());
+        };
+        let result = invoke_with(&image, &[("CARGO_HOME", ".")]);
         assert!(result.status.success(), "{result:?}");
+        assert!(called.is_file());
         let receipt: serde_json::Value = String::from_utf8(result.stdout)
             .unwrap()
             .lines()
@@ -1451,49 +1463,47 @@ exit 1
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
         assert!(out.join("hello.component.wasm").is_file());
         fs::rename(&out, root.join("first")).unwrap();
-        let scan_tmp = root.join("scan-tmp");
-        fs::create_dir(&scan_tmp).unwrap();
-        let mut cargo_home_leak = bus_v2_core();
-        use wasm_encoder::Section;
-        wasm_encoder::CustomSection {
-            name: "host-path".into(),
-            data: root.as_os_str().as_encoded_bytes().into(),
-        }
-        .append_to(&mut cargo_home_leak);
-        fs::write(root.join("core.wasm"), &cargo_home_leak).unwrap();
-        let leaked = invoke_with(&image, &[("TMPDIR", scan_tmp.to_str().unwrap())]);
-        assert!(
-            !leaked.status.success()
-                && String::from_utf8_lossy(&leaked.stderr).contains("unremapped host path"),
-            "{leaked:?}"
-        );
-        assert!(!out.exists());
+        // Inject one sibling directory at a time so each scan has to catch its own path.
+        let refuse_leak = |dir: &str| {
+            use wasm_encoder::Section;
+            let mut core = bus_v2_core();
+            wasm_encoder::CustomSection {
+                name: "host-path".into(),
+                data: root.join(dir).as_os_str().as_encoded_bytes().into(),
+            }
+            .append_to(&mut core);
+            fs::write(root.join("core.wasm"), core).unwrap();
+            let leaked = invoke(&image);
+            assert!(
+                !leaked.status.success()
+                    && String::from_utf8_lossy(&leaked.stderr).contains("unremapped host path"),
+                "expected rejection of {dir} path: {leaked:?}"
+            );
+            assert!(!out.exists());
+        };
+        refuse_leak("cargo-home");
         fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
         refuse("", "digest");
         refuse("builder:latest", "sha256");
-        let lock = project.join("Cargo.lock");
-        fs::remove_file(&lock).unwrap();
-        refuse(&image, "Cargo.lock");
-        fs::write(lock, "lock").unwrap();
         let link = project.join("src/link");
         symlink("lib.rs", &link).unwrap();
         refuse(&image, "symlink");
         fs::remove_file(link).unwrap();
+        let lock = project.join("Cargo.lock");
+        fs::remove_file(&called).unwrap();
+        fs::remove_file(&lock).unwrap();
+        missing_input("hermetic builds require a regular Cargo.lock file");
+        fs::write(lock, "lock").unwrap();
         fs::rename(root.join("deps"), root.join("unused")).unwrap();
-        refuse(&image, "vendor");
+        missing_input(
+            "hermetic builds require --vendor <DIR> or a vendor directory in the capsule",
+        );
         fs::rename(root.join("unused"), project.join("vendor")).unwrap();
         fs::write(root.join("wrong"), "").unwrap();
         refuse(&image, "digest");
         fs::remove_file(root.join("wrong")).unwrap();
         fs::rename(&docker, bin.join("podman")).unwrap();
-        let mut core = bus_v2_core();
-        wasm_encoder::CustomSection {
-            name: "host-path".into(),
-            data: root.join("hello").as_os_str().as_encoded_bytes().into(),
-        }
-        .append_to(&mut core);
-        fs::write(root.join("core.wasm"), core).unwrap();
-        refuse(&image, "unremapped host path");
+        refuse_leak("hello");
         fs::write(root.join("link"), "").unwrap();
         refuse(&image, "cannot open built core");
         fs::remove_file(bin.join("podman")).unwrap();
@@ -1502,13 +1512,12 @@ exit 1
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn hermetic_build_refuses_a_trailing_slash_symlink_like_a_plain_one() {
-        use std::os::unix::ffi::OsStrExt;
-
-        fn slashed(path: &Path) -> PathBuf {
-            let mut bytes = path.as_os_str().as_bytes().to_vec();
-            bytes.push(b'/');
-            PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+    fn hermetic_build_refuses_directory_symlinks_with_trailing_slashes_and_dots() {
+        const SUFFIXES: [&str; 4] = ["", "/", "/.", "/./"];
+        fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+            let mut raw = path.as_os_str().to_owned();
+            raw.push(suffix);
+            raw.into()
         }
 
         const CHILD: &str = "ELASTOS_TEST_HERMETIC_VENDOR_SLASH";
@@ -1538,15 +1547,15 @@ exit 1
                 .unwrap_err()
                 .to_string()
             };
-            let plain_vendor = vendored(vendor_link.clone());
-            let slash_vendor = vendored(slashed(&vendor_link));
-            assert!(
-                plain_vendor.contains("cannot stage --vendor directory"),
-                "{plain_vendor}"
-            );
-            assert_eq!(slash_vendor, plain_vendor);
-            let real_vendor = vendored(slashed(&vendor));
-            assert!(real_vendor.contains("docker or podman"), "{real_vendor}");
+            for suffix in SUFFIXES {
+                assert_eq!(
+                    vendored(suffixed(&vendor_link, suffix)),
+                    "cannot stage --vendor directory",
+                    "vendor-link{suffix}"
+                );
+                let real = vendored(suffixed(&vendor, suffix));
+                assert!(real.contains("docker or podman"), "{real}");
+            }
             return;
         }
 
@@ -1565,15 +1574,15 @@ exit 1
             .unwrap_err()
             .to_string()
         };
-        let plain = capsule(link.clone());
-        let slash = capsule(slashed(&link));
-        assert_eq!(plain, "capsule directory is a symlink");
-        assert_eq!(slash, plain);
-        let directory = capsule(slashed(&real));
-        assert!(
-            !directory.contains("capsule directory is a symlink"),
-            "{directory}"
-        );
+        for suffix in SUFFIXES {
+            assert_eq!(
+                capsule(suffixed(&link, suffix)),
+                "capsule directory is a symlink",
+                "link{suffix}"
+            );
+            let directory = capsule(suffixed(&real, suffix));
+            assert_ne!(directory, "capsule directory is a symlink");
+        }
 
         let _guard = build_lock();
         let (root, project) = generated();
@@ -1585,7 +1594,7 @@ exit 1
         std::os::unix::fs::symlink(&vendor, &vendor_link).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
-                "build_cmd::tests::hermetic_build_refuses_a_trailing_slash_symlink_like_a_plain_one",
+                "build_cmd::tests::hermetic_build_refuses_directory_symlinks_with_trailing_slashes_and_dots",
                 "--exact",
                 "--nocapture",
             ])
@@ -1609,6 +1618,7 @@ exit 1
     const FAKE_DOCKER: &str = r#"#!/usr/bin/python3
 import json, os, stat, sys
 from pathlib import Path
+Path('runtime.called').touch()
 if sys.flags.optimize:
     sys.stderr.write("PYTHONOPTIMIZE disabled assert checks\n")
     sys.exit(1)

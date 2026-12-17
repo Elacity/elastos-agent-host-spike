@@ -208,8 +208,8 @@ directory = "/vendor"
     }
 
     fn stage(dir: &Path, dest: &Path, entry: Option<&Path>) -> Result<()> {
-        let dir = build::without_trailing_slashes(dir);
-        let root = open(&dir, READ | OFlag::O_DIRECTORY, Mode::empty())?;
+        let dir = build::directory_for_nofollow(dir);
+        let root = open(dir, READ | OFlag::O_DIRECTORY, Mode::empty())?;
         Staging {
             dest,
             entry: entry.map(build::lexical_normal),
