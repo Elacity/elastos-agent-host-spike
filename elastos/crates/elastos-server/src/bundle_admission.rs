@@ -472,8 +472,9 @@ pub(crate) fn check_bundle_not_revoked(
 /// the fingerprint the person approved, and it never stands alone: the check
 /// accepts only when the key both decoded and verified the signature, and
 /// either this Home trusts that key or that key's fingerprint is the one on
-/// an approved row for that same DID. This is the one place in the server
-/// that asks whether a key is trusted.
+/// an approved row for that same DID. Whether a key is trusted is asked in
+/// `publisher_key_is_accepted`, which this check calls after the signature
+/// is verified. A catalog refresh uses that same function.
 ///
 /// The three ways the last steps fail — a key that does not decode, a
 /// signature that does not verify, and a key the Home does not trust — give
@@ -533,9 +534,8 @@ pub fn check_bundle_signature(
     record_work("signature check");
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
     record_work("trust scan");
-    let trusted = verifier.trusts(&key);
-    let approved = signer_fingerprint_is_approved(verifier, &parsed.signer_did, &key);
-    if !(named_key && verified && (trusted || approved)) {
+    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && accepted_key) {
         return Err(not_accepted(&computed));
     }
     Ok(AcceptedSignature {
@@ -570,6 +570,21 @@ fn signer_fingerprint_is_approved(
         approved |= same_publisher && same_fingerprint && has_approval_time;
     }
     approved && !key.is_weak()
+}
+
+/// Whether this Home accepts `key` for `signer_did`.
+///
+/// Trust is read, and every approved row is read. A weak key is not an
+/// approval. The signature check calls this after the signature is verified.
+/// Catalog refresh calls it for the publisher before any Carrier read.
+pub(crate) fn publisher_key_is_accepted(
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    key: &VerifyingKey,
+) -> bool {
+    let trusted = verifier.trusts(key);
+    let approved = signer_fingerprint_is_approved(verifier, signer_did, key);
+    trusted || approved
 }
 
 /// The one refusal, and the one log line, for a signer that is not a
