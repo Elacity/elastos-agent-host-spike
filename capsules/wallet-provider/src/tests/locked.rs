@@ -4,14 +4,18 @@ use std::fs;
 
 const OWNER: &str = "person:local:owner";
 
+fn create_input(create_new: bool) -> CreateManagedAccountInput {
+    CreateManagedAccountInput {
+        principal_id: OWNER.into(),
+        chain_namespace: "eip155:20".into(),
+        label: None,
+        create_new,
+    }
+}
+
 fn create(wallet: &mut WalletProvider, create_new: bool) -> LinkedAccount {
     assert!(wallet
-        .create_managed_account(CreateManagedAccountInput {
-            principal_id: OWNER.into(),
-            chain_namespace: "eip155:20".into(),
-            label: None,
-            create_new,
-        })
+        .create_managed_account(create_input(create_new))
         .is_ok());
     wallet.store.accounts.last().unwrap().clone()
 }
@@ -81,7 +85,7 @@ fn recovery_restores_signing_across_restart() {
     assert!(wallet
         .import_managed_recovery_key(ImportManagedRecoveryKeyInput {
             principal_id: OWNER.into(),
-            recovery_key,
+            recovery_key: &recovery_key,
             label: None,
         })
         .is_ok());
@@ -161,7 +165,7 @@ fn locked_import_key_precedes_validation() {
     assert_code(
         wallet.import_managed_recovery_key(ImportManagedRecoveryKeyInput {
             principal_id: OWNER.into(),
-            recovery_key: Value::Null,
+            recovery_key: &Value::Null,
             label: None,
         }),
         "wallet_locked",
@@ -191,19 +195,39 @@ fn locked_export_key_precedes_lookup() {
 }
 
 #[test]
-fn canonical_store_owns_reads_and_writes() {
+fn legacy_store_is_read_and_updated_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("ElastOS/SystemServices/Wallet");
-    fs::create_dir_all(&root).unwrap();
-    let other = root.join("wallet-store.json");
-    fs::write(&other, b"unrelated").unwrap();
     let mut wallet = init_provider(dir.path());
     let account = create(&mut wallet, true);
-    assert!(root.join("wallet-state.json").is_file());
-    assert_eq!(fs::read(other).unwrap(), b"unrelated");
+    let state = wallet.store_path.clone().unwrap();
+    assert!(state.ends_with("wallet-state.json"));
+    let legacy = state.with_file_name("wallet-store.json");
+    fs::rename(&state, &legacy).unwrap();
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert_code(wallet.unlock("ff".repeat(32).into()), "wallet_locked");
+    unlock_fixture(&mut wallet);
+    assert!(wallet.managed_signing_key_for_account(&account).is_ok());
+    let added = create(&mut wallet, true);
+    assert!(!state.exists());
     assert!(init_provider(dir.path())
-        .managed_signing_key_for_account(&account)
+        .managed_signing_key_for_account(&added)
         .is_ok());
+}
+
+#[test]
+fn init_refuses_ambiguous_store_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    create(&mut wallet, true);
+    let state = wallet.store_path.clone().unwrap();
+    let legacy = state.with_file_name("wallet-store.json");
+    fs::copy(&state, &legacy).unwrap();
+    assert_code(
+        wallet.init(json!({"base_path":dir.path()})),
+        "storage_error",
+    );
+    assert!(wallet.store_path.is_none() && wallet.storage_key.is_none());
+    assert_eq!(fs::read(state).unwrap(), fs::read(legacy).unwrap());
 }
 
 #[test]
@@ -212,6 +236,11 @@ fn canonical_store_returns_inspection_error() {
     let file = dir.path().join("file");
     fs::write(&file, b"").unwrap();
     let state = file.join("wallet-state.json");
+    let inspect_error = fs::symlink_metadata(file.join("wallet-store.json")).unwrap_err();
+    assert_eq!(
+        wallet_store_path(&file).unwrap_err(),
+        format!("failed to inspect wallet store: {inspect_error}")
+    );
     let error = fs::symlink_metadata(&state).unwrap_err();
     assert_eq!(
         load_store(&state).unwrap_err(),
@@ -232,6 +261,42 @@ fn unlock_debug_keeps_key_private() {
     wipes_on_drop(&storage_key_hex);
     wipes_on_drop(&sha2::Sha256::new());
     wipes_on_drop(&aes::Aes256::new(&[0u8; 32].into()));
+}
+
+#[test]
+fn wrong_key_after_last_revocation_is_refused_and_tag_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    let account = create(&mut wallet, true);
+    assert!(wallet.revoke_account(OWNER, &account.account_id).is_ok());
+    let path = wallet.store_path.clone().unwrap();
+    let before = fs::read(&path).unwrap();
+    let check = wallet.store.recovery_check.clone().unwrap();
+    assert!(wallet.init(json!({"base_path":dir.path()})).is_ok());
+    assert!(wallet
+        .store
+        .managed_wallets
+        .iter()
+        .all(|s| s.revoked_at.is_some()));
+    assert_code(wallet.unlock("ff".repeat(32).into()), "wallet_locked");
+    assert!(wallet.storage_key.is_none());
+    assert_code(
+        wallet.create_managed_account(create_input(true)),
+        "wallet_locked",
+    );
+    let after = wallet.store.recovery_check.as_ref().unwrap();
+    assert_eq!(after.tag, check.tag);
+    assert_eq!(after.nonce, check.nonce);
+    assert_eq!(fs::read(path).unwrap(), before);
+    unlock_fixture(&mut wallet);
+}
+
+#[test]
+fn readable_account_cannot_override_invalid_tag() {
+    let (_dir, mut wallet, _) = locked();
+    wallet.store.recovery_check.as_mut().unwrap().tag[0] ^= 1;
+    assert_code(wallet.unlock("42".repeat(32).into()), "wallet_locked");
+    assert!(wallet.storage_key.is_none());
 }
 
 #[test]
@@ -275,4 +340,112 @@ fn pipe_clears_consumed_unlock_lines_before_next_read() {
     assert_eq!(replies.len(), 2);
     assert_code(replies.remove(0), "not_initialized");
     assert_code(replies.remove(0), "invalid_request");
+}
+
+#[test]
+fn parse_wipes_the_line_before_dispatch_even_on_error() {
+    for extra in ["", r#","extra":true"#] {
+        let mut line = format!(
+            r#"{{"op":"unlock","storage_key_hex":"{}"{extra}}}"#,
+            "42".repeat(32)
+        )
+        .into_bytes();
+        let request = parse_line(&mut line);
+        assert!(line.iter().all(|&byte| byte == 0));
+        assert_eq!(request.is_ok(), extra.is_empty());
+    }
+}
+
+#[test]
+fn gcm_backends_enable_zeroize_in_the_binary() {
+    // GHASH clears temporary keys inside its constructor. It exposes no
+    // ZeroizeOnDrop marker, so check resolved production features directly.
+    let tree = std::process::Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "--edges=normal",
+            "--prefix=none",
+        ])
+        .args(["--format", "{lib} {f}"])
+        .output()
+        .unwrap();
+    assert!(
+        tree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let graph = String::from_utf8(tree.stdout).unwrap();
+    for name in ["aes_gcm", "aes", "ghash", "polyval"] {
+        let features = graph.lines().filter_map(|line| line.split_once(' '));
+        assert!(
+            features
+                .filter(|(lib, _)| *lib == name)
+                .any(|(_, list)| list.split([',', ' ']).any(|f| f == "zeroize")),
+            "{name} needs zeroize in the provider binary"
+        );
+    }
+}
+
+#[test]
+fn single_and_batch_recovery_messages_wipe_private_key_strings() {
+    fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = init_provider(dir.path());
+    let account = create(&mut wallet, true);
+    create(&mut wallet, true);
+    let Response::Ok {
+        data: Some(mut key),
+    } = wallet.export_managed_recovery_key(OWNER, &account.account_id)
+    else {
+        panic!("export key")
+    };
+    wipes_on_drop(&key);
+    assert_eq!(key["private_key_hex"].as_str().unwrap().len(), 64);
+    key.zeroize();
+    assert_eq!(key["private_key_hex"], "");
+
+    let Response::Ok {
+        data: Some(mut set),
+    } = wallet.export_managed_recovery_set(OWNER)
+    else {
+        panic!("export set")
+    };
+    wipes_on_drop(&set);
+    let Request::WalletContract {
+        request: mut input, ..
+    } = serde_json::from_value(json!({
+        "op": "wallet_contract",
+        "_runtime_invocation": runtime_invocation_envelope(),
+        "request": {"operation":{"params":{"recovery_set":set}}}
+    }))
+    .unwrap()
+    else {
+        panic!("import request")
+    };
+    wipes_on_drop(&input);
+    let entries = |value: &WalletJson| {
+        let keys = value
+            .pointer("/operation/params/recovery_set/keys")
+            .unwrap();
+        keys.as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                entry["recovery_key"]["private_key_hex"]
+                    .as_str()
+                    .unwrap()
+                    .len()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(entries(&input), [64, 64]);
+    input.zeroize();
+    set.zeroize();
+    assert_eq!(entries(&input), [0, 0]);
+    for entry in set["keys"].as_array().unwrap() {
+        assert_eq!(entry["recovery_key"]["private_key_hex"], "");
+    }
 }

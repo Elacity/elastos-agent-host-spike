@@ -1576,7 +1576,9 @@ fn import_managed_recovery_key_restores_exported_wallet() {
             account_id: account_id.clone(),
         },
     ) {
-        Response::Ok { data: Some(data) } => data,
+        Response::Ok {
+            data: Some(mut data),
+        } => data.0.take(),
         other => panic!("expected recovery key export, got {other:?}"),
     };
 
@@ -1713,7 +1715,9 @@ fn managed_recovery_set_fixture(
         "wallet",
         WalletProviderOperationV2::ExportManagedRecoverySet {},
     ) {
-        Response::Ok { data: Some(data) } => serde_json::from_value(data).unwrap(),
+        Response::Ok {
+            data: Some(mut data),
+        } => serde_json::from_value(data.0.take()).unwrap(),
         other => panic!("expected managed recovery set export, got {other:?}"),
     }
 }

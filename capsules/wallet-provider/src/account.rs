@@ -412,7 +412,7 @@ impl WalletProvider {
         for entry in &recovery_set.keys {
             match self.import_managed_recovery_key(ImportManagedRecoveryKeyInput {
                 principal_id: principal_id.to_string(),
-                recovery_key: entry.recovery_key.clone(),
+                recovery_key: &entry.recovery_key,
                 label: entry.label.clone(),
             }) {
                 Response::Ok { data: Some(data) } => accounts.push(data["account"].clone()),
@@ -644,10 +644,15 @@ impl WalletProvider {
             })
             .map(|account| (account.account_id.clone(), account.label.clone()))
             .collect::<Vec<_>>();
-        let mut keys = Vec::with_capacity(managed_accounts.len());
+        let mut set = RecoverySet(ManagedRecoverySetV1 {
+            schema: elastos_wallet_contract::MANAGED_RECOVERY_SET_SCHEMA.into(),
+            keys: Vec::with_capacity(managed_accounts.len()),
+        });
         for (account_id, label) in managed_accounts {
             let recovery_key = match self.export_managed_recovery_key(principal_id, &account_id) {
-                Response::Ok { data: Some(data) } => data,
+                Response::Ok {
+                    data: Some(mut data),
+                } => data.0.take(),
                 Response::Ok { data: None } => {
                     return Response::error(
                         "invalid_response",
@@ -656,17 +661,16 @@ impl WalletProvider {
                 }
                 Response::Error { code, message } => return Response::Error { code, message },
             };
-            keys.push(ManagedRecoveryKeyEntryV1 {
+            set.0.keys.push(ManagedRecoveryKeyEntryV1 {
                 account_id,
                 recovery_key,
                 label,
             });
         }
-        let recovery_set = match ManagedRecoverySetV1::new(keys) {
-            Ok(recovery_set) => recovery_set,
-            Err(err) => return Response::error("invalid_recovery_set", err.to_string()),
-        };
-        match serde_json::to_value(recovery_set) {
+        if let Err(err) = set.0.validate() {
+            return Response::error("invalid_recovery_set", err.to_string());
+        }
+        match serde_json::to_value(&set.0) {
             Ok(recovery_set) => Response::ok(recovery_set),
             Err(err) => Response::error("invalid_recovery_set", err.to_string()),
         }
@@ -925,7 +929,7 @@ mod uf_account_refusal_tests {
     fn import_recovery_key(provider: &mut WalletProvider, recovery_key: Value) -> Response {
         provider.import_managed_recovery_key(ImportManagedRecoveryKeyInput {
             principal_id: PRINCIPAL.to_string(),
-            recovery_key,
+            recovery_key: &recovery_key,
             label: None,
         })
     }

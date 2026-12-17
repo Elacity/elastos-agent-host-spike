@@ -111,7 +111,7 @@ impl WalletProvider {
 
     fn handle_wallet_contract(
         &mut self,
-        request_value: Value,
+        request_value: Zeroizing<WalletJson>,
         runtime_invocation: RuntimeInvocationEnvelope,
     ) -> Response {
         if let Err(err) = runtime_invocation.validate_wallet_contract() {
@@ -121,18 +121,25 @@ impl WalletProvider {
             Ok(bytes) => Zeroizing::new(bytes),
             Err(err) => return Response::error("invalid_wallet_contract", err.to_string()),
         };
+        drop(request_value);
         let now = now_ts();
         let request = match WalletProviderRequestV2::decode_at(&request_bytes, now) {
-            Ok(request) => request,
+            Ok(request) => ContractRequest(request),
             Err(err) => return Response::error("invalid_wallet_contract", err.to_string()),
         };
+        drop(request_bytes);
+        let request = &request.0;
         let result = if request.is_effectful() {
-            self.execute_effectful_wallet_request(&request, now)
+            self.execute_effectful_wallet_request(request, now)
         } else {
-            response_into_wallet_result(self.dispatch_wallet_operation(&request))
+            response_into_wallet_result(self.dispatch_wallet_operation(request))
         };
-        let response = WalletProviderResponseV2::for_request(&request, result);
-        match serde_json::to_value(response) {
+        let mut response = WalletProviderResponseV2::for_request(request, result);
+        let encoded = serde_json::to_value(&response);
+        if let WalletResultV2::Ok { data } = &mut response.result {
+            wipe_recovery_keys(data);
+        }
+        match encoded {
             Ok(value) => Response::ok(value),
             Err(err) => Response::error("wallet_contract_response", err.to_string()),
         }
@@ -377,7 +384,7 @@ impl WalletProvider {
                 label,
             } => self.import_managed_recovery_key(ImportManagedRecoveryKeyInput {
                 principal_id: principal_id.to_string(),
-                recovery_key: recovery_key.clone(),
+                recovery_key,
                 label: label.clone(),
             }),
             WalletProviderOperationV2::ExportManagedRecoverySet {} => {
@@ -410,7 +417,10 @@ impl WalletProvider {
         if let Err(err) = create_wallet_dir_durable(&wallet_dir) {
             return Response::error("storage_error", err);
         }
-        let store_path = wallet_dir.join("wallet-state.json");
+        let store_path = match wallet_store_path(&wallet_dir) {
+            Ok(path) => path,
+            Err(err) => return Response::error(STORAGE_ERROR_CODE, err),
+        };
         let store = match load_store(&store_path) {
             Ok(store) => store,
             Err(err) => return Response::error("storage_error", err),
@@ -445,28 +455,30 @@ impl WalletProvider {
         if let Err(response) = self.ensure_initialized() {
             return response;
         }
-        let key = self.storage_key.insert(Zeroizing::new([0; 32]));
+        let mut key = Zeroizing::new([0; 32]);
         if hex::decode_to_slice(key_hex.as_bytes(), &mut key[..]).is_err() {
-            self.lock();
             return Response::error("invalid_request", "Expected a 32-byte hex key");
         }
         drop(key_hex);
-        // Check every active envelope. Each signing operation still verifies its
-        // own account binding, even if a different account authenticated the key.
-        let mut active = false;
-        let mut verified = false;
-        for secret in self
-            .store
-            .managed_wallets
-            .iter()
-            .filter(|s| s.revoked_at.is_none())
-        {
-            active = true;
-            verified |= self.decrypt_managed_key(secret).is_ok();
+        // The tag authenticates the wallet even after the last revocation.
+        // Only older stores need to authenticate against individual accounts.
+        if let Some(check) = &self.store.recovery_check {
+            if !Self::recovery_key_verified(&key, check) {
+                return Response::error("wallet_locked", "Wallet key verification failed");
+            }
         }
-        if active && !verified && !self.recovery_key_verified() {
-            self.lock();
-            return Response::error("wallet_locked", "Wallet key verification failed");
+        self.storage_key = Some(key);
+        if self.store.recovery_check.is_none() && !self.store.managed_wallets.is_empty() {
+            let mut verified = false;
+            for secret in &self.store.managed_wallets {
+                if secret.revoked_at.is_none() {
+                    verified |= self.decrypt_managed_key(secret).is_ok();
+                }
+            }
+            if !verified {
+                self.lock();
+                return Response::error("wallet_locked", "Wallet key verification failed");
+            }
         }
         Response::empty_ok()
     }
@@ -492,11 +504,7 @@ impl WalletProvider {
         self.store.managed_wallets.push(secret);
     }
 
-    fn recovery_key_verified(&self) -> bool {
-        let (Some(key), Some(check)) = (self.storage_key.as_deref(), &self.store.recovery_check)
-        else {
-            return false;
-        };
+    fn recovery_key_verified(key: &[u8; 32], check: &RecoveryCheck) -> bool {
         Aes256Gcm::new(key.into())
             .decrypt_in_place_detached(
                 (&check.nonce).into(),
@@ -1104,18 +1112,12 @@ fn storage_root(config: &Value) -> Result<PathBuf, String> {
 fn response_into_wallet_result(response: Response) -> WalletResultV2 {
     match response {
         Response::Ok { data } => WalletResultV2::Ok {
-            data: data.unwrap_or_else(|| json!({})),
+            data: data
+                .map(|mut data| data.0.take())
+                .unwrap_or_else(|| json!({})),
         },
         Response::Error { code, message } => WalletResultV2::Error { code, message },
     }
-}
-
-fn write_response(response: &Response) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    serde_json::to_writer(&mut handle, response)?;
-    handle.write_all(b"\n")?;
-    handle.flush()
 }
 
 fn main() -> io::Result<()> {
@@ -1123,22 +1125,44 @@ fn main() -> io::Result<()> {
         "wallet-provider: starting v{} (metadata authority)",
         PROVIDER_VERSION
     );
-    // Read the pipe directly. StdinLock retains consumed bytes in a global buffer.
+    // Bypass the global stdin and stdout buffers, which retain consumed bytes.
     #[cfg(unix)]
-    let read = |buf: &mut [u8]| rustix::io::read(io::stdin(), buf).map_err(io::Error::from);
-    #[cfg(windows)]
-    let mut pipe = {
-        use std::os::windows::io::AsHandle;
-        std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?)
+    let (mut input, mut output) = {
+        use std::os::fd::AsFd;
+        (
+            std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?),
+            std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?),
+        )
     };
     #[cfg(windows)]
-    let read = |buf: &mut [u8]| io::Read::read(&mut pipe, buf);
+    let (mut input, mut output) = {
+        use std::os::windows::io::AsHandle;
+        (
+            std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?),
+            std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?),
+        )
+    };
+    #[cfg(any(unix, windows))]
+    serve(
+        |buf| io::Read::read(&mut input, buf),
+        |response| {
+            serde_json::to_writer(&mut output, &response)?;
+            output.write_all(b"\n")
+        },
+    )?;
     #[cfg(not(any(unix, windows)))]
-    let read = |_: &mut [u8]| Err(io::ErrorKind::Unsupported.into());
-
-    serve(read, |response| write_response(&response))?;
+    serve(
+        |_| Err(io::ErrorKind::Unsupported.into()),
+        |_| Err(io::ErrorKind::Unsupported.into()),
+    )?;
     eprintln!("wallet-provider: exiting");
     Ok(())
+}
+
+fn parse_line(line: &mut [u8]) -> serde_json::Result<Request> {
+    let request = serde_json::from_slice(line);
+    line.zeroize();
+    request
 }
 
 fn serve(
@@ -1173,8 +1197,7 @@ fn serve(
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let parsed = serde_json::from_slice::<Request>(line);
-            line.zeroize();
+            let parsed = parse_line(line);
             match parsed {
                 Ok(request) => {
                     let stop = matches!(request, Request::Shutdown);
@@ -1529,6 +1552,8 @@ mod uf_managed_key_refusal_tests {
             assert!(wallet.storage_key.is_none());
         }
         unlock_fixture(wallet);
+        fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+        wipes_on_drop(wallet.storage_key.as_ref().unwrap());
         assert!(wallet.handle(Request::Lock).is_ok());
         assert!(wallet.storage_key.is_none());
         for result in [
