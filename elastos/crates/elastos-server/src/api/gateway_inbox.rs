@@ -1295,6 +1295,31 @@ impl std::fmt::Display for PlaneStatus {
 
 impl std::error::Error for PlaneStatus {}
 
+pub async fn preview_inbox(
+    data: &std::path::Path,
+    approve: Option<String>,
+    deny: Option<String>,
+) -> anyhow::Result<()> {
+    let coords =
+        crate::runtime_control::preview_coords(data).context("Start a local web preview first.")?;
+    let pending = read_pending(&coords).await?;
+    if let Some(id) = approve.as_ref().or(deny.as_ref()) {
+        let current = pending.iter().any(|ask| &ask.request_id == id);
+        anyhow::ensure!(current, "Request is no longer pending.");
+        let answer = decide_capability(&coords, id, approve.is_some()).await?;
+        println!("{answer}");
+    } else if pending.is_empty() {
+        println!("No pending preview requests.");
+    } else {
+        for ask in pending {
+            let resource = ask.resource.escape_debug();
+            println!("{}  {}  {resource}", ask.request_id, ask.action);
+        }
+        println!("Use elastos inbox --approve ID or elastos inbox --deny ID.");
+    }
+    Ok(())
+}
+
 async fn decide_capability(
     coords: &crate::runtime_control::RuntimeCoords,
     request_id: &str,

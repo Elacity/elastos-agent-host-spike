@@ -44,7 +44,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use trust_cmd::KeysCommand;
 
-pub(crate) use chat_cmd::request_attached_capability;
 use elastos_runtime::{bootstrap, provider, session};
 #[cfg(test)]
 pub(crate) use elastos_server::binaries::verify_component_binary_with_data_dir;
@@ -153,6 +152,15 @@ enum Commands {
         /// Arguments to pass to the capsule (after --)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         capsule_args: Vec<String>,
+    },
+
+    /// List or answer access requests from this Home's standalone web preview
+    #[command(hide = true)]
+    Inbox {
+        #[arg(long, conflicts_with = "deny")]
+        approve: Option<String>,
+        #[arg(long)]
+        deny: Option<String>,
     },
 
     /// Start the runtime daemon with HTTP API
@@ -1544,6 +1552,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             return serve_cmd::run_serve(addr, storage_path, capsule, cid).await;
         }
 
+        Commands::Inbox { approve, deny } => {
+            return api::gateway::preview_inbox(&default_data_dir(), approve, deny).await;
+        }
         Commands::Keys(keys_cmd) => {
             trust_cmd::run_keys(keys_cmd)?;
         }
@@ -2266,6 +2277,10 @@ async fn serve_web_capsule(
             .await;
 
         let capsule_name = manifest.name.as_str();
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
+        let (secret, _inbox) = runtime_control::publish_preview(&default_data_dir(), addr)?;
+        println!("Review access requests with elastos inbox.");
         let local_url = format!("http://{}", addr);
         let mut public_tunnel = None;
         let public_url = match public_preview_timeout_secs {
@@ -2329,10 +2344,10 @@ async fn serve_web_capsule(
             tls_config: None,
             supervisor: None,
             ready_tx: None,
-            attach_secret: None,
+            attach_secret: Some(secret),
             host_helpers: infra.host_helpers,
             agents_only: false,
-            listener: None,
+            listener: Some(listener),
         })
         .await;
 
@@ -3437,21 +3452,59 @@ mod tests {
     }
 
     #[cfg(unix)]
-    pub(crate) async fn assert_preview_response(
-        preview: &super::AdmittedWebFolders,
-        path: &str,
-        expected: &str,
+    #[tokio::test]
+    async fn serve_web_capsule_without_shell_requires_inbox_approval() {
+        use super::{api::gateway::preview_inbox, runtime_control};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(!home.join("bin/shell").exists());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (secret, _guard) =
+            runtime_control::publish_preview(home, listener.local_addr().unwrap()).unwrap();
+        let coords = runtime_control::preview_coords(home).unwrap();
+        let (app, pending) = preview_app(&dir, None, Some(secret)).await;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let tokens = runtime_control::attach_to_runtime(&coords).await.unwrap();
+        let client = reqwest::Client::new();
+        use super::chat_cmd::request_attached_capability as ask;
+        let url = &coords.api_url;
+        let token = &tokens.client_token;
+        let request = ask(&client, url, token, "elastos://peer/*", "execute");
+        let decide = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            preview_inbox(home, None, None).await.unwrap();
+            assert_eq!(pending.pending_count().await, 1);
+            let id = Some(row.id.to_string());
+            preview_inbox(home, id, None).await.unwrap();
+        };
+        let check = async { tokio::join!(request, decide).0.unwrap() };
+        use tokio::time::{timeout, Duration};
+        let grant = timeout(Duration::from_secs(5), check).await.unwrap();
+        assert!(!grant.is_empty());
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    async fn preview_app(
+        snapshot: &tempfile::TempDir,
+        data_dir: Option<std::path::PathBuf>,
+        attach_secret: Option<String>,
+    ) -> (
+        axum::Router,
+        std::sync::Arc<elastos_runtime::capability::PendingRequestStore>,
     ) {
-        use axum::{body::Body, http::Request};
         use elastos_runtime::{
             capability::{CapabilityManager, CapabilityStore, PendingRequestStore},
             primitives::{audit::AuditLog, metrics::MetricsManager},
             session::SessionRegistry,
         };
         use std::sync::Arc;
-        use tower::ServiceExt as _;
 
-        let snapshot = preview.snapshot().unwrap();
         let audit = Arc::new(AuditLog::new());
         let store = Arc::new(CapabilityStore::new());
         let temp = tempfile::tempdir().unwrap();
@@ -3460,6 +3513,7 @@ mod tests {
             .unwrap();
         let runtime =
             super::Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let pending = Arc::new(PendingRequestStore::new(audit.clone()));
         let app =
             elastos_server::api::server::build_router(elastos_server::api::server::ServerConfig {
                 runtime: Arc::new(runtime),
@@ -3470,12 +3524,9 @@ mod tests {
                     Arc::new(MetricsManager::new()),
                 )),
                 capability_store: store,
-                pending_store: Arc::new(PendingRequestStore::new(audit)),
+                pending_store: pending.clone(),
                 capsule_dir: Some(snapshot.path().join("viewer")),
-                data_dir: preview
-                    .data_dir
-                    .as_ref()
-                    .map(|_| snapshot.path().join("data")),
+                data_dir,
                 addr: "127.0.0.1:8765".into(),
                 namespace_store: None,
                 provider_registry: None,
@@ -3486,12 +3537,29 @@ mod tests {
                 tls_config: None,
                 supervisor: None,
                 ready_tx: None,
-                attach_secret: None,
+                attach_secret,
                 host_helpers: Vec::new(),
                 agents_only: false,
                 listener: None,
             })
             .unwrap();
+        (app, pending)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn assert_preview_response(
+        preview: &super::AdmittedWebFolders,
+        path: &str,
+        expected: &str,
+    ) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+        let snapshot = preview.snapshot().unwrap();
+        let data = preview
+            .data_dir
+            .as_ref()
+            .map(|_| snapshot.path().join("data"));
+        let (app, _) = preview_app(&snapshot, data, None).await;
         let response = app
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await

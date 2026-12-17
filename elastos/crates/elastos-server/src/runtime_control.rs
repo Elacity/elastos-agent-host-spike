@@ -743,6 +743,39 @@ pub(crate) struct GatewayRuntimeCoordsGuard {
     coords: RuntimeCoords,
 }
 
+// The standalone preview holds the Home host lock. Its Inbox attaches
+// separately from operator, gateway and managed Runtime clients.
+pub fn publish_preview(
+    data: &Path,
+    mut addr: std::net::SocketAddr,
+) -> anyhow::Result<(String, impl Drop)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    LoopbackHttpBaseUrl::parse(&format!("http://{addr}"))?;
+    let secret = hex::encode(rand::random::<[u8; 32]>());
+    let path = data.join("preview-coords.json");
+    let coords = serde_json::from_value(serde_json::json!({
+        "api_url": format!("http://{addr}"), "pid": std::process::id(),
+        "attach_secret": secret, "runtime_kind":"preview"
+    }))?;
+    write_private_runtime_coords_atomically(&path, &coords)?;
+    Ok((secret, GatewayRuntimeCoordsGuard { path, coords }))
+}
+
+pub fn preview_coords(data: &Path) -> Option<RuntimeCoords> {
+    let coords = read_private_runtime_coords(&data.join("preview-coords.json"))?;
+    LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
+    (coords.runtime_kind == "preview"
+        && pid_is_alive(coords.pid)
+        && !coords.attach_secret.is_empty())
+    .then_some(coords)
+}
+
 pub(crate) fn publish_gateway_runtime_coords(
     data_dir: &Path,
     coords: RuntimeCoords,
@@ -1202,12 +1235,7 @@ async fn call_attach(
         .ok_or_else(|| anyhow::anyhow!("attach response missing token"))
 }
 
-/// Ensure a runtime is running for native chat. If none exists, starts a
-/// managed background runtime with a chat-safe policy (auto-approves peer,
-/// did, and storage capabilities). Returns the runtime coords.
-///
-/// This is the one-terminal chat bootstrap: `elastos chat` works without
-/// requiring a separate `elastos serve` terminal.
+/// Attach Chat to Home or start a managed Runtime.
 pub async fn ensure_runtime_for_chat(data_dir: &Path) -> anyhow::Result<RuntimeCoords> {
     if let Some(coords) = reuse_home_runtime_for_chat(data_dir).await {
         return Ok(coords);
@@ -1216,7 +1244,6 @@ pub async fn ensure_runtime_for_chat(data_dir: &Path) -> anyhow::Result<RuntimeC
     ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_CHAT,
-        "chat-auto.json",
         managed_chat_allow_resources(),
         "chat",
     )
@@ -1248,13 +1275,14 @@ pub async fn ensure_runtime_for_home(data_dir: &Path) -> anyhow::Result<RuntimeC
     ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_HOME,
-        "home-auto.json",
         managed_home_allow_resources(),
         "home",
     )
     .await
 }
 
+// Retain the resource lists only as inputs to the managed Runtime reuse
+// fingerprint. They confer no rights and are never sent to the child.
 fn managed_chat_allow_resources() -> &'static [&'static str] {
     &[
         "elastos://peer/*",
@@ -1287,7 +1315,6 @@ fn runtime_notices_enabled() -> bool {
 async fn ensure_managed_runtime(
     data_dir: &Path,
     runtime_kind: &str,
-    policy_file_name: &str,
     allow_resources: &[&str],
     surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
@@ -1480,15 +1507,6 @@ async fn ensure_managed_runtime(
     let managed_addr = reserve_managed_chat_addr()
         .map_err(|e| anyhow::anyhow!("Failed to reserve managed runtime port: {}", e))?;
 
-    // Create a chat-scoped policy for the managed runtime.
-    // This auto-approves only the capabilities native chat needs.
-    // Other commands (share, agent, etc.) that need broader capabilities
-    // should use `elastos serve` with operator-configured policy.
-    let policy_dir = data_dir.join("policy");
-    std::fs::create_dir_all(&policy_dir)?;
-    let policy_path = policy_dir.join(policy_file_name);
-    std::fs::write(&policy_path, serde_json::to_string_pretty(&policy)?)?;
-
     // 4. Create log directory
     let log_dir = data_dir.join("logs");
     std::fs::create_dir_all(&log_dir)?;
@@ -1506,7 +1524,6 @@ async fn ensure_managed_runtime(
         .arg("serve")
         .arg("--addr")
         .arg(&managed_addr)
-        .env("ELASTOS_POLICY_FILE", &policy_path)
         .env("ELASTOS_RUNTIME_KIND", runtime_kind)
         .env("ELASTOS_RUNTIME_BINARY_SHA256", &binary_sha256)
         .env("ELASTOS_RUNTIME_POLICY_SHA256", &policy_sha256)
@@ -1602,7 +1619,6 @@ async fn ensure_managed_runtime(
 async fn ensure_managed_runtime(
     _data_dir: &Path,
     _runtime_kind: &str,
-    _policy_file_name: &str,
     _allow_resources: &[&str],
     _surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
@@ -1617,7 +1633,7 @@ async fn ensure_managed_runtime(
 #[tokio::test]
 async fn windows_refuses_managed_runtime_before_start() {
     let temp = tempfile::tempdir().unwrap();
-    let error = ensure_managed_runtime(temp.path(), "test", "policy.json", &[], "test")
+    let error = ensure_managed_runtime(temp.path(), "test", &[], "test")
         .await
         .err()
         .unwrap();
@@ -1677,7 +1693,6 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
     let error = ensure_managed_runtime(
         &fixture.data,
         "managed-home",
-        "home-auto.json",
         &["localhost://Users/*"],
         "home",
     )
@@ -1788,8 +1803,7 @@ async fn reuse_makes_no_private_copy() {
     let result = ensure_managed_runtime(
         &fixture.data,
         RUNTIME_KIND_MANAGED_HOME,
-        "home-auto.json",
-        allow,
+        managed_home_allow_resources(),
         "home",
     )
     .await;

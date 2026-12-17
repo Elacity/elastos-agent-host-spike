@@ -73,10 +73,6 @@ const PLATFORM_LAYERS: &[(&str, &str)] = &[
         "Carrier",
         "The network between ElastOS homes for elastos:// discovery, messaging, and content exchange.",
     ),
-    (
-        "Home Session",
-        "Internal return-home and approval plumbing. Usually invisible to the user.",
-    ),
 ];
 
 const SYSTEM_SERVICES: &[SystemServiceSpec] = &[
@@ -553,8 +549,6 @@ struct SessionAccess {
     client: reqwest::Client,
     api_url: String,
     client_token: String,
-    read_cap: String,
-    write_cap: String,
 }
 
 struct SessionCleanup {
@@ -663,10 +657,9 @@ async fn run_managed_dashboard() -> anyhow::Result<()> {
     let client = elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
-    let tokens = runtime_control::attach_to_runtime(&coords).await?;
+    let shell = attach_status_shell(&client, &coords).await?;
     let session = create_session(&data_dir)?;
-    let access =
-        create_session_access(&client, &coords.api_url, &tokens.client_token, &session).await?;
+    let access = create_session_access(&client, &coords.api_url, &shell);
     let _cleanup = SessionCleanup {
         path: session.path.clone(),
     };
@@ -696,8 +689,7 @@ async fn run_managed_dashboard() -> anyhow::Result<()> {
                 let _ = write_snapshot(&updater_access, &updater_session, &next_snapshot).await;
             }
         });
-        let capsule_result =
-            run_home_capsule(&data_dir, &coords.api_url, &tokens.client_token, &session).await;
+        let capsule_result = run_home_capsule(&data_dir, &access, &session).await;
         let _ = stop_tx.send(true);
         let _ = updater.await;
         capsule_result?;
@@ -1595,27 +1587,12 @@ fn create_session(data_dir: &Path) -> anyhow::Result<HomeSession> {
     Ok(HomeSession { uri_root, path })
 }
 
-async fn create_session_access(
-    client: &reqwest::Client,
-    api_url: &str,
-    client_token: &str,
-    session: &HomeSession,
-) -> anyhow::Result<SessionAccess> {
-    let session_scope = format!("{}/*", session.uri_root.trim_end_matches('/'));
-    let read_cap =
-        crate::request_attached_capability(client, api_url, client_token, &session_scope, "read")
-            .await?;
-    let write_cap =
-        crate::request_attached_capability(client, api_url, client_token, &session_scope, "write")
-            .await?;
-
-    Ok(SessionAccess {
+fn create_session_access(client: &reqwest::Client, api_url: &str, shell: &str) -> SessionAccess {
+    SessionAccess {
         client: client.clone(),
-        api_url: api_url.to_string(),
-        client_token: client_token.to_string(),
-        read_cap,
-        write_cap,
-    })
+        api_url: api_url.into(),
+        client_token: shell.into(),
+    }
 }
 
 async fn write_snapshot(
@@ -1659,14 +1636,60 @@ async fn read_intent(
     Ok(Some(intent))
 }
 
+// Keep the attach bearer in Home. The renderer can only read its snapshot
+// and write its intent, even if it asks for another provider or path.
 async fn run_home_capsule(
     data_dir: &Path,
-    api_url: &str,
-    client_token: &str,
+    access: &SessionAccess,
     session: &HomeSession,
 ) -> anyhow::Result<()> {
-    run_home_cli_renderer(data_dir, api_url, client_token, session)?;
-    Ok(())
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    let app = renderer_router(access.clone(), session.uri_root.clone(), &token);
+    let (dir, session) = (data_dir.to_owned(), session.clone());
+    tokio::select! {
+        result = async { axum::serve(listener, app).await } => result.context("Home renderer connection ended"),
+        result = tokio::task::spawn_blocking(move || run_home_cli_renderer(&dir, &url, &token, &session)) => result?,
+    }
+}
+
+fn renderer_router(access: SessionAccess, root: String, token: &str) -> axum::Router {
+    use axum::{
+        extract::{Path as Op, State},
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use serde_json::Value;
+    type Bridge = (SessionAccess, String, String);
+    async fn renderer_io(
+        State((access, root, bearer)): State<Bridge>,
+        Op(op): Op<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some(&bearer) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let path = match op.as_str() {
+            "read" => format!("{root}/snapshot.json"),
+            "write" => format!("{root}/intent.json"),
+            _ => return Err(StatusCode::FORBIDDEN),
+        };
+        if body["path"] != path {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let request = serde_json::json!({"path":path,"content":body["content"],"append":false});
+        let (api, shell) = (&access.api_url, &access.client_token);
+        provider_call(&access.client, api, shell, "localhost", &op, &request)
+            .await
+            .map(Json)
+            .map_err(|_| StatusCode::BAD_GATEWAY)
+    }
+    Router::new()
+        .route("/api/provider/localhost/:op", post(renderer_io))
+        .with_state((access, root, format!("Bearer {token}")))
 }
 
 fn run_home_cli_renderer(
@@ -2546,20 +2569,9 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
         status.running_capsules = capsules;
     }
 
-    if let Ok(peer_cap) = crate::request_attached_capability(
-        &client,
-        &coords.api_url,
-        &client_token,
-        "elastos://peer/*",
-        "message",
-    )
-    .await
-    {
-        status.peer_count = fetch_peer_count(&client, &coords.api_url, &client_token, &peer_cap)
-            .await
-            .ok();
-    }
-
+    status.peer_count = fetch_peer_count(&client, &coords.api_url, &client_token)
+        .await
+        .ok();
     detach_status_shell(&client, &coords.api_url, &client_token).await;
     status
 }
@@ -2806,13 +2818,11 @@ async fn fetch_peer_count(
     client: &reqwest::Client,
     api_url: &str,
     client_token: &str,
-    peer_cap: &str,
 ) -> anyhow::Result<usize> {
     let body = provider_call(
         client,
         api_url,
         client_token,
-        peer_cap,
         "peer",
         "list_peers",
         &serde_json::json!({}),
@@ -2831,7 +2841,6 @@ async fn provider_call(
     client: &reqwest::Client,
     api_url: &str,
     client_token: &str,
-    cap_token: &str,
     scheme: &str,
     op: &str,
     body: &serde_json::Value,
@@ -2839,7 +2848,6 @@ async fn provider_call(
     let resp = client
         .post(format!("{}/api/provider/{}/{}", api_url, scheme, op))
         .header("Authorization", format!("Bearer {}", client_token))
-        .header("X-Capability-Token", cap_token)
         .json(body)
         .send()
         .await?;
@@ -2856,7 +2864,6 @@ async fn localhost_exists(access: &SessionAccess, path: &str) -> anyhow::Result<
         &access.client,
         &access.api_url,
         &access.client_token,
-        &access.read_cap,
         "localhost",
         "exists",
         &serde_json::json!({
@@ -2876,7 +2883,6 @@ async fn read_localhost_file(access: &SessionAccess, path: &str) -> anyhow::Resu
         &access.client,
         &access.api_url,
         &access.client_token,
-        &access.read_cap,
         "localhost",
         "read",
         &serde_json::json!({
@@ -2913,7 +2919,6 @@ async fn write_localhost_file(
         &access.client,
         &access.api_url,
         &access.client_token,
-        &access.write_cap,
         "localhost",
         "write",
         &serde_json::json!({
@@ -5379,7 +5384,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Home session only holds read and write authority, so consuming an
+    /// The renderer reads snapshots and writes intents. Consuming an
     /// intent must never need delete (it used to quit Home with 403 Forbidden
     /// after the first action).
     #[tokio::test]
@@ -5389,13 +5394,17 @@ pub(crate) mod tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         use tokio::sync::Mutex;
+        use tower::ServiceExt;
 
         type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
         async fn localhost(
             State(files): State<Files>,
             AxumPath(op): AxumPath<String>,
+            headers: axum::http::HeaderMap,
             axum::Json(body): axum::Json<serde_json::Value>,
         ) -> (StatusCode, axum::Json<serde_json::Value>) {
+            assert_eq!(headers["authorization"], "Bearer host");
+            assert!(!headers.contains_key("X-Capability-Token"));
             let path = body["path"].as_str().unwrap_or_default().to_string();
             let mut files = files.lock().await;
             match op.as_str() {
@@ -5440,24 +5449,23 @@ pub(crate) mod tests {
             uri_root: "localhost://Local/Shared/Home/sessions/test".to_string(),
             path: temp.path().to_path_buf(),
         };
-        let access = SessionAccess {
-            client: reqwest::Client::new(),
-            api_url: format!("http://{addr}"),
-            client_token: "client".to_string(),
-            read_cap: "read".to_string(),
-            write_cap: "write".to_string(),
-        };
+        assert!(!temp.path().join("bin/shell").exists());
+        let access =
+            create_session_access(&reqwest::Client::new(), &format!("http://{addr}"), "host");
         let intent_path = format!("{}/intent.json", session.uri_root);
 
         clear_intent(&access, &session).await.unwrap();
         for action in ["refresh", "open-settings"] {
-            write_localhost_file(
-                &access,
-                &intent_path,
-                serde_json::to_vec(&serde_json::json!({ "action": action })).unwrap(),
-            )
-            .await
-            .unwrap();
+            let router = renderer_router(access.clone(), session.uri_root.clone(), "renderer");
+            let content = serde_json::to_vec(&serde_json::json!({"action":action})).unwrap();
+            let body = serde_json::json!({"path":intent_path,"content":content});
+            let request = axum::http::Request::post("/api/provider/localhost/write")
+                .header("authorization", "Bearer renderer")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let reply = router.oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
             let intent = read_intent(&access, &session).await.unwrap().unwrap();
             assert_eq!(intent.action, action);
             clear_intent(&access, &session).await.unwrap();
@@ -5564,12 +5572,6 @@ pub(crate) mod tests {
                 axum::routing::get(|| async { axum::Json(serde_json::json!({"capsules": []})) }),
             )
             .route(
-                "/api/capability/request",
-                axum::routing::post(|| async {
-                    axum::Json(serde_json::json!({"token": "peer-cap"}))
-                }),
-            )
-            .route(
                 "/api/provider/:scheme/:op",
                 axum::routing::post(
                     move |axum::extract::Path((_, op)): axum::extract::Path<(String, String)>| {
@@ -5611,6 +5613,7 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+        assert!(!temp.path().join("bin/shell").exists());
         let status = gather_runtime_status(temp.path()).await;
         server.abort();
         assert_eq!(status.peer_count, Some(0), "{status:?}");
