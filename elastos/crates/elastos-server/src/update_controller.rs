@@ -2431,6 +2431,21 @@ fn controller_lease_held(_: &Path) -> bool {
     false
 }
 
+/// The retained receipt locates the writer lock even during an interrupted sources rename.
+pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>> {
+    let path = data_dir.join(DIRECTORY).join(RECEIPT);
+    if !path_present(&path)? {
+        return Ok(None);
+    }
+    let receipt: Receipt = read_private_json(&path)?;
+    anyhow::ensure!(
+        receipt.data_dir == fs::canonicalize(data_dir)?,
+        "Controller writer receipt belongs to another data root."
+    );
+    validate_retained_receipt(&receipt)?;
+    Ok(Some(receipt.binary))
+}
+
 /// Controllers through 2.0.2 freeze capsules without their archives. A controller
 /// can own several updates in one session, so use its signed receipt for the version.
 #[cfg(unix)]
@@ -2455,21 +2470,6 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
     );
     validate_retained_receipt(&receipt)?;
     Ok(true)
-}
-
-/// The retained receipt locates the writer lock even during an interrupted sources rename.
-pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>> {
-    let path = data_dir.join(DIRECTORY).join(RECEIPT);
-    if !path_present(&path)? {
-        return Ok(None);
-    }
-    let receipt: Receipt = read_private_json(&path)?;
-    anyhow::ensure!(
-        receipt.data_dir == fs::canonicalize(data_dir)?,
-        "Controller writer receipt belongs to another data root."
-    );
-    validate_retained_receipt(&receipt)?;
-    Ok(Some(receipt.binary))
 }
 
 /// Host preflight keeps the prior receipt's installation while a signed controller repair is pending.
