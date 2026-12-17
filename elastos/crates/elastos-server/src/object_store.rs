@@ -246,7 +246,7 @@ impl LibraryObjectStore for ExistingLibraryStore {
     }
 }
 
-/// Runtime binds a per-request key. This store only reads object files.
+/// Runtime binds a per-request key. This store accesses only object files.
 pub(crate) struct EnvelopeLibraryStore;
 
 const ENVELOPE_STORE: EnvelopeLibraryStore = EnvelopeLibraryStore;
@@ -316,8 +316,24 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        // No lazy protection: a plaintext read stays a plaintext read.
-        self.read(data_dir, authority, uri, path)
+        let Some(key) = self.admit_content(authority)? else {
+            return self.read(data_dir, authority, uri, path);
+        };
+        let store = ObjectStore {
+            data_dir,
+            path,
+            expected: Self::expected(authority, uri),
+        };
+        match store.open_protected() {
+            Ok(file) => file.read(key),
+            Err(err) if err.is::<LegacyPlaintext>() => {
+                let bytes = store.legacy_plaintext()?;
+                store.check_legacy_plaintext(&bytes)?;
+                store.prepare_write(Some(key), &bytes)?.replace()?;
+                Ok(bytes)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn read(
@@ -408,6 +424,22 @@ impl LibraryContext<'_> {
         })
     }
 }
+
+#[derive(Debug)]
+struct LegacyPlaintext(String);
+
+impl std::fmt::Display for LegacyPlaintext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for LegacyPlaintext {}
 
 pub(crate) struct ObjectStore<'a> {
     pub data_dir: &'a Path,
@@ -587,11 +619,7 @@ impl ObjectStore<'_> {
         let damage = match probe.class {
             PrincipalRootObjectFileClass::Plaintext
             | PrincipalRootObjectFileClass::UnconfirmedPlaintext => {
-                anyhow::bail!(
-                    "{}: {}",
-                    auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
-                    auth::printable_text(self.expected.object_uri)
-                );
+                return Err(LegacyPlaintext(auth::printable_text(self.expected.object_uri)).into());
             }
             PrincipalRootObjectFileClass::Envelope => auth::PrincipalRootObjectDamage::FailedCheck,
             PrincipalRootObjectFileClass::Damaged(damage) => damage,

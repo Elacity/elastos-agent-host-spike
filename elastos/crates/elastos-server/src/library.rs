@@ -958,14 +958,24 @@ pub fn bind_object_bridge(
 ) -> Result<(), elastos_runtime::provider::bridge::BridgeError> {
     use elastos_runtime::provider::bridge::BridgeError;
     let dir = data_dir.to_owned();
-    let admit = move |line: String| {
-        object_line(&dir, &line)
-            .map(|line| Box::new(line) as elastos_runtime::provider::bridge::ObjectLine)
-            .map_err(|e| provider_error_from("library_error", &e).to_string())
-    };
     bridge
         .object_admission
-        .set(Arc::new(admit))
+        .set(Arc::new(move |line, send, done| {
+            // Even a list can encrypt a legacy file. This blocking worker owns
+            // the same Home lock as protection activation for the whole exchange.
+            let result = crate::auth::PrincipalRootObjectMutation::acquire(&dir)
+                .and_then(|guard| Ok((guard, object_line(&dir, &line)?)));
+            match result {
+                Ok((_guard, wire)) => {
+                    if send.send(Ok(Box::new(wire))).is_ok() {
+                        let _ = done.blocking_recv();
+                    }
+                }
+                Err(e) => {
+                    let _ = send.send(Err(provider_error_from("library_error", &e).to_string()));
+                }
+            }
+        }))
         .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
 }
 
@@ -1359,7 +1369,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             ))
             .await
         }
-        request => match registry.send_raw("object", raw).await {
+        request => match dispatch_object(registry, raw, &request).await {
             Ok(mut reply) => {
                 fill_fenced_library_fields(&data_dir, &mut reply);
                 return reply;
@@ -1377,14 +1387,8 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
     }
 }
 
-/// A file operation that moves or checks publication records (rename, move,
-/// trash, restore, delete) runs under `PUBLICATIONS`, so a publish never
-/// writes a record for a file that moved meanwhile.
-async fn handle_library_request_serialized(
-    data_dir: PathBuf,
-    request: ObjectProviderRequest,
-) -> anyhow::Result<Value> {
-    let touches_records = matches!(
+fn touches_records(request: &ObjectProviderRequest) -> bool {
+    matches!(
         request,
         ObjectProviderRequest::Rename { .. }
             | ObjectProviderRequest::Move { .. }
@@ -1392,15 +1396,60 @@ async fn handle_library_request_serialized(
             | ObjectProviderRequest::Restore { .. }
             | ObjectProviderRequest::DeletePermanently { .. }
             | ObjectProviderRequest::EmptyTrash { .. }
-    );
-    let _serialized = match touches_records {
-        true => Some(PUBLICATIONS.lock().await),
-        false => None,
+    )
+}
+
+// An in-process ObjectProvider can also be registered. Its direct callers
+// take this same lock, but a forwarded call already holds it.
+tokio::task_local! {
+    static FORWARDED_PUBLICATION: ();
+}
+
+async fn dispatch_object(
+    registry: Arc<ProviderRegistry>,
+    raw: &Value,
+    request: &ObjectProviderRequest,
+) -> Result<Value, ProviderError> {
+    if !touches_records(request) {
+        return registry.send_raw("object", raw).await;
+    }
+    let guard = PUBLICATIONS.lock().await;
+    let raw = raw.clone();
+    // The pipe drains after caller cancellation. Keep the publication
+    // record reserved until send_raw has also received that reply.
+    let fence = elastos_runtime::provider::dispatch::DispatchFence::current();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let call = FORWARDED_PUBLICATION.scope((), registry.send_raw("object", &raw));
+        match fence {
+            Some(fence) => fence.scope(call).await,
+            None => call.await,
+        }
+    })
+    .await
+    .map_err(|err| ProviderError::Provider(err.to_string()))?
+}
+
+/// A file operation that moves or checks publication records (rename, move,
+/// trash, restore, delete) runs under `PUBLICATIONS`, so a publish never
+/// writes a record for a file that moved meanwhile.
+async fn handle_library_request_serialized(
+    data_dir: PathBuf,
+    request: ObjectProviderRequest,
+) -> anyhow::Result<Value> {
+    let serialized = if touches_records(&request) && FORWARDED_PUBLICATION.try_with(|_| ()).is_err()
+    {
+        Some(PUBLICATIONS.lock().await)
+    } else {
+        None
     };
-    tokio::task::spawn_blocking(move || handle_library_request(&data_dir, request))
-        .await
-        .map_err(|err| anyhow!("object provider task failed: {err}"))
-        .and_then(|result| result)
+    tokio::task::spawn_blocking(move || {
+        let _serialized = serialized;
+        handle_library_request(&data_dir, request)
+    })
+    .await
+    .map_err(|err| anyhow!("object provider task failed: {err}"))
+    .and_then(|result| result)
 }
 
 async fn handle_library_webspace_request(

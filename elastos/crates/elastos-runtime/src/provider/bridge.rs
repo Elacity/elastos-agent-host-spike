@@ -136,7 +136,12 @@ pub struct ProviderBridge {
 /// The server owns the request line and can wipe it after the pipe write.
 /// An admission refusal supplies a local reply instead of a line to send.
 pub type ObjectLine = Box<dyn std::ops::Deref<Target = String> + Send>;
-pub type ObjectAdmission = dyn Fn(String) -> Result<ObjectLine, String> + Send + Sync;
+pub type ObjectAdmission = dyn Fn(
+        String,
+        tokio::sync::oneshot::Sender<Result<ObjectLine, String>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) + Send
+    + Sync;
 
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
@@ -2974,10 +2979,17 @@ impl ProviderBridge {
                 if action_traced {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
+                // Keep admission through the reply, even if the caller leaves.
+                // The sensitive line itself still drops just after the write.
+                let _object_guard;
                 if let Some(admit) = admission.filter(|_| op != "shutdown") {
-                    let line = match tokio::task::spawn_blocking(move || admit(json)).await
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    let done;
+                    (_object_guard, done) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || admit(json, send, done));
+                    let line = match receive.await
                         .map_err(|err| BridgeError::TaskJoin(err.to_string()))? {
-                        Ok(line) => line,
+                        Ok(admitted) => admitted,
                         Err(reply) => return Ok(reply),
                     };
                     io.writer.write_all(line.as_bytes()).await.map_err(BridgeError::Io)?;

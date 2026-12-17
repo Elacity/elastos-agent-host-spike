@@ -1582,3 +1582,56 @@ fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
     }
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
+
+#[tokio::test]
+async fn confined_rename_waits_for_publication_before_dispatch() {
+    let c = coordinator().await;
+    c.registry
+        .register_sub_provider("object", c.content.clone())
+        .await
+        .unwrap();
+    let request =
+        json!({"op":"rename","principal_id":r4_fixture::ID,"uri":c.uri,"name":"renamed.txt"});
+    let guard = PUBLICATIONS.lock().await;
+    let reply = handle_object_provider_runtime_request(c.path(), c.registry.clone(), &request);
+    tokio::pin!(reply);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut reply)
+            .await
+            .is_err()
+    );
+    assert!(c.requests("rename").is_empty());
+    drop(guard);
+    assert_eq!(reply.await["status"], "ok");
+    assert_eq!(c.requests("rename").len(), 1);
+    let fence = elastos_runtime::provider::dispatch::DispatchFence::new(|| Ok(()));
+    fence.revoke().await;
+    let refused = fence
+        .scope(handle_object_provider_runtime_request(
+            c.path(),
+            c.registry.clone(),
+            &request,
+        ))
+        .await;
+    assert_ne!(refused["status"], "ok");
+    assert_eq!(c.requests("rename").len(), 1);
+}
+
+#[tokio::test]
+async fn publication_guard_is_shared_with_a_registered_local_store() {
+    let c = coordinator().await;
+    let local = ObjectProvider::new(c.path().to_owned(), Arc::downgrade(&c.registry));
+    c.registry
+        .register_sub_provider("object", Arc::new(local))
+        .await
+        .unwrap();
+    let request =
+        json!({"op":"rename","principal_id":r4_fixture::ID,"uri":c.uri,"name":"renamed.txt"});
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handle_object_provider_runtime_request(c.path(), c.registry.clone(), &request),
+    )
+    .await
+    .expect("registered store must share the caller's publication guard");
+    assert_eq!(reply["status"], "ok", "{reply}");
+}

@@ -76,7 +76,7 @@ pub enum SecurityCommand {
     WrapKeys,
 }
 
-pub fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = cmd;
@@ -85,49 +85,45 @@ pub fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let data_dir = elastos_server::sources::default_data_dir();
-        match cmd {
-            SecurityCommand::Status => security_status(&data_dir),
-            SecurityCommand::Lock => security_lock(&data_dir),
-            SecurityCommand::Unlock | SecurityCommand::WrapKeys => security_unlock(&data_dir),
-        }
+        let (action, passphrase) = match cmd {
+            SecurityCommand::Status => ("status", Default::default()),
+            SecurityCommand::Lock => ("lock", Default::default()),
+            SecurityCommand::Unlock | SecurityCommand::WrapKeys => {
+                ("unlock", read_home_passphrase()?)
+            }
+        };
+        let open = elastos_server::runtime_control::gateway_security(&data_dir, action, passphrase)
+            .await?;
+        println!(
+            "Home archive key is {}.",
+            if open { "unlocked" } else { "locked" }
+        );
+        Ok(())
     }
-}
-
-#[cfg(unix)]
-fn security_status(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    if elastos_server::HomeKeyVault::is_unlocked(data_dir) {
-        println!("Home archive key is unlocked.");
-    } else {
-        println!("Home archive key is locked.");
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn security_lock(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    elastos_server::HomeKeyVault::lock(data_dir);
-    println!("Home archive key is locked.");
-    Ok(())
-}
-
-#[cfg(unix)]
-fn security_unlock(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let passphrase = read_home_passphrase()?;
-    elastos_server::HomeKeyVault::unlock_home(data_dir, passphrase)?;
-    println!("Home archive key is unlocked.");
-    Ok(())
 }
 
 #[cfg(unix)]
 fn read_home_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
-    use std::io::{BufRead, Write};
-    use zeroize::Zeroize;
-
-    eprint!("Type the Home passphrase, then press Enter: ");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    let passphrase = zeroize::Zeroizing::new(line.trim().to_owned());
-    line.zeroize();
-    Ok(passphrase)
+    use std::io::{BufRead, IsTerminal, Read, Write};
+    let stdin = std::io::stdin();
+    let guard = if stdin.is_terminal() {
+        let guard = elastos_server::runtime_control::hide_stdin_echo()
+            .ok_or_else(|| anyhow::anyhow!("Could not disable terminal echo."))?;
+        eprint!("Type the Home passphrase, then press Enter: ");
+        std::io::stderr().flush()?;
+        Some(guard)
+    } else {
+        None
+    };
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(4097));
+    stdin.lock().take(4097).read_line(&mut line)?;
+    if guard.is_some() {
+        eprintln!();
+    }
+    anyhow::ensure!(line.len() <= 4096, "Home passphrase is too long");
+    anyhow::ensure!(
+        line.trim().chars().count() >= 12,
+        "use at least 12 characters"
+    );
+    Ok(line)
 }

@@ -447,7 +447,7 @@ struct SavedTermios(libc::termios);
 struct SavedTermios;
 
 #[cfg(unix)]
-fn enable_host_raw_mode() -> Option<SavedTermios> {
+fn set_stdin_mode(configure: impl FnOnce(&mut libc::termios)) -> Option<SavedTermios> {
     unsafe {
         let mut original: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
@@ -457,6 +457,24 @@ fn enable_host_raw_mode() -> Option<SavedTermios> {
         let saved = SavedTermios(original);
         let mut raw = original;
 
+        configure(&mut raw);
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+            return None;
+        }
+
+        Some(saved)
+    }
+}
+
+#[cfg(unix)]
+pub fn hide_stdin_echo() -> Option<TermiosGuard> {
+    set_stdin_mode(|mode| mode.c_lflag &= !(libc::ECHO | libc::ECHONL))
+        .map(|saved| TermiosGuard(Some(saved)))
+}
+
+#[cfg(unix)]
+fn enable_host_raw_mode() -> Option<SavedTermios> {
+    set_stdin_mode(|raw| {
         raw.c_iflag &= !(libc::ICRNL
             | libc::IXON
             | libc::BRKINT
@@ -473,13 +491,7 @@ fn enable_host_raw_mode() -> Option<SavedTermios> {
         raw.c_cflag |= libc::CS8;
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
-
-        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-            return None;
-        }
-
-        Some(saved)
-    }
+    })
 }
 
 #[cfg(windows)]
@@ -1188,6 +1200,55 @@ pub async fn operator_runtime_staleness_reason(
     }
 
     Ok(None)
+}
+
+/// Connect only to the live gateway that published this Home's private
+/// coordinates. Use one shell session, with proxy and redirect handling off.
+#[cfg(unix)]
+pub async fn gateway_security(
+    dir: &Path,
+    action: &str,
+    passphrase: zeroize::Zeroizing<String>,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        matches!(action, "unlock" | "lock" | "status"),
+        "Unknown security command"
+    );
+    let path = gateway_runtime_coord_path(dir);
+    let coords = read_private_runtime_coords(&path)
+        .filter(|c| {
+            c.is_gateway_runtime()
+                && !c.attach_secret.is_empty()
+                && pid_is_alive(c.pid)
+                && !c.process_start.is_empty()
+                && crate::update_controller::child::process_start(c.pid).as_ref()
+                    == Some(&c.process_start)
+        })
+        .ok_or_else(|| anyhow::anyhow!("Start Home before using elastos security."))?;
+    let base = LoopbackHttpBaseUrl::parse(&coords.api_url)?;
+    let client = crate::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let token = call_attach(&client, &base, &coords.attach_secret, "shell")
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not attach to Home."))?;
+    anyhow::ensure!(
+        read_private_runtime_coords(&path).as_ref() == Some(&coords),
+        "Home restarted. Try again."
+    );
+    let response = client
+        .post(base.join(&format!("/api/security/{action}"))?)
+        .bearer_auth(token)
+        .body(passphrase.as_bytes().to_vec())
+        .send()
+        .await?;
+    anyhow::ensure!(
+        response.status() != reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "Home could not open the archive key. Check the passphrase and key file."
+    );
+    Ok(response.error_for_status()?.json().await?)
 }
 
 async fn call_attach(

@@ -621,6 +621,10 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
                 )?;
                 envelope.validate_structure()?;
             } else if let Some(path) = &key.legacy_path {
+                ensure_regular_auth_parent(
+                    data_dir,
+                    path.parent().context("missing Auth directory")?,
+                )?;
                 validate_legacy_archive_metadata(path)?;
             }
             if key.locked {
@@ -639,7 +643,7 @@ fn validate_legacy_archive_metadata(path: &Path) -> anyhow::Result<()> {
     let uid = nix::unistd::Uid::effective().as_raw();
     let mode = crate::auth_state_files::check_secret_key_metadata(&metadata, uid)?;
     anyhow::ensure!(
-        mode == 0o600,
+        matches!(mode, 0o600 | 0o644),
         "Check ownership of {} and set permissions to 0600",
         path.display()
     );
@@ -963,13 +967,41 @@ mod locked_startup {
     }
 
     #[test]
+    fn legacy_startup_rejects_a_linked_auth_directory() -> anyhow::Result<()> {
+        let (home, _, _) = legacy_protected_home()?;
+        let key = recovery_archive_key_path(home.path())?;
+        let auth = key.parent().unwrap();
+        let moved = home.path().join("other");
+        std::fs::rename(auth, &moved)?;
+        std::os::unix::fs::symlink(&moved, auth)?;
+        assert!(readiness_scan_mode(home.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_startup_defers_mode_repair_until_unlock() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, _, _) = legacy_protected_home()?;
+        let dir = home.path();
+        let key = recovery_archive_key_path(dir)?;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        verify_ready_after_prepare(dir)?;
+        assert_eq!(key.metadata()?.permissions().mode() & 0o777, 0o644);
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        HomeKeyVault::unlock_for_test(dir)?;
+        assert!(!key.exists() && key.with_extension("key.enc").is_file());
+        HomeKeyVault::lock(dir);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_locked_home_rejects_a_loose_archive_key() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         let (home, _, _) = legacy_protected_home()?;
         let dir = home.path();
         let plain = recovery_archive_key_path(dir)?;
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o666))?;
         let error = verify_ready_after_prepare(dir).expect_err("loose legacy key");
         assert!(error.to_string().contains("0600"), "{error}");
         assert!(!HomeKeyVault::is_unlocked(dir));
@@ -1173,4 +1205,45 @@ mod locked_startup {
         assert!(ready.is_err());
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn object_write_keeps_activation_out_until_pipe_reply() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let id = super::r4_fixture::ID;
+    super::r4_fixture::store(dir, PrincipalKind::Human);
+    let root = ResolvedPrincipalRoot::resolve(dir, dir, id).unwrap();
+    let request = serde_json::json!({"op":"write", "principal_id":id,
+        "uri":format!("{}/Documents/new.txt", root.localhost_root()), "data":"bmV3"});
+    let (client, helper) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(client);
+    let bridge = elastos_runtime::provider::ProviderBridge::from_io(BufReader::new(reader), writer);
+    crate::library::bind_object_bridge(&bridge, dir).unwrap();
+    let caller = tokio::spawn(async move { bridge.send_raw(&request).await });
+    let mut helper = BufReader::new(helper);
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        helper.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(line.contains("stored_unprotected"), "{line}");
+    caller.abort();
+    let _ = caller.await;
+    let lock = super::principal_root_object_mutation_lock(dir);
+    let held = matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    helper.write_all(b"{}\n").await.unwrap();
+    assert!(held, "the helper has a plaintext write in flight");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while lock.try_lock().is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

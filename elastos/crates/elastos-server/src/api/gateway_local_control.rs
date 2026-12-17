@@ -53,7 +53,8 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
-    let app = gateway_local_control_router(registry, session_registry, attach_secret.clone());
+    let app =
+        gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connections = axum_server::Handle::new();
@@ -130,6 +131,7 @@ impl Drop for GatewayLocalControl {
 }
 
 fn gateway_local_control_router(
+    data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: String,
@@ -145,17 +147,51 @@ fn gateway_local_control_router(
         routes::community_status_router(Some(registry.clone()), session_registry.clone());
     let peer = Router::new()
         .route("/api/provider/peer/get_ticket", post(peer_get_ticket))
+        .with_state(GatewayPeerControlState { registry });
+    #[cfg(unix)]
+    let peer = peer.merge(
+        Router::new()
+            .route("/api/security/:action", post(home_security))
+            .layer(axum::extract::DefaultBodyLimit::max(4096))
+            .with_state(data_dir.to_owned()),
+    );
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    let peer = peer
         .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
             middleware::ApiState { session_registry },
             middleware::auth_middleware,
-        ))
-        .with_state(GatewayPeerControlState { registry });
+        ));
     Router::new()
         .route("/api/health", get(routes::health))
         .merge(community_status)
         .merge(attach)
         .merge(peer)
+}
+
+// Only the private gateway listener has this shell-authenticated route.
+// The gateway owns the Home directory. The caller supplies no path or key.
+#[cfg(unix)]
+async fn home_security(
+    State(dir): State<std::path::PathBuf>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    body: String,
+) -> Result<Json<bool>, StatusCode> {
+    use crate::HomeKeyVault;
+    let phrase = zeroize::Zeroizing::new(body);
+    tokio::task::spawn_blocking(move || {
+        match action.as_str() {
+            "status" if phrase.is_empty() => (),
+            "lock" if phrase.is_empty() => HomeKeyVault::lock(&dir),
+            "unlock" => HomeKeyVault::unlock_home(&dir, phrase)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+        Ok(Json(HomeKeyVault::is_unlocked(&dir)))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 async fn peer_get_ticket(
@@ -181,6 +217,24 @@ async fn peer_get_ticket(
                 "local Carrier Provider get_ticket failed".to_string(),
             )
         })
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(super) async fn test_security_router(dir: &Path) -> (Router, String, String) {
+    use elastos_runtime::session::SessionType;
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+    let client = sessions.create_session(SessionType::Capsule, None).await;
+    let shell = sessions.create_session(SessionType::Shell, None).await;
+    (
+        gateway_local_control_router(
+            dir,
+            Arc::new(ProviderRegistry::new()),
+            sessions,
+            "test".into(),
+        ),
+        client.token,
+        shell.token,
+    )
 }
 
 #[cfg(test)]
