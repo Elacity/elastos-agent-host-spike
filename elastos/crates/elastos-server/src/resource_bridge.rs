@@ -14058,11 +14058,13 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // Home frame read, Documents press, the shared frame press
-                // and submit helper, active-shell token and background image.
-                // Resident frame routes admit an attach shell.
-                ("elastos-server/src/api/gateway_home_system.rs", 5),
-                ("elastos-server/src/api/gateway_home_token.rs", 3),
+                // Active-shell token and background image remain in this file.
+                // Frame read, Documents press, and the shared frame input
+                // helper call require_frame_launch, and that gate calls
+                // require_home_token_context in gateway_home_token.rs.
+                // Resident frame routes still admit one attach shell.
+                ("elastos-server/src/api/gateway_home_system.rs", 2),
+                ("elastos-server/src/api/gateway_home_token.rs", 4),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),
             ]),
@@ -14074,10 +14076,11 @@ fn after() {
         // v2.0.2 sync adds two: the app Wallet authority
         // (`require_app_runtime_wallet_authority`) and the launch-token binding
         // that the wallet sign-in and WalletConnect routes reach past the
-        // front door (`require_home_launch_token_binding`).
+        // front door (`require_home_launch_token_binding`). The frame
+        // principal check fences the carried Home token the same way.
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front

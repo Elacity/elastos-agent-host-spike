@@ -10321,6 +10321,9 @@ async fn test_system_guest_registration_requires_admin_passkey() {
 #[tokio::test]
 async fn system_community_membership_is_home_wide_and_requires_current_owner_authority() {
     let dir = tempfile::tempdir().unwrap();
+    // Owner setup closes the silent device grant. Capture the proofless
+    // context first so the update can still be shown a non-owner token.
+    let local_context = local_home_launch_token_context(dir.path()).unwrap();
     let authority = passkey_authority_with_profile(dir.path(), "owner");
     let port = crate::collaboration_product::test_chat_product_port(
         dir.path(),
@@ -10357,7 +10360,6 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
-    let local_context = local_home_launch_token_context(dir.path()).unwrap();
     let mut denied_tokens = vec![
         sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context),
         projection_launch_token_for_authority_context(dir.path(), PEOPLE_CAPSULE_ID, &authority),
@@ -17332,6 +17334,11 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
         "wrong-app",
     ] {
         let dir = tempfile::tempdir().unwrap();
+        // Owner setup closes the silent device grant. The local arm is the
+        // host's proofless token, so capture that context before the passkey.
+        #[cfg(unix)]
+        let local_context =
+            (kind == "local").then(|| local_home_launch_token_context(dir.path()).unwrap());
         let app = gateway_router(test_state(dir.path()));
         let authority = passkey_authority(dir.path());
         let token = match kind {
@@ -17342,10 +17349,11 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
             #[cfg(not(unix))]
             "local" => continue,
             #[cfg(unix)]
-            "local" => {
-                let local_context = local_home_launch_token_context(dir.path()).unwrap();
-                sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
-            }
+            "local" => sign_direct_launch_for_test(
+                dir.path(),
+                SYSTEM_CAPSULE_ID,
+                local_context.as_ref().unwrap(),
+            ),
             "guest" => {
                 passkey_authority_with_name_role(
                     dir.path(),

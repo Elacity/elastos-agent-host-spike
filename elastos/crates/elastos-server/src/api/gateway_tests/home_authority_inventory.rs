@@ -52,6 +52,8 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_launch_bound_token", (true, "")),
         ("require_home_token", (true, "")),
         ("require_home_token_context", (true, "")),
+        // Frame routes admit the signed-in Home token from the header or the cookie.
+        ("require_frame_launch", (true, "")),
         (
             "require_signed_browser_launch",
             (false, "Browser-only actor list"),
@@ -414,21 +416,21 @@ fn rows() -> Vec<AuthorityRow> {
         row(
             HOME_SYSTEM,
             "home_v2_frame",
-            "require_home_token_context",
+            "require_frame_launch",
             1,
             "home-own: /api/apps/home/frame admits the signed-in caller's Home token, including a Guest, and returns that principal's frame; /api/residents/frame admits one attach shell on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,
             "home_v2_press",
-            "require_home_token_context",
+            "require_frame_launch",
             1,
             "home-own: /api/apps/home/press admits the signed-in caller's Home token, including a Guest, before reading the body; /api/residents/press uses the bound attach-shell principal on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,
             "forward_frame_input",
-            "require_home_token_context",
+            "require_frame_launch",
             1,
             "home-own: Home sends the verified principal's frame input through its managed Runtime attach shell",
         ),
