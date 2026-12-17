@@ -7654,6 +7654,7 @@ pub(crate) mod tests {
         assert_eq!(
             fields,
             [
+                "admitted_cid",
                 "capsule_args",
                 "guest_payload",
                 "interactive",
@@ -9452,6 +9453,34 @@ pub(crate) mod tests {
             .unwrap();
         let response = task.await.unwrap().expect("the bridge answers");
         assert_eq!(response["response"]["message"], "test done");
+    }
+
+    #[tokio::test]
+    async fn numbered_exit_refuses_invoke_and_capability_before_dispatch() {
+        let ctx = Some(bridge_context());
+        for scheme in ["exit:01-02", "EXIT:01-02"] {
+            let uri = format!("elastos://{scheme}/open_stream");
+            for (kind, expected) in [
+                ("resource_invoke", "invalid_resource_invoke"),
+                ("request_capability", "system_backend_denied"),
+            ] {
+                let line = serde_json::json!({"id":8,"request":{"type":kind,"uri":uri,
+                    "resource":uri,"operation":"open_stream","action":"execute"}})
+                .to_string();
+                let reply = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    handle_request(&line, &ctx),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(reply["response"]["code"], expected, "{reply}");
+                assert!(reply["response"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("system backends"));
+            }
+        }
     }
 
     #[tokio::test]

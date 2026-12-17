@@ -33,17 +33,28 @@ pub fn is_supported_resource_scheme(uri: &str) -> bool {
     uri.starts_with("elastos://") || uri.starts_with("localhost://")
 }
 
+pub fn is_numbered_exit_scheme(scheme: &str) -> bool {
+    scheme
+        .split_once(':')
+        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("exit"))
+}
+
 pub fn is_system_only_backend_resource(uri: &str) -> bool {
     let Some(rest) = uri.strip_prefix("elastos://") else {
         return false;
     };
 
+    let name = rest.split(['/', '?', '#']).next();
+    if name.is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case("exit") || is_numbered_exit_scheme(scheme)
+    }) {
+        return true;
+    }
     matches!(
-        rest.split(['/', '?', '#']).next(),
+        name,
         Some(
             "elacity"
                 | "elacity-sdk"
-                | "exit"
                 | "net"
                 | "gateway"
                 | "ipfs"

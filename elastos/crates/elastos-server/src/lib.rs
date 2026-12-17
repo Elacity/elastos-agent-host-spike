@@ -139,6 +139,9 @@ pub mod room_service;
 pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[path = "server_infra/home_startup.rs"]
+mod server_infra;
 pub mod setup;
 pub mod shares;
 pub mod signature_envelope;
