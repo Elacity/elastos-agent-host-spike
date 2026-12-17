@@ -643,10 +643,6 @@ pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> any
         return Ok(());
     }
 
-    run_managed_dashboard().await
-}
-
-async fn run_managed_dashboard() -> anyhow::Result<()> {
     install_gateway_terminal_parent_watchdog();
     let data_dir = default_data_dir();
     let _logging_guard = LoggingSuppressionGuard::enter();
@@ -654,15 +650,44 @@ async fn run_managed_dashboard() -> anyhow::Result<()> {
     let coords_override = data_dir.join("home-runtime-coords.json");
     std::env::set_var("ELASTOS_RUNTIME_COORDS_FILE", &coords_override);
     let coords = runtime_control::ensure_runtime_for_home(&data_dir).await?;
+    run_managed_dashboard(
+        data_dir,
+        coords,
+        reqwest::RequestBuilder::send,
+        dashboard_loop,
+    )
+    .await
+}
+
+async fn run_managed_dashboard(
+    data_dir: PathBuf,
+    coords: runtime_control::RuntimeCoords,
+    send: impl AsyncFnOnce(reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response>,
+    dashboard: impl AsyncFnOnce(
+        PathBuf,
+        runtime_control::RuntimeCoords,
+        SessionAccess,
+        HomeSession,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let client = elastos_server::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
-    let shell = attach_status_shell(&client, &coords).await?;
+    let shell = attach_status_shell_with(&client, &coords, send).await?;
     let session = create_session(&data_dir)?;
     let access = create_session_access(&client, &coords.api_url, &shell);
     let _cleanup = SessionCleanup {
         path: session.path.clone(),
     };
+    dashboard(data_dir, coords, access, session).await
+}
+
+async fn dashboard_loop(
+    data_dir: PathBuf,
+    coords: runtime_control::RuntimeCoords,
+    access: SessionAccess,
+    session: HomeSession,
+) -> anyhow::Result<()> {
     let mut notice = None;
 
     loop {
@@ -2755,14 +2780,21 @@ async fn attach_status_shell(
     client: &reqwest::Client,
     coords: &runtime_control::RuntimeCoords,
 ) -> anyhow::Result<String> {
-    let resp = client
+    attach_status_shell_with(client, coords, reqwest::RequestBuilder::send).await
+}
+
+async fn attach_status_shell_with(
+    client: &reqwest::Client,
+    coords: &runtime_control::RuntimeCoords,
+    send: impl AsyncFnOnce(reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response>,
+) -> anyhow::Result<String> {
+    let request = client
         .post(format!("{}/api/auth/attach", coords.api_url))
         .json(&serde_json::json!({
             "secret": coords.attach_secret,
             "scope": "shell",
-        }))
-        .send()
-        .await?;
+        }));
+    let resp = send(request).await?;
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {
@@ -5394,6 +5426,48 @@ pub(crate) mod tests {
                 ActionReadiness::Blocked(reason) if reason == "unknown action"
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn run_managed_dashboard_without_shell_attaches_only_the_host_session() {
+        let home = tempfile::tempdir().unwrap();
+        let coords = serde_json::from_value(serde_json::json!({
+            "api_url": "http://127.0.0.1:8765", "pid": std::process::id(),
+            "attach_secret": "fixture", "runtime_kind": "managed-home"
+        }))
+        .unwrap();
+        let mut session_path = None;
+        run_managed_dashboard(
+            home.path().to_owned(),
+            coords,
+            async |request| {
+                let request = request.build()?;
+                assert_eq!(request.method(), reqwest::Method::POST);
+                assert_eq!(
+                    request.url().as_str(),
+                    "http://127.0.0.1:8765/api/auth/attach"
+                );
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(
+                    body,
+                    serde_json::json!({"scope":"shell","secret":"fixture"})
+                );
+                Ok(axum::http::Response::new(r#"{"token":"host"}"#).into())
+            },
+            async |dir, coords, access, session| {
+                assert_eq!(dir, home.path());
+                assert!(!dir.join("bin/shell").exists());
+                assert_eq!(access.api_url, coords.api_url);
+                assert_eq!(access.client_token, "host");
+                assert!(session.path.is_dir());
+                session_path = Some(session.path);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!session_path.unwrap().exists());
     }
 
     /// The renderer reads snapshots and writes intents. Consuming an
