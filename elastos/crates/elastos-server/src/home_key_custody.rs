@@ -23,10 +23,7 @@ const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
 #[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 #[test]
 fn macos_keychain_is_available() {
-    // The red result is this assertion. The Unit 4 stub returns Unavailable.
-    // Unit 4 also has no hold_keychain_tests, so this test does not compile
-    // unchanged on that base. The red is the assertion, not a verbatim build.
-    let _serial = crate::home_kek_platform::hold_keychain_tests();
+    let _fixture = crate::home_kek_platform::TestKeychain::new().expect("create test Keychain");
     assert_eq!(probe_platform_kek(), PlatformKekAvailability::Available);
 }
 
@@ -179,41 +176,6 @@ fn accept_stored_backend(backend: &str, kdf_params: Option<&str>) -> Result<()> 
         _ => anyhow::bail!("unsupported Home key backend"),
     }
     Ok(())
-}
-
-#[cfg(all(test, unix, feature = "passphrase-unlock"))]
-pub(crate) struct HomeKekItemGuard {
-    did: String,
-    // Held until drop so Keychain tests cannot interleave on the process-global
-    // prompt flag or the attempt counter. Drop runs while this guard is alive.
-    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
-    _hold: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(all(test, unix, feature = "passphrase-unlock"))]
-impl HomeKekItemGuard {
-    pub(crate) fn arm(dir: &Path) -> Self {
-        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
-        let _hold = crate::home_kek_platform::hold_keychain_tests();
-        let did = elastos_identity::load_existing_did(dir)
-            .ok()
-            .map(|(_, did)| did)
-            .unwrap_or_default();
-        Self {
-            did,
-            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
-            _hold,
-        }
-    }
-}
-
-#[cfg(all(test, unix, feature = "passphrase-unlock"))]
-impl Drop for HomeKekItemGuard {
-    fn drop(&mut self) {
-        if !self.did.is_empty() {
-            crate::home_kek_platform::delete_stored_home_kek_for_test(&self.did);
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -387,7 +349,6 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".to_owned()))?;
     assert!(HomeKeyVault::is_unlocked(dir));
     assert!(

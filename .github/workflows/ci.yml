@@ -642,18 +642,8 @@ jobs:
           fi
 
       - name: macOS Home key module without a login session
-        # Compiles the macOS home_kek_platform module and runs the rows that
-        # need no login session. These Keychain-session rows stay on the
-        # logged-in Mini. The Mac Studio runners have no graphic session:
-        #   home_kek_platform::platform::tests::keychain_prompts_stay_off_only_during_the_call
-        #   home_kek_platform::platform::tests::keychain_round_trip_isolates_homes_and_deletes_on_drop
-        #   home_kek_platform::platform::tests::updated_binary_reads_the_keychain_item_with_prompts_disabled
-        #   home_kek_platform::platform::tests::store_home_key_returns_the_access_replacement_error
-        #   home_kek_platform::platform::tests::stored_home_key_clears_the_partition_stamp
-        #   home_key_custody::macos_keychain_is_available
-        #   auth::recovery_archive_custody::crash_after_pending_envelope_before_keychain_store_still_unlocks
-        #   auth::recovery_archive_custody::crash_after_keychain_store_before_envelope_rename_still_unlocks
-        #   auth::recovery_archive_custody::orphan_keychain_item_without_envelope_still_unlocks
+        # Each storage test creates and removes its own file Keychain.
+        # The signed child reopens its parent's unlocked fixture.
         timeout-minutes: 45
         working-directory: elastos
         env:
@@ -663,13 +653,24 @@ jobs:
           set -euo pipefail
           mkdir -p "$CARGO_TARGET_DIR"
           log="${RUNNER_TEMP}/home-kek-platform-no-session.log"
-          cargo test --locked -p elastos-server --lib -- --test-threads=1 \
-            login_keychain_requires_user_session_and_unlocked_access \
-            object_helper_refuses_probe_and_seal \
-            round_trip_rejects_unavailable_and_static_keys \
-            seal_rejects_invalid_and_noncanonical_dids_before_keychain \
+          cargo test --locked -p elastos-server --lib -- --exact --test-threads=1 \
+            auth::recovery_archive_custody::crash_after_keychain_store_before_envelope_rename_still_unlocks \
+            auth::recovery_archive_custody::crash_after_pending_envelope_before_keychain_store_still_unlocks \
+            auth::recovery_archive_custody::orphan_keychain_item_without_envelope_still_unlocks \
+            home_kek_platform::platform::tests::copied_password_wipes_valid_and_invalid_lengths_before_release \
+            home_kek_platform::platform::tests::keychain_prompts_stay_off_only_during_the_call \
+            home_kek_platform::platform::tests::keychain_round_trip_isolates_homes_and_deletes_on_drop \
+            home_kek_platform::platform::tests::login_keychain_requires_user_session_and_unlocked_access \
+            home_kek_platform::platform::tests::object_helper_refuses_probe_and_seal \
+            home_kek_platform::platform::tests::resume_keeps_prompt_free_decrypt_without_a_partition \
+            home_kek_platform::platform::tests::round_trip_rejects_unavailable_and_static_keys \
+            home_kek_platform::platform::tests::seal_rejects_invalid_and_noncanonical_dids_before_keychain \
+            home_kek_platform::platform::tests::store_home_key_returns_the_access_replacement_error \
+            home_kek_platform::platform::tests::stored_home_key_clears_the_partition_stamp \
+            home_kek_platform::platform::tests::updated_binary_reads_the_keychain_item_with_prompts_disabled \
+            home_key_custody::macos_keychain_is_available \
             | tee "$log"
-          grep -Eq '^test result: ok\. 4 passed; 0 failed;' "$log" \
+          grep -Eq '^test result: ok\. 15 passed; 0 failed;' "$log" \
             || { echo "::error::Home key module selected no test or failed"; exit 1; }
 
   # The lab stand-in is a separate cargo project, outside the elastos workspace.

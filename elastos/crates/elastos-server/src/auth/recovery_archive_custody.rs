@@ -234,7 +234,6 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let plain = super::recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
@@ -297,7 +296,6 @@ fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     unlock("twelve chars")?;
     let original = load_or_create_recovery_archive_key(dir)?;
@@ -315,7 +313,6 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let pending = unlock(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(
@@ -344,7 +341,6 @@ fn object_helper_reads_retained_archive_key() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     load_or_create_recovery_archive_key(dir)?;
     HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
     let status = std::process::Command::new(std::env::current_exe()?)
@@ -390,9 +386,9 @@ fn envelope_paths(dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)
 ))]
 #[test]
 fn crash_after_pending_envelope_before_keychain_store_still_unlocks() -> Result<()> {
+    let _fixture = crate::home_kek_platform::TestKeychain::new()?;
     let (home, did) = keychain_home()?;
     let dir = home.path();
-    let _item = HomeKekItemGuard::arm(dir);
     tests::interrupt_next_seal(SealPoint::Pending);
     let error = HomeKeyVault::unlock_with_kek(dir, MacosKeychainKek)
         .unwrap_err()
@@ -420,9 +416,9 @@ fn crash_after_pending_envelope_before_keychain_store_still_unlocks() -> Result<
 ))]
 #[test]
 fn crash_after_keychain_store_before_envelope_rename_still_unlocks() -> Result<()> {
+    let _fixture = crate::home_kek_platform::TestKeychain::new()?;
     let (home, did) = keychain_home()?;
     let dir = home.path();
-    let _item = HomeKekItemGuard::arm(dir);
     tests::interrupt_next_seal(SealPoint::Stored);
     let error = HomeKeyVault::unlock_with_kek(dir, MacosKeychainKek)
         .unwrap_err()
@@ -450,9 +446,9 @@ fn crash_after_keychain_store_before_envelope_rename_still_unlocks() -> Result<(
 ))]
 #[test]
 fn orphan_keychain_item_without_envelope_still_unlocks() -> Result<()> {
+    let _fixture = crate::home_kek_platform::TestKeychain::new()?;
     let (home, did) = keychain_home()?;
     let dir = home.path();
-    let _item = HomeKekItemGuard::arm(dir);
     let mut key = Key::default();
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
     seal_or_unseal_platform_kek(&did, Some(&key))?;

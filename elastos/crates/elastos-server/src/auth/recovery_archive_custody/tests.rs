@@ -71,7 +71,6 @@ fn check_missing_envelope(migrated: bool) -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     if migrated {
@@ -146,7 +145,6 @@ fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
@@ -250,7 +248,6 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     fs::create_dir_all(plain.parent().unwrap())?;
     let key = b"0123456789abcdef0123456789abcdef";
@@ -287,7 +284,6 @@ fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     unlock_home(dir)?;
     assert!(!plain.exists());
@@ -327,7 +323,6 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     load_or_create_recovery_archive_key(dir)?;
     unlock_home(dir)?;
     HomeKeyVault::lock(dir);
@@ -349,7 +344,6 @@ fn leftover_pending_envelope_promotes_on_unlock() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     let did = elastos_identity::load_or_create_did(dir)?.1;
-    let _item = HomeKekItemGuard::arm(dir);
     let phrase = Zeroizing::new("twelve chars".to_owned());
     let salt = [5; 16];
     let kek = phrase.clone().derive_passphrase_kek(&salt)?;
@@ -373,7 +367,6 @@ fn leftover_partial_envelope_temp_does_not_block_unlock() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    let _item = HomeKekItemGuard::arm(dir);
     let plain = recovery_archive_key_path(dir)?;
     fs::create_dir_all(plain.parent().unwrap())?;
     let enc = plain.with_extension("key.enc");

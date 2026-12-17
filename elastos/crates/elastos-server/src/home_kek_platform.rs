@@ -75,16 +75,11 @@ pub(crate) fn commit_platform_kek(did: &str, key: &Key) -> Result<()> {
     seal_or_unseal_platform_kek(did, Some(key)).map(drop)
 }
 
-#[cfg(all(test, unix, feature = "passphrase-unlock"))]
-pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
-    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
-    platform::delete_stored_home_kek_for_test(did);
-    #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
-    let _ = did;
-}
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
+pub(crate) use platform::TestKeychain;
 
 #[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
-pub(crate) fn hold_keychain_tests() -> std::sync::MutexGuard<'static, ()> {
+fn hold_keychain_tests() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -96,21 +91,21 @@ mod platform {
     use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
     use core_foundation::base::{Boolean, CFRelease, CFTypeRef, TCFType};
     use core_foundation::string::{CFString, CFStringRef};
+    #[cfg(not(test))]
     use nix::unistd::{Uid, User};
     use security_framework::{
         base::Error,
-        os::macos::{
-            access::SecAccess, keychain::SecKeychain, keychain_item::SecKeychainItem,
-            passwords::SecKeychainItemPassword,
-        },
+        os::macos::{access::SecAccess, keychain::SecKeychain, keychain_item::SecKeychainItem},
     };
     use security_framework_sys::base::{
         errSecDuplicateItem, errSecItemNotFound, errSecSuccess, SecAccessRef, SecKeychainAttribute,
         SecKeychainAttributeList, SecKeychainItemRef, SecKeychainRef,
     };
     use security_framework_sys::keychain::{
-        SecKeychainGetUserInteractionAllowed, SecKeychainSetUserInteractionAllowed,
+        SecKeychainFindGenericPassword, SecKeychainGetUserInteractionAllowed,
+        SecKeychainSetUserInteractionAllowed,
     };
+    use security_framework_sys::keychain_item::SecKeychainItemFreeContent;
     #[cfg(test)]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subtle::ConstantTimeEq;
@@ -119,6 +114,7 @@ mod platform {
     // Security.framework's AuthSession.h and SecKeychain.h. The Rust bindings
     // expose file-based password operations but omit these two status queries.
     unsafe extern "C" {
+        #[cfg(not(test))]
         fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
         fn SecKeychainGetStatus(keychain: SecKeychainRef, status: *mut u32) -> i32;
     }
@@ -248,7 +244,8 @@ mod platform {
         open_login_keychain(writing, &refuse_keychain_prompts()?)
     }
 
-    fn open_login_keychain(writing: bool, _quiet: &KeychainPromptGuard) -> Result<SecKeychain> {
+    #[cfg(not(test))]
+    fn keychain_path() -> Result<std::path::PathBuf> {
         let mut attributes = 0;
         // SAFETY: callerSecuritySession is -1. Only the attributes output is requested.
         let result = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut attributes) };
@@ -260,9 +257,14 @@ mod platform {
         // Runtime can set HOME to a data directory. Resolve the OS account instead.
         // Pin reads and inserts to login even if the default Keychain changes.
         let user = User::from_uid(Uid::effective())?.context("missing login account")?;
+        Ok(user.dir.join("Library/Keychains/login.keychain-db"))
+    }
+
+    fn open_login_keychain(writing: bool, _quiet: &KeychainPromptGuard) -> Result<SecKeychain> {
+        let path = keychain_path()?;
         #[cfg(test)]
         note_keychain_attempt();
-        let keychain = SecKeychain::open(user.dir.join("Library/Keychains/login.keychain-db"))?;
+        let keychain = SecKeychain::open(path)?;
         let mut status = 0;
         #[cfg(test)]
         note_keychain_attempt();
@@ -323,7 +325,6 @@ mod platform {
         fn SecKeychainItemSetAccess(item: SecKeychainItemRef, access: SecAccessRef) -> i32;
     }
 
-    #[cfg(test)]
     unsafe extern "C" {
         static kSecACLAuthorizationPartitionID: CFStringRef;
         fn SecACLCopyAuthorizations(acl: CFTypeRef) -> CFArrayRef;
@@ -381,7 +382,7 @@ mod platform {
         Ok(())
     }
 
-    fn access_for_updated_binary() -> Result<SecAccess> {
+    fn default_access() -> Result<SecAccess> {
         let label = CFString::from_static_string("ElastOS Home key");
         let mut raw: SecAccessRef = std::ptr::null_mut();
         let created =
@@ -389,7 +390,12 @@ mod platform {
         if created != errSecSuccess {
             return Err(status_error(created, "cannot create Home key access"));
         }
-        let access = unsafe { SecAccess::wrap_under_create_rule(raw) };
+        ensure!(!raw.is_null(), "missing Home key access");
+        Ok(unsafe { SecAccess::wrap_under_create_rule(raw) })
+    }
+
+    fn access_for_updated_binary() -> Result<SecAccess> {
+        let access = default_access()?;
         allow_any_application(&access, unsafe { kSecACLAuthorizationDecrypt })?;
         Ok(access)
     }
@@ -443,12 +449,14 @@ mod platform {
     // securityd may stamp a partition on insertion. Publish the envelope
     // only after the access replacement and the readback both succeed.
     fn replace_item_access(item: &SecKeychainItem) -> Result<()> {
+        #[cfg(test)]
+        if let Some(status) = ACCESS_STATUS_OVERRIDE.take() {
+            return Err(status_error(status, "cannot set Home key access"));
+        }
         let tightened = access_for_updated_binary()?;
         let replaced = unsafe {
             SecKeychainItemSetAccess(item.as_concrete_TypeRef(), tightened.as_concrete_TypeRef())
         };
-        #[cfg(test)]
-        let replaced = ACCESS_STATUS_OVERRIDE.take().unwrap_or(replaced);
         if replaced != errSecSuccess {
             return Err(status_error(replaced, "cannot set Home key access"));
         }
@@ -466,6 +474,146 @@ mod platform {
         static ACCESS_STATUS_OVERRIDE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     }
 
+    fn copied_access(item: &SecKeychainItem) -> Result<SecAccess> {
+        let mut raw: SecAccessRef = std::ptr::null_mut();
+        let copied = unsafe { SecKeychainItemCopyAccess(item.as_concrete_TypeRef(), &mut raw) };
+        if copied != errSecSuccess {
+            return Err(status_error(copied, "cannot read Home key access"));
+        }
+        ensure!(!raw.is_null(), "missing Home key access");
+        Ok(unsafe { SecAccess::wrap_under_create_rule(raw) })
+    }
+
+    fn has_partition_stamp(access: &SecAccess) -> Result<bool> {
+        let mut all: CFArrayRef = std::ptr::null();
+        let status = unsafe { SecAccessCopyACLList(access.as_concrete_TypeRef(), &mut all) };
+        if status != errSecSuccess {
+            return Err(status_error(status, "cannot list Home key access"));
+        }
+        ensure!(!all.is_null(), "missing access list");
+        // Inspect each authorization, independent of the code signatures
+        // used by the updated-binary test. A failed query is not evidence
+        // that the partition was cleared.
+        use core_foundation::{array::CFArray, base::CFEqual};
+        let entries: CFArray = unsafe { CFArray::wrap_under_create_rule(all) };
+        ensure!(!entries.is_empty(), "empty access list");
+        for entry in entries.get_all_values() {
+            let tags = unsafe { SecACLCopyAuthorizations(entry) };
+            ensure!(!tags.is_null(), "cannot inspect partition authorization");
+            let tags: CFArray = unsafe { CFArray::wrap_under_create_rule(tags) };
+            for tag in tags.get_all_values() {
+                if unsafe { CFEqual(tag, kSecACLAuthorizationPartitionID as CFTypeRef) } != 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    struct CopiedPassword {
+        data: *mut std::ffi::c_void,
+        len: u32,
+        #[cfg(test)]
+        observe_release: Option<unsafe fn(*mut std::ffi::c_void)>,
+    }
+
+    impl CopiedPassword {
+        fn take_key(self) -> Result<Key> {
+            ensure!(!self.data.is_null(), "missing Home key data");
+            // SAFETY: the allocation lives until this owner drops.
+            let bytes = unsafe { std::slice::from_raw_parts(self.data.cast(), self.len as usize) };
+            MacOsKeychainKekBackend::decode(bytes)
+        }
+    }
+
+    impl Drop for CopiedPassword {
+        fn drop(&mut self) {
+            if !self.data.is_null() {
+                // SAFETY: this is the original writable framework allocation.
+                // All read borrows have ended. Wipe even a malformed password.
+                unsafe {
+                    std::slice::from_raw_parts_mut(self.data.cast::<u8>(), self.len as usize)
+                        .zeroize();
+                    #[cfg(test)]
+                    if let Some(observe) = self.observe_release {
+                        return observe(self.data);
+                    }
+                    SecKeychainItemFreeContent(std::ptr::null_mut(), self.data);
+                }
+            }
+        }
+    }
+
+    fn find_password(
+        login: &SecKeychain,
+        service: &str,
+        account: &str,
+    ) -> Result<(CopiedPassword, SecKeychainItem)> {
+        let mut password = CopiedPassword {
+            data: std::ptr::null_mut(),
+            len: 0,
+            #[cfg(test)]
+            observe_release: None,
+        };
+        let mut item = std::ptr::null_mut();
+        // SAFETY: the explicit Keychain, UTF-8 inputs and separate outputs
+        // live through the call. The guard owns any returned password.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                login.as_CFTypeRef(),
+                service.len().try_into()?,
+                service.as_ptr().cast(),
+                account.len().try_into()?,
+                account.as_ptr().cast(),
+                &mut password.len,
+                &mut password.data,
+                &mut item,
+            )
+        };
+        if status != errSecSuccess {
+            return Err(status_error(status, "cannot read Home key"));
+        }
+        ensure!(!item.is_null(), "missing Home key item");
+        Ok((password, unsafe {
+            SecKeychainItem::wrap_under_create_rule(item)
+        }))
+    }
+
+    // A new binary can decrypt a completed item but may lack ChangeACL.
+    // Only repair an interrupted insertion. An inspection error stops recovery.
+    fn repair_access(access: &SecAccess, replace: impl FnOnce() -> Result<()>) -> Result<()> {
+        use core_foundation::array::CFArray;
+        if has_partition_stamp(access)? {
+            return replace();
+        }
+        let list = unsafe {
+            SecAccessCopyMatchingACLList(
+                access.as_concrete_TypeRef(),
+                kSecACLAuthorizationDecrypt as CFTypeRef,
+            )
+        };
+        ensure!(!list.is_null(), "cannot inspect Home key decrypt access");
+        let list: CFArray = unsafe { CFArray::wrap_under_create_rule(list) };
+        for entry in list.get_all_values() {
+            let mut applications = std::ptr::null();
+            let mut description = std::ptr::null();
+            let mut prompt = 0;
+            let status = unsafe {
+                SecACLCopyContents(entry, &mut applications, &mut description, &mut prompt)
+            };
+            let ready = applications.is_null() && prompt & PROMPT_FOR_PASSPHRASE == 0;
+            release_cf(applications as CFTypeRef);
+            release_cf(description as CFTypeRef);
+            if status != errSecSuccess {
+                return Err(status_error(status, "cannot read Home key access"));
+            }
+            if ready {
+                return Ok(());
+            }
+        }
+        replace()
+    }
+
     // The public API always refuses duplicate inserts. Only first-seal
     // recovery under the Auth lock can retry an interrupted ACL change.
     fn finish_store(login: &SecKeychain, service: &str, did: &str, key: &Key) -> Result<()> {
@@ -478,15 +626,15 @@ mod platform {
             }
             #[cfg(test)]
             note_keychain_attempt();
-            let (password, item) = login.find_generic_password(service, did)?;
-            let stored = MacOsKeychainKekBackend::take_key(&password)?;
+            let (password, item) = find_password(login, service, did)?;
+            let stored = password.take_key()?;
             ensure!(bool::from(key.ct_eq(&*stored)), "cannot store Home key");
-            replace_item_access(&item)?;
+            repair_access(&copied_access(&item)?, || replace_item_access(&item))?;
         }
         #[cfg(test)]
         note_keychain_attempt();
-        let (password, _) = login.find_generic_password(service, did)?;
-        let stored = MacOsKeychainKekBackend::take_key(&password)?;
+        let (password, _) = find_password(login, service, did)?;
+        let stored = password.take_key()?;
         ensure!(
             bool::from(key.ct_eq(&*stored)),
             "Home key verification failed"
@@ -511,27 +659,6 @@ mod platform {
             Ok(key)
         }
 
-        // The binding frees this buffer in Drop and does not wipe it.
-        // Copy the key out, then wipe the framework buffer before that free.
-        fn wipe_copied_password(password: &SecKeychainItemPassword) {
-            let len = password.len();
-            if len == 0 {
-                return;
-            }
-            // SAFETY: SecKeychainFindGenericPassword allocated this buffer for
-            // the caller. It stays writable until SecKeychainItemFreeContent
-            // runs from the password value's Drop.
-            unsafe {
-                std::slice::from_raw_parts_mut(password.as_ptr().cast_mut(), len).zeroize();
-            }
-        }
-
-        fn take_key(password: &SecKeychainItemPassword) -> Result<Key> {
-            let key = Self::decode(password);
-            Self::wipe_copied_password(password);
-            key
-        }
-
         fn seal_or_unseal(&self, did: &str, new: Option<&Key>) -> Result<Key> {
             elastos_identity::decode_did_key(did)?;
             let quiet = refuse_keychain_prompts()?;
@@ -544,8 +671,8 @@ mod platform {
             }
             #[cfg(test)]
             note_keychain_attempt();
-            let (password, _item) = login.find_generic_password(self.0, did)?;
-            let stored = Self::take_key(&password)?;
+            let (password, _item) = find_password(&login, self.0, did)?;
+            let stored = password.take_key()?;
             if let Some(key) = new {
                 ensure!(
                     bool::from(key.ct_eq(&*stored)),
@@ -581,9 +708,15 @@ mod platform {
         let login = open_login_keychain(false, &quiet)?;
         #[cfg(test)]
         note_keychain_attempt();
-        match login.find_generic_password(HOME.0, did) {
-            Ok((password, _)) => Ok(Some(MacOsKeychainKekBackend::take_key(&password)?)),
-            Err(error) if error.code() == errSecItemNotFound => Ok(None),
+        match find_password(&login, HOME.0, did) {
+            Ok((password, _)) => Ok(Some(password.take_key()?)),
+            Err(error)
+                if error
+                    .downcast_ref::<Error>()
+                    .is_some_and(|e| e.code() == errSecItemNotFound) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error).context("cannot read Home key"),
         }
     }
@@ -598,19 +731,84 @@ mod platform {
         finish_store(&login, HOME.0, did, key)
     }
 
-    // The caller holds `hold_keychain_tests` for this whole cleanup. Taking that
-    // lock again here would deadlock.
-    #[cfg(all(test, feature = "passphrase-unlock"))]
-    pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
-        let Ok(quiet) = refuse_keychain_prompts() else {
-            return;
-        };
-        let Ok(login) = open_login_keychain(true, &quiet) else {
-            return;
-        };
-        if let Ok((password, item)) = login.find_generic_password(HOME.0, did) {
-            MacOsKeychainKekBackend::wipe_copied_password(&password);
-            item.delete();
+    #[cfg(test)]
+    thread_local! {
+        static TEST_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    // A test without a fixture fails closed. Only the production build can
+    // resolve the user's login Keychain.
+    #[cfg(test)]
+    fn keychain_path() -> Result<std::path::PathBuf> {
+        TEST_PATH
+            .with_borrow(Clone::clone)
+            .context("missing test Keychain")
+    }
+
+    #[cfg(test)]
+    pub(crate) struct TestKeychain {
+        keychain: SecKeychain,
+        dir: tempfile::TempDir,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(test)]
+    impl TestKeychain {
+        const FILE: &'static str = "home-test.keychain";
+
+        pub(crate) fn new() -> Result<Self> {
+            use rand::RngCore;
+            use security_framework_sys::keychain::SecKeychainCreate;
+            use std::os::unix::ffi::OsStrExt;
+
+            let serial = hold_keychain_tests();
+            let _quiet = refuse_keychain_prompts()?;
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(Self::FILE);
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            let mut random = Key::default();
+            rand::rngs::OsRng.fill_bytes(&mut *random);
+            let password = Zeroizing::new(hex::encode(&random[..]));
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: name and UTF-8 password outlive the call. Supply the
+            // password directly, with promptUser false and a fresh output.
+            let status = unsafe {
+                SecKeychainCreate(
+                    name.as_ptr(),
+                    password.len().try_into()?,
+                    password.as_ptr().cast(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut raw,
+                )
+            };
+            if status != errSecSuccess {
+                return Err(status_error(status, "cannot create test Keychain"));
+            }
+            ensure!(!raw.is_null(), "missing test Keychain");
+            let mut fixture = Self {
+                keychain: unsafe { SecKeychain::wrap_under_create_rule(raw) },
+                dir,
+                _serial: serial,
+            };
+            fixture.keychain.unlock(Some(&password))?;
+            TEST_PATH.set(Some(path));
+            Ok(fixture)
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for TestKeychain {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn SecKeychainDelete(keychain: SecKeychainRef) -> i32;
+            }
+            TEST_PATH.set(None);
+            let _quiet = refuse_keychain_prompts().expect("disable test Keychain prompts");
+            // SAFETY: only the creator owns this handle. The wrapper and
+            // temporary directory live through deletion, even on unwind.
+            let status = unsafe { SecKeychainDelete(self.keychain.as_concrete_TypeRef()) };
+            assert_eq!(status, errSecSuccess, "cannot delete test Keychain");
         }
     }
 
@@ -620,6 +818,47 @@ mod platform {
         use rand::RngCore;
         use sha2::Digest;
         use std::os::unix::process::CommandExt;
+
+        #[test]
+        fn copied_password_wipes_valid_and_invalid_lengths_before_release() {
+            // The test owns the allocation. Record the first byte at release
+            // and check the entire buffer afterwards.
+            thread_local! { static FIRST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) }; }
+            unsafe fn observe(data: *mut std::ffi::c_void) {
+                FIRST.set(Some(unsafe { *data.cast::<u8>() }));
+            }
+            for len in [31, 32, 33] {
+                let mut bytes = vec![0x5au8; len];
+                let password = CopiedPassword {
+                    data: bytes.as_mut_ptr().cast(),
+                    len: len as u32,
+                    observe_release: Some(observe),
+                };
+                let result = password.take_key();
+                assert_eq!(result.is_ok(), len == 32);
+                if let Ok(key) = result {
+                    assert!(key[..] == [0x5a; 32]);
+                }
+                assert_eq!(FIRST.take(), Some(0));
+                assert!(bytes.iter().all(|&b| b == 0));
+            }
+        }
+
+        #[test]
+        fn resume_keeps_prompt_free_decrypt_without_a_partition() -> Result<()> {
+            let _serial = hold_keychain_tests();
+            let _quiet = refuse_keychain_prompts()?;
+            let mut repaired = false;
+            repair_access(&default_access()?, || {
+                repaired = true;
+                Ok(())
+            })?;
+            assert!(repaired, "kept a creator-only decrypt ACL");
+            let access = access_for_updated_binary()?;
+            repair_access(&access, || {
+                anyhow::bail!("requested ChangeACL on a clean item")
+            })
+        }
 
         struct RestorePromptFlag(bool);
 
@@ -673,10 +912,8 @@ mod platform {
                     return;
                 };
                 for did in self.dids {
-                    if let Ok((password, item)) =
-                        self.login.find_generic_password(self.service, did)
-                    {
-                        MacOsKeychainKekBackend::wipe_copied_password(&password);
+                    if let Ok((password, item)) = find_password(self.login, self.service, did) {
+                        drop(password);
                         item.delete();
                     }
                 }
@@ -689,7 +926,7 @@ mod platform {
 
         #[test]
         fn keychain_round_trip_isolates_homes_and_deletes_on_drop() -> Result<()> {
-            let _serial = hold_keychain_tests();
+            let _fixture = TestKeychain::new()?;
             let _restore = RestorePromptFlag(prompts_allowed()?);
             set_prompts_allowed(true)?;
             let service = isolated_service();
@@ -722,18 +959,19 @@ mod platform {
             for did in &dids {
                 let (password, _) = {
                     let _quiet = refuse_keychain_prompts()?;
-                    login.find_generic_password(&service, did)?
+                    find_password(&login, &service, did)?
                 };
                 let stored = access(did, None)?;
-                let matches = password.as_ref() == &stored[..];
-                MacOsKeychainKekBackend::wipe_copied_password(&password);
+                let matches = password.take_key()? == stored;
                 ensure!(matches, "wrong login Keychain item");
             }
             drop(fixture);
             for did in dids {
                 let _quiet = refuse_keychain_prompts()?;
-                let result = login.find_generic_password(&service, &did);
-                assert!(result.is_err_and(|e| e.code() == errSecItemNotFound));
+                let result = find_password(&login, &service, &did);
+                assert!(result.is_err_and(|e| e
+                    .downcast_ref::<Error>()
+                    .is_some_and(|e| e.code() == errSecItemNotFound)));
             }
             Ok(())
         }
@@ -756,6 +994,10 @@ mod platform {
 
         #[test]
         fn login_keychain_requires_user_session_and_unlocked_access() {
+            assert!(
+                keychain_path().is_err(),
+                "test resolved a Keychain without a fixture"
+            );
             assert_eq!(HOME_KEK_SERVICE, "org.elastos.runtime.home-kek");
             assert_eq!(HOME.0, "org.elastos.runtime.home-kek.test");
             assert_ne!(HOME.0, HOME_KEK_SERVICE);
@@ -777,31 +1019,9 @@ mod platform {
             format!("did:key:z{}", bs58::encode(encoded).into_string())
         }
 
-        struct RejectedDidCleanup<'a> {
-            service: &'a str,
-            dids: &'a [String],
-        }
-
-        impl Drop for RejectedDidCleanup<'_> {
-            fn drop(&mut self) {
-                let Ok(login) = login_keychain(true) else {
-                    return;
-                };
-                let Ok(_quiet) = refuse_keychain_prompts() else {
-                    return;
-                };
-                for did in self.dids {
-                    if let Ok((password, item)) = login.find_generic_password(self.service, did) {
-                        MacOsKeychainKekBackend::wipe_copied_password(&password);
-                        item.delete();
-                    }
-                }
-            }
-        }
-
         #[test]
         fn keychain_prompts_stay_off_only_during_the_call() -> Result<()> {
-            let _serial = hold_keychain_tests();
+            let _fixture = TestKeychain::new()?;
             let before = prompts_allowed()?;
             let _restore = RestorePromptFlag(before);
             set_prompts_allowed(true)?;
@@ -827,7 +1047,7 @@ mod platform {
             set_prompts_allowed(true)?;
             ensure!(prompts_allowed()?);
             let attempts = keychain_attempts();
-            let _opened = login_keychain(true);
+            let _opened = login_keychain(true)?;
             assert_eq!(keychain_attempts() - attempts, 2, "open and status");
             ensure!(prompts_allowed()?);
             Ok(())
@@ -851,10 +1071,6 @@ mod platform {
             ];
             let service = isolated_service();
             let backend = MacOsKeychainKekBackend(&service);
-            let _cleanup = RejectedDidCleanup {
-                service: &service,
-                dids: &rejected,
-            };
             let attempts = keychain_attempts();
             for did in &rejected {
                 let expected = elastos_identity::decode_did_key(did)
@@ -919,27 +1135,6 @@ mod platform {
                 .context("codesign did not report a code directory hash")
         }
 
-        struct StoredItem {
-            service: String,
-            did: String,
-        }
-
-        impl Drop for StoredItem {
-            fn drop(&mut self) {
-                let Ok(quiet) = refuse_keychain_prompts() else {
-                    return;
-                };
-                let Ok(login) = open_login_keychain(true, &quiet) else {
-                    return;
-                };
-                if let Ok((password, item)) = login.find_generic_password(&self.service, &self.did)
-                {
-                    MacOsKeychainKekBackend::wipe_copied_password(&password);
-                    item.delete();
-                }
-            }
-        }
-
         #[test]
         fn updated_binary_reads_the_keychain_item_with_prompts_disabled() -> Result<()> {
             const MARK: &str = "TEST_HOME_KEK_UPDATED_BINARY";
@@ -950,26 +1145,33 @@ mod platform {
                 let did = std::env::var("TEST_HOME_KEK_DID").context("missing did")?;
                 let expect = std::env::var("TEST_HOME_KEK_SHA256").context("missing digest")?;
                 ensure!(!prompts_allowed()?);
+                // The signed copy lives next to the parent's unlocked fixture.
+                TEST_PATH.set(Some(
+                    std::env::current_exe()?.with_file_name(TestKeychain::FILE),
+                ));
                 let loaded = MacOsKeychainKekBackend(&service).seal_or_unseal(&did, None)?;
                 let digest = hex::encode(sha2::Sha256::digest(&loaded[..]));
                 ensure!(digest == expect, "updated binary read a different Home key");
+                let login = login_keychain(true)?;
+                ACCESS_STATUS_OVERRIDE.set(Some(-25308));
+                finish_store(&login, &service, &did, &loaded)?;
+                assert_eq!(
+                    ACCESS_STATUS_OVERRIDE.take(),
+                    Some(-25308),
+                    "changed a clean ACL"
+                );
                 ensure!(!prompts_allowed()?, "read restored prompts");
                 return Ok(());
             }
 
-            let _serial = hold_keychain_tests();
+            let fixture = TestKeychain::new()?;
             let _restore = RestorePromptFlag(prompts_allowed()?);
             let service = isolated_service();
             let did = homes()[0].clone();
             let key = random_key();
-            let cleanup = StoredItem {
-                service: service.clone(),
-                did: did.clone(),
-            };
             MacOsKeychainKekBackend(&service).seal_or_unseal(&did, Some(&key))?;
             let exe = std::env::current_exe()?;
-            let dir = tempfile::tempdir()?;
-            let copy = dir.path().join("elastos-updated");
+            let copy = fixture.dir.path().join("elastos-updated");
             std::fs::copy(&exe, &copy)?;
             let signed = std::process::Command::new("/usr/bin/codesign")
                 .args([
@@ -993,7 +1195,8 @@ mod platform {
                 .env("TEST_HOME_KEK_SERVICE", &service)
                 .env("TEST_HOME_KEK_DID", &did)
                 .env("TEST_HOME_KEK_SHA256", &digest)
-                .arg("updated_binary_reads_the_keychain_item_with_prompts_disabled")
+                .arg("--exact")
+                .arg("home_kek_platform::platform::tests::updated_binary_reads_the_keychain_item_with_prompts_disabled")
                 .output()?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1002,61 +1205,18 @@ mod platform {
                 "updated binary status {}\n{stdout}\n{stderr}",
                 output.status
             );
-            drop(cleanup);
             Ok(())
-        }
-
-        fn copied_access(item: &SecKeychainItem) -> Result<SecAccess> {
-            let mut raw: SecAccessRef = std::ptr::null_mut();
-            let copied = unsafe { SecKeychainItemCopyAccess(item.as_concrete_TypeRef(), &mut raw) };
-            if copied != errSecSuccess {
-                return Err(status_error(copied, "cannot read Home key access"));
-            }
-            ensure!(!raw.is_null(), "missing Home key access");
-            Ok(unsafe { SecAccess::wrap_under_create_rule(raw) })
-        }
-
-        fn has_partition_stamp(item: &SecKeychainItem) -> Result<bool> {
-            let access = copied_access(item)?;
-            let mut all: CFArrayRef = std::ptr::null();
-            let status = unsafe { SecAccessCopyACLList(access.as_concrete_TypeRef(), &mut all) };
-            if status != errSecSuccess {
-                return Err(status_error(status, "cannot list Home key access"));
-            }
-            ensure!(!all.is_null(), "missing access list");
-            // Inspect each authorization, independent of the code signatures
-            // used by the updated-binary test. A failed query is not evidence
-            // that the partition was cleared.
-            use core_foundation::{array::CFArray, base::CFEqual};
-            let entries: CFArray = unsafe { CFArray::wrap_under_create_rule(all) };
-            ensure!(!entries.is_empty(), "empty access list");
-            for entry in entries.get_all_values() {
-                let tags = unsafe { SecACLCopyAuthorizations(entry) };
-                ensure!(!tags.is_null(), "cannot inspect partition authorization");
-                let tags: CFArray = unsafe { CFArray::wrap_under_create_rule(tags) };
-                for tag in tags.get_all_values() {
-                    if unsafe { CFEqual(tag, kSecACLAuthorizationPartitionID as CFTypeRef) } != 0 {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
         }
 
         #[test]
         fn store_home_key_returns_the_access_replacement_error() -> Result<()> {
-            let _serial = hold_keychain_tests();
+            let _fixture = TestKeychain::new()?;
             let _quiet = refuse_keychain_prompts()?;
             let service = isolated_service();
             let did = homes()[0].clone();
             let login = login_keychain(true)?;
-            let cleanup = StoredItem {
-                service: service.clone(),
-                did: did.clone(),
-            };
             let key = random_key();
-            // errSecInteractionNotAllowed. The real call may succeed; the test
-            // replaces that status so a swallowed result cannot pass.
+            // Fail before securityd can remove the partition stamp.
             ACCESS_STATUS_OVERRIDE.set(Some(-25308));
             let error = store_home_key(&login, &service, &did, key.as_ref())
                 .unwrap_err()
@@ -1064,18 +1224,24 @@ mod platform {
             assert!(error.contains("cannot set Home key access"), "{error}");
             {
                 let _quiet = refuse_keychain_prompts()?;
-                let (password, _) = login.find_generic_password(&service, &did)?;
-                MacOsKeychainKekBackend::wipe_copied_password(&password);
+                let (password, item) = find_password(&login, &service, &did)?;
+                drop(password);
+                assert!(
+                    has_partition_stamp(&copied_access(&item)?)?,
+                    "failed write changed the ACL"
+                );
             }
             assert!(finish_store(&login, &service, &did, &random_key()).is_err());
             finish_store(&login, &service, &did, &key)?;
-            drop(cleanup);
+            let (password, item) = find_password(&login, &service, &did)?;
+            drop(password);
+            assert!(!has_partition_stamp(&copied_access(&item)?)?);
             Ok(())
         }
 
         #[test]
         fn stored_home_key_clears_the_partition_stamp() -> Result<()> {
-            let _serial = hold_keychain_tests();
+            let _fixture = TestKeychain::new()?;
             let _quiet = refuse_keychain_prompts()?;
             let service = isolated_service();
             let dids = homes();
@@ -1094,17 +1260,17 @@ mod platform {
                 &created,
             )?;
             ensure!(
-                has_partition_stamp(&untouched)?,
+                has_partition_stamp(&copied_access(&untouched)?)?,
                 "insert without access replacement had no partition stamp"
             );
             store_home_key(&login, &service, &dids[1], random_key().as_ref())?;
             let (password, stored) = {
                 let _quiet = refuse_keychain_prompts()?;
-                login.find_generic_password(&service, &dids[1])?
+                find_password(&login, &service, &dids[1])?
             };
-            MacOsKeychainKekBackend::wipe_copied_password(&password);
+            drop(password);
             ensure!(
-                !has_partition_stamp(&stored)?,
+                !has_partition_stamp(&copied_access(&stored)?)?,
                 "replaced access kept a partition stamp"
             );
             drop(fixture);
