@@ -392,8 +392,8 @@ fn places() -> Vec<Place> {
             "Unix localhost, object and chain path allow-list",
         ),
         place(
-            "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "elastos-server/src/server_infra/did_start.rs",
+            "spawn_did_provider",
             [spawn.as_str(), "_confined"].concat(),
             1,
             "DID: admitted binary and confined storage",

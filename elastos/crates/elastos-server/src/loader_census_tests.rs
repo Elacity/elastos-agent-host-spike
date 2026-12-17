@@ -863,8 +863,8 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "elastos-server/src/server_infra/did_start.rs",
+            "spawn_did_provider",
             confined_spawn.clone(),
             "native provider",
             "admitted binary+OS gate+confined storage",
