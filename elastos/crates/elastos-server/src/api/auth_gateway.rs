@@ -6097,6 +6097,22 @@ mod tests {
             credentials::serve(std::path::Path::new("."), &did, RUNTIME, HOME, stream).unwrap();
         }
 
+        #[test]
+        fn revoke_worker() {
+            let Ok(did) = std::env::var(DID) else { return };
+            let rp = std::env::var("ELASTOS_TEST_REVOKE_RP").unwrap();
+            let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            credentials::serve_revoke_fixture(
+                std::path::Path::new("."),
+                &did,
+                RUNTIME,
+                HOME,
+                stream,
+                &rp,
+            )
+            .unwrap();
+        }
+
         pub(super) struct Worker(Child);
         impl Drop for Worker {
             fn drop(&mut self) {
@@ -6118,39 +6134,42 @@ mod tests {
             }
         }
 
-        // Bind the revoke test to the manager that performs the follow-up.
-        // S15 uses a local manager. S16 owns the challenge in the Runtime worker.
-        pub(super) fn revoke_gateway(root: &std::path::Path) -> (Worker, GatewayState) {
-            gateway(root, root)
+        pub(super) fn revoke_gateway(
+            root: &std::path::Path,
+            rp_id: &str,
+        ) -> (Worker, GatewayState) {
+            spawn_gateway(root, root, Some(rp_id))
         }
 
-        pub(super) async fn begin_challenge(state: &GatewayState, rp_id: &str) {
-            state
-                .credential_client()
-                .unwrap()
-                .begin_test_challenge(rp_id)
-                .await;
-        }
-
-        pub(super) async fn cancel_challenge(state: &GatewayState) -> bool {
-            state
-                .credential_client()
-                .unwrap()
-                .cancel_test_challenge()
-                .await
+        pub(super) fn assert_challenge_cleared(worker: Worker, state: GatewayState) {
+            // EOF ends the request loop. Worker::drop checks the child's assertion.
+            drop(state);
+            drop(worker);
         }
 
         pub(super) fn gateway(
             root: &std::path::Path,
             home: &std::path::Path,
         ) -> (Worker, GatewayState) {
+            spawn_gateway(root, home, None)
+        }
+
+        fn spawn_gateway(
+            root: &std::path::Path,
+            home: &std::path::Path,
+            revoke_rp: Option<&str>,
+        ) -> (Worker, GatewayState) {
             let did = elastos_identity::load_existing_did(root).unwrap().1;
             let (runtime, client) = UnixStream::pair().unwrap();
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "api::auth_gateway::tests::credential_fixture::credential_worker",
-                ])
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            let test = if let Some(rp) = revoke_rp {
+                command.env("ELASTOS_TEST_REVOKE_RP", rp);
+                "api::auth_gateway::tests::credential_fixture::revoke_worker"
+            } else {
+                "api::auth_gateway::tests::credential_fixture::credential_worker"
+            };
+            let child = command
+                .args(["--exact", test])
                 .env(DID, did)
                 .current_dir(root)
                 .stdin(OwnedFd::from(runtime))
@@ -6497,9 +6516,9 @@ mod tests {
             HeaderValue::from_str(&approval).unwrap(),
         );
 
-        let (_worker, state) = credential_fixture::revoke_gateway(root.path());
+        let (worker, state) = credential_fixture::revoke_gateway(root.path(), &target.rp_id);
+        // The manager has issued the challenge before it answers this request.
         assert!(registered(&state).await);
-        credential_fixture::begin_challenge(&state, &target.rp_id).await;
         let added = StoredCredential {
             credential_id: "credential-3".into(),
             public_key: "public-key-3".into(),
@@ -6526,10 +6545,7 @@ mod tests {
         result.expect("remove the approved credential after Auth commits");
         let reader = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
         assert_eq!(reader.credentials(), [admin, added]);
-        assert!(
-            !credential_fixture::cancel_challenge(&state).await,
-            "the challenge issued before revocation was still pending"
-        );
+        credential_fixture::assert_challenge_cleared(worker, state);
     }
 
     #[cfg(unix)]
@@ -6552,6 +6568,8 @@ mod tests {
         let (_worker, state) = credential_fixture::gateway(data, data);
 
         // Pause the route at its first await, immediately before the Auth write.
+        // This holds the shared Inbox gate across complete_passkey_add_for.
+        // Passkey addition can finish here because it does not acquire that gate.
         let gate = super::super::gateway::grant_answer_gate().lock().await;
         let mut revoke = Box::pin(passkey_revoke_scoped_inner(
             &state,

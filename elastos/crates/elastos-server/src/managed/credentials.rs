@@ -15,17 +15,8 @@ use tokio::sync::Mutex;
 #[serde(deny_unknown_fields)]
 enum Query {
     Status,
-    List {
-        session: String,
-        grant: String,
-    },
-    RemoveRevoked {
-        proof: String,
-    },
-    #[cfg(test)]
-    BeginTestChallenge(String),
-    #[cfg(test)]
-    CancelTestChallenge,
+    List { session: String, grant: String },
+    RemoveRevoked { proof: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,10 +25,6 @@ enum Reply {
     Status(bool),
     List(PasskeyListResponse),
     Removed,
-    #[cfg(test)]
-    TestChallengeStarted,
-    #[cfg(test)]
-    TestChallengeCancelled(bool),
     Denied,
     Failed,
 }
@@ -58,6 +45,16 @@ fn send(stream: &mut BufReader<UnixStream>, value: impl Serialize) -> Result<()>
 pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStream) -> Result<()> {
     Peer::check_pair(runtime, home)?;
     let mut store = ManagedCredentials::open(root, did)?;
+    serve_stream(root, runtime, home, stream, &mut store)
+}
+
+fn serve_stream(
+    root: &Path,
+    runtime: Peer,
+    home: Peer,
+    stream: UnixStream,
+    store: &mut ManagedCredentials,
+) -> Result<()> {
     let mut stream = BufReader::new(stream);
     while !stream.fill_buf()?.is_empty() {
         let (sender, query): (Peer, Query) = receive(&mut stream, 4096)?;
@@ -68,20 +65,11 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
                 .map(|s| Reply::Status(s.registered))
                 .map_err(|_| CredentialReadError::Failed("credential status")),
             Query::List { session, grant } => {
-                managed_passkey_list(root, &mut store, &session, &grant).map(Reply::List)
+                managed_passkey_list(root, store, &session, &grant).map(Reply::List)
             }
-            Query::RemoveRevoked { proof } => remove_revoked(root, &mut store, &proof)
+            Query::RemoveRevoked { proof } => remove_revoked(root, store, &proof)
                 .map(|()| Reply::Removed)
                 .map_err(|_| CredentialReadError::Failed("credential removal")),
-            #[cfg(test)]
-            Query::BeginTestChallenge(rp_id) => {
-                store.begin_test_challenge(&rp_id)?;
-                Ok(Reply::TestChallengeStarted)
-            }
-            #[cfg(test)]
-            Query::CancelTestChallenge => {
-                Ok(Reply::TestChallengeCancelled(store.cancel_test_challenge()))
-            }
         };
         let reply = reply.unwrap_or_else(|error| match error {
             CredentialReadError::Denied => {
@@ -96,6 +84,21 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
         send(&mut stream, (runtime, reply))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn serve_revoke_fixture(
+    root: &Path,
+    did: &str,
+    runtime: Peer,
+    home: Peer,
+    stream: UnixStream,
+    rp_id: &str,
+) -> Result<()> {
+    Peer::check_pair(runtime, home)?;
+    elastos_identity::webauthn::managed::check_revocation_challenge(root, did, rp_id, |store| {
+        serve_stream(root, runtime, home, stream, store)
+    })
 }
 
 fn remove_revoked(root: &Path, store: &mut ManagedCredentials, proof: &str) -> Result<()> {
@@ -147,33 +150,12 @@ impl Client {
                 | (Query::RemoveRevoked { .. }, Reply::Removed)
                 | (Query::List { .. }, Reply::List(_) | Reply::Denied)
                 | (_, Reply::Failed) => {}
-                #[cfg(test)]
-                (Query::BeginTestChallenge(_), Reply::TestChallengeStarted)
-                | (Query::CancelTestChallenge, Reply::TestChallengeCancelled(_)) => {}
                 _ => anyhow::bail!("wrong credential operation"),
             }
             *slot = Some(stream);
             Ok(reply)
         })
         .await?
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn begin_test_challenge(&self, rp_id: &str) {
-        assert!(matches!(
-            self.request(Query::BeginTestChallenge(rp_id.into())).await,
-            Ok(Reply::TestChallengeStarted)
-        ));
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn cancel_test_challenge(&self) -> bool {
-        let Reply::TestChallengeCancelled(cancelled) =
-            self.request(Query::CancelTestChallenge).await.unwrap()
-        else {
-            panic!("challenge cancellation failed");
-        };
-        cancelled
     }
 
     pub(crate) async fn registered(&self) -> Result<bool> {

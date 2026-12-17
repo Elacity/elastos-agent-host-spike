@@ -1777,9 +1777,15 @@ ns['main']()
                 .env_remove("ELASTOS_S5A_DETACHED")
                 .status()
                 .unwrap();
-            // The parent reads as soon as the marker exists. Publish only complete bytes.
-            let result: &[u8] = if status.success() { b"ok" } else { b"bad" };
-            crate::setup::atomic_write_file(&grand, result).unwrap();
+            std::fs::write(
+                &grand,
+                if status.success() {
+                    &b"ok"[..]
+                } else {
+                    &b"bad"[..]
+                },
+            )
+            .unwrap();
             std::future::pending::<()>().await
         });
     }

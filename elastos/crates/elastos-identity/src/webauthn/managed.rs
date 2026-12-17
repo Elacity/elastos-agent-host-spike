@@ -11,21 +11,30 @@ pub struct CredentialStatus {
     pub has_history: bool,
 }
 
+/// The server test owns a fresh worker for the duration of this check.
+/// The challenge stays local to that worker, outside the credential protocol.
+#[cfg(feature = "test-hooks")]
+pub fn check_revocation_challenge(
+    root: &Path,
+    did: &str,
+    rp_id: &str,
+    serve: impl FnOnce(&mut ManagedCredentials) -> Result<()>,
+) -> Result<()> {
+    let mut store = ManagedCredentials::open(root, did)?;
+    store.0.begin_authentication("before-revoke", rp_id)?;
+    assert!(store.0.challenges.contains_key("before-revoke"));
+    serve(&mut store)?;
+    assert!(
+        !store.0.cancel_challenge("before-revoke"),
+        "the challenge issued before revocation was still pending"
+    );
+    Ok(())
+}
+
 impl ManagedCredentials {
+    // from_store loads the persisted removal generation before any challenge can start.
     pub fn open(root: &Path, did: &str) -> Result<Self> {
         IdentityManager::from_store(IdentityStore::existing(root, did)?).map(Self)
-    }
-
-    #[cfg(feature = "test-hooks")]
-    pub fn begin_test_challenge(&mut self, rp_id: &str) -> Result<()> {
-        self.0.begin_authentication("before-revoke", rp_id)?;
-        assert!(self.0.challenges.contains_key("before-revoke"));
-        Ok(())
-    }
-
-    #[cfg(feature = "test-hooks")]
-    pub fn cancel_test_challenge(&mut self) -> bool {
-        self.0.cancel_challenge("before-revoke")
     }
 
     // Every read and write can observe another writer's removal. Invalidate
@@ -182,6 +191,18 @@ fn managed_removal_observed_by_a_read_invalidates_older_challenges_only() {
             assert_eq!(manager.credentials().unwrap().len(), 1);
         }
         assert!(!manager.0.challenges.contains_key("before"));
+
+        // A new stream can issue a challenge before its first status or list request.
+        let mut fresh = ManagedCredentials::open(root.path(), &did).unwrap();
+        assert_eq!(fresh.0.store.removal_generation(), Some(1));
+        fresh.0.begin_authentication("fresh", "localhost").unwrap();
+        if status {
+            assert!(fresh.status().unwrap().registered);
+        } else {
+            assert_eq!(fresh.credentials().unwrap().len(), 1);
+        }
+        assert!(fresh.0.cancel_challenge("fresh"));
+
         manager
             .0
             .begin_authentication("after", "localhost")
