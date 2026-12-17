@@ -6,7 +6,7 @@ use crate::{
     app_catalog_sync::{refresh_publisher_catalog, RefreshError},
     app_install::*,
     auth,
-    bundle_admission::{BundleRefusal, BUNDLE_WALK_BUDGET},
+    bundle_admission::BundleRefusal,
     bundle_revocation::record_revocations,
     bundle_start_tests::{wait_capsule_running, withdrawal, APP_RUNTIME, CATALOG_LOOPBACK},
     publisher_key::open_publisher_key,
@@ -175,8 +175,64 @@ async fn install(data: &Path, rt: &Runtime, remote: &Path, old: &CatalogAppEntry
 async fn update_revoke_and_restart() -> Result<()> {
     match std::env::var("CC4_PROCESS") {
         Ok(role) => Box::pin(process(&role)).await,
+        Err(_) if std::env::var_os("CC4_RESTART_DIR").is_some() => {
+            Box::pin(restarted_process()).await
+        }
         Err(_) => Box::pin(journey()).await,
     }
+}
+
+async fn restarted_process() -> Result<()> {
+    let data = std::path::PathBuf::from(std::env::var("CC4_RESTART_DIR")?);
+    let cid = std::env::var("CC4_RESTART_CID")?;
+    let fresh = runtime(&data).await?;
+    let user = &auth::load_auth_state(&data)?.sessions[0].grant.principal_id;
+    let who = Some(BridgePrincipal::for_test(user));
+    let refusal = fresh
+        .start_resident_by_bundle(&data, &cid, who)
+        .await
+        .unwrap_err();
+    anyhow::ensure!(refusal.code() == "bundle_revoked", "{refusal}");
+    anyhow::ensure!(
+        fresh
+            .run_by_bundle(&data, &cid, vec![], None)
+            .await
+            .unwrap_err()
+            == refusal,
+        "run_by_bundle admitted a revoked bundle"
+    );
+    let slot = data.join("capsules/by-cid").join(&cid);
+    anyhow::ensure!(
+        run_staged_folder(&fresh, &data, &slot, vec![])
+            .await
+            .unwrap_err()
+            == refusal,
+        "run_staged_folder admitted a revoked bundle"
+    );
+    state(&data, false)?;
+    Ok(())
+}
+
+fn prove_restarted_home(data: &Path, cid: &str) -> Result<()> {
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    child
+        .args([
+            "--exact",
+            "cc4_update_revoke_tests::update_revoke_and_restart",
+            "--nocapture",
+        ])
+        .env("CC4_RESTART_DIR", data)
+        .env("CC4_RESTART_CID", cid)
+        .env_remove("CC4_PROCESS")
+        .env_remove("CC4_PUBLISHER");
+    let output = child.output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "restarted Home admitted the revoked bundle\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 async fn homes(
@@ -314,27 +370,9 @@ async fn journey() -> Result<()> {
         serde_json::from_str::<Value>(&text)?["code"],
         "bundle_revoked"
     );
+    prove_restarted_home(data, cid)?;
     let fresh = runtime(data).await?;
     let who = || Some(BridgePrincipal::for_test(&grant.principal_id));
-    let refusal = fresh
-        .start_resident_by_bundle(data, cid, who())
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.code(), "bundle_revoked");
-    assert_eq!(
-        fresh
-            .run_by_bundle(data, cid, vec![], None)
-            .await
-            .unwrap_err(),
-        refusal
-    );
-    let slot = data.join("capsules/by-cid").join(cid);
-    assert_eq!(
-        run_staged_folder(&fresh, data, &slot, vec![])
-            .await
-            .unwrap_err(),
-        refusal
-    );
     state(data, false)?;
 
     let store = data.join("ElastOS/System/Auth/bundle-revocations.json");
@@ -406,11 +444,14 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     approve_pending_app_update(&rt, data, &wide).await?;
     assert_eq!(active(), wide);
     let fresh = runtime(data).await?;
-    let race = fresh
-        .start_resident_by_bundle_observed(data, &wide, who(), BUNDLE_WALK_BUDGET, |_| {
-            record_revocations(data, &[withdrawal(key.signing_key(), &wide)]).unwrap()
-        })
-        .await;
+    let race = crate::bundle_start_tests::revoke_during_resident_start(
+        &fresh,
+        data,
+        &wide,
+        who(),
+        withdrawal(key.signing_key(), &wide),
+    )
+    .await;
     assert!(matches!(race, Err(BundleRefusal::Revoked { .. })));
     assert_eq!(
         fresh.list_capsules().await[0].cause.as_deref(),

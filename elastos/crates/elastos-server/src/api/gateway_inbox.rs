@@ -753,6 +753,25 @@ pub(super) async fn inbox_action(
         {
             custody_error_response(err)
         }
+        Err(err)
+            if err
+                .chain()
+                .any(|cause| cause.is::<crate::bundle_admission::BundleRefusal>()) =>
+        {
+            let refusal = err
+                .chain()
+                .find_map(|cause| {
+                    cause
+                        .downcast_ref::<crate::bundle_admission::BundleRefusal>()
+                        .map(|refusal| (refusal.code().to_string(), refusal.to_string()))
+                })
+                .expect("bundle refusal");
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"code": refusal.0, "error": refusal.1})),
+            )
+                .into_response()
+        }
         Err(err) => inbox_error_response(err),
     }
 }
@@ -801,6 +820,7 @@ async fn dispatch_inbox_action(
     // passkey. Existing action-specific consumers keep their own exact intent.
     let positive = [
         "app-update-approve:",
+        "app-update-deny:",
         "community-presence-always:",
         "community-presence-open:",
         "contact-accept-request:",
@@ -854,12 +874,23 @@ async fn dispatch_inbox_action(
         let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
         let runtime = app_admission_runtime(&dir).await?;
         provider_install_owner(&state.data_dir, launch)?;
-        crate::app_install::approve_pending_app_update(&runtime, &dir, cid)
-            .await
-            .context("Review the current app update. The request changed before Inbox approval.")?;
+        match crate::app_install::approve_pending_app_update(&runtime, &dir, cid).await {
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<crate::bundle_admission::BundleRefusal>()) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                return Err(error.context(
+                    "Review the current app update. The request changed before Inbox approval.",
+                ));
+            }
+        }
         return Ok("App updated.".into());
     }
-    #[cfg(unix)]
     if let Some(cid) = action_id.strip_prefix("app-update-deny:") {
         provider_install_owner(&state.data_dir, launch)?;
         let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);

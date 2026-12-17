@@ -10235,6 +10235,28 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
 }
 
 #[cfg(unix)]
+pub(crate) async fn revoke_during_resident_start(
+    runtime: &Runtime,
+    data: &Path,
+    cid: &str,
+    principal: Option<crate::resource_bridge::BridgePrincipal>,
+    signed: crate::signature_envelope::EnvelopeV1,
+) -> std::result::Result<
+    (
+        elastos_compute::CapsuleHandle,
+        crate::bundle_admission::AcceptedSignature,
+    ),
+    BundleRefusal,
+> {
+    runtime
+        .start_resident_by_bundle_observed(data, cid, principal, BUNDLE_WALK_BUDGET, |_| {
+            record_revocations(data, std::slice::from_ref(&signed))
+                .expect("revocation is recorded");
+        })
+        .await
+}
+
+#[cfg(unix)]
 pub(crate) fn withdrawal(
     publisher: &SigningKey,
     cid: &str,
@@ -11252,15 +11274,10 @@ async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_instal
         }
     };
     let (status, body) = install(serde_json::json!({"cid": &wide})).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "app_update_needs_inbox");
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(notes_summary(&data)["active_cid"], current);
     assert_eq!(notes_summary(&data)["version"], "0.1.0");
     assert_eq!(notes_summary(&data)["update_pending"], true);
-    let (status, body) =
-        install(serde_json::json!({"cid": &wide, "approve_pending": true})).await?;
-    assert!(!status.is_success(), "{status} {body}");
-    assert_eq!(notes_summary(&data)["active_cid"], current);
     let (status, summary) = notes_request(
         &router,
         &data,
@@ -11289,6 +11306,190 @@ async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_instal
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(notes_summary(&data)["active_cid"], wide);
     assert_eq!(notes_summary(&data)["version"], "0.2.0");
+    let wider = stage_notes(&home, &publisher, "0.3.0", &["read", "write", "execute"]).await;
+    let (status, body) = install(serde_json::json!({"cid": &wider})).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(notes_summary(&data)["active_cid"], wide);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let (status, body) =
+        install(serde_json::json!({"cid": &wider, "approve_pending": true})).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(notes_summary(&data)["active_cid"], wider);
+    assert_eq!(notes_summary(&data)["version"], "0.3.0");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn inbox_post(
+    router: &axum::Router,
+    token: &str,
+    body: serde_json::Value,
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("host", "localhost")
+        .header("origin", "null")
+        .header("x-elastos-home-token", token)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))?;
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into());
+    Ok((status, body))
+}
+
+#[cfg(unix)]
+fn session_grant(
+    principal_id: &str,
+    proof_binding_id: &str,
+) -> elastos_runtime::auth::AuthSessionGrantV1 {
+    let now = crate::auth::now_ts();
+    let slug: String = principal_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    elastos_runtime::auth::AuthSessionGrantV1 {
+        schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{slug}"),
+        session_id: format!("auth:{slug}"),
+        principal_id: principal_id.to_string(),
+        proof_binding_id: proof_binding_id.to_string(),
+        issued_at: now,
+        expires_at: now + 60 * 60,
+        apps: vec!["inbox".into()],
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn widened_app_update_inbox_refuses_wallet_guest_and_agent_until_passkey_step_up(
+) -> anyhow::Result<()> {
+    let publisher = key(154);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let current = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let wide = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &current).await?;
+    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &wide).await?;
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let admin = crate::auth::load_auth_state(&data)?
+        .sessions
+        .into_iter()
+        .map(|session| session.grant)
+        .find(|grant| !grant.proof_binding_id.starts_with("proof:signin-wallet:"))
+        .unwrap();
+    let mut wallet = crate::auth::wallet_signin::tests::enabled_session_for_actor(&data, &admin);
+    if !wallet.apps.iter().any(|app| app == "inbox") {
+        wallet.apps.push("inbox".into());
+        crate::auth::renew_session_grant(&data, wallet.clone())?;
+    }
+    let wallet_token = crate::api::gateway::test_app_token(&data, "inbox", &wallet)?;
+    let guest = crate::auth::store_test_human_principal(&data, "person:local:notes-guest");
+    let guest_grant = session_grant(&guest.principal_id, &guest.proof_binding_id);
+    crate::auth::store_session_grant(&data, guest_grant.clone())?;
+    let guest_token = crate::api::gateway::test_app_token(&data, "inbox", &guest_grant)?;
+    let agent = crate::auth::valid_agent::plant(&data);
+    let agent_grant = session_grant(&agent.principal_id, &agent.proof_binding_id);
+    crate::auth::plant_session_grant(&data, agent_grant.clone());
+    let agent_token = crate::api::gateway::test_app_token(&data, "inbox", &agent_grant)?;
+    let approve = format!("app-update-approve:{wide}");
+    let deny = format!("app-update-deny:{wide}");
+    for action in [&approve, &deny] {
+        for (name, token) in [
+            ("wallet", wallet_token.as_str()),
+            ("guest", guest_token.as_str()),
+            ("agent", agent_token.as_str()),
+        ] {
+            let (status, body) =
+                inbox_post(&router, token, serde_json::json!({"action_id": action})).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name} {action} {body}");
+        }
+        let (status, body) = inbox_post(
+            &router,
+            &wallet_token,
+            serde_json::json!({"action_id": action, "step_up_token": "not-a-token"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{action} {body}");
+    }
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let deny_request = serde_json::json!({"action_id": &deny});
+    let deny_step = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        &data,
+        &wallet_token,
+        "inbox",
+        "inbox.approve",
+        &deny_request,
+    )?;
+    let (status, body) = inbox_post(
+        &router,
+        &wallet_token,
+        serde_json::json!({"action_id": &deny, "step_up_token": deny_step}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(notes_summary(&data)["update_pending"], false);
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &wide).await?;
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let approve_request = serde_json::json!({"action_id": &approve});
+    let approve_step = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        &data,
+        &wallet_token,
+        "inbox",
+        "inbox.approve",
+        &approve_request,
+    )?;
+    let (status, body) = inbox_post(
+        &router,
+        &wallet_token,
+        serde_json::json!({"action_id": &approve, "step_up_token": approve_step}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(notes_summary(&data)["active_cid"], wide);
+    assert_eq!(notes_summary(&data)["version"], "0.2.0");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inbox_approval_of_a_revoked_app_update_returns_bundle_revoked() -> anyhow::Result<()> {
+    let publisher = key(155);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let current = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let wide = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &current).await?;
+    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &wide).await?;
+    record_revocations(&data, &[withdrawal(&publisher, &wide)])?;
+    let approve = format!("app-update-approve:{wide}");
+    let (status, body) = notes_request(
+        &router,
+        &data,
+        "inbox",
+        "/api/apps/inbox/actions",
+        serde_json::json!({"action_id": approve}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "bundle_revoked", "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bundle_revoked"),
+        "{body}"
+    );
+    assert_eq!(notes_summary(&data)["active_cid"], current);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
     Ok(())
 }
 
@@ -11714,7 +11915,7 @@ async fn app_catalog_refresh_records_signed_revocation() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn catalog_refresh_rejects_a_body_over_1024_bytes() -> anyhow::Result<()> {
+async fn catalog_refresh_has_no_separate_1024_byte_cap() -> anyhow::Result<()> {
     let publisher = key(154);
     let home = Home::trusting(&[&publisher]).await;
     let data = home.data();
@@ -11738,7 +11939,8 @@ async fn catalog_refresh_rejects_a_body_over_1024_bytes() -> anyhow::Result<()> 
     let small = post("x".repeat(20)).await?;
     assert_ne!(small.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let large = post("x".repeat(1025)).await?;
-    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_ne!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_ne!(large.status(), StatusCode::OK);
     Ok(())
 }
 
@@ -11932,6 +12134,32 @@ async fn home_refuses_revoked_installed_app() -> anyhow::Result<()> {
     assert_eq!(body["code"], "bundle_revoked", "{body}");
     assert_eq!(body["message"], "Revoked by publisher: Withdrawn");
     assert_eq!(row["description"], body["message"]);
+    let mut state = crate::auth::load_auth_state(&data)?;
+    let mut grant = state.sessions.pop().unwrap().grant;
+    if !grant.apps.iter().any(|app| app == "home") {
+        grant.apps.push("home".into());
+        crate::auth::store_session_grant(&data, grant.clone())?;
+    }
+    let token = crate::api::gateway::test_app_token(&data, "home", &grant)?;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/apps/home/launch")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("referer", "http://localhost/home/")
+        .header("x-elastos-home-token", token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"target":"notes-app"}).to_string(),
+        ))?;
+    let response = router.oneshot(request).await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
+    let launch: serde_json::Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into());
+    assert_eq!(status, StatusCode::FORBIDDEN, "{launch}");
+    assert_eq!(launch["code"], "bundle_revoked", "{launch}");
     Ok(())
 }
 

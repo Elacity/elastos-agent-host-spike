@@ -971,8 +971,10 @@ mod tests {
         // walks the by-CID slot it accepts. The approved provider start
         // uses the closure walk for its signed root below.
         // Update comparison makes one counted walk site for the stored old
-        // and new authority surfaces.
-        assert_eq!(walks, 9, "the walks the server makes");
+        // and new authority surfaces. Catalog publish walks the folder it
+        // signs, and catalog refresh walks the archive it unpacked. Both
+        // take BUNDLE_WALK_BUDGET. A twelfth walk still fails this count.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
         // The same budget binds all nineteen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired

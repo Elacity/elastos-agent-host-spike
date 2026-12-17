@@ -3,6 +3,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use iroh::Watcher;
+
 use base64::Engine as _;
 use elastos_runtime::provider;
 
@@ -12,6 +14,42 @@ use crate::{
 };
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
+
+/// A source Home that opted into dev_mode records its loopback Carrier
+/// address so a second Home on this machine can pin that publisher.
+/// A public address is not written.
+async fn record_dev_mode_loopback_carrier(
+    data_dir: &Path,
+    carrier: &Option<crate::carrier::CarrierRuntimeService>,
+) {
+    if !crate::setup::source_home_dev_mode(data_dir) {
+        return;
+    }
+    let Some(endpoint) = carrier.as_ref().and_then(|service| service.endpoint()) else {
+        return;
+    };
+    let mut watcher = endpoint.watch_addr();
+    for _ in 0..40 {
+        let addr = watcher.get();
+        let loopback = addr.addrs.iter().any(|transport| {
+            matches!(
+                transport,
+                iroh::TransportAddr::Ip(socket) if socket.ip().is_loopback()
+            )
+        });
+        if loopback {
+            let body = serde_json::json!({
+                "node_id": endpoint.id().to_string(),
+                "connect_ticket": crate::carrier::local_carrier_connect_ticket(&endpoint),
+            });
+            if let Ok(bytes) = serde_json::to_vec(&body) {
+                let _ = std::fs::write(data_dir.join("dev-carrier.json"), bytes);
+            }
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
 
 pub struct GatewayControlPlane {
     pub provider_registry: Arc<provider::ProviderRegistry>,
@@ -118,6 +156,7 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    record_dev_mode_loopback_carrier(&data_dir, &carrier_service).await;
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });

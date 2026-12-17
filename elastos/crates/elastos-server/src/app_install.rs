@@ -290,6 +290,11 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
+pub fn clear_pending_app_update(_: &Path, _: &str) -> Result<()> {
+    anyhow::bail!("Installed app storage unsupported")
+}
+
+#[cfg(not(unix))]
 fn commit(_: &Path, _: InstalledAppRecord, _: bool) -> Result<InstalledAppRecord> {
     anyhow::bail!("Installed app storage unsupported")
 }

@@ -141,7 +141,10 @@ pub(super) async fn home_launch(
             .filter(|row| row.active_cid.is_some());
         if let Some(row) = apps.find(|row| row.name == target) {
             if !row.launchable {
-                let body = serde_json::json!({"error":row.description});
+                let mut body = serde_json::json!({"error":row.description});
+                if row.revoked == Some(true) {
+                    body["code"] = serde_json::json!("bundle_revoked");
+                }
                 return Err((StatusCode::FORBIDDEN, Json(body)));
             }
             active_cid = row.active_cid.clone();
@@ -829,13 +832,14 @@ fn runtime_launch_response(
     text: &str,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     if status == StatusCode::FORBIDDEN {
-        let error: serde_json::Value = serde_json::from_str(text)?;
-        if error["code"] == "bundle_revoked" {
-            return Ok(GatewayRuntimeLaunchOutcome {
-                status: "bundle_revoked".into(),
-                capsule_id: None,
-                detail: error["error"].as_str().map(str::to_owned),
-            });
+        if let Ok(error) = serde_json::from_str::<serde_json::Value>(text) {
+            if error["code"] == "bundle_revoked" {
+                return Ok(GatewayRuntimeLaunchOutcome {
+                    status: "bundle_revoked".into(),
+                    capsule_id: None,
+                    detail: error["error"].as_str().map(str::to_owned),
+                });
+            }
         }
     }
     if !status.is_success() {
@@ -2717,6 +2721,24 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_runtime_refusal_keeps_the_runtime_words() {
+        let err = runtime_launch_response(StatusCode::FORBIDDEN, "plain refusal").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("plain refusal"), "{text}");
+        assert!(!text.contains("expected value"), "{text}");
+        let outcome = runtime_launch_response(
+            StatusCode::FORBIDDEN,
+            r#"{"code":"bundle_revoked","error":"Revoked by publisher: Withdrawn"}"#,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "bundle_revoked");
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some("Revoked by publisher: Withdrawn")
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

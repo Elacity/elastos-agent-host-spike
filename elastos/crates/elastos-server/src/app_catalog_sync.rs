@@ -192,11 +192,10 @@ async fn trusted(runtime: &Runtime, did: &str) -> Result<()> {
     let fingerprint = crate::publisher_key::fingerprint(&key);
     ensure!(
         !key.is_weak()
-            && (verifier.trusts(&key)
-                || verifier
-                    .approved_publishers()
-                    .iter()
-                    .any(|p| p.did == did && p.fingerprint == fingerprint && p.approved_at != 0)),
+            && verifier
+                .approved_publishers()
+                .iter()
+                .any(|p| { p.did == did && p.fingerprint == fingerprint && p.approved_at != 0 }),
         "Unapproved publisher"
     );
     Ok(())
