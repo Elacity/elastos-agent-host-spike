@@ -86,19 +86,7 @@ pub struct AttachRequest {
     pub scope: String,
     /// The principal a frame shell is bound to. Empty for every other attach.
     ///
-    /// The holder of the attach secret, the reader of runtime-coords.json, can
-    /// POST any principal string. This handler stores that string on the new
-    /// shell token. AttachState carries the session registry, the secret, and
-    /// the shell notes. The session it creates is owned by the device DID
-    /// (`local_session_owner`). Home launch records and the Home person do not
-    /// reach this handler, so a principal those records would not name is
-    /// accepted. `home_attach_frame_shell` is the gateway mint: it posts only
-    /// the principal on the verified `HomeLaunchTokenContext`, and a caller of
-    /// that function cannot supply a different one. A later frame read with
-    /// the shell token returns the frame for the principal stored here. The
-    /// query principal is ignored. A second process that holds the same secret
-    /// can POST a principal these records do not name, and this handler
-    /// accepts that post.
+    /// The device owns the session. Human principals require Home sign-in.
     #[serde(default)]
     pub principal: String,
 }
@@ -126,6 +114,29 @@ pub async fn attach(
             Json(serde_json::json!({"error": "invalid attach secret"})),
         )
             .into_response();
+    }
+
+    if !body.principal.is_empty() {
+        let dir =
+            crate::api::gateway::home_launch_auth_data_dir(&crate::sources::default_data_dir());
+        let principal = body.principal.as_str();
+        let allowed = crate::auth::reads::verify_ready(&dir).is_ok_and(|auth| {
+            if principal.trim() != principal
+                || (auth.owner_setup_completed() && principal.starts_with("person:"))
+            {
+                return false;
+            }
+            !auth.state().principals.iter().any(|record| {
+                record.kind == crate::auth::PrincipalKind::Human && record.principal_id == principal
+            })
+        });
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "Sign in to Home to use this principal."})),
+            )
+                .into_response();
+        }
     }
 
     let session_type = match body.scope.as_str() {

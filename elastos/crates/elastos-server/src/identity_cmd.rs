@@ -18,15 +18,15 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
             rp_id,
             expires_in,
         } => {
+            let data_dir = default_data_dir();
+            if elastos_server::api::auth_gateway::owner_setup_completed(&data_dir)? {
+                anyhow::bail!("This Home already has an owner. Sign in with your passkey.");
+            }
             if !io::stdout().is_terminal() {
                 anyhow::bail!("owner enrollment requires a local operator terminal");
             }
-            let secret = elastos_server::auth::arm_owner_enrollment(
-                &default_data_dir(),
-                &origin,
-                &rp_id,
-                expires_in,
-            )?;
+            let secret =
+                elastos_server::auth::arm_owner_enrollment(&data_dir, &origin, &rp_id, expires_in)?;
             println!("Enter this one-use token in Home's owner setup field. It expires in {expires_in} seconds:");
             println!("{}", secret.as_str());
         }

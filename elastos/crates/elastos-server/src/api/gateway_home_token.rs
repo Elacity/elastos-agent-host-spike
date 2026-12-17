@@ -467,11 +467,10 @@ fn lock_device_launch_grant(dir: &std::path::Path) -> anyhow::Result<crate::host
         .map_err(|err| anyhow::anyhow!("failed to lock device launch grant: {err}"))
 }
 
-fn load_or_create_device_launch_grant(
+fn with_device_grant_lock<T>(
     dir: &std::path::Path,
-    principal_id: &str,
-    now: u64,
-) -> anyhow::Result<SessionGrant> {
+    operation: impl FnOnce(&std::path::Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let _held = DEVICE_LAUNCH_GRANT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -479,39 +478,70 @@ fn load_or_create_device_launch_grant(
     // The mutex separates threads in this process. The file lock separates processes.
     #[cfg(unix)]
     let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
-    if let Some(stored) = read_device_launch_grant(&auth_dir)? {
-        if !device_grant_is_for(&stored, principal_id) {
-            return Err(device_grant_reason("foreign"));
-        }
-        if stored.expires_at > now {
-            return Ok(stored);
-        }
+    operation(&auth_dir)
+}
+
+impl GatewayState {
+    pub(in crate::api) fn remove_device_launch_grant(&self) -> anyhow::Result<()> {
+        with_device_grant_lock(&self.data_dir, |dir| {
+            match std::fs::remove_file(device_launch_grant_path(dir)?) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        })
     }
-    #[cfg(test)]
-    tests::pause_before_device_grant_create();
-    let grant = SessionGrant {
-        schema: SessionGrant::SCHEMA.to_string(),
-        grant_id: format!("grant:local:{}", uuid_like_token()),
-        session_id: format!("local:{}", uuid_like_token()),
-        principal_id: principal_id.to_string(),
-        proof_binding_id: String::new(),
-        issued_at: now,
-        expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
-        apps: vec![HOME_CAPSULE_ID.to_string(), HOME_CLI_SHELL_ID.to_string()],
-    };
-    write_device_launch_grant(&auth_dir, &grant)?;
-    Ok(grant)
+}
+
+fn load_or_create_device_launch_grant(
+    dir: &std::path::Path,
+    principal_id: &str,
+    now: u64,
+) -> anyhow::Result<SessionGrant> {
+    with_device_grant_lock(dir, |auth_dir| {
+        if crate::api::auth_gateway::owner_setup_completed(auth_dir)? {
+            anyhow::bail!("This Home has an owner. Run `elastos home --cli-launch-token` and approve the request with your passkey.");
+        }
+        if let Some(stored) = read_device_launch_grant(auth_dir)? {
+            if !device_grant_is_for(&stored, principal_id) {
+                return Err(device_grant_reason("foreign"));
+            }
+            if stored.expires_at > now {
+                return Ok(stored);
+            }
+        }
+        #[cfg(test)]
+        tests::pause_before_device_grant_create();
+        let grant = SessionGrant {
+            schema: SessionGrant::SCHEMA.to_string(),
+            grant_id: format!("grant:local:{}", uuid_like_token()),
+            session_id: format!("local:{}", uuid_like_token()),
+            principal_id: principal_id.to_string(),
+            proof_binding_id: String::new(),
+            issued_at: now,
+            expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
+            apps: vec![HOME_CAPSULE_ID.to_string(), HOME_CLI_SHELL_ID.to_string()],
+        };
+        write_device_launch_grant(auth_dir, &grant)?;
+        Ok(grant)
+    })
+}
+
+fn local_device_root(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<crate::auth::ResolvedPrincipalRoot> {
+    let (_signing_key, did) = elastos_identity::load_or_create_did(data_dir)?;
+    let principal_id = elastos_runtime::auth::PrincipalId::device_did(&did)
+        .as_str()
+        .to_string();
+    crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)
 }
 
 pub(in crate::api) fn local_home_launch_token_context(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
-    let (_signing_key, did) = elastos_identity::load_or_create_did(data_dir)?;
-    let principal_id = elastos_runtime::auth::PrincipalId::device_did(&did)
-        .as_str()
-        .to_string();
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)?;
-    let grant = load_or_create_device_launch_grant(data_dir, &principal_id, now_ts())?;
+    let root = local_device_root(data_dir)?;
+    let grant = load_or_create_device_launch_grant(data_dir, root.principal_id(), now_ts())?;
     Ok(HomeLaunchTokenContext::resolved(
         root,
         grant.session_id,
@@ -561,7 +591,7 @@ pub(crate) fn bind_device_session_grant(
     data_dir: &std::path::Path,
     apps: &[&str],
 ) -> anyhow::Result<HomeLaunchTokenContext> {
-    let context = local_home_launch_token_context(data_dir)?;
+    let root = local_device_root(data_dir)?;
     let now = crate::auth::now_ts();
     let proof_binding_id = format!("proof:device-test:{}", uuid_like_token());
     let session_id = format!("local:{}", uuid_like_token());
@@ -572,7 +602,7 @@ pub(crate) fn bind_device_session_grant(
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: grant_id.clone(),
             session_id: session_id.clone(),
-            principal_id: context.principal_id().to_string(),
+            principal_id: root.principal_id().to_string(),
             proof_binding_id: proof_binding_id.clone(),
             issued_at: now,
             expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
@@ -580,7 +610,7 @@ pub(crate) fn bind_device_session_grant(
         },
     )?;
     Ok(HomeLaunchTokenContext::resolved(
-        context.root().clone(),
+        root,
         session_id,
         Some(proof_binding_id),
         grant_id,
@@ -951,6 +981,11 @@ pub(super) fn grant_bound_expiry(
     let now = now_ts();
     let auth_dir = home_launch_auth_data_dir(data_dir);
     let (proof_matches, grant) = if proof_binding_id.is_none() {
+        if crate::api::auth_gateway::owner_setup_completed(&auth_dir)
+            .map_err(|_| GrantLookup::NotActive)?
+        {
+            return Err(GrantLookup::NotActive);
+        }
         let grant = match read_device_launch_grant(&auth_dir) {
             Ok(Some(grant)) => grant,
             Ok(None) => return Err(GrantLookup::NotActive),
