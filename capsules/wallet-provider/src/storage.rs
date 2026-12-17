@@ -9,20 +9,6 @@ const MAX_WALLET_STORE_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 const MAX_WALLET_STORAGE_KEY_BYTES: usize = 128;
 
-// Keep existing stores in place and reject ambiguous roots.
-pub(super) fn wallet_store_path(dir: &Path) -> Result<PathBuf, String> {
-    let state = dir.join("wallet-state.json");
-    let store = dir.join("wallet-store.json");
-    match fs::symlink_metadata(&store) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(state),
-        Err(err) => Err(format!("failed to inspect wallet store: {err}")),
-        Ok(_) => match fs::symlink_metadata(&state) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(store),
-            _ => Err("Cannot select a unique wallet store".into()),
-        },
-    }
-}
-
 pub(super) fn load_store(path: &Path) -> Result<WalletStore, String> {
     Ok(load_store_if_present(path)?.unwrap_or_default())
 }

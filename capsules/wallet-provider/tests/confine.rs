@@ -36,7 +36,7 @@ use elastos_wallet_contract::{WALLET_PROTOCOL_VERSION, WALLET_RESPONSE_SCHEMA};
 use k256::ecdsa::{RecoveryId, Signature as EcdsaSignature, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sha3::Keccak256;
+use sha3::{Digest as _, Keccak256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -4309,14 +4309,13 @@ fn confined_outside_read_is_denied() {
     let outside = root.join("sibling");
     let outside_wallet = wallet_dir(&outside);
     plant_storage_key(&outside_wallet);
-    // Permit metadata for both store names. Deny reading the actual store.
+    // Permit metadata for the canonical store. Deny reading the actual store.
     let profile = fs::read_to_string(PROFILE_PATH).expect("profile source");
     let mut read_profile = tempfile::NamedTempFile::new().expect("read fixture profile");
     write!(read_profile, "{profile}\n\
         (allow file-read* (literal (param \"READ_FIXTURE_WALLET\")) (literal (param \"READ_FIXTURE_PARENT\")))\n\
-        (allow file-read-metadata (literal (param \"READ_FIXTURE_ALTERNATE\")) (literal (param \"READ_FIXTURE_STORE\")))\n")
+        (allow file-read-metadata (literal (param \"READ_FIXTURE_STORE\")))\n")
         .expect("write read fixture profile");
-    let alternate = outside_wallet.join("wallet-store.json");
     let store_path = outside_wallet.join("wallet-state.json");
     fs::write(&store_path, b"{}").unwrap();
     let outside_parent = storage_parent(WALLET_PROVIDER, &outside);
@@ -4326,7 +4325,6 @@ fn confined_outside_read_is_denied() {
         &[
             ("READ_FIXTURE_WALLET", &outside_wallet),
             ("READ_FIXTURE_PARENT", outside_parent.as_path()),
-            ("READ_FIXTURE_ALTERNATE", &alternate),
             ("READ_FIXTURE_STORE", &store_path),
         ],
     );

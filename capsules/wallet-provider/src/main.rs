@@ -4,7 +4,7 @@
 //! issues/verifies Runtime-bound wallet proof challenges, records typed signing
 //! approval requests, and rejects effects that do not have an approval path.
 
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, Payload};
 use aes_gcm::{AeadCore, Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use elastos_auth::{
@@ -30,10 +30,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 mod account;
 mod approval;
@@ -100,7 +100,7 @@ impl WalletProvider {
                 request,
                 runtime_invocation,
             } => self.handle_wallet_contract(request, *runtime_invocation),
-            Request::Unlock { storage_key_hex } => self.unlock(Zeroizing::new(storage_key_hex)),
+            Request::Unlock { storage_key_hex } => self.unlock(storage_key_hex),
             Request::Lock => self.lock(),
             Request::Shutdown => {
                 *self = Self::new();
@@ -118,7 +118,7 @@ impl WalletProvider {
             return Response::error("invalid_runtime_invocation", err);
         }
         let request_bytes = match serde_json::to_vec(&request_value) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => Zeroizing::new(bytes),
             Err(err) => return Response::error("invalid_wallet_contract", err.to_string()),
         };
         let now = now_ts();
@@ -410,10 +410,7 @@ impl WalletProvider {
         if let Err(err) = create_wallet_dir_durable(&wallet_dir) {
             return Response::error("storage_error", err);
         }
-        let store_path = match wallet_store_path(&wallet_dir) {
-            Ok(path) => path,
-            Err(err) => return Response::error(STORAGE_ERROR_CODE, err),
-        };
+        let store_path = wallet_dir.join("wallet-state.json");
         let store = match load_store(&store_path) {
             Ok(store) => store,
             Err(err) => return Response::error("storage_error", err),
@@ -453,14 +450,61 @@ impl WalletProvider {
             self.lock();
             return Response::error("invalid_request", "Expected a 32-byte hex key");
         }
-        // No other request can run until authenticated decryption succeeds.
-        let secrets = &self.store.managed_wallets;
-        let active = secrets.iter().find(|s| s.revoked_at.is_none());
-        if active.is_some_and(|secret| self.decrypt_managed_key(secret).is_err()) {
+        drop(key_hex);
+        // Check every active envelope. Each signing operation still verifies its
+        // own account binding, even if a different account authenticated the key.
+        let mut active = false;
+        let mut verified = false;
+        for secret in self
+            .store
+            .managed_wallets
+            .iter()
+            .filter(|s| s.revoked_at.is_none())
+        {
+            active = true;
+            verified |= self.decrypt_managed_key(secret).is_ok();
+        }
+        if active && !verified && !self.recovery_key_verified() {
             self.lock();
             return Response::error("wallet_locked", "Wallet key verification failed");
         }
         Response::empty_ok()
+    }
+
+    // A separate authenticated empty message lets the owner recover or replace
+    // the last damaged account. Save it atomically with each new managed key.
+    const RECOVERY_AAD: &'static [u8] = b"elastos.wallet.recovery-check.v1";
+
+    fn record_managed_secret(&mut self, secret: ManagedWalletSecret) {
+        let key = self
+            .storage_key
+            .as_deref()
+            .expect("encrypted while unlocked");
+        let cipher = Aes256Gcm::new(key.into());
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let tag = cipher
+            .encrypt_in_place_detached(&nonce, Self::RECOVERY_AAD, &mut [])
+            .expect("fixed-size recovery check");
+        self.store.recovery_check = Some(RecoveryCheck {
+            nonce: nonce.into(),
+            tag: tag.into(),
+        });
+        self.store.managed_wallets.push(secret);
+    }
+
+    fn recovery_key_verified(&self) -> bool {
+        let (Some(key), Some(check)) = (self.storage_key.as_deref(), &self.store.recovery_check)
+        else {
+            return false;
+        };
+        Aes256Gcm::new(key.into())
+            .decrypt_in_place_detached(
+                (&check.nonce).into(),
+                Self::RECOVERY_AAD,
+                &mut [],
+                (&check.tag).into(),
+            )
+            .is_ok()
     }
 
     fn status(&self) -> Response {
@@ -919,7 +963,9 @@ impl WalletProvider {
         hasher.update(b"elastos.wallet.managed-key.v1");
         hasher.update(storage_key);
         hasher.update(principal_id.as_bytes());
-        Ok(Zeroizing::new(hasher.finalize().into()))
+        let mut derived = Zeroizing::new([0u8; 32]);
+        hasher.finalize_into_reset((&mut *derived).into());
+        Ok(derived)
     }
 
     fn save(&self) -> Result<(), String> {
@@ -1077,38 +1123,83 @@ fn main() -> io::Result<()> {
         "wallet-provider: starting v{} (metadata authority)",
         PROVIDER_VERSION
     );
-    let stdin = io::stdin();
-    let mut provider = WalletProvider::new();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => Zeroizing::new(line),
-            Err(err) => {
-                write_response(&Response::error("read_error", err.to_string()))?;
-                break;
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let (response, should_stop) = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => {
-                let should_stop = matches!(request, Request::Shutdown);
-                (provider.handle(request), should_stop)
-            }
-            Err(err) => (Response::error("invalid_request", err.to_string()), false),
-        };
-        write_response(&response)?;
-        if should_stop {
-            break;
-        }
-    }
+    // Read the pipe directly. StdinLock retains consumed bytes in a global buffer.
+    #[cfg(unix)]
+    let read = |buf: &mut [u8]| rustix::io::read(io::stdin(), buf).map_err(io::Error::from);
+    #[cfg(windows)]
+    let mut pipe = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?)
+    };
+    #[cfg(windows)]
+    let read = |buf: &mut [u8]| io::Read::read(&mut pipe, buf);
+    #[cfg(not(any(unix, windows)))]
+    let read = |_: &mut [u8]| Err(io::ErrorKind::Unsupported.into());
+
+    serve(read, |response| write_response(&response))?;
     eprintln!("wallet-provider: exiting");
     Ok(())
 }
 
+fn serve(
+    mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    mut reply: impl FnMut(Response) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut provider = WalletProvider::new();
+    let mut buf = Zeroizing::new(vec![0u8; 8192]);
+    let mut used = 0;
+    loop {
+        if used == buf.len() {
+            // Vec growth could release the old allocation without clearing it.
+            let mut larger = Zeroizing::new(vec![0; used * 2]);
+            larger[..used].copy_from_slice(&buf);
+            buf = larger;
+        }
+        let count = match read(&mut buf[used..]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return reply(Response::error("read_error", err.to_string())),
+        };
+        let end = used + count;
+        let mut start = 0;
+        // At EOF, process the final line even if the writer omitted its newline.
+        let limit = end + usize::from(count == 0);
+        for pos in used..limit {
+            if pos < end && buf[pos] != b'\n' {
+                continue;
+            }
+            let line = &mut buf[start..pos];
+            start = pos + 1;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let parsed = serde_json::from_slice::<Request>(line);
+            line.zeroize();
+            match parsed {
+                Ok(request) => {
+                    let stop = matches!(request, Request::Shutdown);
+                    reply(provider.handle(request))?;
+                    if stop {
+                        return Ok(());
+                    }
+                }
+                Err(err) => reply(Response::error("invalid_request", err.to_string()))?,
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if start > 0 {
+            buf.copy_within(start..end, 0);
+            buf[end - start..end].zeroize();
+        }
+        used = end - start;
+    }
+}
+
 #[cfg(test)]
 fn unlock_fixture(provider: &mut WalletProvider) {
-    let storage_key_hex = "42".repeat(32);
+    let storage_key_hex = "42".repeat(32).into();
     assert!(provider.handle(Request::Unlock { storage_key_hex }).is_ok());
 }
 
@@ -1433,6 +1524,7 @@ mod uf_managed_key_refusal_tests {
         assert!(wallet.init(config.clone()).is_ok());
         for storage_key_hex in ["ff".repeat(32), "42".repeat(31), "zz".repeat(32)] {
             unlock_fixture(wallet);
+            let storage_key_hex = storage_key_hex.into();
             assert!(!wallet.handle(Request::Unlock { storage_key_hex }).is_ok());
             assert!(wallet.storage_key.is_none());
         }
@@ -1452,7 +1544,7 @@ mod uf_managed_key_refusal_tests {
         assert!(wallet.handle(Request::Shutdown).is_ok());
         assert!(wallet.storage_key.is_none());
         assert!(wallet.init(config).is_ok());
-        let storage_key_hex = "42".repeat(32);
+        let storage_key_hex = "42".repeat(32).into();
         assert!(!wallet.handle(Request::Unlock { storage_key_hex }).is_ok());
         assert!(wallet.storage_key.is_none());
     }
@@ -1492,7 +1584,7 @@ mod uf_managed_key_refusal_tests {
                     &account.principal_id,
                     &account.chain_namespace,
                     &account.address,
-                    signing_key.to_bytes().as_ref(),
+                    &Zeroizing::new(signing_key.to_bytes())[..],
                     1,
                 )
                 .expect("fixture secret");
@@ -1518,7 +1610,7 @@ mod uf_managed_key_refusal_tests {
                     &self.account.principal_id,
                     &self.account.chain_namespace,
                     &self.account.address,
-                    self.signing_key.to_bytes().as_ref(),
+                    &Zeroizing::new(self.signing_key.to_bytes())[..],
                     1,
                 )
                 .expect("re-encrypted secret");
@@ -1860,7 +1952,7 @@ mod uf_managed_key_refusal_tests {
                 &fixture.account.principal_id,
                 &fixture.account.chain_namespace,
                 &fixture.account.address,
-                fixture.signing_key.to_bytes().as_ref(),
+                &Zeroizing::new(fixture.signing_key.to_bytes())[..],
                 1,
             ),
             Err("managed wallet storage key is not initialized".to_string())

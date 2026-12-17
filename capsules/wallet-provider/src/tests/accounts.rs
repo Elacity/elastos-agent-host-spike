@@ -87,9 +87,9 @@ fn managed_accounts_report_unavailable_signing_when_key_cannot_decrypt() {
         other => panic!("expected accounts, got {other:?}"),
     }
 
-    let mut provider = init_provider(dir.path());
     provider.store.managed_wallets[0].ciphertext = "00".to_string();
     provider.save().unwrap();
+    let mut provider = init_provider(dir.path());
     match invoke_wallet(
         &mut provider,
         principal_id,
@@ -151,9 +151,10 @@ fn create_managed_account_replaces_unavailable_idempotent_account() {
         }
         other => panic!("expected managed account, got {other:?}"),
     };
-    let mut provider = init_provider(dir.path());
     provider.store.managed_wallets[0].ciphertext = "00".to_string();
     provider.save().unwrap();
+
+    let mut provider = init_provider(dir.path());
     match invoke_wallet(
         &mut provider,
         principal_id,
@@ -224,7 +225,7 @@ fn substituted_decryptable_managed_key_is_not_account_authority() {
             &account.principal_id,
             &account.chain_namespace,
             &account.address,
-            replacement_key.to_bytes().as_ref(),
+            &Zeroizing::new(replacement_key.to_bytes())[..],
             now_ts(),
         )
         .unwrap();
@@ -1579,9 +1580,9 @@ fn import_managed_recovery_key_restores_exported_wallet() {
         other => panic!("expected recovery key export, got {other:?}"),
     };
 
-    let mut provider = init_provider(dir.path());
     provider.store.managed_wallets[0].ciphertext = "00".to_string();
     provider.save().unwrap();
+    let mut provider = init_provider(dir.path());
     match invoke_wallet(
         &mut provider,
         principal_id,

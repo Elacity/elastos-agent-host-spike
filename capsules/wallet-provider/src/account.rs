@@ -148,11 +148,7 @@ impl WalletProvider {
                 {
                     exact_account = Some(account.clone());
                 }
-                let key_bytes = signing_key.to_bytes();
-                if distinct_keys
-                    .iter()
-                    .all(|existing| existing.to_bytes() != key_bytes)
-                {
+                if !distinct_keys.contains(&signing_key) {
                     distinct_keys.push(signing_key);
                 }
             }
@@ -219,7 +215,7 @@ impl WalletProvider {
             linked_at: now,
             revoked_at: None,
         };
-        self.store.managed_wallets.push(secret);
+        self.record_managed_secret(secret);
         self.store.accounts.push(account.clone());
         self.adopt_first_evm_transaction_default(&account, now);
         if let Err(err) = self.save() {
@@ -293,11 +289,11 @@ impl WalletProvider {
                 return Response::error("invalid_request", "recovery key missing private_key_hex")
             }
         };
-        let private_key = match hex::decode(private_key_hex) {
-            Ok(value) if value.len() == 32 => Zeroizing::new(value),
-            _ => return Response::error("invalid_request", "private_key_hex must be 32 bytes"),
-        };
-        let signing_key = match SigningKey::from_slice(&private_key) {
+        let mut private_key = Zeroizing::new([0u8; 32]);
+        if hex::decode_to_slice(private_key_hex, &mut private_key[..]).is_err() {
+            return Response::error("invalid_request", "private_key_hex must be 32 bytes");
+        }
+        let signing_key = match SigningKey::from_slice(&private_key[..]) {
             Ok(signing_key) => signing_key,
             Err(_) => return Response::error("invalid_request", "invalid secp256k1 private key"),
         };
@@ -322,7 +318,7 @@ impl WalletProvider {
             &input.principal_id,
             chain_namespace,
             &normalized_address,
-            &private_key,
+            &private_key[..],
             now,
         ) {
             Ok(secret) => secret,
@@ -335,7 +331,7 @@ impl WalletProvider {
         }) {
             secret.revoked_at = Some(now);
         }
-        self.store.managed_wallets.push(secret);
+        self.record_managed_secret(secret);
 
         let label = input.label.filter(|label| !label.trim().is_empty());
         let linked_at = self
@@ -615,15 +611,18 @@ impl WalletProvider {
             Ok(signing_key) => signing_key,
             Err(err) => return Response::error("storage_error", err),
         };
-        Response::ok(json!({
+        let mut recovery = json!({
             "schema": "elastos.wallet.recovery-key/v1",
             "account_id": account.account_id,
             "chain_namespace": account.chain_namespace,
             "address": account.address,
             "secret_type": "secp256k1_private_key_hex",
-            "private_key_hex": hex::encode(signing_key.to_bytes()),
             "note": "This account was created as an encrypted signing key, not a BIP39 seed phrase."
-        }))
+        });
+        // Move the encoded key into the response. json! would serialize a second copy.
+        let bytes = Zeroizing::new(signing_key.to_bytes());
+        recovery["private_key_hex"] = Value::String(hex::encode(&bytes[..]));
+        Response::ok(recovery)
     }
 
     pub(super) fn export_managed_recovery_set(&self, principal_id: &str) -> Response {
@@ -919,7 +918,7 @@ mod uf_account_refusal_tests {
             "chain_namespace": EVM_CHAIN,
             "address": address,
             "secret_type": "secp256k1_private_key_hex",
-            "private_key_hex": hex::encode(signing_key.to_bytes()),
+            "private_key_hex": hex::encode(&Zeroizing::new(signing_key.to_bytes())[..]),
         })
     }
 

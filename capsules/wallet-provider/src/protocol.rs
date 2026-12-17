@@ -8,7 +8,7 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Init {
@@ -16,7 +16,7 @@ pub(super) enum Request {
         config: Value,
     },
     Unlock {
-        storage_key_hex: String,
+        storage_key_hex: Zeroizing<String>,
     },
     Lock,
     Status,
@@ -26,6 +26,13 @@ pub(super) enum Request {
         runtime_invocation: Box<RuntimeInvocationEnvelope>,
     },
     Shutdown,
+}
+
+// The request may contain storage or recovery keys, including on error paths.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Request(<redacted>)")
+    }
 }
 
 #[derive(Debug, Deserialize)]
