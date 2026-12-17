@@ -4003,6 +4003,58 @@ pub(crate) fn install_browser_admission_fixture(
     (home, row)
 }
 
+async fn cached_browser(data: &Path) {
+    wait_until_browser_stamps_are_stable(data);
+    let first = admit_browser_capsule_folder(data, "browser").await.unwrap();
+    let next = admit_browser_capsule_folder(data, "browser").await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.snapshot, &next.snapshot));
+}
+
+#[tokio::test]
+async fn browser_admission_rechecks_a_cached_app_after_revocation() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    // Keep the same directory entries so only the file contents prove the change.
+    crate::bundle_revocation::record_revocations(&home.data, &[]).unwrap();
+    cached_browser(&home.data).await;
+    let cid = revoke_release_member(&home.data, &admission, "browser");
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
+    let error = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .err()
+        .expect("cached app opened after revocation");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_revoked") && text.contains(&cid),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn browser_admission_rechecks_the_parent_of_an_absent_revocation_store() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let auth = home.data.join("ElastOS/System/Auth");
+    fs::create_dir_all(&auth).unwrap();
+    assert!(!home.data.join(crate::bundle_revocation::FILE).exists());
+    cached_browser(&home.data).await;
+    let empty = tempfile::tempdir().unwrap();
+    fs::rename(&auth, auth.with_file_name("previous")).unwrap();
+    std::os::unix::fs::symlink(empty.path(), &auth).unwrap();
+    // A changed stamp on System alone must not be what invalidates this hit.
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
+    let error = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .err()
+        .expect("cached app opened with a linked Auth directory");
+    assert!(
+        format!("{error:#}").contains("bundle_store_io"),
+        "{error:#}"
+    );
+}
+
 #[tokio::test]
 async fn browser_admission_reuses_a_snapshot_until_dependency_or_archive_changes() {
     let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));

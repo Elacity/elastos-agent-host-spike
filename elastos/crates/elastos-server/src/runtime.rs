@@ -5216,42 +5216,51 @@ impl Runtime {
         let recorded = data_dir
             .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
             .is_some_and(|recorded| recorded == cid.to_string());
-        if !recorded {
-            match data_dir {
-                Some(data_dir) if self.by_cid_slot_accepts(data_dir, cid).await => {}
-                _ => {
-                    return Err(ElastosError::InvalidManifest(format!(
-                        "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
-                        manifest.name, cid
-                    )))
-                }
-            }
+        if recorded {
+            return Ok(());
+        }
+        let accepted = match data_dir {
+            Some(data_dir) => self
+                .by_cid_slot_accepts(data_dir, cid)
+                .await
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+            None => false,
+        };
+        if !accepted {
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
+                manifest.name, cid
+            )));
         }
         Ok(())
     }
 
     /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
     /// bytes recompute to it and whose signature passes this Home's check.
-    async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> bool {
+    async fn by_cid_slot_accepts(
+        &self,
+        data_dir: &Path,
+        cid: &LabCid,
+    ) -> std::result::Result<bool, BundleRefusal> {
         let store_dir = shared_home_bundle_and_trust_dir(data_dir);
         let slot = bundle_admission::bundle_slot(&store_dir, cid);
         let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
-            return false;
+            return Ok(false);
         };
         if bundle.cid() != *cid {
-            return false;
+            return Ok(false);
         }
         let verifier = self.trust_now().await;
-        bundle_admission::check_bundle_signature(
+        let Ok(accepted) = bundle_admission::check_bundle_signature(
             &bundle_admission::bundle_signature_path(&store_dir, cid),
             cid,
             &verifier,
-        )
-        .and_then(|accepted| {
-            let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
-            bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)
-        })
-        .is_ok()
+        ) else {
+            return Ok(false);
+        };
+        let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
+        Ok(true)
     }
 
     /// Start the bundle that the Home at `data_dir` holds under the name

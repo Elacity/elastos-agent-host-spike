@@ -6972,6 +6972,18 @@ impl BrowserAdmissionSnapshot {
         let mut seen = std::collections::HashSet::new();
         let mut budget = crate::bundle_admission::BUNDLE_WALK_BUDGET.max_entries;
         let trust_dir = crate::runtime::shared_home_bundle_and_trust_dir(data);
+        // An absent file can stay absent across a directory replacement.
+        // Bind the same parents as read_store without listing Home's Auth files.
+        let mut parent = trust_dir.clone();
+        for part in crate::bundle_revocation::PARENTS {
+            parent.push(part);
+            let state = catalogue_release_cache::file_state(&parent).ok_or_else(|| {
+                crate::bundle_admission::BundleRefusal::Store(
+                    "Cannot verify the bundle revocation directory".into(),
+                )
+            })?;
+            self.paths.insert(parent.clone(), state);
+        }
         self.capture_input(&trust_dir, crate::bundle_revocation::FILE)?;
         self.capture(&data.join("capsules"))?;
         self.capture(&data.join("capsules/.archives"))?;

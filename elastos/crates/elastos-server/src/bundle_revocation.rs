@@ -14,6 +14,7 @@ const MAX_REVOCATIONS: usize = 1024;
 const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_REASON_BYTES: usize = 256;
 pub(crate) const FILE: &str = "ElastOS/System/Auth/bundle-revocations.json";
+pub(crate) const PARENTS: [&str; 3] = ["ElastOS", "System", "Auth"];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +42,11 @@ pub fn sign_revocation(key: &SigningKey, payload: &RevocationPayload) -> Result<
 }
 
 pub(crate) fn verify_revocation_envelope(envelope: &EnvelopeV1) -> Result<RevocationPayload> {
+    // The general verifier skips unknown algorithms. Store only the signature it verifies.
+    ensure!(
+        envelope.signatures.len() == 1,
+        "expected one revocation signature"
+    );
     let policy = SignaturePolicy {
         required: &["ed25519"],
         optional: &[],
@@ -93,7 +99,7 @@ fn read_store(dir: &Path) -> Result<RevocationSet> {
     let mut set = RevocationSet::new();
     let read = || {
         let mut parent = dir.to_owned();
-        for part in ["ElastOS", "System", "Auth"] {
+        for part in PARENTS {
             parent.push(part);
             if !fs::symlink_metadata(&parent)?.is_dir() {
                 return Err(io::Error::other("invalid revocation directory"));
@@ -128,6 +134,8 @@ pub(crate) fn load_revocations(dir: &Path) -> Result<RevocationSet, BundleRefusa
     })
 }
 
+/// Callers that ingest remote notices must first select publishers trusted
+/// or approved by this Home. A valid signature alone does not grant store space.
 #[cfg(unix)]
 pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
@@ -165,7 +173,7 @@ fn merged_store(
     for (p, envelope) in verified.iter().zip(envelopes) {
         let key = (p.publisher_did.clone(), p.revoked_cid.clone());
         let previous = set.get(&key).map_or(0, |(old, _)| old.sequence);
-        if p.sequence >= previous {
+        if p.sequence > previous {
             set.insert(key, (p.clone(), envelope.clone()));
         }
     }
@@ -214,7 +222,10 @@ mod tests {
                 });
             }
         });
-        record_revocations(dir, &[sign(CID_A, 2, "new")?, sign(CID_A, 1, "late")?])?;
+        let original = fs::read(&path)?;
+        record_revocations(dir, &[sign(CID_A, 2, "conflict")?, sign(CID_A, 1, "late")?])?;
+        assert!(fs::read(&path)? == original, "replaced a current notice");
+        record_revocations(dir, &[sign(CID_A, 3, "new")?])?;
         let set = load_revocations(dir)?;
         assert_eq!(set.len(), 2);
         let id = (did(&key(1).verifying_key()), CID_A.into());
@@ -240,6 +251,14 @@ mod tests {
         let valid = sign_revocation(&key(1), &notice(1, CID_A, 1, ""))?;
         let mut unsigned = valid.clone();
         unsigned.signatures.clear();
+        let mut padded = valid.clone();
+        padded
+            .signatures
+            .push(crate::signature_envelope::EnvelopeSignature {
+                alg: "future".into(),
+                kid: "other".into(),
+                sig: "x".repeat(60 * 1024),
+            });
         let wrong = sign_envelope(
             &key(2),
             &serde_json::to_vec(&notice(1, CID_A, 1, ""))?,
@@ -256,6 +275,7 @@ mod tests {
             vec![valid.clone(), unsigned],
             vec![valid.clone(), serde_json::from_slice(&wrong)?],
             vec![valid.clone(), forged],
+            vec![padded],
             vec![valid; MAX_REVOCATIONS + 1],
         ] {
             assert!(record_revocations(&fresh, &batch).is_err());

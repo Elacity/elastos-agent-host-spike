@@ -9914,7 +9914,15 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
             .await
             .unwrap_err();
         assert_eq!(resident.code(), "bundle_revoked", "{resident}");
-        assert!(runtime.run_local(&signed_folder, Vec::new()).await.is_err());
+        let error = runtime
+            .run_local(&signed_folder, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bundle_revoked") && error.contains(&folder_cid),
+            "{error}"
+        );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

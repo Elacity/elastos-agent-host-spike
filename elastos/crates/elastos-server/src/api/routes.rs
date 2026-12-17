@@ -537,11 +537,10 @@ pub struct LaunchResponse {
     session_id: String,
 }
 
-/// A launch closure is checked on Unix. Elsewhere a requirement is refused
-/// rather than started unchecked.
+/// The host needs a platform that can check the full launch closure.
 #[cfg(any(not(unix), elastos_unsupported_os_check))]
-const AGENT_LAUNCH_REQUIREMENTS_UNCHECKED: &str =
-    "agent launch requirements cannot be checked on this operating system";
+const AGENT_LAUNCH_UNCHECKED: &str =
+    "Bundle revocations and agent launch requirements cannot be checked on this operating system";
 /// Set by the router that serves [`launch_capsule`]. The agent plane's
 /// router sets it. A Home router leaves it clear.
 #[derive(Clone, Copy)]
@@ -617,10 +616,7 @@ pub async fn launch_capsule(
                 || !crate::bundle_admission::store_revocations(data_dir)
                     .is_ok_and(|set| set.is_empty())
             {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    AGENT_LAUNCH_REQUIREMENTS_UNCHECKED.to_string(),
-                ));
+                return Err((StatusCode::BAD_REQUEST, AGENT_LAUNCH_UNCHECKED.to_string()));
             }
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
