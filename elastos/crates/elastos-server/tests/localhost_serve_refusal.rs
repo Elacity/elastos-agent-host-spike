@@ -37,7 +37,71 @@ impl Drop for Serve {
 #[test]
 fn unreadable_users_file_keeps_serve_up_and_storage_answers_503() {
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
+    let (mut serve, addr) = start_serve(temp.path());
+    let logged = serve.output.lock().unwrap().clone();
+    let sentence = sentence_from(&logged).unwrap().to_string();
+    assert!(serve.child.try_wait().unwrap().is_none(), "serve left");
+    assert!(sentence.contains("Users/secret.bin"), "{sentence}");
+    assert!(sentence.contains("not readable"), "{sentence}");
+
+    let coords = std::fs::read_to_string(serve.data.join("runtime-coords.json")).unwrap();
+    let secret = json_string(&coords, "attach_secret").expect("attach secret");
+    let attach_body = format!(r#"{{"secret":"{secret}","scope":"shell"}}"#);
+    let (status, body) = http(
+        &addr,
+        &format!(
+            "POST /api/auth/attach HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{attach_body}",
+            attach_body.len()
+        ),
+    )
+    .unwrap_or_else(|| panic!("attach did not answer\n{logged}"));
+    assert_eq!(status, 200, "{body}");
+    let token = json_string(&body, "token").expect("token");
+    let (status, body) = http(
+        &addr,
+        &format!(
+            "GET /api/localhost/MyWebSite/index.html HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .unwrap_or_else(|| panic!("storage did not answer\n{logged}"));
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body, sentence);
+    assert!(
+        serve.child.try_wait().unwrap().is_none(),
+        "serve left after 503"
+    );
+}
+
+#[test]
+fn serve_sigterm_drains_an_unfinished_request_before_forced_exit() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut serve, addr) = start_serve(temp.path());
+    let mut socket = std::net::TcpStream::connect(&addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(socket, "POST /api/auth/attach HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n").unwrap();
+    let mut reply = [0; 12];
+    socket.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 100");
+    let pid = serve.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(status) = serve.child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "serve exited {status} with a request pending"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "serve did not bound the drain");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn start_serve(root: &Path) -> (Serve, String) {
+    let home = root.join("home");
     #[cfg(target_os = "macos")]
     let data = home.join("Library/Application Support/elastos");
     #[cfg(not(target_os = "macos"))]
@@ -104,41 +168,11 @@ fn unreadable_users_file_keeps_serve_up_and_storage_answers_503() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let logged = serve.output.lock().unwrap().clone();
-    let Some(sentence) = sentence_from(&logged) else {
+    if sentence_from(&logged).is_none() {
         panic!("health {health}; serve did not print the sentence\n{logged}");
-    };
-    let sentence = sentence.to_string();
-    assert!(serve.child.try_wait().unwrap().is_none(), "serve left");
-    assert!(sentence.contains("Users/secret.bin"), "{sentence}");
-    assert!(sentence.contains("not readable"), "{sentence}");
+    }
     assert_eq!(health, 200, "{logged}");
-
-    let coords = std::fs::read_to_string(serve.data.join("runtime-coords.json")).unwrap();
-    let secret = json_string(&coords, "attach_secret").expect("attach secret");
-    let attach_body = format!(r#"{{"secret":"{secret}","scope":"shell"}}"#);
-    let (status, body) = http(
-        &addr,
-        &format!(
-            "POST /api/auth/attach HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{attach_body}",
-            attach_body.len()
-        ),
-    )
-    .unwrap_or_else(|| panic!("attach did not answer\n{logged}"));
-    assert_eq!(status, 200, "{body}");
-    let token = json_string(&body, "token").expect("token");
-    let (status, body) = http(
-        &addr,
-        &format!(
-            "GET /api/localhost/MyWebSite/index.html HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-        ),
-    )
-    .unwrap_or_else(|| panic!("storage did not answer\n{logged}"));
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body, sentence);
-    assert!(
-        serve.child.try_wait().unwrap().is_none(),
-        "serve left after 503"
-    );
+    (serve, addr)
 }
 
 fn sentence_from(output: &str) -> Option<&str> {

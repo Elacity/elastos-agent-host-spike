@@ -635,6 +635,13 @@ pub fn host_stop_signal() -> anyhow::Result<impl std::future::Future<Output = ()
     }
 }
 
+fn server_stop_signal(
+    agents_only: bool,
+) -> anyhow::Result<Option<impl std::future::Future<Output = ()> + Send + 'static>> {
+    // AgentPlane::shutdown_held owns its listener while the gateway drains.
+    (!agents_only).then(host_stop_signal).transpose()
+}
+
 /// Start the HTTP API server on the router `build_router` makes from `config`.
 pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Result<()> {
     let _host_helpers = std::mem::take(&mut config.host_helpers);
@@ -644,49 +651,55 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
     if tls_config.is_some() && bound.is_some() {
         anyhow::bail!("a bound listener is served without TLS");
     }
+    let agents_only = config.agents_only;
     let app = build_router(config)?;
-    let shutdown = host_stop_signal()?;
+    let shutdown = server_stop_signal(agents_only)?;
+    let connections = axum_server::Handle::new();
 
     // Start server with or without TLS
-    if let Some(tls_config) = tls_config {
-        let socket_addr: std::net::SocketAddr = addr.parse()?;
-        tracing::info!("API server listening on https://{} (TLS + sessions)", addr);
-        if has_capsule {
-            tracing::info!("Web capsule available at https://{}", addr);
+    let server = async {
+        if let Some(tls_config) = tls_config {
+            let socket_addr: std::net::SocketAddr = addr.parse()?;
+            tracing::info!("API server listening on https://{} (TLS + sessions)", addr);
+            if has_capsule {
+                tracing::info!("Web capsule available at https://{}", addr);
+            }
+            // Signal readiness before blocking on serve (TLS bind is implicit)
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
+            axum_server::bind_rustls(socket_addr, tls_config)
+                .handle(connections.clone())
+                .serve(app.into_make_service())
+                .await?;
+        } else {
+            let listener = match bound {
+                Some(listener) => listener,
+                None => TcpListener::bind(&addr).await?,
+            };
+            tracing::info!("API server listening on http://{} (sessions enabled)", addr);
+            if has_capsule {
+                tracing::info!("Web capsule available at http://{}", addr);
+            }
+            // Signal readiness after successful bind, before blocking on serve
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
+            axum_server::Server::<std::net::SocketAddr>::from_listener(listener)
+                .handle(connections.clone())
+                .serve(app.into_make_service())
+                .await?;
         }
-        // Signal readiness before blocking on serve (TLS bind is implicit)
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
+        Ok(())
+    };
+    tokio::pin!(server);
+    if let Some(shutdown) = shutdown {
+        tokio::select! {
+            result = &mut server => return result,
+            _ = shutdown => connections.graceful_shutdown(Some(std::time::Duration::from_secs(2))),
         }
-        let connections = axum_server::Handle::new();
-        let stop = connections.clone();
-        tokio::spawn(async move {
-            shutdown.await;
-            stop.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
-        });
-        axum_server::bind_rustls(socket_addr, tls_config)
-            .handle(connections)
-            .serve(app.into_make_service())
-            .await?;
-    } else {
-        let listener = match bound {
-            Some(listener) => listener,
-            None => TcpListener::bind(&addr).await?,
-        };
-        tracing::info!("API server listening on http://{} (sessions enabled)", addr);
-        if has_capsule {
-            tracing::info!("Web capsule available at http://{}", addr);
-        }
-        // Signal readiness after successful bind, before blocking on serve
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
-        }
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await?;
     }
-
-    Ok(())
+    server.await
 }
 
 fn runtime_api_origin_allowed(origin: &HeaderValue, control_origin: &str) -> bool {
@@ -774,11 +787,19 @@ pub(crate) mod tests {
         }
         for once in [
             "let app = build_router(config)?;",
-            ".serve(app.into_make_service())",
-            "axum::serve(listener, app)",
+            "axum_server::Server::<std::net::SocketAddr>::from_listener(listener)",
+            "axum_server::bind_rustls(socket_addr, tls_config)",
         ] {
             if serve.matches(once).count() != 1 {
                 wrong.push(format!("serve does not have {once} once"));
+            }
+        }
+        for twice in [
+            ".serve(app.into_make_service())",
+            ".handle(connections.clone())",
+        ] {
+            if serve.matches(twice).count() != 2 {
+                wrong.push(format!("both listeners must use {twice}"));
             }
         }
         let words = serve.split(|c: char| !c.is_alphanumeric() && c != '_');
@@ -871,6 +892,12 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(status, 200, "health on the bound port {port} was {status}");
+    }
+
+    #[tokio::test]
+    async fn agent_listener_stays_up_until_its_owner_stops_it() {
+        assert!(server_stop_signal(false).unwrap().is_some());
+        assert!(server_stop_signal(true).unwrap().is_none());
     }
 
     struct AbortOnDrop(tokio::task::AbortHandle);

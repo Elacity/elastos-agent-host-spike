@@ -1,3 +1,4 @@
+use elastos_server::enclave;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -45,24 +46,40 @@ pub async fn run_serve(
         )?)
     };
     // Drop the enclave guard before the host lock on every serve exit.
-    let _enclaves = if !subordinate_host {
-        // This watch follows the signed install, even when the Runtime starts from a copy.
-        // A route on the serve router may admit this process: the copy stays
-        // for the process lifetime, and admission hashes those bytes.
-        elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
-        let enclaves = elastos_server::enclave::start_host_enclaves(&data_dir);
-        elastos_server::enclave::publish_host_enclaves(enclaves.as_ref());
-        enclaves
-    } else {
-        elastos_server::enclave::publish_host_enclaves(None);
+    let enclaves = if subordinate_host {
         None
+    } else {
+        // The signed install remains the source even when running from a copy.
+        elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
+        enclave::start_host_enclaves(&data_dir)
     };
-    #[cfg(all(test, unix))]
-    if std::env::var("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE")
-        .ok()
-        .as_deref()
-        == Some("serve")
-    {
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    let _proof = host_shutdown::activate(enclaves.as_ref(), &data_dir);
+    let result = serve_runtime(addr, storage_path, capsule, cid, data_dir, subordinate_host).await;
+    enclave::shutdown_host_enclaves(enclaves.as_ref());
+    result
+}
+
+async fn serve_runtime(
+    addr: String,
+    storage_path: PathBuf,
+    capsule: Option<PathBuf>,
+    cid: Option<String>,
+    data_dir: PathBuf,
+    subordinate_host: bool,
+) -> anyhow::Result<()> {
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if std::env::var_os("ELASTOS_ENCLAVE_REPORT").is_some() {
         return tests::serve_until_host_stop().await;
     }
     let (_runtime_config, is_first_run) = bootstrap::RuntimeConfig::load(&data_dir);
@@ -335,7 +352,6 @@ pub async fn run_serve(
                 if result.is_ok() {
                     println!("MicroVM stopped.");
                 }
-                elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
                 return result;
             }
 
@@ -374,15 +390,12 @@ pub async fn run_serve(
                     run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
 
                 eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
-                elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
                 return Ok(());
             }
         }
 
         tracing::info!("Serving web capsule from: {}", capsule_dir.display());
-        let web = crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
-        elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
-        return web;
+        return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
     }
 
     let infra = crate::setup_server_infrastructure(&runtime).await?;
@@ -613,7 +626,6 @@ pub async fn run_serve(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    elastos_server::enclave::shutdown_host_enclaves(_enclaves.as_ref());
     server_result?;
     collaboration_shutdown?;
 
@@ -691,6 +703,15 @@ async fn load_serve_microvm(
 fn current_binary_sha256() -> anyhow::Result<String> {
     Ok(elastos_server::running_executable::RunningExecutable::current()?.sha256)
 }
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "../tests/fixtures/host_shutdown.rs"]
+mod host_shutdown;
 
 #[cfg(test)]
 mod tests {
@@ -1104,7 +1125,11 @@ mod tests {
         assert!(err.contains("POST /api/capsules"), "{err}");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     #[tokio::test]
     async fn serve_sigint_wipes_host_enclave_before_exit() {
         if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
@@ -1118,7 +1143,11 @@ mod tests {
         .await;
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     #[tokio::test]
     async fn serve_sigterm_wipes_host_enclave_before_exit() {
         if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
@@ -1132,22 +1161,27 @@ mod tests {
         .await;
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     async fn serve_shutdown_child() {
-        elastos_server::enclave::arm_host_enclave_seam();
         let report = std::path::PathBuf::from(std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap());
         let data = crate::default_data_dir();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(report.join("data-dir"), data.display().to_string()).unwrap();
-        let report_thread = report.clone();
-        std::thread::spawn(move || activate_stop_slot(&report_thread));
         run_serve("127.0.0.1:1".into(), data.join("storage"), None, None)
             .await
             .unwrap();
     }
 
-    /// The server `run_serve` starts after it has published its own enclaves.
-    #[cfg(unix)]
+    /// The server `run_serve` starts with the primary host guard held.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     pub(super) async fn serve_until_host_stop() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let storage = std::sync::Arc::new(
@@ -1194,7 +1228,7 @@ mod tests {
                 tls_config: None,
                 supervisor: None,
                 ready_tx: Some(ready_tx),
-                attach_secret: None,
+                attach_secret: Some("isolated-test".into()),
                 host_helpers: Vec::new(),
                 agents_only: false,
                 listener: Some(listener),
@@ -1214,191 +1248,18 @@ mod tests {
         serve.await
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     async fn prove_serve_signal(test_name: &str, signal: i32) {
-        prove_enclave_shutdown(
+        host_shutdown::prove_enclave_shutdown(
             test_name,
             "serve",
             signal,
             std::time::Duration::from_secs(30),
         )
         .await;
-    }
-
-    #[cfg(unix)]
-    fn activate_stop_slot(report: &std::path::Path) {
-        let start = std::time::Instant::now();
-        let manager = loop {
-            match elastos_server::enclave::published_host_enclaves() {
-                Some(Some(manager)) => break manager,
-                Some(None) => panic!("host published no enclaves"),
-                None => {
-                    if start.elapsed() > std::time::Duration::from_secs(30) {
-                        panic!("host enclaves were not published");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
-        };
-        let id = elastos_server::enclave::EnclaveId::parse("stop-slot").unwrap();
-        let handle = manager.create_enclave(id).unwrap();
-        let path = elastos_server::enclave::EnclaveRelPath::parse("secret").unwrap();
-        handle.write_file(&path, b"plaintext-sentinel").unwrap();
-        std::fs::write(report.join("enclave-activated"), b"1").unwrap();
-    }
-
-    #[cfg(unix)]
-    async fn prove_enclave_shutdown(
-        test_name: &str,
-        kind: &str,
-        signal: i32,
-        ready_limit: std::time::Duration,
-    ) {
-        let home = tempfile::tempdir().unwrap();
-        let report = home.path().join("report");
-        std::fs::create_dir_all(&report).unwrap();
-        let mut child = KillHost(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test_name, "--nocapture"])
-                .current_dir(home.path())
-                .env("HOME", home.path())
-                .env("XDG_DATA_HOME", home.path())
-                .env("ELASTOS_ENCLAVE_SHUTDOWN_CHILD", "1")
-                .env("ELASTOS_ENCLAVE_SHUTDOWN_FIXTURE", kind)
-                .env("ELASTOS_ENCLAVE_REPORT", &report)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::fs::File::create(report.join("child-out")).unwrap())
-                .stderr(std::fs::File::create(report.join("child-err")).unwrap())
-                .spawn()
-                .unwrap(),
-        );
-        let ready_deadline = std::time::Instant::now() + ready_limit;
-        loop {
-            let ready = report.join("host-ready").is_file();
-            let activated = report.join("enclave-activated").is_file();
-            if ready && activated {
-                break;
-            }
-            if let Some(status) = child.0.try_wait().unwrap() {
-                panic!(
-                    "host exited before it was ready ({status}): {}",
-                    child_tail(&report)
-                );
-            }
-            if std::time::Instant::now() > ready_deadline {
-                panic!("host was not ready: {}", child_tail(&report));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_health(
-            kind,
-            &std::fs::read_to_string(report.join("host-ready")).unwrap(),
-        );
-        let data = std::path::PathBuf::from(
-            std::fs::read_to_string(report.join("data-dir"))
-                .unwrap()
-                .trim(),
-        );
-        let slot = data.join("enclaves").join("stop-slot");
-        assert!(
-            slot.is_dir(),
-            "enclave was not created at {}",
-            slot.display()
-        );
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "host exited before the signal"
-        );
-        let pid = child.0.id() as i32;
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal the host");
-        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() > stop_deadline {
-                panic!("host stayed up after the signal: {}", child_tail(&report));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        };
-        assert!(
-            status.success() && status.code() == Some(0),
-            "host exit {status}: {}",
-            child_tail(&report)
-        );
-        let gone = std::fs::symlink_metadata(&slot).unwrap_err();
-        assert_eq!(
-            gone.raw_os_error(),
-            Some(libc::ENOENT),
-            "slot {} remained after shutdown",
-            slot.display()
-        );
-    }
-
-    #[cfg(unix)]
-    fn assert_health(kind: &str, ready: &str) {
-        if kind == "public" {
-            return;
-        }
-        let (host, path) = if kind == "serve" {
-            (format!("127.0.0.1:{}", ready.trim()), "/api/health")
-        } else {
-            let base = ready.trim().trim_end_matches('/');
-            let base = base.strip_suffix("/home").unwrap_or(base);
-            let host = base
-                .trim_start_matches("http://")
-                .trim_start_matches("https://");
-            let host = host.split('/').next().unwrap_or(host);
-            (host.to_string(), "/healthz")
-        };
-        let mut status = 0;
-        for _ in 0..50 {
-            if let Ok(mut stream) = std::net::TcpStream::connect(&host) {
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-                let request =
-                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-                if std::io::Write::write_all(&mut stream, request.as_bytes()).is_ok() {
-                    let mut buf = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut stream, &mut buf);
-                    let text = String::from_utf8_lossy(&buf);
-                    status = text
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|code| code.parse().ok())
-                        .unwrap_or(0);
-                    if status == 200 {
-                        return;
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        panic!("health {host}{path} returned {status}");
-    }
-
-    #[cfg(unix)]
-    fn child_tail(report: &std::path::Path) -> String {
-        let mut text = String::new();
-        for name in ["child-out", "child-err"] {
-            if let Ok(bytes) = std::fs::read(report.join(name)) {
-                let lossy = String::from_utf8_lossy(&bytes);
-                let start = lossy.len().saturating_sub(2000);
-                text.push_str(&lossy[start..]);
-            }
-        }
-        text
-    }
-
-    #[cfg(unix)]
-    struct KillHost(std::process::Child);
-    #[cfg(unix)]
-    impl Drop for KillHost {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
     }
 }

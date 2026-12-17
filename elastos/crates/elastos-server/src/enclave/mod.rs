@@ -10,12 +10,7 @@ pub use manager::{EnclaveHandle, EnclaveManager, ShutdownReceipt};
 pub use recovery::{recover_abandoned_enclaves, RecoverySummary};
 pub use store::{EnclaveRelPath, EnclaveStore};
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::{fmt, path::Path, sync::Arc};
-
-static RECORD_HOST_ENCLAVES: AtomicBool = AtomicBool::new(false);
-static HOST_ENCLAVE_SEAM: Mutex<Option<Option<Arc<EnclaveManager>>>> = Mutex::new(None);
 
 /// The primary host owns this guard inside the lifetime of its host lock.
 pub struct HostEnclaves {
@@ -23,6 +18,11 @@ pub struct HostEnclaves {
 }
 
 /// Home can still run when enclave storage is unavailable.
+/// The caller owns the guard. The process has no global manager accessor.
+///
+/// ```compile_fail
+/// let _ = elastos_server::enclave::published_host_enclaves();
+/// ```
 pub fn start_host_enclaves(data_dir: &Path) -> Option<HostEnclaves> {
     match EnclaveManager::new(data_dir) {
         Ok(manager) => Some(HostEnclaves {
@@ -39,34 +39,6 @@ impl Drop for HostEnclaves {
     fn drop(&mut self) {
         shutdown_host_enclaves(Some(self));
     }
-}
-
-/// Tests arm this before the host starts. Production leaves it off, so publish
-/// keeps no extra manager reference.
-pub fn arm_host_enclave_seam() {
-    *HOST_ENCLAVE_SEAM
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = None;
-    RECORD_HOST_ENCLAVES.store(true, Ordering::Release);
-}
-
-/// Record the enclaves this host closes when its server returns.
-pub fn publish_host_enclaves(enclaves: Option<&HostEnclaves>) {
-    if !RECORD_HOST_ENCLAVES.load(Ordering::Acquire) {
-        return;
-    }
-    let manager = enclaves.map(|enclaves| Arc::clone(&enclaves.manager));
-    *HOST_ENCLAVE_SEAM
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(manager);
-}
-
-/// `None` before publish. `Some(None)` means the host started without enclaves.
-pub fn published_host_enclaves() -> Option<Option<Arc<EnclaveManager>>> {
-    HOST_ENCLAVE_SEAM
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
 }
 
 /// Close every slot this host still owns. A second call, including `Drop`, is empty.
