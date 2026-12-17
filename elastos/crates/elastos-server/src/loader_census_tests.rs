@@ -806,6 +806,15 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/server_infra/managed/chain.rs",
+            "launch_chain",
+            "ProviderBridge::spawn",
+            "native provider",
+            "admitted rights+checked directory+bound executable",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
             "ProviderBridge::spawn",

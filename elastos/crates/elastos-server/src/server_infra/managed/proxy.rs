@@ -350,7 +350,13 @@ impl Endpoint {
                 if reply.is_closed() {
                     continue;
                 }
-                let frame = encode_frame((home, call), FRAME, "provider")?;
+                let frame = match encode_frame((home, call), FRAME, "provider") {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        let _ = reply.send(Err(ProviderError::Provider(error.to_string())));
+                        continue;
+                    }
+                };
                 let guard = match fence {
                     Some(fence) => match fence.enter().await {
                         Ok(guard) => Some(guard),
@@ -396,10 +402,14 @@ pub(in crate::server_infra) async fn relay_chain(
             result = registry.send_raw("chain", &request) => result,
             _ = stream.fill_buf() => anyhow::bail!("lost channel or overlapping Chain calls"),
         };
-        // A complete failed call consumes one reply. Only a dead pipe
-        // ends this registration. Never replay a call that may have run.
+        // Withdraw a lost provider. A failed call on a live provider gets
+        // one reply and is never replayed.
         let reply: ChainReply = match result {
-            Err(error) if elastos_runtime::provider::is_bridge_transport_failure(&error) => {
+            Err(error)
+                if matches!(&error, ProviderError::NoProvider(_))
+                    || matches!(&error, ProviderError::Provider(code) if code == "chain is off")
+                    || elastos_runtime::provider::is_bridge_transport_failure(&error) =>
+            {
                 return Err(error.into());
             }
             Err(ProviderError::Provider(code)) if code == "chain_resolver_changed" => {

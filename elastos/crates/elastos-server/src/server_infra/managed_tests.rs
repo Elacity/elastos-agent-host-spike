@@ -3192,7 +3192,7 @@ async fn legacy_chain_control() -> anyhow::Result<()> {
     .ok_or_else(|| anyhow::anyhow!("missing signed Chain probe"))?;
     assert_eq!(admitted.path(), root.join("bin/chain-provider"));
     let generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
-    let bridge = ManagedStartup::launch_chain(&binary, &root, generic).await?;
+    let bridge = ManagedStartup::launch_chain(&admitted, &binary, &root, generic).await?;
     let protected = super::chain_provider_protected_startup_config(&root, &issuer).unwrap();
     let reply = bridge.accept_following_init(protected).await?;
     assert!(matches!(

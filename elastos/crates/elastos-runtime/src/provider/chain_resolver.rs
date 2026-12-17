@@ -353,7 +353,6 @@ impl ProviderBridge {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
 impl ProviderBridge {
     /// A resolver restart reaps the previous child under the restart lock.
     /// Wait outside that lock, then check which generation owns the exit.

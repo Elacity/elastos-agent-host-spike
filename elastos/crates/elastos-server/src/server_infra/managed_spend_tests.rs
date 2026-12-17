@@ -2,7 +2,6 @@
 use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
 use managed_tests::derive_protected_content_runtime_issuer;
-use std::path::Path;
 
 mod chain_config;
 mod managed;
@@ -10,31 +9,6 @@ mod object;
 use chain_config::{
     chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
 };
-
-// The library stand-in for the binary launcher. Managed chain startup calls it.
-async fn spawn_allow_listed_provider(
-    name: &str,
-    binary: &provider::CheckedExecutable,
-    root: &Path,
-    config: provider::BridgeProviderConfig,
-) -> Result<std::sync::Arc<provider::ProviderBridge>, provider::bridge::BridgeError> {
-    let admitted = crate::binaries::AdmittedProvider::admit(root, name)
-        .map_err(|err| provider::bridge::BridgeError::Refused(err.to_string()))?
-        .ok_or_else(|| {
-            provider::bridge::BridgeError::Refused(format!(
-                "provider start is refused: {name} has no admitted authority"
-            ))
-        })?;
-    let confined = provider::ProviderBridge::spawn_path_allow(
-        name,
-        admitted.authority(),
-        binary,
-        root,
-        config,
-    )
-    .await?;
-    Ok(std::sync::Arc::clone(confined.bridge()))
-}
 
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 

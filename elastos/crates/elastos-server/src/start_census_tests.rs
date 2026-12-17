@@ -406,6 +406,13 @@ fn places() -> Vec<Place> {
             P2_2,
         ),
         place(
+            "elastos-server/src/server_infra/managed/chain.rs",
+            "launch_chain",
+            spawn.clone(),
+            1,
+            "Chain: admitted helper authority and pinned executable",
+        ),
+        place(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
             spawn.clone(),
