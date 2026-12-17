@@ -1079,6 +1079,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     let stream_session = match internet
         .fence
         .scope(browser_reserve_stream_session(
+            state,
             registry.as_ref(),
             &stream_request,
         ))

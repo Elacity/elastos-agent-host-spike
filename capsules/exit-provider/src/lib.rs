@@ -238,7 +238,64 @@ pub enum RelayIpcKind {
     UnixSocket,
 }
 
+/// The Home owner binds one exact number. Preserve leading zeros and group boundaries.
+#[derive(Default)]
+pub struct ExitBinding(Option<String>);
+
+impl ExitBinding {
+    pub fn numbered(number: &str) -> Result<Self, String> {
+        if number.len() > 32
+            || !number.contains('-')
+            || !number
+                .split('-')
+                .all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("browser_exit_number requires digit groups separated by single dashes, up to 32 bytes".into());
+        }
+        Ok(Self(Some(number.to_owned())))
+    }
+
+    pub fn service(&self) -> String {
+        match &self.0 {
+            Some(number) => format!("elastos://exit:{number}/open_stream"),
+            None => default_remote_carrier_service(),
+        }
+    }
+
+    pub fn accepts(&self, service: &str) -> bool {
+        service == DEFAULT_REMOTE_CARRIER_EXIT_SERVICE || service == self.service()
+    }
+
+    /// Only Runtime builds this envelope, after reading the separate Home setting.
+    pub fn envelope(&self, config: Value) -> Value {
+        match &self.0 {
+            Some(number) => json!({"browser_exit_number":number,"exit_config":config}),
+            None => config,
+        }
+    }
+}
+
+pub fn parse_provider_config(config: Value) -> Result<ExitConfig, String> {
+    let envelope = config.get("extra").unwrap_or(&config);
+    if envelope.get("browser_exit_number").is_none() {
+        return parse_config(config);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BoundConfig {
+        browser_exit_number: String,
+        exit_config: Value,
+    }
+    let bound: BoundConfig = serde_json::from_value(envelope.clone()).map_err(|e| e.to_string())?;
+    let binding = ExitBinding::numbered(&bound.browser_exit_number)?;
+    parse_bound_config(bound.exit_config, &binding)
+}
+
 pub fn parse_config(config: Value) -> Result<ExitConfig, String> {
+    parse_bound_config(config, &ExitBinding::default())
+}
+
+fn parse_bound_config(config: Value, binding: &ExitBinding) -> Result<ExitConfig, String> {
     let mut config = match config.get("extra") {
         Some(extra) if extra.is_null() => json!({}),
         Some(extra) => extra.clone(),
@@ -273,7 +330,7 @@ pub fn parse_config(config: Value) -> Result<ExitConfig, String> {
         let mut copy = exit.clone();
         copy.carrier_service = default_remote_carrier_service();
         validate_remote_carrier_exit(&copy)?;
-        let supported = is_wire_alias(&exit.carrier_service)?;
+        let supported = supported_service(&exit.carrier_service, binding)?;
         if !ids.insert(copy.id) || !grants.insert(copy.grant_id) {
             return Err("remote Carrier Exit ids and grant ids must be unique".to_string());
         }
@@ -491,18 +548,18 @@ pub fn validate_plain_token(label: &str, value: &str) -> Result<(), String> {
 }
 
 pub fn validate_carrier_service(service: &str) -> Result<(), String> {
-    if is_wire_alias(service)? {
+    if supported_service(service, &ExitBinding::default())? {
         return Ok(());
     }
     Err("remote Carrier Exit carrier_service must be elastos://exit/open_stream".into())
 }
 
-fn is_wire_alias(service: &str) -> Result<bool, String> {
+fn supported_service(service: &str, binding: &ExitBinding) -> Result<bool, String> {
     validate_plain_token("remote Carrier Exit carrier_service", service)?;
     if !service.starts_with("elastos://") {
         return Err("remote Carrier Exit carrier_service must use elastos://".to_string());
     }
-    Ok(service == DEFAULT_REMOTE_CARRIER_EXIT_SERVICE)
+    Ok(binding.accepts(service))
 }
 
 #[cfg(test)]
@@ -784,6 +841,33 @@ mod tests {
     }
 
     #[test]
+    fn numbered_exit_requires_the_exact_bound_service() {
+        let limit = format!("1-{}", "0".repeat(30));
+        assert!(ExitBinding::numbered(&limit).is_ok());
+        assert!(ExitBinding::numbered(&format!("{limit}0")).is_err());
+        for bad in ["", "12", "-1", "1-", "1--2", "1-a", "1-２", "1-2 ", "1-2\0"] {
+            assert!(ExitBinding::numbered(bad).is_err(), "{bad:?}");
+        }
+        let binding = ExitBinding::numbered("01-02-3").unwrap();
+        for service in [
+            "elastos://exit:1-02-3/open_stream",
+            "elastos://EXIT:01-02-3/open_stream",
+            "elastos://exit:01-02-3/open_stream/",
+            "elastos://exit:01-02-3/open_stream?",
+            "elastos://exit:01-02-3/open_stream#",
+            "elastos://exit:01--02-3/open_stream",
+        ] {
+            assert!(!binding.accepts(service));
+        }
+        let exits = json!({"remote_carrier_exits":[remote("approved", ALIAS),
+            remote("bound", "elastos://exit:01-02-3/open_stream"),
+            remote("other", "elastos://exit:1-02-3/open_stream")]});
+        let parsed = parse_bound_config(exits, &binding).unwrap();
+        assert_eq!(parsed.remote_carrier_exits.len(), 2);
+        assert_eq!(parsed.remote_carrier_exits[1].id, "bound");
+    }
+
+    #[test]
     fn carrier_service_accepts_only_the_v2_browser_exit_alias() {
         assert_eq!(validate_carrier_service(ALIAS), Ok(()));
         assert_eq!(
@@ -909,6 +993,17 @@ mod tests {
         match std::env::var("EXIT_WARNING_FIXTURE").as_deref() {
             Ok("plain") => drop(parse_config(mixed()).unwrap()),
             Ok("extra") => drop(parse_config(json!({"extra":mixed()})).unwrap()),
+            Ok("bound") => {
+                let config = parse_provider_config(json!({"extra":{
+                    "browser_exit_number":"1234-5678", "exit_config":mixed()
+                }}))
+                .unwrap();
+                let exits = config.remote_carrier_exits;
+                assert_eq!(config.backends.len(), 1);
+                assert_eq!(exits.len(), 2);
+                assert_eq!(exits[0].carrier_service, ALIAS);
+                assert_eq!(exits[1].carrier_service, REFUSED[1].1);
+            }
             Ok("corrected") => check_loaded(corrected(), &ALL_IDS),
             Ok("duplicate") => {
                 let mut config = mixed();
@@ -919,6 +1014,11 @@ mod tests {
                 let test = "tests::remote_exit_refusal_names_each_id_and_the_fix";
                 child_case(test, "plain", false, &warnings(""));
                 child_case(test, "extra", false, &warnings(""));
+                let expected: String = warnings("")
+                    .split_inclusive('\n')
+                    .filter(|line| !line.contains("'numbered'"))
+                    .collect();
+                child_case(test, "bound", false, &expected);
                 child_case(test, "corrected", false, "");
                 child_case(test, "duplicate", false, "");
             }
