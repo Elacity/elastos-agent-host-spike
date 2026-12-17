@@ -4,7 +4,7 @@ use crate::auth::{
     encrypt_aes256_gcm_bytes_with_aad as encrypt,
 };
 use crate::auth_state_files::{home_key, home_mutex, HomeMutexes};
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -177,6 +177,12 @@ pub(crate) enum StartupTask {
 type StartupActions = HashMap<StartupTask, Box<dyn Fn(&Path) -> Result<()> + Send>>;
 static DEFERRED: LazyLock<Mutex<HashMap<PathBuf, StartupActions>>> = LazyLock::new(Mutex::default);
 
+// Only the synchronous readiness scan can read the candidate. Other threads
+// continue to see the published vault until both verification and audit succeed.
+tokio::task_local! {
+    static CHECKING: (PathBuf, Key);
+}
+
 impl HomeKeyVault {
     #[cfg(all(test, feature = "passphrase-unlock"))]
     pub(crate) fn unlock_for_test(dir: &Path) -> Result<()> {
@@ -208,18 +214,38 @@ impl HomeKeyVault {
     }
 
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
+        Self::open(dir, backend, None)
+    }
+
+    pub(crate) fn open(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        check: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<()> {
         let dir = dir.canonicalize()?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
         let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        let held = if let Some(check) = check {
+            // Root reads take the directory lock themselves. The lifecycle
+            // guard still serializes this operation with lock and startup.
+            drop(directory);
+            CHECKING
+                .sync_scope((dir.clone(), vault.archive.clone()), || {
+                    crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir)
+                })
+                .context("Home could not finish the key check")?;
+            check()?;
+            None
+        } else {
+            Some(directory)
+        };
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
             .insert(dir.clone(), Box::new(vault));
-        // Protected reads take the Auth directory lock themselves. Keep
-        // only this Home's lifecycle guard while finishing startup.
-        drop(directory);
+        drop(held);
         let pending = DEFERRED
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
@@ -239,43 +265,35 @@ impl HomeKeyVault {
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        Self::remove(&dir);
+    }
+
+    fn remove(dir: &Path) -> bool {
         VAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&dir);
+            .remove(dir)
+            .is_some()
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {
-        VAULTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&home_key(dir))
+        let dir = home_key(dir);
+        CHECKING.try_with(|(path, _)| path == &dir).unwrap_or(false)
+            || VAULTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&dir)
     }
 
     pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
+        let dir = home_key(dir);
+        if let Ok(Some(key)) = CHECKING.try_with(|(path, key)| (path == &dir).then(|| key.clone()))
+        {
+            return Ok(key);
+        }
         let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
-        let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+        let vault = vaults.get(&dir).ok_or(HomeLockedError)?;
         Ok(vault.archive.clone())
-    }
-}
-
-pub(crate) fn seal_initial_home_kek(_dir: &Path) -> Result<()> {
-    match probe_platform_kek() {
-        PlatformKekAvailability::Unavailable => {
-            tracing::debug!("platform Home key unavailable");
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn unseal_after_passkey_sign_in(dir: &Path) {
-    if HomeKeyVault::is_unlocked(dir) {
-        return;
-    }
-    match probe_platform_kek() {
-        PlatformKekAvailability::Unavailable => {
-            tracing::debug!("passkey sign-in left the Home locked");
-        }
     }
 }
 
@@ -298,62 +316,102 @@ pub(crate) fn session_within_idle(expires_at: u64, revoked: bool, now: u64, idle
     now.saturating_sub(last_activity) < idle
 }
 
-fn active_human_session(dir: &Path, now: u64, idle: u64) -> Result<bool> {
-    let Some(root) =
-        elastos_common::localhost::rooted_localhost_fs_path(dir, "ElastOS/System/Auth")
-    else {
-        anyhow::bail!("invalid auth state root");
-    };
-    match std::fs::symlink_metadata(root.join("auth-state.json")) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => anyhow::bail!("auth state is not a regular file"),
-        Err(err) => return Err(err.into()),
-    }
-    let state = crate::auth::load_auth_state(dir)?;
-    Ok(state.sessions.iter().any(|session| {
-        session_within_idle(
-            session.grant.expires_at,
-            session.revoked_at.is_some(),
-            now,
-            idle,
-        ) && state.principals.iter().any(|principal| {
-            principal.principal_id == session.grant.principal_id
-                && principal.kind == crate::auth::PrincipalKind::Human
-                && principal.retired_at.is_none()
-        })
-    }))
-}
-
-pub(crate) fn lock_and_record(dir: &Path, principal: Option<&str>, reason: &str) -> Result<bool> {
-    let was_unlocked = HomeKeyVault::is_unlocked(dir);
-    HomeKeyVault::lock(dir);
-    if was_unlocked {
-        record_home_audit(dir, "auth.home.locked", principal, reason)?;
-    }
-    Ok(was_unlocked)
-}
-
-pub(crate) fn lock_home_if_no_active_human_sessions(
-    vault_dir: &Path,
-    sessions_dir: &Path,
-    principal: Option<&str>,
-) -> Result<bool> {
-    let now = crate::auth::now_ts();
+fn active_owner(dir: &Path) -> Result<bool> {
+    use crate::auth::{self, PrincipalKind};
+    let now = auth::now_ts();
     let idle = idle_secs(std::env::var("ELASTOS_HOME_LOCK_IDLE_SECS").ok().as_deref());
-    let consider = |dir: &Path| match active_human_session(dir, now, idle) {
-        Ok(active) => Ok(active),
-        Err(error) => {
-            HomeKeyVault::lock(vault_dir);
-            Err(error)
+    let ready = auth::reads::verify_ready(dir)?;
+    let state = ready.state();
+    let wallet = auth::wallet_signin::sessions(dir, state)?;
+    for session in state.sessions.iter().chain(&wallet) {
+        let grant = &session.grant;
+        if session_within_idle(grant.expires_at, session.revoked_at.is_some(), now, idle)
+            && grant.apps.iter().any(|app| app == "home")
+        {
+            let Ok(person) = auth::load_principal_for_proof_binding(dir, &grant.proof_binding_id)
+            else {
+                continue;
+            };
+            if person.principal_id == grant.principal_id
+                && person.kind == PrincipalKind::Human
+                && person.retired_at.is_none()
+                && auth::is_admin(&person)
+                && auth::ensure_proof_binding_not_revoked(&person).is_ok()
+            {
+                return Ok(true);
+            }
         }
-    };
-    if consider(sessions_dir)?
-        || (home_key(vault_dir) != home_key(sessions_dir) && consider(vault_dir)?)
-    {
-        return Ok(false);
     }
-    lock_and_record(vault_dir, principal, "no active human session")
+    Ok(false)
+}
+
+pub(crate) fn lock_and_record(dir: &Path, principal: Option<&str>, reason: &str) -> Result<()> {
+    let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
+    let _guard = home_mutex(&LOCKS, dir)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if HomeKeyVault::remove(&home_key(dir)) {
+        record_home_audit(&auth, "auth.home.locked", principal, reason)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn watch_sessions(home: PathBuf) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if HomeKeyVault::is_unlocked(&home) {
+            let dir = home.clone();
+            if tokio::task::spawn_blocking(move || check_sessions(&dir, None))
+                .await
+                .is_err()
+            {
+                HomeKeyVault::lock(&home);
+            }
+        }
+    }
+}
+
+pub(crate) fn check_sessions(dir: &Path, principal: Option<&str>) {
+    // A concurrent unlock can still be verifying a private candidate.
+    let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
+    let _guard = home_mutex(&LOCKS, dir)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !HomeKeyVault::is_unlocked(dir) {
+        return;
+    }
+    if matches!(active_owner(&auth), Ok(true)) {
+        return;
+    }
+    HomeKeyVault::remove(&home_key(dir));
+    if record_home_audit(
+        &auth,
+        "auth.home.locked",
+        principal,
+        "no active owner session",
+    )
+    .is_err()
+    {
+        tracing::warn!("Home locked but its audit record could not be saved");
+    }
+}
+
+pub(crate) fn wrap(dir: &Path, backend: impl HomeKekBackend, owner: &str) -> Result<()> {
+    let _guard = home_mutex(&LOCKS, dir)
+        .lock()
+        .map_err(|_| HomeVaultPoisonedError)?;
+    // The fenced object provider still opens the original. Custody verifies
+    // both keys on each retry and keeps the newly wrapped Home locked.
+    drop(crate::auth::recovery_archive_custody::unlock(dir, backend)?);
+    if HomeKeyVault::remove(&home_key(dir)) {
+        record_home_audit(
+            &crate::api::gateway::home_launch_auth_data_dir(dir),
+            "auth.home.locked",
+            Some(owner),
+            "owner wrapped home keys",
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn record_home_audit(

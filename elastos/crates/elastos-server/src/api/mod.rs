@@ -12,6 +12,7 @@ pub mod browser_engine_protocol;
 mod browser_profile_reset;
 pub mod browser_sessions;
 pub(crate) mod capsule_inventory;
+#[cfg(unix)]
 pub mod home_lock_gateway;
 // Runtime startup composition; this is not a capsule operation or HTTP route.
 #[cfg(unix)]

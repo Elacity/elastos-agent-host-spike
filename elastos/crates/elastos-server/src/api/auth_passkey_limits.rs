@@ -31,7 +31,7 @@ impl CeremonyKind {
             | "/api/auth/owner-recovery/complete" => Some(Self::Registration),
             "/api/auth/passkey/authenticate/begin" => Some(Self::Authentication),
             "/api/auth/wallet/signin/begin" => Some(Self::WalletAuthentication),
-            "/api/auth/home/unlock" => Some(Self::HomeUnlock),
+            "/api/auth/home/unlock" | "/api/auth/home/wrap-keys" => Some(Self::HomeUnlock),
             _ => None,
         }
     }

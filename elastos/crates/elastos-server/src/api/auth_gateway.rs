@@ -1149,6 +1149,8 @@ pub async fn revoke_session(
             if auth_data_dir != state.data_dir {
                 let _ = crate::auth::revoke_session_grant(&state.data_dir, &session_id, now);
             }
+            #[cfg(unix)]
+            crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
             let _ = crate::auth::append_audit_event(
                 &auth_data_dir,
                 audit_event(AuditEventInput {
@@ -1218,11 +1220,8 @@ fn sign_out_session_inner(
             ..AuditEventInput::default()
         }),
     );
-    crate::home_key_custody::lock_home_if_no_active_human_sessions(
-        &state.data_dir,
-        &auth_data_dir,
-        Some(context.principal_id()),
-    )?;
+    #[cfg(unix)]
+    crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
     let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
@@ -1638,6 +1637,8 @@ async fn passkey_revoke_scoped_inner(
     )?;
     drop(gate);
     drop(manager);
+    #[cfg(unix)]
+    crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
@@ -4723,7 +4724,6 @@ async fn passkey_register_complete_inner(
             &grant.proof_binding_id,
             input.response.as_ref(),
         );
-        crate::home_key_custody::seal_initial_home_kek(&state.data_dir)?;
         return passkey_response_for_grant(state, grant);
     }
     drop(manager);
@@ -4863,7 +4863,7 @@ async fn passkey_authenticate_complete_inner(
     let origin = outcome.origin.clone();
     let user_verified = outcome.user_verified;
     drop(manager);
-    let response = issue_named_passkey_session_grant(
+    issue_named_passkey_session_grant(
         state,
         &outcome.user_id,
         &credential,
@@ -4871,9 +4871,7 @@ async fn passkey_authenticate_complete_inner(
         user_verified,
         "passkey authentication verified and session granted",
         None,
-    )?;
-    crate::home_key_custody::unseal_after_passkey_sign_in(&state.data_dir);
-    Ok(response)
+    )
 }
 
 #[derive(Debug)]
@@ -12915,6 +12913,8 @@ mod tests {
             HeaderValue::from_str(&approval).unwrap(),
         );
 
+        #[cfg(feature = "passphrase-unlock")]
+        crate::HomeKeyVault::unlock_for_test(temp.path()).unwrap();
         let (response, clear_cookie) = passkey_revoke_scoped_inner(
             &state,
             &headers,
@@ -12927,6 +12927,8 @@ mod tests {
         .await
         .unwrap();
 
+        #[cfg(feature = "passphrase-unlock")]
+        assert!(!crate::HomeKeyVault::is_unlocked(temp.path()));
         assert_eq!(response.status, "revoked");
         assert_eq!(response.proof_binding_id, grant.proof_binding_id);
         assert!(clear_cookie);

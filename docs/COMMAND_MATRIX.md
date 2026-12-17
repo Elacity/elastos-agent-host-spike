@@ -30,6 +30,7 @@ it when it starts. A command must not silently start a competing host.
 | --- | --- | --- |
 | `elastos`, `elastos home` | Managed user lane | Opens Home. `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
 | `elastos home --browser [--no-open]` | Service | Starts the local browser Home in the foreground. `--no-open` keeps the default browser closed; the installed controller retains this choice for update and restart recovery. The starter stays open while Home runs. See [app-window startup](INSTALL.md#install-from-the-publisher) for readiness and Undo. |
+| `elastos security status`, `lock`, `unlock`, `wrap-keys` | Managed user lane | Uses the running Home gateway. Start Home and sign in as an owner. For each change, match the request code in Home and approve it with your passkey. Enter the passphrase in the terminal for `wrap-keys` and `unlock`. |
 | `elastos home --status`, `elastos home --json` | Self-contained | Reads runtime coordinates to see whether a runtime is live, and prints that Home-state probe. A coordinate file that fails the live check is removed. It does not start Home. |
 | `elastos run <path>` or `elastos run --cid <cid>`, `type=data` | Self-contained | Admits the signed passive capsule and its installed or signed viewer. For Documents, the preview server renders the declared document as a read-only page. The server remains active until stopped. |
 | `elastos run <path>` or `elastos run --cid <cid>`, Component | Self-contained start; operator Bus | Accepts only `type=wasm` with `runtime_abi="elastos.component/v1"`. The folder selects a CID; Runtime starts the checked bundle from this Home's staged store after CID, publisher signature, and pinned closure checks. A missing bundle requires `elastos stage-bundle <folder> --signature <file>`. It captures terminal size and raw input while the guest runs. A guest Bus call attaches to this Home's operator Runtime and uses the admitted manifest ceiling; it fails if that Runtime is unavailable. |
@@ -41,6 +42,20 @@ it when it starts. A command must not silently start a competing host.
 | `elastos capsule <name>` without an interactive option, other supported types | Operator lane | Resolves, installs, launches, and waits through the operator supervisor. |
 | `elastos serve` | Service | Starts the operator runtime and writes operator runtime coordinates. `--capsule` and `--cid` add an initial capsule launch. |
 | `elastos gateway` | Service | Starts the direct gateway host. It does not reuse `elastos serve`; it fails if another host owns the same home. `--public` also starts the public tunnel path. |
+
+### Home key custody
+
+Run `elastos security status` to check the running Home. For a legacy key,
+run `elastos security wrap-keys`, then `elastos security unlock`. Wrapping
+keeps the original key for the object provider. Status continues to report
+`legacy_plaintext_keys_present` while that file exists. Each unlock checks
+that the original and wrapped keys match.
+
+This build uses a passphrase of 12 to 128 characters. Passkey sign-in
+authorizes the owner. Automatic unlock with the macOS Keychain depends on
+the platform key backend and is deferred. Home locks when the last owner
+session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS` on the gateway to shorten
+the default session window.
 
 ## Local administration and release
 

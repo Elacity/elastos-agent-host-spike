@@ -121,20 +121,20 @@ async fn home_unlock_allows_four_failures_then_refuses() {
     let dir = home.path();
     prepare(dir);
     unlock_phrase(dir);
-    let _owner = passkey_authority(dir);
+    let owner = passkey_authority(dir);
     crate::HomeKeyVault::lock(dir);
     let body = r#"{"passphrase":"wrong passphrase!!"}"#;
     for _ in 0..4 {
-        let (status, _) = send(dir, "POST", "/api/auth/home/unlock", None, Some(body)).await;
+        let (status, _) = send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    let (status, text) = send(dir, "POST", "/api/auth/home/unlock", None, Some(body)).await;
+    let (status, text) = send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(body)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(text.contains("Home unlock"), "{text}");
 }
 
 #[tokio::test]
-async fn unlock_refuses_plaintext_and_wrap_keys_removes_it() {
+async fn wrap_keys_preserves_the_object_provider_key() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();
     prepare(dir);
@@ -144,35 +144,25 @@ async fn unlock_refuses_plaintext_and_wrap_keys_removes_it() {
     let (status, text) = send(
         dir,
         "POST",
-        "/api/auth/home/unlock",
-        None,
+        UNLOCK,
+        Some(&owner.home_token),
         Some(r#"{"passphrase":"test Home passphrase"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(text.contains("wrap-keys"), "{text}");
     assert!(!plain.with_extension("key.enc").exists());
-    let missing = crate::api::home_lock_gateway::authorize_cli_mutation(dir, None).unwrap_err();
-    assert_eq!(
-        missing.to_string(),
-        crate::api::home_lock_gateway::CLI_GRANT_REQUIRED
-    );
-    crate::api::home_lock_gateway::authorize_cli_mutation(
+    let (status, _) = send(
         dir,
-        Some(&crate::api::home_lock_gateway::SecurityCliGrant {
-            principal_id: owner.principal_id,
-            session_id: owner.session_id,
-            proof_binding_id: owner.proof_binding_id,
-            grant_id: owner.grant_id,
-        }),
+        "POST",
+        "/api/auth/home/wrap-keys",
+        Some(&owner.home_token),
+        Some(GOOD),
     )
-    .unwrap();
-    let wrapped =
-        crate::api::home_lock_gateway::wrap_legacy_keys(dir, Zeroizing::new(PHRASE.to_string()))
-            .unwrap();
-    assert!(!plain.exists());
-    assert_eq!(wrapped.kek_backend, "passphrase-argon2id");
-    assert!(!wrapped.legacy_plaintext_keys_present);
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+    assert!(!plain.with_extension("key.enc").exists());
 }
 
 #[tokio::test]
@@ -235,8 +225,15 @@ async fn owner_lock_and_expired_status_zeroize_the_vault() {
     .unwrap();
     grant.expires_at = crate::auth::now_ts();
     crate::auth::store_session_grant(dir, grant).unwrap();
-    let (status, _) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
-    assert_eq!(status, StatusCode::OK);
+    let idle = tokio::spawn(crate::home_key_custody::watch_sessions(dir.to_owned()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while crate::HomeKeyVault::is_unlocked(dir) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("idle lock without a status request");
+    idle.abort();
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
 }
 
@@ -271,7 +268,7 @@ async fn gateway_shutdown_locks_the_home_vault() {
     let dir = home.path();
     prepare(dir);
     unlock_phrase(dir);
-    let _owner = passkey_authority(dir);
+    let owner = passkey_authority(dir);
     assert!(crate::HomeKeyVault::is_unlocked(dir));
     std::fs::create_dir_all(dir.join("cache")).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -322,7 +319,236 @@ async fn gateway_shutdown_locks_the_home_vault() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(up, "gateway did not answer {health}");
+    assert!(
+        crate::auth::is_auth_session_active(dir, &owner.session_id, crate::auth::now_ts()).unwrap()
+    );
     drop(stop_tx);
     task.await.unwrap().unwrap();
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(
+        crate::auth::load_auth_state(dir)
+            .unwrap()
+            .audit
+            .last()
+            .unwrap()
+            .event_type,
+        "auth.home.locked"
+    );
+}
+
+const UNLOCK: &str = "/api/auth/home/unlock";
+const GOOD: &str = r#"{"passphrase":"test Home passphrase"}"#;
+
+#[tokio::test]
+async fn only_owner_can_spend_unlock_attempts_and_changes_are_signed() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    crate::HomeKeyVault::lock(dir);
+    assert_eq!(
+        send(dir, "POST", UNLOCK, None, Some(GOOD)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let owner = passkey_authority(dir);
+    let guest = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+        "guest-unlock",
+    );
+    for token in [None, Some(guest.home_token.as_str())]
+        .into_iter()
+        .cycle()
+        .take(6)
+    {
+        assert_eq!(
+            send(dir, "POST", UNLOCK, token, Some(GOOD)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    }
+    for (path, body, event) in [
+        (UNLOCK, Some(GOOD), "auth.home.unlocked"),
+        ("/api/auth/home/lock", None, "auth.home.locked"),
+    ] {
+        let (status, text) = send(dir, "POST", path, Some(&owner.home_token), body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(crate::HomeKeyVault::is_unlocked(dir), body.is_some());
+        let state = crate::auth::load_auth_state(dir).unwrap();
+        let row = state.audit.last().unwrap();
+        assert_eq!(row.event_type, event);
+        assert_eq!(row.principal_id.as_ref(), Some(&owner.principal_id));
+        assert!(row.signature.is_some());
+        crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn guest_cannot_keep_home_open_after_last_owner_signs_out() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let _guest = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+        "guest-stays",
+    );
+    assert_eq!(
+        send(
+            dir,
+            "POST",
+            "/api/auth/sessions/sign-out",
+            Some(&owner.home_token),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn wallet_owner_keeps_home_open_until_last_session_revoke() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let grant =
+        crate::auth::load_active_session_grant(dir, &owner.session_id, crate::auth::now_ts())
+            .unwrap();
+    let wallet = crate::auth::wallet_signin::tests::enabled_session_for_actor(dir, &grant);
+    let token = super::issue_home_launch_token_for_auth_grant(dir, "home", &wallet).unwrap();
+    assert_eq!(
+        send(
+            dir,
+            "POST",
+            "/api/auth/sessions/sign-out",
+            Some(&owner.home_token),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(
+        send(
+            dir,
+            "POST",
+            &format!("/api/auth/sessions/{}/revoke", wallet.session_id),
+            Some(&token),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn failed_unlock_audit_preserves_deferred_startup_for_retry() {
+    use crate::home_key_custody::{HomeLockedError, StartupTask};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    crate::HomeKeyVault::lock(dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    crate::HomeKeyVault::run_startup(dir, StartupTask::CommunityProfiles, move |d| {
+        if !crate::HomeKeyVault::is_unlocked(d) {
+            return Err(HomeLockedError.into());
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    let observed = dir.to_owned();
+    crate::auth_state_files::AUTH_STATE_WRITE_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            crate::auth::auth_state_path(dir).unwrap(),
+            Box::new(move |_| {
+                assert!(!crate::HomeKeyVault::is_unlocked(&observed));
+                anyhow::bail!("audit interrupted")
+            }),
+        );
+    let unlock = || send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(GOOD));
+    assert!(!unlock().await.0.is_success());
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(unlock().await.0, StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    crate::HomeKeyVault::lock(dir);
+}
+
+#[tokio::test]
+async fn status_only_observes_the_vault() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let (status, _) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    crate::HomeKeyVault::lock(dir);
+}
+
+#[tokio::test]
+async fn signed_cli_grant_operates_the_gateway_vault() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let context = super::HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
+    let token = super::issue_home_cli_launch_grant_for_context(dir, &context).unwrap();
+    let plain = plain_key(dir);
+    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    for (action, grant, expected) in [
+        ("wrap-keys", "unsigned", StatusCode::FORBIDDEN),
+        ("wrap-keys", &token, StatusCode::OK),
+        ("wrap-keys", &token, StatusCode::OK),
+        ("unlock", &token, StatusCode::OK),
+        ("lock", &token, StatusCode::OK),
+    ] {
+        let response = gateway_router(test_state(dir))
+            .oneshot(
+                axum::http::Request::post(format!("/api/auth/home/{action}"))
+                    .header("host", "localhost:61180")
+                    .header("x-elastos-home-token", grant)
+                    .header("content-type", "application/json")
+                    .body(Body::from(GOOD))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{action}");
+        assert_eq!(crate::HomeKeyVault::is_unlocked(dir), action == "unlock");
+        assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+        if expected.is_success() {
+            let status = crate::api::home_lock_gateway::home_lock_status(dir).unwrap();
+            assert_eq!(status.kek_backend, "passphrase-argon2id");
+            assert!(status.legacy_plaintext_keys_present);
+        }
+    }
 }

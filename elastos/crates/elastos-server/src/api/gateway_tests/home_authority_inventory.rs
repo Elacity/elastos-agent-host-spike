@@ -258,6 +258,13 @@ fn rows() -> Vec<AuthorityRow> {
     };
     vec![
         row(
+            "elastos-server/src/api/home_lock_gateway.rs",
+            "owner_session",
+            "require_home_page_or_cli_launch_context",
+            1,
+            "runtime-admin:active human admin with a Home session or a passkey-approved CLI grant",
+        ),
+        row(
             "elastos-server/src/api/gateway_home_publisher_trust.rs",
             "approve_request",
             "require_home_launch_grant",

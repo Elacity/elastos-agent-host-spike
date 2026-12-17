@@ -284,6 +284,11 @@ pub(super) use gateway_home_system_ai_provider::{
 };
 
 pub use gateway_home_cli_mint::run_exported_home_cli_launch_grant;
+
+#[cfg(unix)]
+pub async fn request_security_grant(url: &str) -> anyhow::Result<String> {
+    Ok(gateway_home_cli_mint::request_and_wait_for_exported_home_cli_grant(url).await?)
+}
 use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
@@ -877,7 +882,7 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
         .route("/*path", get(serve_public_site_path))
         .layer(axum::middleware::map_response(sandbox_content_response));
 
-    Router::new()
+    let routes = Router::new()
         .merge(user_content)
         .route(
             "/api/apps/browser/internet",
@@ -907,16 +912,23 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
         .route(
             "/api/auth/sessions/sign-out",
             post(super::auth_gateway::sign_out_session),
-        )
+        );
+    #[cfg(unix)]
+    let routes = routes
         .route(
             "/api/auth/home/lock-status",
             get(super::home_lock_gateway::lock_status),
         )
         .route(
             "/api/auth/home/unlock",
-            post(super::home_lock_gateway::unlock),
+            post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
         )
-        .route("/api/auth/home/lock", post(super::home_lock_gateway::lock))
+        .route(
+            "/api/auth/home/wrap-keys",
+            post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
+    routes
         .route(
             "/api/auth/sessions/refresh",
             post(super::auth_gateway::refresh_session),

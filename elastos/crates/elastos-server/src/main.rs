@@ -1610,7 +1610,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             security_cmd::run_emergency(cmd)?;
         }
         Commands::Security(cmd) => {
-            security_cmd::run_security(cmd)?;
+            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Config(cmd) => {

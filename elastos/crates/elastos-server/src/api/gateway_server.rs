@@ -247,6 +247,8 @@ pub(super) async fn start_gateway_server_with_shutdown(
         .handle(connections.clone())
         .serve(app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::pin!(server);
+    #[cfg(unix)]
+    let idle = tokio::spawn(crate::home_key_custody::watch_sessions(data_dir.clone()));
     let serve_result = tokio::select! {
         result = &mut server => result,
         _ = shutdown => {
@@ -256,15 +258,12 @@ pub(super) async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
-    let was_unlocked = crate::HomeKeyVault::is_unlocked(&data_dir);
-    crate::HomeKeyVault::lock(&data_dir);
-    if was_unlocked {
-        let _ = crate::home_key_custody::record_home_audit(
-            &data_dir,
-            "auth.home.locked",
-            None,
-            "gateway shutdown",
-        );
+    #[cfg(unix)]
+    {
+        idle.abort();
+        if crate::home_key_custody::lock_and_record(&data_dir, None, "gateway shutdown").is_err() {
+            tracing::warn!("Home locked but its shutdown audit record could not be saved");
+        }
     }
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
