@@ -18,6 +18,7 @@ use elastos_server::protected_content_runtime::{
 use std::{sync::Arc, time::Duration};
 
 struct ChainConfig {
+    helper: AdmittedProvider,
     binary: CheckedExecutable,
     generic: BridgeProviderConfig,
     protected: Option<BridgeProviderConfig>,
@@ -64,6 +65,7 @@ impl ChainConfig {
             tracing::warn!("Default protected-content Chain configuration could not be installed");
         }
         Ok(Some(ChainConfig {
+            helper,
             binary,
             protected: chain_provider_protected_startup_config(root, &issuer),
             generic: chain_provider_bridge_config_without_protected_network(&issuer),
@@ -89,11 +91,12 @@ impl ManagedStartup {
         let Some(config) = ChainConfig::load(&self.root, &self.did)? else {
             return proxy::send(stream.get_mut(), (self.runtime, false)).await;
         };
-        #[cfg(test)]
+        #[cfg(all(test, feature = "product-bundle"))]
         if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some() {
             return proxy::send(stream.get_mut(), ()).await;
         }
-        let bridge = Self::launch_chain(&config.binary, &self.root, config.generic).await?;
+        let bridge =
+            Self::launch_chain(&config.helper, &config.binary, &self.root, config.generic).await?;
         Self::publish_chain(
             home,
             self.runtime,
@@ -164,18 +167,21 @@ impl ManagedStartup {
     }
 
     /// Start the admitted chain helper on its path allow-list.
-    ///
-    /// The binary and the library each provide `spawn_allow_listed_provider`.
-    /// The signed probe stays with the tests.
     pub(in crate::server_infra) async fn launch_chain(
-        helper: &CheckedExecutable,
+        helper: &AdmittedProvider,
+        binary: &CheckedExecutable,
         root: &std::path::Path,
         config: BridgeProviderConfig,
     ) -> Result<Arc<ProviderBridge>> {
-        Ok(
-            super::super::spawn_allow_listed_provider("chain-provider", helper, root, config)
-                .await?,
+        let confined = ProviderBridge::spawn_path_allow(
+            "chain-provider",
+            helper.authority(),
+            binary,
+            root,
+            config,
         )
+        .await?;
+        Ok(Arc::clone(confined.bridge()))
     }
 }
 
@@ -317,6 +323,17 @@ mod proxy_tests {
     #[cfg(feature = "product-bundle")]
     #[tokio::test]
     async fn chain_resolver_restart_keeps_registration() {
+        exercise_resolver(true).await;
+    }
+
+    #[cfg(feature = "product-bundle")]
+    #[tokio::test]
+    async fn chain_failed_restart_withdraws_both_registrations() {
+        exercise_resolver(false).await;
+    }
+
+    #[cfg(feature = "product-bundle")]
+    async fn exercise_resolver(replacement_available: bool) {
         use crate::server_infra::managed_tests::registration::{compile_probe, install_probe};
         use std::fs;
         let dir = tempfile::tempdir().unwrap();
@@ -334,9 +351,10 @@ mod proxy_tests {
         let home = ProviderRegistry::new();
         let runtime = ProviderRegistry::new();
         let config = startup.chain_config().unwrap().unwrap();
-        let bridge = ManagedStartup::launch_chain(&config.binary, &root, config.generic)
-            .await
-            .unwrap();
+        let bridge =
+            ManagedStartup::launch_chain(&config.helper, &config.binary, &root, config.generic)
+                .await
+                .unwrap();
         let serve = async {
             let mut stream = startup.endpoint.chain_stream().unwrap();
             let ChainOpen::Chain { home } =
@@ -371,6 +389,26 @@ mod proxy_tests {
             };
             query().await;
             assert_eq!(starts(), 1);
+            if !replacement_available {
+                // Only the replacement needs to open the admitted executable again.
+                fs::rename(root.join("bin/chain-provider"), root.join("aside")).unwrap();
+                let previous = root.join("resolv.conf");
+                fs::write(&previous, "nameserver 127.0.0.1").unwrap();
+                bridge.remember_resolver_for_test(&previous);
+                let error = home
+                    .send_raw("chain", &json!({"op":"networks"}))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        elastos_runtime::provider::ProviderError::Unavailable(_)
+                    ),
+                    "expected the Chain relay to disconnect, got {error:?}"
+                );
+                assert_eq!(starts(), 1);
+                return;
+            }
             let receipt = json!({"op":"resolve_protected_content_mint_receipt","network":"base",
                 "hash":"0x1234","creator":"a","ledger":"b","token_uri":"ipfs://token","op_type_code":1});
             let change = async {
@@ -410,7 +448,76 @@ mod proxy_tests {
         assert!(served.is_err() && followed.is_err());
         assert!(runtime.sub_provider_schemes().await.is_empty());
         assert!(home.sub_provider_schemes().await.is_empty());
-        assert!(root.join("chain-provider/stopped").exists());
+        if replacement_available {
+            assert!(root.join("chain-provider/stopped").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_resolver_off_withdraws_registration() {
+        use elastos_runtime::provider::{
+            Provider, ProviderError, ResourceRequest, ResourceResponse,
+        };
+
+        // Drive the relay alone so the exit watcher cannot mask a stale registration.
+        struct ResolverOff;
+        #[async_trait::async_trait]
+        impl Provider for ResolverOff {
+            fn name(&self) -> &'static str {
+                "chain"
+            }
+            fn schemes(&self) -> Vec<&'static str> {
+                vec!["chain"]
+            }
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                unreachable!()
+            }
+            async fn send_raw(&self, _: &Value) -> Result<Value, ProviderError> {
+                Err(ProviderError::Provider("chain is off".into()))
+            }
+        }
+
+        for missing in [false, true] {
+            let runtime = ProviderRegistry::new();
+            let home = ProviderRegistry::new();
+            if !missing {
+                runtime
+                    .register_sub_provider("chain", Arc::new(ResolverOff))
+                    .await
+                    .unwrap();
+            }
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let client = Endpoint {
+                peer: RUNTIME,
+                stream: peer,
+            };
+            let serve = async {
+                let mut wire = Endpoint { peer: HOME, stream }.chain_stream().unwrap();
+                let _: ChainOpen =
+                    serde_json::from_slice(&proxy::line(&mut wire).await.unwrap()).unwrap();
+                proxy::relay_chain(&mut wire, HOME, RUNTIME, &runtime).await
+            };
+            let call = async {
+                while home.sub_provider_schemes().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let error = home
+                    .send_raw("chain", &json!({"op":"networks"}))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, ProviderError::Unavailable(_)),
+                    "expected disconnect, got {error:?}"
+                );
+            };
+            let (served, followed, ()) = timeout(LIMIT, async {
+                tokio::join!(serve, client.follow_chain(HOME, &home), call)
+            })
+            .await
+            .unwrap();
+            assert!(served.is_err() && followed.is_err());
+            assert!(home.sub_provider_schemes().await.is_empty());
+        }
     }
 
     async fn browser_off(queued: bool) {
@@ -508,6 +615,7 @@ mod proxy_tests {
         BrokenCall,
         Journeys,
         Recover,
+        Oversized,
         Conflict,
     }
 
@@ -756,6 +864,19 @@ mod proxy_tests {
                     })
                 );
             }
+            if mode == Mode::Oversized {
+                use elastos_runtime::provider::ProviderError;
+                // Each NUL encodes as six bytes. The helper expects only the valid status below.
+                let oversized =
+                    json!({"op":"status","network":"\0".repeat(proxy::FRAME as usize / 6 + 1)});
+                let error = home.send_raw("chain", &oversized).await.unwrap_err();
+                assert!(
+                    matches!(&error, ProviderError::Provider(reason) if reason == "oversized provider frame"),
+                    "{error}"
+                );
+                assert_eq!(home.sub_provider_schemes().await, ["chain"]);
+                assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
+            }
             if mode == Mode::Recover {
                 let reply = home
                     .send_raw("chain", &json!({"op":"networks"}))
@@ -798,6 +919,11 @@ mod proxy_tests {
     #[tokio::test]
     async fn chain_proxy_wallet_send_custody_buy_and_playback() {
         exercise(Mode::Journeys).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_chain_request_keeps_provider_registered() {
+        exercise(Mode::Oversized).await;
     }
 
     #[tokio::test]

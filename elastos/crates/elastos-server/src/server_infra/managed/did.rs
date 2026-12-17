@@ -71,8 +71,7 @@ mod tests {
     use super::*;
     use crate::server_infra::{
         managed::Endpoint,
-        managed_tests::{admit, HOME, LIMIT, RUNTIME},
-        tests::did_fixture,
+        managed_tests::{admit, did_fixture, HOME, LIMIT, RUNTIME},
     };
     use elastos_runtime::provider::ProviderError;
     use elastos_server::{documents::DocumentsProvider, managed::Peer};

@@ -663,13 +663,7 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/server_infra/managed/proxy.rs",
-      "function": "follow_chain",
-      "label": "register_sub_provider"
-    },
-    {
-      "count": 1,
-      "file": "elastos/crates/elastos-server/src/server_infra/managed/proxy.rs",
-      "function": "follow_did",
+      "function": "follow",
       "label": "register_sub_provider"
     },
     {
