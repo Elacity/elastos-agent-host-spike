@@ -12,26 +12,15 @@ pub enum PlatformKekAvailability {
 }
 
 #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
-mod platform {
-    use super::*;
-
-    pub fn probe_platform_kek() -> PlatformKekAvailability {
-        PlatformKekAvailability::Unavailable
-    }
-
-    pub fn seal_or_unseal_platform_kek(_: &str, _: Option<&Key>) -> Result<Key> {
-        anyhow::bail!("Home platform key storage is unavailable")
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn unavailable_refuses_seal_and_unseal() {
-        let did = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
-        assert_eq!(probe_platform_kek(), PlatformKekAvailability::Unavailable);
-        assert!(seal_or_unseal_platform_kek(did, Some(&Key::default())).is_err());
-        assert!(seal_or_unseal_platform_kek(did, None).is_err());
-    }
-}
+use secret_service::bus as platform;
+#[cfg(all(
+    unix,
+    any(target_os = "linux", test),
+    not(elastos_unsupported_os_check)
+))]
+mod secret_service;
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+pub(crate) use platform::remove_home_kek;
 
 // Windows and every other host have no Home key backend in this unit.
 // The unsupported-os check compiles this same refusal on macOS and Linux.
@@ -66,7 +55,12 @@ pub use platform::{probe_platform_kek, seal_or_unseal_platform_kek};
 pub(crate) fn delete_stored_home_kek_for_test(did: &str) {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     platform::delete_stored_home_kek_for_test(did);
-    #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
+    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    let _ = remove_home_kek(did);
+    #[cfg(any(
+        elastos_unsupported_os_check,
+        not(any(target_os = "macos", target_os = "linux"))
+    ))]
     let _ = did;
 }
 

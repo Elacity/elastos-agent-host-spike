@@ -2045,6 +2045,19 @@ class UninstallTests(unittest.TestCase):
                     self.assertEqual((home_dir / "notes.txt").read_bytes(), b"home stays\n")
                     self.assertTrue((home_dir / ".local/bin/elastos").is_file())
 
+    def test_linux_removal_keeps_home_until_key_deletion_succeeds(self):
+        with InstallerSandbox(*installable_fixture()[1:], FIXTURE_DID) as box:
+            self.installed(box)
+            envelope = box.data / "ElastOS/System/Auth/recovery-archive.key.enc"
+            envelope.parent.mkdir(parents=True)
+            envelope.touch()
+            command = [sys.executable, "-c", "import sys; sys.platform='linux'\n" + UNINSTALL_SOURCE,
+                       box.home, "remove", box.binary.parent, box.data, "true"]
+            for status in (1, 0):
+                box.binary.write_text(f'#!/bin/sh\n[ "$1" = remove-home-kek ] || exit 2\nexit {status}\n')
+                self.assertEqual(subprocess.run(command, capture_output=True).returncode, status)
+                self.assertEqual((envelope.exists(), box.binary.exists()), (bool(status),) * 2)
+
     def test_home_guard_compares_identity_not_path_text(self):
         # A path alias that realpath does not canonicalise, as a case variant on
         # a case-insensitive volume, still names HOME's directory.

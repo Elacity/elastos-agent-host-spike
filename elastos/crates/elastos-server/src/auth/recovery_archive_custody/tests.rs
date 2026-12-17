@@ -257,7 +257,7 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     assert_eq!(json.as_object().unwrap().len(), 8);
     assert!(json["schema"] == "elastos.home.wrapped-key/v1");
     assert!(json["key_purpose"] == "recovery-archive");
-    if json["kek_backend"] == "macos-keychain" {
+    if json["kek_backend"] == sealing_kek_backend(PlatformKekAvailability::Available) {
         assert!(json["kdf_params"].is_null());
     } else {
         assert!(json["kek_backend"] == "passphrase");

@@ -70,15 +70,21 @@ impl HomeKekBackend for Zeroizing<String> {
     }
 }
 
-pub struct MacosKeychainKek;
+const PLATFORM_BACKEND: &str = if cfg!(target_os = "linux") {
+    "linux-secret-service"
+} else {
+    "macos-keychain"
+};
 
-impl HomeKekBackend for MacosKeychainKek {
+struct PlatformKek;
+
+impl HomeKekBackend for PlatformKek {
     fn kek_backend_name(&self) -> &'static str {
-        "macos-keychain"
+        PLATFORM_BACKEND
     }
 
     fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
-        anyhow::bail!("the macOS Keychain backend does not use a passphrase")
+        anyhow::bail!("the platform backend does not use a passphrase")
     }
 
     fn home_kek(self, did: &str, _: &[u8; 16], creating: bool) -> Result<Key> {
@@ -94,7 +100,7 @@ impl HomeKekBackend for MacosKeychainKek {
 
 pub(crate) fn sealing_kek_backend(availability: PlatformKekAvailability) -> &'static str {
     match availability {
-        PlatformKekAvailability::Available => "macos-keychain",
+        PlatformKekAvailability::Available => PLATFORM_BACKEND,
         PlatformKekAvailability::Unavailable | PlatformKekAvailability::Unsupported => "passphrase",
     }
 }
@@ -107,16 +113,16 @@ pub(crate) fn envelope_kek(
     salt: &[u8; 16],
 ) -> Result<(&'static str, Key)> {
     let name = match stored_backend {
-        Some("macos-keychain") => "macos-keychain",
+        Some(PLATFORM_BACKEND) => PLATFORM_BACKEND,
         Some("passphrase") => "passphrase",
         Some(_) => anyhow::bail!("unsupported Home key backend"),
         None => sealing_kek_backend(availability),
     };
     let requested = backend.kek_backend_name();
     let creating = stored_backend.is_none();
-    let kek = if name == "macos-keychain" && requested != "macos-keychain" {
+    let kek = if name == PLATFORM_BACKEND && requested != PLATFORM_BACKEND {
         drop(backend);
-        MacosKeychainKek.home_kek(did, salt, creating)?
+        PlatformKek.home_kek(did, salt, creating)?
     } else {
         ensure!(
             requested == name,
@@ -130,7 +136,7 @@ pub(crate) fn envelope_kek(
 fn kdf_params_for(backend: &str) -> Result<Option<String>> {
     match backend {
         "passphrase" => Ok(Some(KDF.to_owned())),
-        "macos-keychain" => Ok(None),
+        PLATFORM_BACKEND => Ok(None),
         _ => anyhow::bail!("unsupported Home key backend"),
     }
 }
@@ -143,7 +149,7 @@ fn accept_stored_backend(backend: &str, kdf_params: Option<&str>) -> Result<()> 
                 "unsupported Home passphrase settings"
             );
         }
-        "macos-keychain" => {
+        PLATFORM_BACKEND => {
             ensure!(kdf_params.is_none(), "unsupported Home keychain settings");
         }
         _ => anyhow::bail!("unsupported Home key backend"),
@@ -351,7 +357,7 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".to_owned()))?;
     assert!(HomeKeyVault::is_unlocked(dir));
     if probe_platform_kek() == PlatformKekAvailability::Available {
-        // The stored backend is the login Keychain, so the passphrase backend
+        // The stored backend is the platform store, so the passphrase backend
         // is not asked to derive and cannot panic.
         HomeKeyVault::unlock_with_kek(dir, PanickingBackend)?;
     } else {
@@ -394,7 +400,7 @@ impl HomeKekBackend for StandInBackend {
 fn sealing_backend_follows_platform_availability() {
     assert_eq!(
         sealing_kek_backend(PlatformKekAvailability::Available),
-        "macos-keychain"
+        PLATFORM_BACKEND
     );
     assert_eq!(
         sealing_kek_backend(PlatformKekAvailability::Unavailable),
@@ -408,7 +414,7 @@ fn sealing_backend_follows_platform_availability() {
 
 #[cfg(test)]
 #[test]
-fn macos_keychain_envelope_round_trips_through_a_stand_in() -> Result<()> {
+fn platform_envelope_round_trips_through_a_stand_in() -> Result<()> {
     let did = "did:example:home";
     let purpose = "recovery-archive";
     let salt = [5; 16];
@@ -418,13 +424,13 @@ fn macos_keychain_envelope_round_trips_through_a_stand_in() -> Result<()> {
         None,
         PlatformKekAvailability::Available,
         StandInBackend {
-            name: "macos-keychain",
+            name: PLATFORM_BACKEND,
             kek: kek.clone(),
         },
         did,
         &salt,
     )?;
-    assert_eq!(name, "macos-keychain");
+    assert_eq!(name, PLATFORM_BACKEND);
     assert!(produced == kek);
     let sealed =
         WrappedHomeKeyEnvelopeV1::wrap_named(name, (purpose, did), salt, &produced, &archive)?;
@@ -433,12 +439,12 @@ fn macos_keychain_envelope_round_trips_through_a_stand_in() -> Result<()> {
     let path = home.path().join("recovery-archive.key.enc");
     crate::auth_state_files::write_secret_json_atomic(&path, &sealed)?;
     let read = WrappedHomeKeyEnvelopeV1::read(&path, purpose)?;
-    assert_eq!(read.backend_name(), "macos-keychain");
+    assert_eq!(read.backend_name(), PLATFORM_BACKEND);
     let (_, opened) = envelope_kek(
         Some(read.backend_name()),
         PlatformKekAvailability::Unavailable,
         StandInBackend {
-            name: "macos-keychain",
+            name: PLATFORM_BACKEND,
             kek: kek.clone(),
         },
         did,
@@ -469,5 +475,18 @@ fn envelope_refuses_an_unknown_kek_backend() -> Result<()> {
         .err()
         .map(|error| error.to_string());
     assert_eq!(error.as_deref(), Some("unsupported Home key backend"));
+    let fake = StandInBackend {
+        name: "unknown-backend",
+        kek: Key::default(),
+    };
+    let status = PlatformKekAvailability::Available;
+    assert!(envelope_kek(Some(fake.name), status, fake, did, &[0; 16]).is_err());
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", not(elastos_unsupported_os_check)))]
+#[test]
+fn unlocked_secret_service_selects_linux_backend() {
+    let name = sealing_kek_backend(PlatformKekAvailability::Available);
+    assert_eq!(name, "linux-secret-service");
 }

@@ -1374,6 +1374,17 @@ def uninstall(home, mode, install_dir, data_dir, remove_data):
             raise OSError("an install or update is running; retry after it finishes")
         if lstat(install_dir / ".elastos.update-journal.json") is not None:
             raise OSError("an install or update was interrupted; run install.sh again to restore it")
+    if sys.platform == "linux" and has_data and remove_data:
+        envelope = data_dir / "ElastOS/System/Auth/recovery-archive.key.enc"
+        if lstat(envelope) is not None:
+            import subprocess
+            runtime = lstat(binary)
+            if (not runtime or not stat.S_ISREG(runtime.st_mode) or
+                    runtime.st_uid != os.geteuid() or runtime.st_mode & 0o022):
+                raise OSError("reinstall the Runtime before removing this Home")
+            env = dict(os.environ, XDG_DATA_HOME=str(data_dir.parent))
+            if subprocess.run([binary, "remove-home-kek"], env=env).returncode:
+                raise OSError("could not remove the Home key. Unlock the desktop keyring and retry")
     binary.unlink(missing_ok=True)
     # rmtree removes links inside a tree without following them.
     if has_data and remove_data:

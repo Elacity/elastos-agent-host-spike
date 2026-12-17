@@ -73,6 +73,20 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     legacy_or_new(&path, true)
 }
 
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+impl HomeKeyVault {
+    /// Called by explicit data removal while the installer holds its writer lock.
+    pub fn remove_home_kek(dir: &Path) -> Result<()> {
+        let path = recovery_archive_key_path(dir)?.with_extension("key.enc");
+        let _guard = lock_directory(dir, &path)?;
+        if Envelope::read(&path, PURPOSE)?.backend_name() == "linux-secret-service" {
+            let did = elastos_identity::load_existing_did(dir)?.1;
+            crate::home_kek_platform::remove_home_kek(&did)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     ensure!(
