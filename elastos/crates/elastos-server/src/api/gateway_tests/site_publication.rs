@@ -798,6 +798,35 @@ async fn test_install_script_frozen_across_host_and_forwarded_headers() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_shares_the_release_read_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let gate = ReleaseReadGate::new();
+    let reads = gate.blocking_reads.clone();
+    let permits = reads
+        .clone()
+        .try_acquire_many_owned(reads.available_permits() as u32)
+        .unwrap();
+    let app = Router::new()
+        .route("/app-catalog.json", get(serve_app_catalog))
+        .layer(Extension(gate))
+        .with_state(test_state(home.path()));
+    let request = || {
+        app.clone().oneshot(
+            Request::get("/app-catalog.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        request().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(permits);
+    assert_eq!(request().await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
 fn publication_test_router(
     fixture: &SignedGatewayPublication,
     gate: super::super::gateway_site::ReleaseReadGate,

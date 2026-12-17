@@ -1,12 +1,12 @@
 //! A publisher owns one signed sequence of app versions and withdrawals.
 //! Consumers separately pin the expected publisher and enforce their cursor.
 use crate::auth_state_files as custody;
-use crate::bundle_admission::{admit_bundle_manifest, BundleKind, BUNDLE_WALK_BUDGET};
+use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
 use crate::bundle_revocation::{sign_revocation, verify_revocation_envelope, RevocationPayload};
 use crate::publisher_key::{open_publisher_key, sign_bundle, PublisherKey};
 use crate::signature_envelope::{sign_envelope, verify_envelope, EnvelopeV1, SignaturePolicy};
 use anyhow::{ensure, Context, Result};
-use elastos_bundle_identity::{checked_bundle_within, CheckedBundle, LabCid};
+use elastos_bundle_identity::{CheckedBundle, LabCid};
 use elastos_common::localhost::{publisher_artifacts_path, publisher_root_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,9 +15,12 @@ use std::{collections::HashSet, fs, path::Path};
 const SCHEMA: &str = "elastos.capsule.catalog/v1";
 const DOMAIN: &str = "elastos.capsule.catalog.v1";
 const FILE: &str = "app-catalog.json";
-pub const MAX_CATALOG_ENTRIES: usize = 256;
-pub const MAX_REVOCATIONS: usize = 1024;
-pub const MAX_CATALOG_BYTES: usize = 256 * 1024;
+// The signed byte limit also applies to mixed catalogs and variable-length fields.
+pub const MAX_CATALOG_ENTRIES: usize = 48;
+pub const MAX_REVOCATIONS: usize = 64;
+pub const MAX_CATALOG_BYTES: usize = crate::signature_envelope::MAX_ENVELOPE_BYTES;
+// The private file adds a sequence and pretty-printed JSON around the envelope.
+const MAX_STATE_BYTES: usize = MAX_CATALOG_BYTES + 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +112,7 @@ pub fn verify_catalog_envelope(bytes: &[u8]) -> Result<AppCatalogPayload> {
 // Open each component relative to the previous directory. Only a missing
 // file can denote a new catalog. Never follow a link or block on a FIFO.
 #[cfg(unix)]
-fn read_file(data: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_file(data: &Path, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     use nix::{
         fcntl::{openat, OFlag},
         sys::stat::Mode,
@@ -118,7 +121,11 @@ fn read_file(data: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let mut parent = fs::File::open(data)?;
     for dir in path.strip_prefix(data)?.parent().unwrap().iter() {
-        parent = openat(&parent, dir, flags | OFlag::O_DIRECTORY, Mode::empty())?.into();
+        parent = match openat(&parent, dir, flags | OFlag::O_DIRECTORY, Mode::empty()) {
+            Ok(fd) => fd.into(),
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
     }
     let file = match openat(parent, path.file_name().unwrap(), flags, Mode::empty()) {
         Ok(fd) => fs::File::from(fd),
@@ -131,19 +138,22 @@ fn read_file(data: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
         "Expected a regular catalog file"
     );
     let mut bytes = Vec::new();
-    file.take(MAX_CATALOG_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_CATALOG_BYTES, "Catalog is too large");
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "Catalog is too large");
     Ok(Some(bytes))
 }
 
 #[cfg(not(unix))]
-fn read_file(_: &Path, _: &Path) -> Result<Option<Vec<u8>>> {
+fn read_file(_: &Path, _: &Path, _: usize) -> Result<Option<Vec<u8>>> {
     anyhow::bail!("Catalog files are unsupported on this platform")
 }
 
 pub(crate) fn catalog_bytes(data: &Path) -> Result<Option<Vec<u8>>> {
-    read_file(data, &publisher_root_path(data).join(FILE))
+    read_file(
+        data,
+        &publisher_root_path(data).join(FILE),
+        MAX_CATALOG_BYTES,
+    )
 }
 
 // Keep the signed bytes with the private sequence. If publication stops
@@ -170,7 +180,7 @@ fn publish(
     let root = publisher_root_path(data);
     custody::ensure_regular_auth_parent(data, &root)?;
     let public = catalog_bytes(data)?;
-    let mut catalog = match read_file(data, &state)? {
+    let mut catalog = match read_file(data, &state, MAX_STATE_BYTES)? {
         Some(bytes) => {
             let saved: CatalogState = serde_json::from_slice(&bytes)?;
             let signed = serde_json::to_vec(&saved.envelope)?;
@@ -237,8 +247,11 @@ pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPaylo
     publish(data, |key, catalog| {
         let scratch = tempfile::tempdir_in(data.join("publisher"))?;
         let signed = sign_bundle(data, folder, Some(&scratch.path().join("signature.json")))?;
-        let bundle = checked_bundle_within(folder, BUNDLE_WALK_BUDGET)?;
-        bundle.check_name(&signed.cid)?;
+        let bundle = crate::stage_cmd::bundle_for_signing(folder)?;
+        ensure!(
+            bundle.cid().to_string() == signed.cid,
+            "Bundle changed after signing"
+        );
         ensure!(signed.signer_did == key.did(), "Publisher key changed");
         let app = admit_bundle_manifest(&bundle)?;
         ensure!(app.kind == BundleKind::Program, "Expected an app component");
@@ -292,4 +305,94 @@ pub fn publish_catalog_revocation(
         catalog.entries.retain(|e| e.bundle_cid != cid);
         Ok(())
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::bundle_admission::tests::{signed, CID_A};
+    use crate::signature_envelope::MAX_ENVELOPE_BYTES;
+
+    #[test]
+    fn full_catalog_round_trips_through_private_state() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        publish(data, |key, catalog| {
+            for i in 0..48 {
+                catalog.entries.push(CatalogAppEntry {
+                    name: format!("app-{i}"),
+                    version: "1.0.0".into(),
+                    bundle_cid: CID_A.into(),
+                    bundle_signature_json: String::from_utf8(signed(CID_A, key.signing_key()))?,
+                    archive_path: "app.tar.gz".into(),
+                    archive_sha256: "a".repeat(64),
+                    archive_size: 1,
+                    requires_cids: vec![],
+                });
+            }
+            // Fill the remaining base64url payload space with valid JSON whitespace.
+            let overhead = sign_envelope(key.signing_key(), b"", DOMAIN)?.len();
+            let remaining =
+                (MAX_ENVELOPE_BYTES - overhead) * 3 / 4 - serde_json::to_vec(catalog)?.len();
+            catalog.entries[0]
+                .bundle_signature_json
+                .push_str(&" ".repeat(remaining));
+            Ok(())
+        })?;
+        let mut bytes = catalog_bytes(data)?.unwrap();
+        assert_eq!(bytes.len(), MAX_ENVELOPE_BYTES);
+        assert_eq!(verify_catalog_envelope(&bytes)?.entries.len(), 48);
+        bytes.push(b' ');
+        assert!(verify_catalog_envelope(&bytes).is_err());
+        let file = publisher_root_path(data).join(FILE);
+        fs::write(&file, &bytes)?;
+        assert!(catalog_bytes(data).is_err());
+        fs::write(file, &bytes[..MAX_ENVELOPE_BYTES])?;
+        let err = publish(data, |_, catalog| {
+            let mut extra = catalog.entries[1].clone();
+            extra.name = "extra".into();
+            catalog.entries[0].bundle_signature_json = extra.bundle_signature_json.clone();
+            catalog.entries.push(extra);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Too many apps");
+        assert_eq!(
+            publish_catalog_revocation(data, CID_A, "Withdrawn")?.sequence,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_withdrawal_count_fits_the_signed_envelope() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let cid = |i| {
+            cid::Cid::new_v1(
+                0x55,
+                cid::multihash::Multihash::wrap(0x12, &[i; 32]).unwrap(),
+            )
+            .to_string()
+        };
+        let catalog = publish(data, |key, catalog| {
+            for i in 0..64 {
+                catalog
+                    .revocations
+                    .push(crate::bundle_start_tests::withdrawal(
+                        key.signing_key(),
+                        &cid(i),
+                    ));
+            }
+            Ok(())
+        })?;
+        assert_eq!(catalog.revocations.len(), 64);
+        let err = publish_catalog_revocation(data, &cid(64), "Withdrawn").unwrap_err();
+        assert_eq!(err.to_string(), "Too many withdrawals");
+        assert_eq!(
+            verify_catalog_envelope(&catalog_bytes(data)?.unwrap())?.sequence,
+            1
+        );
+        Ok(())
+    }
 }

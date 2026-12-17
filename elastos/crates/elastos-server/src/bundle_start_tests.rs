@@ -11369,9 +11369,7 @@ async fn app_catalog_gateway_serves_signed_bytes() -> anyhow::Result<()> {
         "elastos.capsule.catalog.v1",
     )?;
     let root = elastos_common::localhost::publisher_root_path(&data);
-    fs::create_dir_all(&root)?;
     let file = root.join("app-catalog.json");
-    fs::write(&file, &bytes)?;
     let router = gateway_router(GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
@@ -11392,19 +11390,23 @@ async fn app_catalog_gateway_serves_signed_bytes() -> anyhow::Result<()> {
                 .unwrap(),
         )
     };
+    assert_eq!(get().await?.status(), StatusCode::NOT_FOUND);
+    fs::create_dir_all(&root)?;
+    assert_eq!(get().await?.status(), StatusCode::NOT_FOUND);
+    fs::write(&file, &bytes)?;
     let response = get().await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         axum::body::to_bytes(response.into_body(), bytes.len()).await?,
         bytes
     );
-    fs::write(&file, vec![0; 256 * 1024 + 1])?;
-    assert!(!get().await?.status().is_success());
+    fs::write(&file, vec![0; crate::app_catalog::MAX_CATALOG_BYTES + 1])?;
+    assert_eq!(get().await?.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let other = root.join("other.json");
     fs::rename(&file, &other)?;
     fs::write(&other, &bytes)?;
     std::os::unix::fs::symlink(other, file)?;
-    assert!(!get().await?.status().is_success());
+    assert_eq!(get().await?.status(), StatusCode::INTERNAL_SERVER_ERROR);
     Ok(())
 }
 
