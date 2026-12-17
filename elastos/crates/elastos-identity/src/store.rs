@@ -71,6 +71,7 @@ struct EncryptedEnvelope {
 /// Manages credential persistence on disk
 pub struct IdentityStore {
     path: PathBuf,
+    existing_only: bool,
     pub(crate) data: Option<IdentityData>,
     device_key: Zeroizing<[u8; 32]>,
     loaded_digest: Option<[u8; 32]>,
@@ -593,10 +594,24 @@ impl IdentityStore {
     ///
     /// Loads or creates the device key automatically.
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
-        let path = data_dir.join("identity").join("credentials.json");
-        let device_key = load_or_create_device_key(data_dir)?;
+        Self::open(data_dir, None)
+    }
+
+    pub(crate) fn existing(data_dir: &Path, did: &str) -> anyhow::Result<Self> {
+        Self::open(data_dir, Some(did))
+    }
+
+    fn open(data_dir: &Path, expected: Option<&str>) -> anyhow::Result<Self> {
+        let device_key = if let Some(did) = expected {
+            let key = load_existing_device_key(data_dir)?;
+            anyhow::ensure!(derive_did(&key).1 == did, "installed identity changed");
+            key
+        } else {
+            load_or_create_device_key(data_dir)?
+        };
         Ok(Self {
-            path,
+            path: data_dir.join("identity").join("credentials.json"),
+            existing_only: expected.is_some(),
             data: None,
             device_key,
             loaded_digest: None,
@@ -614,7 +629,12 @@ impl IdentityStore {
     }
 
     fn files(&self) -> anyhow::Result<IdentityFiles> {
-        let files = IdentityFiles::open(
+        let open = if self.existing_only {
+            IdentityFiles::open_existing
+        } else {
+            IdentityFiles::open
+        };
+        let files = open(
             self.path
                 .parent()
                 .and_then(Path::parent)
