@@ -346,7 +346,10 @@ pub fn change_fixture_membership(
 
 #[cfg(test)]
 thread_local! {
+    // Every Services signer open on this thread, and the subset that opens
+    // the Home signer (a signing call with no admitted Runtime identity).
     pub(crate) static SERVICE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static HOME_SERVICE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static DENY_SERVICE_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

@@ -12679,17 +12679,17 @@ mod service_signing_tests {
         ..RUNTIME
     };
 
-    // The parent binds approval_under_test to source_approval. The same
-    // thread-local fault leaves all preparation and Runtime key reads intact.
+    // The fault denies only the Home signing path and is set on the thread
+    // that performs the Services decision, so the zero-Home-opens oracle reads
+    // that thread. Process isolation is proved separately by
+    // service_decision_uses_runtime through its Home probe process.
     #[test]
     fn service_approval_without_home_signer() {
         with_fixture(|root, f| {
-            SERVICE_OPENS.set(0);
-            DENY_SERVICE_KEY.set(true);
-            let result = approval_under_test(root, f);
-            DENY_SERVICE_KEY.set(false);
+            let (result, home_opens, opens) = approval_under_test(root, f);
             check(root, f, "approved", result);
-            assert_eq!(SERVICE_OPENS.get(), 0);
+            assert_eq!(home_opens, 0);
+            assert_eq!(opens, 1);
         });
     }
 
@@ -12698,13 +12698,18 @@ mod service_signing_tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
-    fn approval_under_test(root: &Path, f: &Fixture) -> anyhow::Result<()> {
+    fn approval_under_test(root: &Path, f: &Fixture) -> (anyhow::Result<()>, usize, usize) {
         let runtime = tokio::runtime::Handle::current();
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _guard = runtime.enter();
-                    execute(f.permit(root, f.decision(root, "access", true)))
+                    crate::managed::DENY_SERVICE_KEY.set(true);
+                    let result = execute(f.permit(root, f.decision(root, "access", true)));
+                    crate::managed::DENY_SERVICE_KEY.set(false);
+                    let home_opens = crate::managed::HOME_SERVICE_OPENS.get();
+                    let opens = crate::managed::SERVICE_OPENS.get();
+                    (result, home_opens, opens)
                 })
                 .join()
                 .unwrap()
