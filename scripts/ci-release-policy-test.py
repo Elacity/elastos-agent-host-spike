@@ -3071,6 +3071,43 @@ class ReleasePolicyTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                               env={**os.environ, **env, "NEEDS": json.dumps(needs)}).returncode
 
+    def test_cc2_pulls_only_the_pinned_builder_before_build(self):
+        shared = steps("cc2-repro-linux")
+        self.assertEqual(shared, steps("cc2-repro-macos"))
+        pulls = [step for step in shared if " pull " in step]
+        self.assertEqual(len(pulls), 1, "CC-2 needs one builder pull step")
+        pull = pulls[0]
+        build, = [step for step in shared if "scripts/cc2-cross-os-cid-check.sh build" in step]
+        self.assertLess(shared.index(pull), shared.index(build))
+        self.assertFalse(step_guard(pull))
+        self.assertNotIn("continue-on-error:", pull)
+        script = textwrap.dedent(pull.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pin = root / "tools/capsule-builder/builder-pin.json"
+            pin.parent.mkdir(parents=True)
+            # Only jq and recording shims are on PATH, even on a host with Docker.
+            (root / "jq").symlink_to(shutil.which("jq"))
+            for engine in ("podman", "docker"):
+                shim = root / engine
+                shim.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$@" >> calls\n')
+                shim.chmod(0o700)
+                ref = f"registry.example.org/elastos/{engine}-builder"
+                for image in (ref + "@sha256:" + "ab" * 32, ref + ":latest"):
+                    with self.subTest(engine=engine, image=image):
+                        pin.write_text(json.dumps({"builder_image_status": "built", "builder_image": image}))
+                        calls = root / "calls"
+                        calls.write_text("")
+                        result = subprocess.run(["/bin/bash", "-e", "-c", script], cwd=root,
+                                                env={"PATH": directory}, capture_output=True, text=True)
+                        if image.endswith(":latest"):
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertEqual(calls.read_text(), "")
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(calls.read_text().splitlines(),
+                                             [engine, "pull", "--platform=linux/amd64", image])
+
     def test_cc2_requires_both_receipts_on_the_studio_queue_once_built(self):
         queue = STUDIO_QUEUE_PREFIX + "1-abc"
         fork = "Elacity/elastos-agent-host-spike"

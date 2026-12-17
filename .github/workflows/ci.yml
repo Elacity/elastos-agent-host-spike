@@ -790,6 +790,19 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      - name: Pull the pinned CC-2 builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(jq -er '.builder_image' tools/capsule-builder/builder-pin.json)
+          if [[ ! "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected a digest-pinned builder_image in builder-pin.json"
+            exit 1
+          fi
+          # Match the hermetic build's choice of local image store.
+          engine=docker
+          command -v docker >/dev/null || engine=podman
+          "$engine" pull --platform=linux/amd64 "$image"
       - name: Build the locked Bus v2 scaffold and check its CID
         shell: bash
         run: |
