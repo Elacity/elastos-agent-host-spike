@@ -56,6 +56,17 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
     )
 }
 
+fn component_content_launch_refusal(viewer: Option<&str>) -> (StatusCode, Json<serde_json::Value>) {
+    let viewer = viewer.unwrap_or("the viewer");
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "component_content_launch_refused",
+            "error": format!("Home refuses this item until {viewer} can open it"),
+        })),
+    )
+}
+
 pub(super) async fn home_launch(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -167,6 +178,13 @@ pub(super) async fn home_launch(
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
             .map_err(home_target_package_error)?;
+    }
+    // Unit 13 opens a Bus v2 viewer for its content. Until that launch exists,
+    // Home names the refusal and does not sign a token for an empty result.
+    if target_summary.role == CapsuleRole::Content && target_summary.attach_kind == "component" {
+        return Err(component_content_launch_refusal(
+            target_summary.viewer.as_deref(),
+        ));
     }
 
     // Launch is the authenticated mutation boundary for state that used to

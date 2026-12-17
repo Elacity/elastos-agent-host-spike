@@ -869,21 +869,25 @@ mod tests {
     #[tokio::test]
     async fn component_capsule_web_path_is_named_404() {
         let dir = tempfile::tempdir().unwrap();
-        for path in [None, Some("documents.js")] {
-            let response = serve_browser_capsule_path(
-                dir.path(),
-                &axum::http::HeaderMap::new(),
-                "documents",
-                path,
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            assert_eq!(
-                axum::body::to_bytes(response.into_body(), 1024)
+        for &app in REMOVED_WEB_PROJECTIONS {
+            for path in [None, Some("index.html")] {
+                let response = serve_browser_capsule_path(
+                    dir.path(),
+                    &axum::http::HeaderMap::new(),
+                    app,
+                    path,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{app} {path:?}");
+                let body = axum::body::to_bytes(response.into_body(), 1024)
                     .await
-                    .unwrap(),
-                "web_projection_removed: documents"
-            );
+                    .unwrap();
+                assert_eq!(
+                    body.as_ref(),
+                    format!("web_projection_removed: {app}").as_bytes(),
+                    "{app} {path:?}"
+                );
+            }
         }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
         assert!(!source.join("browser").exists());

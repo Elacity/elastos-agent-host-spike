@@ -11814,11 +11814,11 @@ async fn test_home_launch_validates_shell_targets() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
-#[test]
-fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
+#[tokio::test]
+async fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
-    let _state = test_state(data);
+    let state = test_state(data);
     write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
     for targets in [home_launch_targets(data), home_targets(data)] {
         let note = targets.iter().find(|t| t.target == "sample-note").unwrap();
@@ -11829,6 +11829,149 @@ fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
         assert_eq!(game.attach_kind, "iframe");
         assert_eq!(game.route, "/apps/gba-emulator/?capsule=gba-ucity");
     }
+    #[cfg(unix)]
+    {
+        let app = gateway_router(state);
+        let token = granted_home_app_token(data);
+        let signatures = super::super::gateway_home_token::home_launch_signature_calls_for_test;
+        let before = signatures(data);
+        let (status, launch) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &token,
+            "http://localhost:61180",
+            json!({"target": "sample-note"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{launch}");
+        assert_eq!(launch["code"], "component_content_launch_refused");
+        assert!(
+            launch["error"].as_str().unwrap_or("").contains("documents"),
+            "{launch}"
+        );
+        assert!(launch.get("capsule_id").is_none(), "{launch}");
+        assert!(launch.get("launch_status").is_none(), "{launch}");
+        assert_eq!(signatures(data), before, "{launch}");
+        let (game_status, game) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &token,
+            "http://localhost:61180",
+            json!({"target": "gba-ucity"}),
+        )
+        .await;
+        assert_eq!(game_status, StatusCode::OK, "{game}");
+        assert_eq!(game["attach_kind"], "iframe");
+        let route =
+            assert_isolated_launch_route(game["route"].as_str().unwrap_or(""), "gba-emulator");
+        assert_eq!(
+            route
+                .query_pairs()
+                .find(|(key, _)| key == "capsule")
+                .unwrap()
+                .1,
+            "gba-ucity"
+        );
+    }
+    #[cfg(not(unix))]
+    drop(state);
+}
+
+#[cfg(unix)]
+fn bind_signed_release_runtime_to_running_image(data: &std::path::Path) {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let running = crate::running_executable::RunningExecutable::current().unwrap();
+    let sources_path = data.join("sources.json");
+    let mut sources: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sources_path).unwrap()).unwrap();
+    let install_path =
+        std::path::PathBuf::from(sources["sources"][0]["install_path"].as_str().unwrap());
+    let image = std::env::current_exe().unwrap();
+    std::fs::remove_file(&install_path).unwrap();
+    // A second name for the test image fails the single-link release check.
+    std::fs::copy(&image, &install_path).unwrap();
+    std::fs::set_permissions(&install_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let descriptor = running_image_descriptor(&install_path);
+    assert_eq!(
+        descriptor["sha256"], running.sha256,
+        "release runtime digest"
+    );
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let manifest_path = publisher_release_manifest_path(data);
+    let mut release: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let platform = crate::update::detect_release_platform();
+    release["payload"]["platforms"][platform]["binary"] = descriptor;
+    let release_bytes =
+        signed_test_release_envelope(&key, release["payload"].clone(), "elastos.release.v1");
+    let head_path = publisher_release_head_path(data);
+    let mut head: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
+    head["payload"]["latest_release_cid"] = json!(raw_release_cid(&release_bytes));
+    head["payload"]["release_sha256"] = json!(hex::encode(Sha256::digest(&release_bytes)));
+    let head_bytes =
+        signed_test_release_envelope(&key, head["payload"].clone(), "elastos.release.head.v1");
+    std::fs::write(&manifest_path, &release_bytes).unwrap();
+    std::fs::write(&head_path, &head_bytes).unwrap();
+    sources["sources"][0]["head_cid"] = json!(raw_release_cid(&head_bytes));
+    std::fs::write(&sources_path, serde_json::to_vec(&sources).unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+fn running_image_descriptor(path: &std::path::Path) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = [0u8; 1024 * 1024];
+    loop {
+        let count = std::io::Read::read(&mut file, &mut buf).unwrap();
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+        size += count as u64;
+    }
+    let digest = hasher.finalize();
+    serde_json::json!({
+        "cid": raw_release_cid_digest(digest.as_slice()),
+        "sha256": hex::encode(digest),
+        "size": size,
+    })
+}
+
+#[cfg(unix)]
+fn raw_release_cid(bytes: &[u8]) -> String {
+    raw_release_cid_digest(&sha2::Sha256::digest(bytes))
+}
+
+#[cfg(unix)]
+fn raw_release_cid_digest(digest: &[u8]) -> String {
+    cid::Cid::new_v1(
+        0x55,
+        cid::multihash::Multihash::<64>::wrap(0x12, digest).unwrap(),
+    )
+    .to_string()
+}
+
+#[cfg(unix)]
+fn signed_test_release_envelope(
+    key: &ed25519_dalek::SigningKey,
+    payload: serde_json::Value,
+    domain: &str,
+) -> Vec<u8> {
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    let (signature, signer_did) = crate::crypto::domain_separated_sign(key, domain, &payload_bytes);
+    serde_json::to_vec(&json!({
+        "payload": payload,
+        "signature": signature,
+        "signer_did": signer_did,
+    }))
+    .unwrap()
 }
 
 #[cfg(unix)]
@@ -11908,6 +12051,15 @@ async fn bus_v2_shell_and_viewer_launch_require_admission() {
         );
     }
     crate::setup::release_closure_tests::sign_installed_route_capsules(data, &targets);
+    // The signed fixture names a stand-in runtime. Point that digest at this
+    // process so Home can reach the fake runtime instead of stopping first.
+    bind_signed_release_runtime_to_running_image(data);
+    let _runtime = start_fake_runtime(
+        data,
+        Arc::new(TokioMutex::new(FakePeerBus::default())),
+        "bus-v2-shell-viewer",
+    )
+    .await;
     let app = gateway_router(state);
     let token = granted_home_app_token(data);
     for target in targets {
@@ -11923,6 +12075,8 @@ async fn bus_v2_shell_and_viewer_launch_require_admission() {
         assert_eq!(launch["target"], target);
         assert_eq!(launch["attach_kind"], "component");
         assert_eq!(launch["route"], "");
+        assert_eq!(launch["launch_status"], "launched", "{launch}");
+        assert!(launch["capsule_id"].is_string(), "{launch}");
     }
 }
 
