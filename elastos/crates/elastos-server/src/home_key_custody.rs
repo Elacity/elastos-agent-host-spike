@@ -461,6 +461,12 @@ fn envelope_refuses_an_unknown_kek_backend() -> Result<()> {
         .err()
         .map(|error| error.to_string());
     assert_eq!(error.as_deref(), Some("unsupported Home key backend"));
+
+    value["kek_backend"] = "macos-keychain".into();
+    value["kdf_params"] = KDF.into();
+    crate::auth_state_files::write_secret_json_atomic(&path, &value)?;
+    assert!(WrappedHomeKeyEnvelopeV1::read(&path, purpose)
+        .is_err_and(|error| error.to_string() == "unsupported Home keychain settings"));
     Ok(())
 }
 

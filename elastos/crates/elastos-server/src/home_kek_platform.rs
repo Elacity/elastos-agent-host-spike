@@ -91,7 +91,6 @@ mod platform {
     use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
     use core_foundation::base::{Boolean, CFRelease, CFTypeRef, TCFType};
     use core_foundation::string::{CFString, CFStringRef};
-    #[cfg(not(test))]
     use nix::unistd::{Uid, User};
     use security_framework::{
         base::Error,
@@ -106,6 +105,7 @@ mod platform {
         SecKeychainSetUserInteractionAllowed,
     };
     use security_framework_sys::keychain_item::SecKeychainItemFreeContent;
+    use std::path::PathBuf;
     #[cfg(test)]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subtle::ConstantTimeEq;
@@ -114,7 +114,6 @@ mod platform {
     // Security.framework's AuthSession.h and SecKeychain.h. The Rust bindings
     // expose file-based password operations but omit these two status queries.
     unsafe extern "C" {
-        #[cfg(not(test))]
         fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
         fn SecKeychainGetStatus(keychain: SecKeychainRef, status: *mut u32) -> i32;
     }
@@ -249,28 +248,45 @@ mod platform {
         open_login_keychain(writing, &refuse_keychain_prompts()?)
     }
 
-    fn login_keychain_path(home: &std::path::Path) -> std::path::PathBuf {
-        home.join("Library/Keychains/login.keychain-db")
+    trait LoginFacts {
+        fn session_attributes(&self) -> Result<u32>;
+        fn account_home(&self, uid: Uid) -> Result<PathBuf>;
     }
 
-    #[cfg(not(test))]
-    fn keychain_path() -> Result<std::path::PathBuf> {
-        let mut attributes = 0;
-        // SAFETY: callerSecuritySession is -1. Only the attributes output is requested.
-        let result = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut attributes) };
-        if result != 0 {
-            return Err(Error::from_code(result).into());
-        }
-        check_session(attributes)?;
+    struct MacOs;
 
-        // Runtime can set HOME to a data directory. Resolve the OS account instead.
-        // Pin reads and inserts to login even if the default Keychain changes.
-        let user = User::from_uid(Uid::effective())?.context("missing login account")?;
-        Ok(login_keychain_path(&user.dir))
+    impl LoginFacts for MacOs {
+        fn session_attributes(&self) -> Result<u32> {
+            let mut attributes = 0;
+            // SAFETY: callerSecuritySession is -1. Only the attributes output is requested.
+            let result = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut attributes) };
+            if result != errSecSuccess {
+                return Err(Error::from_code(result).into());
+            }
+            Ok(attributes)
+        }
+
+        fn account_home(&self, uid: Uid) -> Result<PathBuf> {
+            Ok(User::from_uid(uid)?.context("missing login account")?.dir)
+        }
+    }
+
+    fn keychain_path(login: &impl LoginFacts) -> Result<PathBuf> {
+        check_session(login.session_attributes()?)?;
+        // Runtime can redirect HOME. Pin reads and inserts to the effective
+        // account's login Keychain even if the default Keychain changes.
+        let home = login.account_home(Uid::effective())?;
+        Ok(home.join("Library/Keychains/login.keychain-db"))
     }
 
     fn open_login_keychain(writing: bool, _quiet: &KeychainPromptGuard) -> Result<SecKeychain> {
-        let path = keychain_path()?;
+        #[cfg(not(test))]
+        let login = MacOs;
+        #[cfg(test)]
+        let login = TEST_LOGIN
+            .with_borrow(Clone::clone)
+            .context("missing test Keychain")?;
+        let path = keychain_path(&login)?;
         #[cfg(test)]
         note_keychain_attempt();
         let keychain = SecKeychain::open(path)?;
@@ -748,17 +764,37 @@ mod platform {
     }
 
     #[cfg(test)]
-    thread_local! {
-        static TEST_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    #[derive(Clone)]
+    struct TestLogin {
+        attributes: Option<u32>,
+        home: Option<PathBuf>,
     }
 
-    // A test without a fixture fails closed. Only the production build can
-    // resolve the user's login Keychain.
     #[cfg(test)]
-    fn keychain_path() -> Result<std::path::PathBuf> {
-        TEST_PATH
-            .with_borrow(Clone::clone)
-            .context("missing test Keychain")
+    impl TestLogin {
+        fn graphical(home: &std::path::Path) -> Self {
+            Self {
+                attributes: Some(SESSION_HAS_GRAPHIC_ACCESS),
+                home: Some(home.to_owned()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl LoginFacts for TestLogin {
+        fn session_attributes(&self) -> Result<u32> {
+            self.attributes.context("session query failed")
+        }
+
+        fn account_home(&self, uid: Uid) -> Result<PathBuf> {
+            assert_eq!(uid, Uid::effective());
+            self.home.clone().context("missing login account")
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_LOGIN: std::cell::RefCell<Option<TestLogin>> = const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
@@ -770,8 +806,6 @@ mod platform {
 
     #[cfg(test)]
     impl TestKeychain {
-        const FILE: &'static str = "home-test.keychain";
-
         pub(crate) fn new() -> Result<Self> {
             use rand::RngCore;
             use security_framework_sys::keychain::SecKeychainCreate;
@@ -780,7 +814,10 @@ mod platform {
             let serial = hold_keychain_tests();
             let _quiet = refuse_keychain_prompts()?;
             let dir = tempfile::tempdir()?;
-            let path = dir.path().join(Self::FILE);
+            let login = TestLogin::graphical(dir.path());
+            let path = keychain_path(&login)?;
+            ensure!(path.starts_with(dir.path()), "Keychain outside test home");
+            std::fs::create_dir_all(path.parent().context("missing Keychain directory")?)?;
             let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
             let mut random = Key::default();
             rand::rngs::OsRng.fill_bytes(&mut *random);
@@ -808,7 +845,7 @@ mod platform {
                 _serial: serial,
             };
             fixture.keychain.unlock(Some(&password))?;
-            TEST_PATH.set(Some(path));
+            TEST_LOGIN.set(Some(login));
             Ok(fixture)
         }
     }
@@ -819,7 +856,7 @@ mod platform {
             unsafe extern "C" {
                 fn SecKeychainDelete(keychain: SecKeychainRef) -> i32;
             }
-            TEST_PATH.set(None);
+            TEST_LOGIN.set(None);
             let _quiet = refuse_keychain_prompts().expect("disable test Keychain prompts");
             // SAFETY: only the creator owns this handle. The wrapper and
             // temporary directory live through deletion, even on unwind.
@@ -1009,7 +1046,7 @@ mod platform {
         }
 
         #[test]
-        fn login_keychain_path_uses_the_account_home() {
+        fn login_keychain_path_uses_the_account_home() -> Result<()> {
             use std::path::Path;
             for (home, expected) in [
                 (
@@ -1021,8 +1058,36 @@ mod platform {
                     "/Volumes/Home Data/bob/Library/Keychains/login.keychain-db",
                 ),
             ] {
-                assert_eq!(login_keychain_path(Path::new(home)), Path::new(expected));
+                let login = TestLogin::graphical(Path::new(home));
+                assert_eq!(keychain_path(&login)?, Path::new(expected));
             }
+
+            // Exercise the real account lookup with HOME redirected, without
+            // changing the environment of any other test or opening a Keychain.
+            const CHILD: &str = "TEST_HOME_KEK_ACCOUNT";
+            if std::env::var_os(CHILD).is_some() {
+                let uid = Uid::effective();
+                let expected = User::from_uid(uid)?.context("missing test account")?.dir;
+                let redirected = std::env::var_os("HOME").context("missing test HOME")?;
+                assert!(expected != Path::new(&redirected));
+                assert!(MacOs.account_home(uid)? == expected);
+                return Ok(());
+            }
+            let home = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .arg("--exact")
+                .arg(
+                    "home_kek_platform::platform::tests::login_keychain_path_uses_the_account_home",
+                )
+                .output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "effective account lookup failed with a redirected HOME"
+            );
+            Ok(())
         }
 
         #[test]
@@ -1035,16 +1100,29 @@ mod platform {
 
         #[test]
         fn login_keychain_requires_user_session_and_unlocked_access() {
-            assert!(
-                keychain_path().is_err(),
-                "test resolved a Keychain without a fixture"
-            );
+            let _serial = hold_keychain_tests();
+            assert!(login_keychain(false).is_err_and(|e| e.to_string() == "missing test Keychain"));
             assert_eq!(HOME_KEK_SERVICE, "org.elastos.runtime.home-kek");
             assert_eq!(HOME.0, "org.elastos.runtime.home-kek.test");
             assert_ne!(HOME.0, HOME_KEK_SERVICE);
-            assert!(check_session(0).is_err());
-            assert!(check_session(SESSION_IS_ROOT | SESSION_HAS_GRAPHIC_ACCESS).is_err());
-            assert!(check_session(SESSION_HAS_GRAPHIC_ACCESS).is_ok());
+            let refused = "Home keys require a macOS login session";
+            for (attributes, expected) in [
+                (None, "session query failed"),
+                (Some(0), refused),
+                (Some(SESSION_IS_ROOT | SESSION_HAS_GRAPHIC_ACCESS), refused),
+            ] {
+                let login = TestLogin {
+                    attributes,
+                    home: Some("/Users/alice".into()),
+                };
+                let error = keychain_path(&login).expect_err("accepted an invalid session");
+                assert_eq!(error.to_string(), expected);
+            }
+            let missing = TestLogin {
+                attributes: Some(SESSION_HAS_GRAPHIC_ACCESS),
+                home: None,
+            };
+            assert!(keychain_path(&missing).is_err());
             assert!(check_status(READABLE | WRITABLE, false).is_err());
             assert!(check_status(UNLOCKED | WRITABLE, false).is_err());
             assert!(check_status(UNLOCKED | READABLE, true).is_err());
@@ -1192,9 +1270,10 @@ mod platform {
                 let expect = std::env::var("TEST_HOME_KEK_SHA256").context("missing digest")?;
                 ensure!(!prompts_allowed()?);
                 // The signed copy lives next to the parent's unlocked fixture.
-                TEST_PATH.set(Some(
-                    std::env::current_exe()?.with_file_name(TestKeychain::FILE),
-                ));
+                let exe = std::env::current_exe()?;
+                TEST_LOGIN.set(Some(TestLogin::graphical(
+                    exe.parent().context("missing fixture home")?,
+                )));
                 let loaded = MacOsKeychainKekBackend(&service).seal_or_unseal(&did, None)?;
                 let digest = hex::encode(sha2::Sha256::digest(&loaded[..]));
                 ensure!(digest == expect, "updated binary read a different Home key");

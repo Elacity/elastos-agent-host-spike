@@ -354,36 +354,21 @@ fn object_helper_reads_retained_archive_key() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[cfg(all(
-    feature = "passphrase-unlock",
-    target_os = "macos",
-    not(elastos_unsupported_os_check)
-))]
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 fn keychain_home() -> Result<(tempfile::TempDir, String)> {
     let home = tempfile::tempdir()?;
     let did = elastos_identity::load_or_create_did(home.path())?.1;
     Ok((home, did))
 }
 
-#[cfg(test)]
-#[cfg(all(
-    feature = "passphrase-unlock",
-    target_os = "macos",
-    not(elastos_unsupported_os_check)
-))]
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 fn envelope_paths(dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     Ok((enc.clone(), pending_envelope_path(&enc)))
 }
 
-#[cfg(test)]
-#[cfg(all(
-    feature = "passphrase-unlock",
-    target_os = "macos",
-    not(elastos_unsupported_os_check)
-))]
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 #[test]
 fn crash_after_pending_envelope_before_keychain_store_still_unlocks() -> Result<()> {
     let _fixture = crate::home_kek_platform::TestKeychain::new()?;
@@ -408,12 +393,7 @@ fn crash_after_pending_envelope_before_keychain_store_still_unlocks() -> Result<
     Ok(())
 }
 
-#[cfg(test)]
-#[cfg(all(
-    feature = "passphrase-unlock",
-    target_os = "macos",
-    not(elastos_unsupported_os_check)
-))]
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 #[test]
 fn crash_after_keychain_store_before_envelope_rename_still_unlocks() -> Result<()> {
     let _fixture = crate::home_kek_platform::TestKeychain::new()?;
@@ -438,12 +418,7 @@ fn crash_after_keychain_store_before_envelope_rename_still_unlocks() -> Result<(
     Ok(())
 }
 
-#[cfg(test)]
-#[cfg(all(
-    feature = "passphrase-unlock",
-    target_os = "macos",
-    not(elastos_unsupported_os_check)
-))]
+#[cfg(all(test, target_os = "macos", not(elastos_unsupported_os_check)))]
 #[test]
 fn orphan_keychain_item_without_envelope_still_unlocks() -> Result<()> {
     let _fixture = crate::home_kek_platform::TestKeychain::new()?;
