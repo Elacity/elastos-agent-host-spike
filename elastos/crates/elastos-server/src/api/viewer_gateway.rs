@@ -269,6 +269,9 @@ pub async fn viewer_storage_get(
             Ok(target) => target,
             Err(err) => return viewer_error_response(err),
         };
+    if let Err(response) = admit_bound_content_capsule(&state.data_dir, &viewer, &capsule).await {
+        return response;
+    }
     match std::fs::symlink_metadata(&target.path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (StatusCode::NOT_FOUND, "viewer storage file not found").into_response();
@@ -310,6 +313,9 @@ pub async fn viewer_storage_put(
             Ok(target) => target,
             Err(err) => return viewer_error_response(err),
         };
+    if let Err(response) = admit_bound_content_capsule(&state.data_dir, &viewer, &capsule).await {
+        return response;
+    }
     let precondition = match viewer_storage_precondition(&headers) {
         Ok(precondition) => precondition,
         Err(status) => {
@@ -671,6 +677,33 @@ fn require_viewer_bound_launch_token_context(
             }
         }
     }
+}
+
+/// Storage for a content capsule uses the same admission as its bytes.
+/// The viewer's own storage is the viewer's grant, not a pinned dependency.
+async fn admit_bound_content_capsule(
+    data_dir: &FsPath,
+    viewer: &str,
+    capsule: &str,
+) -> Result<(), Response> {
+    let viewer = match clean_capsule_ref(viewer, "viewer") {
+        Ok(viewer) => viewer,
+        Err(err) => return Err(viewer_error_response(err)),
+    };
+    let capsule = match clean_capsule_ref(capsule, "capsule") {
+        Ok(capsule) => capsule,
+        Err(err) => return Err(viewer_error_response(err)),
+    };
+    if capsule == viewer {
+        return Ok(());
+    }
+    if crate::setup::admit_browser_capsule_folder(data_dir, &capsule)
+        .await
+        .is_err()
+    {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    Ok(())
 }
 
 fn viewer_storage_target(

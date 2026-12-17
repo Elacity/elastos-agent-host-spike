@@ -1079,3 +1079,159 @@ async fn viewer_content_serves_a_signed_rom_and_refuses_tampered_bytes() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
 }
+
+/// A source Home can read the pin. Viewer bytes and viewer storage still
+/// require the acquired closure. The same capsule with the pin removed is
+/// the control.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pinned_content_capsule_gets_no_viewer_bytes_or_storage_without_its_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    std::fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+    let viewer = data.join("capsules/gba-emulator");
+    std::fs::create_dir_all(viewer.join("browser")).unwrap();
+    std::fs::write(viewer.join("browser/index.html"), "viewer").unwrap();
+    std::fs::write(
+        viewer.join("capsule.json"),
+        serde_json::to_vec(&json!({
+            "schema": "elastos.capsule/v1",
+            "name": "gba-emulator",
+            "version": "0.1.0",
+            "role": "viewer",
+            "type": "wasm",
+            "entrypoint": "gba-emulator.wasm"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let content = data.join("capsules/gba-ucity");
+    std::fs::create_dir_all(&content).unwrap();
+    std::fs::write(content.join("ucity.gba"), b"rom").unwrap();
+    let mut pinned = json!({
+        "schema": "elastos.capsule/v1",
+        "name": "gba-ucity",
+        "version": "0.1.0",
+        "role": "content",
+        "type": "data",
+        "entrypoint": "ucity.gba",
+        "viewer": "gba-emulator",
+        "permissions": {
+            "storage": ["localhost://Users/self/.AppData/LocalHost/GBA/gba-ucity/*"]
+        },
+        "requires": [{
+            "name": "gba-emulator",
+            "kind": "capsule",
+            "cid": "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
+        }]
+    });
+    std::fs::write(
+        content.join("capsule.json"),
+        serde_json::to_vec(&pinned).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("components.json"),
+        serde_json::to_vec(&json!({
+            "external": {
+                "gba-emulator": {
+                    "install_path": "capsules/gba-emulator",
+                    "platforms": {}
+                },
+                "gba-ucity": {
+                    "install_path": "capsules/gba-ucity",
+                    "platforms": {}
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let token = issue_home_launch_token(data, GBA_EMULATOR_CAPSULE_ID).unwrap();
+    let state = GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cache_dir: data.to_path_buf(),
+        data_dir: data.to_path_buf(),
+    };
+    let app = gateway_router(state);
+    let content_request = |token: &str| {
+        Request::builder()
+            .uri("/api/viewers/gba-emulator/content/gba-ucity")
+            .header(HOST, "localhost:61180")
+            .header("origin", "null")
+            .header("x-elastos-home-token", token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let save_request = |token: &str| {
+        Request::builder()
+            .method("PUT")
+            .uri("/api/viewers/gba-emulator/storage/gba-ucity/save/rom.sav")
+            .header(HOST, "localhost:61180")
+            .header("origin", "null")
+            .header("x-elastos-home-token", token)
+            .header("if-none-match", "*")
+            .body(Body::from("save bytes"))
+            .unwrap()
+    };
+    let named = |root: &std::path::Path, name: &str| {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.file_name().and_then(|part| part.to_str()) == Some(name) {
+                    return true;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        false
+    };
+
+    let hidden = app.clone().oneshot(content_request(&token)).await.unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    let hidden_body = axum::body::to_bytes(hidden.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        hidden_body.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&hidden_body)
+    );
+    let refused = app.clone().oneshot(save_request(&token)).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    assert!(!named(data, "rom.sav"));
+
+    pinned.as_object_mut().unwrap().remove("requires");
+    std::fs::write(
+        content.join("capsule.json"),
+        serde_json::to_vec(&pinned).unwrap(),
+    )
+    .unwrap();
+    let open = app.clone().oneshot(content_request(&token)).await.unwrap();
+    assert_eq!(open.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(open.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"rom"
+    );
+    let stored = app.oneshot(save_request(&token)).await.unwrap();
+    assert_eq!(stored.status(), StatusCode::NO_CONTENT);
+    assert!(named(data, "rom.sav"));
+}

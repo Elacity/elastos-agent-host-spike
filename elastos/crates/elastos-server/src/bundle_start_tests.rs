@@ -5810,7 +5810,8 @@ fn carrier_manifest() -> serde_json::Value {
 }
 
 /// [`carrier_manifest`] plus one capsule pin. The plain `CapsuleManifest`
-/// parse refuses `requires[i].cid`, so a reader that uses it sees no manifest.
+/// parse keeps `requires[i].cid`. A reader that cannot verify the pin must
+/// refuse it by name.
 fn carrier_manifest_pinning(dependency: &str, cid: &str) -> serde_json::Value {
     let mut manifest = carrier_manifest();
     manifest["requires"] = serde_json::json!([{

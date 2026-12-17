@@ -103,11 +103,28 @@ const V2_TEST_EPOCH_TICKS: u64 = 30;
 const ENDING_EPOCH_DEADLINE: &str = "epoch-deadline";
 /// The named ending of a run whose spent fuel added up to the tick budget.
 const ENDING_EXECUTION_BOUND: &str = "execution-bound";
-/// How many v2 guests may run at once. The refusal names this cap.
+/// How many v2 guests may run at once outside tests. One shell plus migrated
+/// apps used to fill 8. Sixteen covers that set and leaves headroom. The
+/// refusal names the live cap, which tests keep at two.
+const V2_RESIDENT_CAP_PRODUCTION: usize = 16;
 #[cfg(test)]
 const V2_RESIDENT_CAP: usize = 2;
 #[cfg(not(test))]
-const V2_RESIDENT_CAP: usize = 16;
+const V2_RESIDENT_CAP: usize = V2_RESIDENT_CAP_PRODUCTION;
+
+fn v2_resident_start_refused(running: usize, cap: usize) -> bool {
+    running >= cap
+}
+
+#[cfg(test)]
+fn v2_resident_production_cap() -> usize {
+    V2_RESIDENT_CAP_PRODUCTION
+}
+
+#[cfg(test)]
+fn v2_resident_live_cap() -> usize {
+    V2_RESIDENT_CAP
+}
 /// The named ending of a run that used up its fuel.
 const ENDING_FUEL_EXHAUSTED: &str = "fuel-exhausted";
 /// The named ending of a run that a stop request ended.
@@ -1519,7 +1536,7 @@ impl ComponentProvider {
         let frames = self.host_state.frames.clone();
         let mut entries = self.instances.write().await;
         let running = entries.values().filter(|item| v2_slot(item)).count();
-        if running >= V2_RESIDENT_CAP {
+        if v2_resident_start_refused(running, V2_RESIDENT_CAP) {
             return Err(ElastosError::Compute(format!(
                 "v2 resident cap {V2_RESIDENT_CAP}"
             )));
@@ -5274,6 +5291,20 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Sixteen residents is the production ceiling: more than the old cap of
+    /// eight, with headroom, and a start at that ceiling is refused.
+    #[test]
+    fn v2_resident_production_cap_covers_headroom_and_refuses_overflow() {
+        let cap = v2_resident_production_cap();
+        let live = v2_resident_live_cap();
+        assert_eq!(cap, 16);
+        assert!(cap > 8);
+        assert!(!v2_resident_start_refused(8, cap));
+        assert!(!v2_resident_start_refused(cap - 1, cap));
+        assert!(v2_resident_start_refused(cap, cap));
+        assert_eq!(live, 2);
     }
 
     /// Two residents may run. The next start is refused, and the refusal names the cap.

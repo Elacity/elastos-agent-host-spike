@@ -766,7 +766,8 @@ impl CapsuleManifest {
                 return Err(format!("requirement_duplicate: {}", req.name));
             }
             if let Some(cid) = &req.cid {
-                if req.kind != RequirementKind::Capsule || !crate::cid_form::requirement_cid(cid) {
+                if req.kind != RequirementKind::Capsule || crate::cid_form::cid_form(cid).is_none()
+                {
                     return Err(format!("pin_form_invalid: {}", req.name));
                 }
                 if !pins.insert(cid) {
@@ -3338,30 +3339,64 @@ mod tests {
 
     #[test]
     fn content_manifest_validates_pinned_viewer_cid() {
+        const ROOT: &str = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+        const OTHER: &str = "bafybeialfcatqw2f3lxgz7epy2jarcfbv6sdz3kwmiurhjm3khj4lvtwdm";
+        const RAW: &str = "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa";
         let mut value = serde_json::json!({
             "schema": "elastos.capsule/v1", "version": "0.1.0",
             "name": "gba-ucity", "role": "content", "type": "data",
             "entrypoint": "ucity.gba", "viewer": "gba-emulator",
-            "requires": [{"name": "gba-emulator", "kind": "capsule",
-                "cid": "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa"}]
+            "requires": [{"name": "gba-emulator", "kind": "capsule", "cid": ROOT}]
         });
         let parsed = serde_json::from_value::<CapsuleManifest>(value.clone());
         assert!(parsed.is_ok(), "{parsed:?}");
         let manifest = parsed.unwrap();
-        assert!(manifest.validate().is_ok());
+        assert!(manifest.validate().is_ok(), "{manifest:?}");
         assert_eq!(
-            serde_json::to_value(manifest).unwrap()["requires"],
+            serde_json::to_value(&manifest).unwrap()["requires"],
             value["requires"]
         );
 
         for cid in [
             "not-a-cid",
+            RAW,
             "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxb",
         ] {
             value["requires"][0]["cid"] = serde_json::json!(cid);
             let invalid: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
-            assert!(invalid.validate().unwrap_err().contains("pin_form_invalid"));
+            let err = invalid.validate().unwrap_err();
+            assert!(err.contains("pin_form_invalid"), "{cid}: {err}");
         }
+
+        // A content role refuses `external` before the pin rule. A shell
+        // reaches that rule, so dropping the kind check lets this pin through.
+        let shell = serde_json::json!({
+            "schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "shell-pin", "role": "shell", "type": "data",
+            "entrypoint": "index.html",
+            "requires": [{"name": "tool", "kind": "external", "cid": ROOT}]
+        });
+        let external: CapsuleManifest = serde_json::from_value(shell).unwrap();
+        let err = external.validate().unwrap_err();
+        assert!(err.contains("pin_form_invalid"), "{err}");
+
+        value["requires"][0]["cid"] = serde_json::json!(ROOT);
+        value["requires"] = serde_json::json!([
+            {"name": "gba-emulator", "kind": "capsule", "cid": ROOT},
+            {"name": "gba-emulator", "kind": "capsule", "cid": OTHER}
+        ]);
+        let named: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
+        let err = named.validate().unwrap_err();
+        assert!(err.contains("requirement_duplicate"), "{err}");
+
+        value["requires"] = serde_json::json!([
+            {"name": "gba-emulator", "kind": "capsule", "cid": ROOT},
+            {"name": "other-viewer", "kind": "capsule", "cid": ROOT}
+        ]);
+        let same_cid: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
+        let err = same_cid.validate().unwrap_err();
+        assert!(err.contains("requirement_duplicate"), "{err}");
+
         value["requires"][0]["cid"] = Value::Null;
         assert!(serde_json::from_value::<CapsuleManifest>(value).is_err());
     }

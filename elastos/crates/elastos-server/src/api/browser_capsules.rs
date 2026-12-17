@@ -1706,7 +1706,9 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
-            assert_eq!(&body[..], b"Browser capsule not found", "{name}");
+            // Admission refuses the pin before the route names the capsule.
+            // The body stays empty, the same as any other admission refusal.
+            assert!(body.is_empty(), "{name}");
         }
     }
 

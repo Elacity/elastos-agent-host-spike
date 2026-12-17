@@ -161,6 +161,11 @@ impl ShellManager {
         manifest
             .validate()
             .map_err(|e| ShellError::Launch(format!("Invalid manifest: {}", e)))?;
+        if manifest.has_pinned_requirements() {
+            return Err(ShellError::Launch(
+                "pinned requirements need signed bundle admission".to_string(),
+            ));
+        }
 
         // Launch via capsule manager
         capsule_manager
@@ -419,8 +424,8 @@ mod tests {
     }
 
     /// A local shell whose manifest pins a requirement by CID does not
-    /// start: the bootstrap stops at its own manifest parse, which refuses
-    /// the key. Only `PinnedManifest` reads a pin.
+    /// start. The bootstrap names that refusal. A name-only launch cannot
+    /// verify the dependency.
     #[tokio::test]
     async fn local_shell_bootstrap_stops_at_its_manifest_parse_for_a_pinned_requirement() {
         let (capsule_manager, request_handler, message_channel) = create_test_components().await;
@@ -435,10 +440,12 @@ mod tests {
 
         match result {
             Err(ShellError::Launch(message)) => {
-                let expected = "Failed to parse shell manifest: unknown field `cid`";
-                assert!(message.starts_with(expected), "{message}");
+                let expected = "pinned requirements need signed bundle admission";
+                assert!(message.contains(expected), "{message}");
             }
-            other => panic!("expected the manifest parse to stop the shell, got {other:?}"),
+            other => {
+                panic!("expected the pinned-requirement refusal to stop the shell, got {other:?}")
+            }
         }
         assert!(capsule_manager.list().await.is_empty());
     }
