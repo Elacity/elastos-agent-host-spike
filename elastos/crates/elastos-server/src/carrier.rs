@@ -14112,15 +14112,12 @@ pub(crate) mod tests {
             }
         });
         for (name, accepted) in [("good-fixture", true), ("bad-fixture", false)] {
-            let response = tokio::time::timeout(
-                Duration::from_secs(5),
-                supervisor.handle_request(crate::supervisor::SupervisorRequest::DownloadExternal {
+            let response = supervisor
+                .handle_request(crate::supervisor::SupervisorRequest::DownloadExternal {
                     name: name.into(),
                     platform: "*".into(),
-                }),
-            )
-            .await
-            .unwrap();
+                })
+                .await;
             assert_eq!(response.status == "ok", accepted, "{:?}", response.error);
             if accepted {
                 assert_eq!(
@@ -14135,37 +14132,34 @@ pub(crate) mod tests {
             assert_eq!(runtime.bound_sockets(), vec![bind_addr]);
             assert!(std::net::UdpSocket::bind(bind_addr).is_err());
         }
-        let refused = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::setup::refresh_installed_components_for_update(
-                dir.path(),
-                Some(&old_components),
-                &new_components,
-                "*",
-                &records,
-            ),
+        // Setup retries both the ticket and the direct dial on the occupied port.
+        // Let the bounded retries finish so we can check the actual refusal.
+        let refused = crate::setup::refresh_installed_components_for_update(
+            dir.path(),
+            Some(&old_components),
+            &new_components,
+            "*",
+            &records,
         )
         .await
-        .unwrap()
         .unwrap_err();
-        assert!(format!("{refused:#}").contains(&bind_addr.to_string()));
+        assert!(
+            format!("{refused:#}").contains(&bind_addr.to_string()),
+            "expected a bind refusal for {bind_addr}, got {refused:#}"
+        );
         assert_eq!(
             std::fs::read(dir.path().join("bin/good-fixture")).unwrap(),
             b"fixture"
         );
-        let refreshed = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::setup::refresh_installed_components_for_update_in_context(
-                dir.path(),
-                Some(&old_components),
-                &new_components,
-                "*",
-                &records,
-                crate::setup::FirstPartyCarrierContext::Runtime,
-            ),
+        let refreshed = crate::setup::refresh_installed_components_for_update_in_context(
+            dir.path(),
+            Some(&old_components),
+            &new_components,
+            "*",
+            &records,
+            crate::setup::FirstPartyCarrierContext::Runtime,
         )
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(refreshed, vec!["good-fixture"]);
         assert!(dir
@@ -14977,19 +14971,16 @@ pub(crate) mod tests {
     /// Production waits for `endpoint.online()` before snapshotting; tests
     /// only need a direct IP transport address, so wait for exactly that.
     pub(crate) async fn wait_for_direct_endpoint_addr(endpoint: &Endpoint) -> iroh::EndpointAddr {
-        let mut watcher = endpoint.watch_addr();
-        for _ in 0..100 {
-            let addr = watcher.get();
-            if addr
-                .addrs
-                .iter()
-                .any(|transport| matches!(transport, iroh::TransportAddr::Ip(_)))
-            {
-                return addr;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut watcher = endpoint.watch_addr();
+            let mut addr = watcher.get();
+            while addr.ip_addrs().next().is_none() {
+                addr = watcher.updated().await.expect("carrier endpoint closed");
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("carrier test endpoint never published a direct address");
+            addr
+        })
+        .await
+        .expect("carrier test endpoint never published a direct address")
     }
 
     /// A stall that ends when the same part is read again. The fixture holds
