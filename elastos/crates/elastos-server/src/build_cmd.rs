@@ -1477,7 +1477,7 @@ exit 1
         refuse(&image, "docker");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn hermetic_build_refuses_a_trailing_slash_symlink_like_a_plain_one() {
         use std::os::unix::ffi::OsStrExt;
@@ -1488,10 +1488,45 @@ exit 1
             PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
         }
 
+        const CHILD: &str = "ELASTOS_TEST_HERMETIC_VENDOR_SLASH";
         let image: super::hermetic::BuilderImage =
             format!("registry:5000/builder@sha256:{}", "a".repeat(64))
                 .parse()
                 .unwrap();
+        if let Some(root) = std::env::var_os(CHILD) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            assert!(
+                path.is_empty(),
+                "vendored check inherited a container CLI search path: {path:?}"
+            );
+            let root = PathBuf::from(root);
+            let project = root.join("hello");
+            let vendor = root.join("vendor-real");
+            let vendor_link = root.join("vendor-link");
+            let vendored = |dir: PathBuf| {
+                super::run_with_options(super::BuildOptions {
+                    dir: project.clone(),
+                    hermetic: true,
+                    builder_image: Some(image.clone()),
+                    vendor: Some(dir),
+                    out: Some(root.join("out")),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .to_string()
+            };
+            let plain_vendor = vendored(vendor_link.clone());
+            let slash_vendor = vendored(slashed(&vendor_link));
+            assert!(
+                plain_vendor.contains("cannot stage --vendor directory"),
+                "{plain_vendor}"
+            );
+            assert_eq!(slash_vendor, plain_vendor);
+            let real_vendor = vendored(slashed(&vendor));
+            assert!(real_vendor.contains("docker or podman"), "{real_vendor}");
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let real = temp.path().join("capsule");
         std::fs::create_dir(&real).unwrap();
@@ -1525,27 +1560,26 @@ exit 1
         std::fs::write(vendor.join("marker"), "vendored").unwrap();
         let vendor_link = root.path().join("vendor-link");
         std::os::unix::fs::symlink(&vendor, &vendor_link).unwrap();
-        let vendored = |dir: PathBuf| {
-            super::run_with_options(super::BuildOptions {
-                dir: project.clone(),
-                hermetic: true,
-                builder_image: Some(image.clone()),
-                vendor: Some(dir),
-                out: Some(root.path().join("out")),
-                ..Default::default()
-            })
-            .unwrap_err()
-            .to_string()
-        };
-        let plain_vendor = vendored(vendor_link.clone());
-        let slash_vendor = vendored(slashed(&vendor_link));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "build_cmd::tests::hermetic_build_refuses_a_trailing_slash_symlink_like_a_plain_one",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            plain_vendor.contains("cannot stage --vendor directory"),
-            "{plain_vendor}"
+            output.status.success(),
+            "vendored check ran a container CLI\n{stdout}{stderr}"
         );
-        assert_eq!(slash_vendor, plain_vendor);
-        let real_vendor = vendored(slashed(&vendor));
-        assert!(real_vendor.contains("docker or podman"), "{real_vendor}");
+        assert!(
+            stdout.contains("1 passed"),
+            "child selected no test: {stdout}{stderr}"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
