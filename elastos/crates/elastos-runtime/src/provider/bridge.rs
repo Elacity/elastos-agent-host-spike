@@ -133,9 +133,15 @@ pub struct ProviderBridge {
     tail: BridgeTail,
 }
 
+/// The server owns the request line and can wipe it after the pipe write.
+/// An admission refusal supplies a local reply instead of a line to send.
+pub type ObjectLine = Box<dyn std::ops::Deref<Target = String> + Send>;
+pub type ObjectAdmission = dyn Fn(String) -> Result<ObjectLine, String> + Send + Sync;
+
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
 pub struct BridgeTail {
+    pub object_admission: std::sync::OnceLock<Arc<ObjectAdmission>>,
     shutdown_lock: Mutex<()>,
     /// True once a shutdown attempt has completed (child reaped, or the
     /// protocol shutdown was delivered on a childless bridge). Later
@@ -2735,16 +2741,13 @@ impl ProviderBridge {
         let recorder = (request["op"] == "init")
             .then(|| self.chain_resolver())
             .flatten();
-        let hop = match self.prepare_chain_dispatch().await {
-            Ok(hop) => hop,
-            Err(error) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(error);
+        let failed = |_: &BridgeError| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(run_id) = &recorded_run {
+                self.settle_confined_model_run(run_id, false);
             }
         };
+        let hop = self.prepare_chain_dispatch().await.inspect_err(failed)?;
         let _order = match &recorder {
             Some(resolver) => Some(resolver.init_order().lock().await),
             None => None,
@@ -2761,26 +2764,10 @@ impl ProviderBridge {
             }
         };
         let observed = hop.observed;
-        let line = match self.finish_chain_dispatch(hop, line) {
-            Ok(line) => line,
-            Err(error) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(error);
-            }
-        };
-        let response: serde_json::Value = match serde_json::from_str(line.trim()) {
-            Ok(response) => response,
-            Err(error) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(BridgeError::Serde(error));
-            }
-        };
+        let line = self.finish_chain_dispatch(hop, line).inspect_err(failed)?;
+        let response: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(BridgeError::Serde)
+            .inspect_err(failed)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(run_id) = recorded_run {
             self.settle_confined_model_run(&run_id, response["status"] != "error");
@@ -2892,6 +2879,7 @@ impl ProviderBridge {
     where
         T: Serialize + Send + 'static,
     {
+        let admission = self.object_admission.get().cloned();
         let io = Arc::clone(&self.io);
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
@@ -2986,10 +2974,16 @@ impl ProviderBridge {
                 if action_traced {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
-                io.writer
-                    .write_all(json.as_bytes())
-                    .await
-                    .map_err(BridgeError::Io)?;
+                if let Some(admit) = admission.filter(|_| op != "shutdown") {
+                    let line = match tokio::task::spawn_blocking(move || admit(json)).await
+                        .map_err(|err| BridgeError::TaskJoin(err.to_string()))? {
+                        Ok(line) => line,
+                        Err(reply) => return Ok(reply),
+                    };
+                    io.writer.write_all(line.as_bytes()).await.map_err(BridgeError::Io)?;
+                } else {
+                    io.writer.write_all(json.as_bytes()).await.map_err(BridgeError::Io)?;
+                }
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);

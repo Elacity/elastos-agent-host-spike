@@ -16,6 +16,9 @@ pub(crate) struct LibraryContext<'a> {
 /// `Send + Sync` so an admitted context can be held across a coordinator's
 /// awaits (publish, unpublish, repair, Chat attach).
 pub(crate) trait LibraryObjectStore: Send + Sync {
+    fn metadata_only(&self, _: &crate::object_authority::ObjectAuthorityV1) -> bool {
+        false
+    }
     fn guard_target(
         &self,
         data_dir: &Path,
@@ -243,25 +246,18 @@ impl LibraryObjectStore for ExistingLibraryStore {
     }
 }
 
-/// The envelope adapter reads no Auth: the envelope binds the target to its
-/// root, and every byte goes through `ObjectStore` (no protection activation,
-/// no key creation). Metadata refuses content; protected content fails closed
-/// until the key-binding slice. Test-only until the helper registers it.
-#[cfg(all(test, unix))]
+/// Runtime binds a per-request key. This store only reads object files.
 pub(crate) struct EnvelopeLibraryStore;
 
-#[cfg(all(test, unix))]
 const ENVELOPE_STORE: EnvelopeLibraryStore = EnvelopeLibraryStore;
 
-#[cfg(all(test, unix))]
-pub(crate) const PROTECTED_STORE_UNAVAILABLE: &str = "protected object content is not available";
+pub(crate) const PROTECTED_STORE_UNAVAILABLE: &str = crate::object_authority::KEY_REQUIRED;
 
-#[cfg(all(test, unix))]
 const STORED_UNPROTECTED_FOUND_PROTECTED: &str =
     "stored-unprotected authority found protected object content";
 
-#[cfg(all(test, unix))]
 impl EnvelopeLibraryStore {
+    #[cfg(all(test, unix))]
     pub(crate) fn is_protected(
         &self,
         authority: &crate::object_authority::ObjectAuthorityV1,
@@ -269,16 +265,15 @@ impl EnvelopeLibraryStore {
         authority.access_kind() == crate::object_authority::AuthorityAccess::Protected
     }
 
-    /// Metadata refuses with the authority's own text; protected refuses
-    /// before any key exists.
     fn admit_content<'a>(
         &self,
         authority: &'a crate::object_authority::ObjectAuthorityV1,
-    ) -> anyhow::Result<crate::object_authority::ContentAccess<'a>> {
-        if self.is_protected(authority) {
-            anyhow::bail!(PROTECTED_STORE_UNAVAILABLE);
-        }
-        authority.content_access(None)
+    ) -> anyhow::Result<Option<&'a [u8; 32]>> {
+        use crate::object_authority::ContentProtection;
+        Ok(match authority.bound_content()? {
+            ContentProtection::Protected { data_key } => Some(data_key),
+            ContentProtection::StoredUnprotected => None,
+        })
     }
 
     fn expected<'a>(
@@ -289,13 +284,15 @@ impl EnvelopeLibraryStore {
             principal_id: authority.principal_id(),
             localhost_root: authority.root(),
             object_uri: uri,
-            data_key_id: None,
+            data_key_id: authority.data_key_id(),
         }
     }
 }
 
-#[cfg(all(test, unix))]
 impl LibraryObjectStore for EnvelopeLibraryStore {
+    fn metadata_only(&self, authority: &crate::object_authority::ObjectAuthorityV1) -> bool {
+        authority.access_kind() == crate::object_authority::AuthorityAccess::Metadata
+    }
     fn guard_target(
         &self,
         _data_dir: &Path,
@@ -304,8 +301,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         Ok(())
     }
 
-    /// Metadata and protected authority refuse before any file changes,
-    /// rather than at the first content write after folders already moved.
+    /// Refuse before any file changes, including folder moves.
     fn guard_mutation(
         &self,
         authority: &crate::object_authority::ObjectAuthorityV1,
@@ -331,18 +327,18 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        self.admit_content(authority)?;
+        let key = self.admit_content(authority)?;
         let store = ObjectStore {
             data_dir,
             path,
             expected: Self::expected(authority, uri),
         };
+        if let Some(key) = key {
+            return store.open_protected()?.read(key);
+        }
         let bytes = store.read_plaintext()?;
         match auth::classify_principal_root_object_bytes(&bytes, &store.expected) {
             auth::PrincipalRootObjectClass::Plaintext => Ok(bytes),
-            // Unreachable until slice 8a binds a data key: `expected` sets
-            // none, so a sealed object classifies as Damaged (no key). Kept so
-            // a key-bound expectation still refuses sealed bytes here.
             auth::PrincipalRootObjectClass::Envelope => {
                 Err(anyhow!(STORED_UNPROTECTED_FOUND_PROTECTED))
             }
@@ -359,13 +355,13 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         bytes: &[u8],
         create_only: bool,
     ) -> anyhow::Result<()> {
-        self.admit_content(authority)?;
+        let key = self.admit_content(authority)?;
         let store = ObjectStore {
             data_dir,
             path,
             expected: Self::expected(authority, uri),
         };
-        let write = store.prepare_write(None, bytes)?;
+        let write = store.prepare_write(key, bytes)?;
         if create_only {
             write.create()
         } else {
@@ -373,17 +369,14 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         }
     }
 
-    /// No key is bound until slice 8a: protected content fails closed above.
     fn protection_key_id(
         &self,
         _data_dir: &Path,
-        _authority: &crate::object_authority::ObjectAuthorityV1,
+        authority: &crate::object_authority::ObjectAuthorityV1,
     ) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        Ok(authority.data_key_id().map(str::to_owned))
     }
 
-    /// A key-bound expectation refuses: no key is bound until slice 8a, so
-    /// it would otherwise bind nothing.
     fn content_bound(
         &self,
         data_dir: &Path,
@@ -393,7 +386,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         data_key_id: Option<&str>,
     ) -> anyhow::Result<u64> {
         self.admit_content(authority)?;
-        if data_key_id.is_some() {
+        if data_key_id != authority.data_key_id() {
             anyhow::bail!(PROTECTED_STORE_UNAVAILABLE);
         }
         ObjectStore {
@@ -405,8 +398,6 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
     }
 }
 
-/// Test seam for an envelope-admitted context; the helper slice un-gates it.
-#[cfg(all(test, unix))]
 impl LibraryContext<'_> {
     pub(crate) fn from_envelope(
         request: &serde_json::Value,

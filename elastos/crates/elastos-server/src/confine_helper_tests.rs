@@ -42,6 +42,9 @@ async fn spawn_confined_for_test(
         ),
     )
     .await?;
+    if component == "object-provider" {
+        crate::library::bind_object_bridge(confined.bridge(), data)?;
+    }
     let bridge = confined.bridge().clone();
     heavy.keep_until_released(holds.to_vec());
     heavy.on_release(async move {
@@ -2334,8 +2337,76 @@ async fn protected_root_with_a_recovery_kit_round_trip() {
     recovery_kit_round_trip(&heavy, &provider_binary("object-provider")).await;
 }
 
-/// The object helper does not repair a sign-in file that is ahead of its
-/// audit record. The two files keep the bytes they had.
+#[cfg(all(
+    feature = "passphrase-unlock",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn confined_object_provider_uses_runtime_dek_without_plaintext_archive_key() {
+    use crate::{library::handle_object_provider_runtime_request as call, HomeKeyVault};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use elastos_runtime::provider::{CapsuleProvider, ProviderRegistry};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    HomeKeyVault::unlock_for_test(&data).unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(&data, principal);
+    let key = recovery_key_path(&data);
+    assert!(key.with_extension("key.enc").is_file() && !key.exists());
+    let binary = provider_binary("object-provider");
+    let child = spawn_object(&heavy, &hold, &binary, &data, &did).await;
+    let bridge = child.bridge();
+    let registry = Arc::new(ProviderRegistry::new());
+    let provider = CapsuleProvider::with_scheme(bridge.clone(), "object");
+    registry
+        .register_sub_provider("object", Arc::new(provider))
+        .await
+        .unwrap();
+    let uri = format!("{}/wrapped.bin", protection.localhost_root);
+    let bytes = b"private\0\xffobject";
+    let write =
+        json!({"op":"write","principal_id":principal,"uri":uri,"data":STANDARD.encode(bytes)});
+    let read = json!({"op":"read","principal_id":principal,"uri":uri});
+    let wrote = call(&data, registry.clone(), &write).await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    let path = data.join(uri.trim_start_matches("localhost://"));
+    let sealed: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(sealed["data_key_id"], protection.data_key_id);
+    // Exercise the gateway's direct registry route as well as the coordinator.
+    let mut direct = registry.send_raw("object", &read).await.unwrap();
+    crate::library::fill_fenced_library_fields(&data, &mut direct);
+    let reply = call(&data, registry.clone(), &read).await;
+    for result in [direct, reply] {
+        assert_eq!(result["status"], "ok", "{result}");
+        let encoded = result["data"]["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(encoded).unwrap(), bytes);
+    }
+    HomeKeyVault::lock(&data);
+    let stat = json!({"op":"stat","principal_id":principal,"uri":uri});
+    let metadata = call(&data, registry.clone(), &stat).await;
+    assert_eq!(metadata["status"], "ok", "{metadata}");
+    bridge.shutdown().await.unwrap();
+    for request in [read, write] {
+        let denied = call(&data, registry.clone(), &request).await;
+        assert_eq!(denied["code"], "home_locked", "{denied}");
+    }
+    assert_ne!(call(&data, registry, &stat).await["status"], "ok");
+    assert!(!key.exists());
+}
+
+/// Runtime verifies the sign-in record and restores its exact checkpoint
+/// before sending the object helper the stored root.
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -2362,7 +2433,6 @@ async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
         std::fs::remove_file(&audit_path).unwrap();
     }
     let auth_before = std::fs::read(&auth_path).unwrap();
-    let audit_before = std::fs::read(&audit_path).ok();
     let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
     let object = spawn_object(
         &heavy,
@@ -2378,12 +2448,9 @@ async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
         serde_json::json!({"op": "list", "principal_id": ada}),
     )
     .await;
-    let text = answer.to_string();
-    assert!(
-        text.contains(crate::auth_state_files::OBJECT_HELPER_CHECKPOINT_REFUSAL),
-        "{answer}"
-    );
-    assert_eq!(answer["status"], "error", "{answer}");
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let audit_before = std::fs::read(&audit_path).ok();
+    assert_eq!(audit_before.as_ref(), Some(&audit_bob));
     let published = exchange_ok(
         bridge,
         serde_json::json!({
@@ -2438,9 +2505,7 @@ async fn object_helper_leaves_a_split_sign_in_record_unchanged() {
 }
 
 /// Runtime saves the sign-in record and its audit checkpoint in a loop while
-/// the helper reads. The helper takes Runtime's audit lock, so no read meets
-/// the two files mid-write. Without the lock file the helper locks the Auth
-/// folder and leaves no file behind.
+/// Runtime admits helper reads under its audit lock and restores a missing lock.
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -2523,7 +2588,7 @@ async fn object_helper_reads_beside_runtime_saves_are_not_refused() {
     )
     .await;
     assert_eq!(unlocked["status"], "ok", "{unlocked}");
-    assert!(!lock.exists(), "the helper made Runtime's lock file");
+    assert!(lock.is_file(), "Runtime restores its audit lock");
     assert_eq!(names(&data.join("Users")), users_before);
     bridge.shutdown().await.unwrap();
     println!("{reads} helper reads beside {saves} Runtime saves; none refused");

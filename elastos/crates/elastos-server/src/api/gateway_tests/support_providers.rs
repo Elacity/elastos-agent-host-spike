@@ -2101,7 +2101,7 @@ impl Provider for MockExternalObjectProvider {
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
-        Ok(crate::library::handle_object_provider_raw_request(
+        Ok(crate::library::test_object_request(
             &self.data_dir,
             request,
         ))

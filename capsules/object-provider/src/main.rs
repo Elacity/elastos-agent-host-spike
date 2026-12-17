@@ -31,7 +31,7 @@ impl ObjectProviderProcess {
                 let Some(data_dir) = &self.data_dir else {
                     return response_error("not_initialized", "object-provider is not initialized");
                 };
-                elastos_server::library::handle_object_provider_raw_request(data_dir, &request)
+                elastos_server::library::handle_object_provider_raw_request(data_dir, request)
             }
             None => response_error("invalid_request", "provider request missing op"),
         }
@@ -162,7 +162,7 @@ fn main() {
             continue;
         }
 
-        let request = match serde_json::from_str::<Value>(&line) {
+        let request = match elastos_server::library::parse_object_line(line) {
             Ok(request) => request,
             Err(err) => response_error("invalid_request", &err.to_string()),
         };

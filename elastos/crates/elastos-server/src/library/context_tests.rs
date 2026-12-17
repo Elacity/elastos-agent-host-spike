@@ -351,7 +351,7 @@ fn row_b_unstored_principal_refuses_before_files_or_shared_index_change() {
         let before = snapshot(dir.path());
         let mut request = request;
         request["principal_id"] = json!(principal);
-        let result = handle_object_provider_raw_request(dir.path(), &request);
+        let result = test_object_request(dir.path(), &request);
         assert_eq!(result["status"], "error", "{request}: {result}");
         assert_eq!(
             snapshot(dir.path()),

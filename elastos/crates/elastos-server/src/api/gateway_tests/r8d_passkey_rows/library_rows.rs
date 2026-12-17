@@ -8,7 +8,7 @@ use super::*;
 fn library(dir: &std::path::Path, op: &str, mut request: Value) -> Value {
     request["op"] = json!(op);
     request["principal_id"] = json!(PERSON);
-    crate::library::handle_object_provider_raw_request(dir, &request)
+    crate::library::test_object_request(dir, &request)
 }
 
 #[cfg(unix)]

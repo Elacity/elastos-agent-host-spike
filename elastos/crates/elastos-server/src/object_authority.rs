@@ -1,4 +1,4 @@
-//! Prepared object authority contract. Production retains its existing authority.
+//! Runtime authority for one object operation.
 //!
 //! Runtime owns principal/root resolution and supplies the envelope over its
 //! trusted channel. Parsing checks that assertion; it does not authenticate a
@@ -16,13 +16,14 @@ const PRINCIPAL_MISMATCH: &str = "object authority principal does not match the 
 const UNSUPPORTED: &str = "unsupported object authority envelope";
 const BAD_ROOT: &str = "object authority requires a stored principal root";
 const METADATA_ONLY: &str = "metadata authority cannot access object content";
-const KEY_REQUIRED: &str = "protected content requires its matching data key";
+pub(crate) const KEY_REQUIRED: &str = "protected content requires its matching data key";
 
 /// Immutable, validated principal/root binding. Only the wire validator constructs it.
 pub struct ObjectAuthorityV1 {
     principal_id: String,
     root: String,
     access: Access,
+    key: Option<zeroize::Zeroizing<[u8; 32]>>,
 }
 
 #[derive(Deserialize)]
@@ -58,8 +59,7 @@ pub enum ContentProtection<'a> {
 }
 
 /// Which access the envelope grants, so a store classifies without reading
-/// error text. Test-only until the protected store lands.
-#[cfg(all(test, unix))]
+/// error text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AuthorityAccess {
     Metadata,
@@ -88,6 +88,9 @@ impl ObjectAuthorityV1 {
     /// Validate a trusted Runtime assertion before the caller enters storage.
     /// Unknown envelope and access fields refuse, including legacy key fields.
     pub fn from_request(request: &Value) -> anyhow::Result<Self> {
+        if request.get("data_key").is_some() || request.get("_runtime_object_dek").is_some() {
+            bail!(UNSUPPORTED);
+        }
         let raw = request
             .get(WIRE_FIELD)
             .ok_or_else(|| anyhow!(MISSING_ENVELOPE))?;
@@ -128,6 +131,7 @@ impl ObjectAuthorityV1 {
             principal_id: wire.principal_id,
             root: wire.root,
             access: wire.access,
+            key: None,
         })
     }
 
@@ -139,7 +143,25 @@ impl ObjectAuthorityV1 {
         &self.root
     }
 
-    #[cfg(all(test, unix))]
+    pub(crate) fn bind(&mut self, key: Option<zeroize::Zeroizing<[u8; 32]>>) -> anyhow::Result<()> {
+        if key.is_some() || self.access_kind() != AuthorityAccess::Metadata {
+            self.content_access(key.as_deref())?;
+        }
+        self.key = key;
+        Ok(())
+    }
+
+    pub(crate) fn bound_content(&self) -> anyhow::Result<ContentProtection<'_>> {
+        Ok(self.content_access(self.key.as_deref())?.protection)
+    }
+
+    pub(crate) fn data_key_id(&self) -> Option<&str> {
+        match &self.access {
+            Access::Protected { data_key_id } => Some(data_key_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn access_kind(&self) -> AuthorityAccess {
         match self.access {
             Access::Metadata {} => AuthorityAccess::Metadata,

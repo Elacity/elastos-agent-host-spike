@@ -929,20 +929,134 @@ impl Provider for ObjectProvider {
     }
 }
 
-/// Handle one raw object provider request inside an isolated provider process.
-///
-/// The standalone provider owns principal-root object storage and Library event
-/// state. Content publish/unpublish/repair are coordinated by Runtime for now,
-/// because the current stdio provider ABI has no provider-to-provider
-/// invocation channel.
-pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> Value {
-    let request = match serde_json::from_value::<ObjectProviderRequest>(request.clone()) {
+/// Bind the admitted object pipe to its own Home. The registry and trace
+/// paths only see the caller's typed request. Admission runs at dispatch.
+#[cfg(unix)]
+pub fn bind_object_bridge(
+    bridge: &elastos_runtime::provider::ProviderBridge,
+    data_dir: &Path,
+) -> Result<(), elastos_runtime::provider::bridge::BridgeError> {
+    use elastos_runtime::provider::bridge::BridgeError;
+    let dir = data_dir.to_owned();
+    let admit = move |line: String| {
+        object_line(&dir, &line)
+            .map(|line| Box::new(line) as elastos_runtime::provider::bridge::ObjectLine)
+            .map_err(|e| provider_error_from("library_error", &e).to_string())
+    };
+    bridge
+        .object_admission
+        .set(Arc::new(admit))
+        .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
+}
+
+fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use crate::auth::{self, ResolvedPrincipalRoot};
+    use ObjectProviderRequest as Op;
+    let mut request: Value = serde_json::from_str(line)?;
+    let op = Op::deserialize(&request)?;
+    let principal = op.principal_id();
+    let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
+    let root = resolved.localhost_root();
+    let mut key = None;
+    // List and stat normally compute content hashes and read publication
+    // records. A locked Home supplies only filesystem metadata.
+    #[cfg(unix)]
+    let locked = auth::reads::archive_key_state(data_dir)?.locked;
+    #[cfg(not(unix))]
+    let locked = false;
+    let access = if matches!(op, Op::Roots { .. })
+        || locked && matches!(op, Op::List { .. } | Op::Stat { .. })
+    {
+        json!({"mode":"metadata"})
+    } else if let Some(protection) =
+        auth::load_principal_root_protection(data_dir, principal, root)?
+    {
+        #[cfg(unix)]
+        if locked {
+            return Err(crate::home_key_custody::HomeLockedError.into());
+        } else if !crate::HomeKeyVault::is_unlocked(data_dir) {
+            use std::os::unix::fs::PermissionsExt;
+            let path = data_dir.join("ElastOS/System/Auth/recovery-archive.key");
+            anyhow::ensure!(
+                std::fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600),
+                crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL
+            );
+        }
+        key = Some(zeroize::Zeroizing::new(
+            auth::principal_root_data_key_from_protection(data_dir, &protection)?,
+        ));
+        json!({"mode":"protected","data_key_id":protection.data_key_id})
+    } else {
+        if crate::api::gateway::home_launch_auth_data_dir(data_dir) != data_dir {
+            return Err(auth::ProtectedRecordKeptElsewhere.into());
+        }
+        json!({"mode":"stored_unprotected"})
+    };
+    request["_runtime_object_authority"] = json!({
+        "schema":"elastos.object-authority/v1", "version":1,
+        "principal_id":principal, "root":root, "access":access
+    });
+    // Append the fixed-size field last. Reserve before writing any secret so
+    // reallocation cannot abandon an unwiped copy.
+    let mut wire = zeroize::Zeroizing::new(request.to_string());
+    if let Some(key) = key {
+        use std::fmt::Write;
+        wire.reserve(96);
+        wire.pop();
+        wire.push_str(r#","_runtime_object_dek":""#);
+        for byte in key.iter() {
+            write!(wire, "{byte:02x}")?;
+        }
+        wire.push_str(r#""}"#);
+    }
+    Ok(wire)
+}
+
+/// Consume the private pipe buffer before dispatch.
+pub fn parse_object_line(line: String) -> serde_json::Result<Value> {
+    serde_json::from_str(&zeroize::Zeroizing::new(line))
+}
+
+/// In-process fixtures take the same admission step as the object pipe.
+#[cfg(test)]
+pub(crate) fn test_object_request(data_dir: &Path, request: &Value) -> Value {
+    match object_line(data_dir, &request.to_string()) {
+        Ok(line) => {
+            handle_object_provider_raw_request(data_dir, serde_json::from_str(&line).unwrap())
+        }
+        Err(e) => provider_error_from("library_error", &e),
+    }
+}
+
+pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Value {
+    let key = match raw
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_runtime_object_dek"))
+    {
+        None => None,
+        Some(Value::String(encoded)) => {
+            let encoded = zeroize::Zeroizing::new(encoded);
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            if hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).is_err() {
+                return provider_error("invalid_request", "invalid object key");
+            }
+            Some(key)
+        }
+        _ => return provider_error("invalid_request", "invalid object key"),
+    };
+    let context = LibraryContext::from_envelope(&raw);
+    if let Some(obj) = raw.as_object_mut() {
+        obj.remove("_runtime_object_authority");
+    }
+    let request = match serde_json::from_value::<ObjectProviderRequest>(raw) {
         Ok(request) => request,
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
     let result = match request {
         ObjectProviderRequest::Publish { .. }
+        | ObjectProviderRequest::PublishProgress { .. }
         | ObjectProviderRequest::Unpublish { .. }
         | ObjectProviderRequest::Repair { .. }
         | ObjectProviderRequest::DiscardProtection { .. }
@@ -957,7 +1071,10 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
             "library content operation requires Runtime content coordinator"
         )),
-        request => handle_library_request(data_dir, request),
+        request => context.and_then(|mut context| {
+            context.authority.bind(key)?;
+            handle_library_request_in_context(data_dir, &context, request)
+        }),
     };
 
     match result {
@@ -1149,6 +1266,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         gateway_authority,
         route,
     } = runtime_request;
+    let raw = request;
     let request = match serde_json::from_value::<ObjectProviderRequest>(request.clone()) {
         Ok(request) => request,
         Err(err) => return provider_error("invalid_request", &err.to_string()),
@@ -1236,7 +1354,16 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             ))
             .await
         }
-        request => handle_library_request_serialized(data_dir, request).await,
+        request => match registry.send_raw("object", raw).await {
+            Ok(mut reply) => {
+                fill_fenced_library_fields(&data_dir, &mut reply);
+                return reply;
+            }
+            Err(ProviderError::NoProvider(_)) => {
+                handle_library_request_serialized(data_dir, request).await
+            }
+            Err(err) => Err(err.into()),
+        },
     };
 
     match result {
@@ -5311,6 +5438,8 @@ fn library_object_in_context(
     let mut blocked_reason = None;
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
+    } else if context.store.metadata_only(&context.authority) {
+        blocked_object_projection(&target.uri, file_len, modified_at)
     } else {
         match read_library_file_bytes_in_context(data_dir, context, &target) {
             Ok(bytes) => {
@@ -5420,14 +5549,7 @@ fn library_object_in_context(
     };
     if let Some(protected_content) = active_record
         .and_then(runtime_custody_library_identity_metadata)
-        .or_else(|| {
-            runtime_custody_capsule_identity_metadata(
-                data_dir,
-                context.principal_id(),
-                &target,
-                &name,
-            )
-        })
+        .or_else(|| runtime_custody_capsule_identity_metadata(data_dir, context, &target, &name))
     {
         local_metadata["protected_content"] = protected_content;
     }
@@ -8446,7 +8568,7 @@ fn runtime_custody_capsule_uri_for_mint(
                 continue;
             };
             let Some(identity) =
-                runtime_custody_capsule_identity_metadata(data_dir, principal_id, &target, &name)
+                runtime_custody_capsule_identity_metadata(data_dir, &context, &target, &name)
             else {
                 continue;
             };
@@ -8534,7 +8656,7 @@ pub(crate) fn write_runtime_custody_capsule(
 /// therefore buys nothing: it can only name a mint whose open is refused.
 fn runtime_custody_capsule_identity_metadata(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     name: &str,
 ) -> Option<Value> {
@@ -8547,9 +8669,10 @@ fn runtime_custody_capsule_identity_metadata(
     }
     // Read it the way the Library reads any of its files: what is on disk is a
     // principal-root object carrying the document, not the document itself.
-    let capsule: Value =
-        serde_json::from_slice(&read_library_file_bytes(data_dir, principal_id, target).ok()?)
-            .ok()?;
+    let capsule: Value = serde_json::from_slice(
+        &read_library_file_bytes_in_context(data_dir, context, target).ok()?,
+    )
+    .ok()?;
     if capsule.get("schema").and_then(Value::as_str)
         != Some(crate::protected_content_runtime::RUNTIME_CUSTODY_CAPSULE_SCHEMA_V1)
     {
@@ -10553,6 +10676,10 @@ const LIBRARY_INTERNAL_ERROR_MESSAGE: &str =
 /// parse error, the caller gets one fixed sentence instead. The cause chain
 /// beneath it goes to the Runtime log only, never to the caller.
 fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
+    #[cfg(unix)]
+    if error.is::<crate::home_key_custody::HomeLockedError>() {
+        return provider_error("home_locked", "home_locked");
+    }
     let refusal = find_library_refusal(error);
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
@@ -15660,7 +15787,7 @@ mod r5a_tests {
         let principal = "person:local:ada";
         let protection = crate::auth::store_test_principal_root_protection(held.path(), principal);
         std::fs::create_dir(held.path().join("components.json")).unwrap();
-        let reply = super::handle_object_provider_raw_request(
+        let reply = super::test_object_request(
             held.path(),
             &serde_json::json!({
                 "op": "mkdir",
