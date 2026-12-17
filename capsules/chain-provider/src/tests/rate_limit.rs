@@ -36,6 +36,15 @@ fn error_code_of<T: std::fmt::Debug>(result: Result<T, Response>) -> String {
 }
 
 #[test]
+fn real_retry_wait_respects_the_backoff() {
+    let provider = provider_with_rpc("http://127.0.0.1:8545".into());
+    let delay = Duration::from_millis(20);
+    let start = Instant::now();
+    (provider.sleep)(delay);
+    assert!(start.elapsed() >= delay);
+}
+
+#[test]
 fn evm_rpc_retries_a_rate_limited_request_until_it_succeeds() {
     let (url, counter) = spawn_scripted_rpc_server(vec![
         ScriptedReply::RateLimited(None),
