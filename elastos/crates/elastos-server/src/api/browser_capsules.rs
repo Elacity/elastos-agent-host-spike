@@ -1673,6 +1673,43 @@ mod tests {
         assert_browser_admission_refusal(&home.data).await;
     }
 
+    fn pin_browser_dependency(dir: &Path) {
+        let path = dir.join("capsule.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["requires"] = serde_json::json!([{
+            "name": "viewer", "kind": "capsule",
+            "cid": "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
+        }]);
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn browser_lookup_excludes_pinned_apps_and_viewers_without_closure_proof() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        for (name, role) in [("test-app", "app"), ("test-viewer", "viewer")] {
+            write_test_wasm_browser_capsule(data, name, name, role);
+            let dir = data.join("capsules").join(name);
+            let listed = || {
+                list_launchable_browser_capsules_for(data, &crate::setup::detect_platform())
+                    .iter()
+                    .any(|capsule| capsule.name == name)
+            };
+            assert!(load_browser_capsule(&dir, name).is_some(), "{name}");
+            assert!(listed(), "{name}");
+            assert_eq!(is_viewer_capsule(data, name), role == "viewer", "{name}");
+
+            pin_browser_dependency(&dir);
+            assert!(load_capsule_manifest(&dir, name)
+                .unwrap()
+                .has_pinned_requirements());
+            assert!(load_browser_capsule(&dir, name).is_none(), "{name}");
+            assert!(!listed(), "{name}");
+            assert!(!is_viewer_capsule(data, name), "{name}");
+        }
+    }
+
     /// `GET /apps/{name}/` for a capsule whose manifest pins a requirement:
     /// no route and no bytes, for a data capsule and for a wasm capsule's
     /// browser files. Each is served before the pin is added (the control).
@@ -1689,18 +1726,7 @@ mod tests {
             };
             assert_eq!(served().await.status(), StatusCode::OK, "{name}");
 
-            let manifest_path = data_dir
-                .path()
-                .join("capsules")
-                .join(name)
-                .join("capsule.json");
-            let mut manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-            manifest["requires"] = serde_json::json!([{
-                "name": "viewer", "kind": "capsule",
-                "cid": "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
-            }]);
-            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            pin_browser_dependency(&data_dir.path().join("capsules").join(name));
             let response = served().await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
             let body = axum::body::to_bytes(response.into_body(), 4096)

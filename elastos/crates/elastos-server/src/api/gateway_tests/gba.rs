@@ -1172,17 +1172,21 @@ async fn a_pinned_content_capsule_gets_no_viewer_bytes_or_storage_without_its_cl
             .body(Body::empty())
             .unwrap()
     };
-    let save_request = |token: &str| {
+    let storage_request = || {
         Request::builder()
-            .method("PUT")
             .uri("/api/viewers/gba-emulator/storage/gba-ucity/save/rom.sav")
             .header(HOST, "localhost:61180")
             .header("origin", "null")
-            .header("x-elastos-home-token", token)
+            .header("x-elastos-home-token", &token)
+    };
+    let save_request = || {
+        storage_request()
+            .method("PUT")
             .header("if-none-match", "*")
             .body(Body::from("save bytes"))
             .unwrap()
     };
+    let read_save = || storage_request().body(Body::empty()).unwrap();
     let named = |root: &std::path::Path, name: &str| {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -1212,11 +1216,11 @@ async fn a_pinned_content_capsule_gets_no_viewer_bytes_or_storage_without_its_cl
         "{}",
         String::from_utf8_lossy(&hidden_body)
     );
-    let refused = app.clone().oneshot(save_request(&token)).await.unwrap();
+    let refused = app.clone().oneshot(save_request()).await.unwrap();
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
     assert!(!named(data, "rom.sav"));
 
-    pinned.as_object_mut().unwrap().remove("requires");
+    let requires = pinned.as_object_mut().unwrap().remove("requires").unwrap();
     std::fs::write(
         content.join("capsule.json"),
         serde_json::to_vec(&pinned).unwrap(),
@@ -1231,7 +1235,28 @@ async fn a_pinned_content_capsule_gets_no_viewer_bytes_or_storage_without_its_cl
             .as_ref(),
         b"rom"
     );
-    let stored = app.oneshot(save_request(&token)).await.unwrap();
+    let stored = app.clone().oneshot(save_request()).await.unwrap();
     assert_eq!(stored.status(), StatusCode::NO_CONTENT);
     assert!(named(data, "rom.sav"));
+
+    let saved = app.clone().oneshot(read_save()).await.unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(saved.into_body(), 4096).await.unwrap(),
+        "save bytes"
+    );
+
+    // Keep the save and launch token in place while restoring the pin.
+    pinned["requires"] = requires;
+    std::fs::write(
+        content.join("capsule.json"),
+        serde_json::to_vec(&pinned).unwrap(),
+    )
+    .unwrap();
+    let hidden = app.oneshot(read_save()).await.unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(axum::body::to_bytes(hidden.into_body(), 4096)
+        .await
+        .unwrap()
+        .is_empty());
 }
