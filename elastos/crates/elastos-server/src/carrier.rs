@@ -86,13 +86,12 @@ mod relay;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
 #[cfg(test)]
 use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
+#[path = "carrier_exit.rs"]
+mod browser_exit;
 #[path = "carrier_peer_wire.rs"]
 mod peer_wire;
 #[path = "carrier_topic.rs"]
 mod topic_store;
-pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
-#[path = "carrier_exit.rs"]
-mod browser_exit;
 pub(crate) use browser_exit::{
     sign_service_message, verify_service_message, BrowserExitGrant, EXIT_GRANT_MAX_STREAMS,
     EXIT_GRANT_TTL_SECS,
@@ -2634,6 +2633,85 @@ async fn handle_file_connection(
     Ok(())
 }
 
+/// Most files have a signed exact length. Mutable catalog heads have only a
+/// local byte limit until their envelope has been fetched and verified.
+pub(crate) enum FileSize {
+    Exact(u64),
+    AtMost(usize),
+}
+
+impl From<u64> for FileSize {
+    fn from(size: u64) -> Self {
+        Self::Exact(size)
+    }
+}
+
+pub(crate) async fn fetch_file_from_trusted_source_to_bound(
+    source: &TrustedSource,
+    path: &str,
+    file: &mut tokio::fs::File,
+    size: impl Into<FileSize>,
+    progress: &mut (impl FnMut(u64, u64) -> Result<()> + Send),
+    bind: Option<std::net::SocketAddr>,
+) -> Result<()> {
+    use tokio::io::AsyncSeekExt;
+    let size = size.into();
+    #[cfg(all(test, unix))]
+    if let Ok(dir) = crate::bundle_start_tests::CATALOG_LOOPBACK.try_with(Clone::clone) {
+        let mut wire = Vec::new();
+        anyhow::ensure!(send_catalog_file(&mut wire, &dir, path).await?);
+        let len = (&wire[..8]).read_u64().await?;
+        anyhow::ensure!(len == (wire.len() - 8) as u64);
+        anyhow::ensure!(match size {
+            FileSize::Exact(expected) => len == expected,
+            FileSize::AtMost(limit) => len <= limit as u64,
+        });
+        file.write_all(&wire[8..]).await?;
+        return Ok(file.flush().await?);
+    }
+    let max = match size {
+        FileSize::Exact(n) => {
+            return file_transfer::fetch_file_from_trusted_source_to_bound(
+                source, path, file, n, progress, bind,
+            )
+            .await
+        }
+        FileSize::AtMost(limit) => limit,
+    };
+    let bytes = fetch_file_from_trusted_source_bound(source, None, path, 15, bind, max).await?;
+    file.set_len(0).await?;
+    file.rewind().await?;
+    file.write_all(&bytes).await?;
+    file.flush().await?;
+    progress(bytes.len() as u64, bytes.len() as u64)
+}
+
+async fn send_catalog_file<S: tokio::io::AsyncWrite + Unpin>(
+    send: &mut S,
+    data: &Path,
+    path: &str,
+) -> Result<bool> {
+    if path == "app-catalog.json" {
+        let bytes = crate::app_catalog::catalog_bytes(data)?.context("Missing app catalog")?;
+        tokio::time::timeout(file_transfer::IDLE_TIMEOUT, async {
+            send.write_u64(bytes.len() as u64).await?;
+            send.write_all(&bytes).await
+        })
+        .await??;
+    } else if path
+        .strip_prefix("app-")
+        .and_then(|s| s.strip_suffix(".tar.gz"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let file = publisher_artifacts_path(data).join(path);
+        anyhow::ensure!(file.symlink_metadata()?.is_file());
+        file_transfer::send_file(send, &file).await?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 async fn handle_file_stream<K, S, R, H>(
     send: &mut S,
     recv: R,
@@ -2693,6 +2771,9 @@ where
                 )
                 .await?;
                 return Ok(());
+            }
+            if send_catalog_file(send, data_dir, path).await? {
+                return context.hooks.finish(send, true).await;
             }
             let file_path = if path == "release.json" || path == "release-head.json" {
                 if path == "release.json" {

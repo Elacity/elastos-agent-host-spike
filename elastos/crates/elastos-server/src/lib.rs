@@ -10,6 +10,7 @@ pub(crate) mod agent_record_audit;
 pub(crate) mod agents;
 pub mod api;
 pub mod app_catalog;
+pub mod app_catalog_sync;
 pub mod app_install;
 pub mod auth;
 pub(crate) mod auth_state_files;

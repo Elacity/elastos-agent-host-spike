@@ -11527,3 +11527,211 @@ fn app_catalog_checks_signer_and_each_revocation() -> anyhow::Result<()> {
     assert!(check(&payload).is_err());
     Ok(())
 }
+
+#[cfg(unix)]
+tokio::task_local! {
+    pub(crate) static CATALOG_LOOPBACK: PathBuf;
+}
+
+#[cfg(unix)]
+fn catalog_source(data: &Path, did: &str) -> anyhow::Result<crate::sources::TrustedSource> {
+    use crate::sources::{save_trusted_sources, TrustedSourcesConfig};
+    let mut config = TrustedSourcesConfig::empty();
+    config.upsert_source(serde_json::from_value(serde_json::json!({
+        "name":"publisher","publisher_dids":[did],
+        "publisher_node_id":iroh::SecretKey::from_bytes(&rand::random()).public().to_string()
+    }))?);
+    save_trusted_sources(data, &config)?;
+    Ok(config.sources.remove(0))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_refresh_records_signed_revocation() -> anyhow::Result<()> {
+    use crate::api::gateway::{
+        gateway_router, provider_lifecycle_for_start_test, test_app_token, GatewayState,
+    };
+    use crate::{app_catalog, bundle_revocation::load_revocations};
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let key = crate::publisher_key::open_publisher_key(publisher.path())?;
+    let did = key.did();
+    let home = Home::trusting(&[key.signing_key()]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, key.signing_key(), "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    provider_lifecycle_for_start_test(&data, "apps/install", json!({"cid":cid})).await;
+    catalog_source(&data, did)?;
+    let file =
+        elastos_common::localhost::publisher_root_path(publisher.path()).join("app-catalog.json");
+    app_catalog::publish_catalog_app(publisher.path(), &home.dir.path().join("source/0.1.0"))?;
+    let old = fs::read(&file)?;
+    app_catalog::publish_catalog_revocation(publisher.path(), &cid, "Withdrawn")?;
+    let router = gateway_router(GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        carrier_endpoint: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.clone(),
+        data_dir: data.clone(),
+    });
+    let grant = &crate::auth::load_auth_state(&data)?.sessions[0].grant;
+    let post = |actor| {
+        let token = test_app_token(&data, actor, grant).unwrap();
+        let request = Request::post("/api/home/catalog/refresh")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("sec-fetch-site", "same-origin")
+            .header("referer", "http://localhost/home/")
+            .header("x-elastos-home-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"publisher_did":did,"source":"publisher"}).to_string(),
+            ))
+            .unwrap();
+        CATALOG_LOOPBACK.scope(publisher.path().to_owned(), router.clone().oneshot(request))
+    };
+    let current = fs::read(&file)?;
+    let response = post("home").await?;
+    let records = load_revocations(&data)?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{} revocations",
+        records.len()
+    );
+    let revoked = (did.to_owned(), cid);
+    assert!(records.contains_key(&revoked));
+    let cursor = data.join("ElastOS/System/Auth/publisher-catalog-cursors.json");
+    let saved = fs::read(&cursor)?;
+    let next = crate::bundle_admission::tests::CID_A;
+    app_catalog::publish_catalog_revocation(publisher.path(), next, "Next")?;
+    assert_eq!(post("people").await?.status(), StatusCode::FORBIDDEN);
+    let mut forged: crate::signature_envelope::EnvelopeV1 =
+        serde_json::from_slice(&fs::read(&file)?)?;
+    forged.signatures[0].sig = "00".repeat(64);
+    fs::write(&file, serde_json::to_vec(&forged)?)?;
+    assert_eq!(post("home").await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(load_revocations(&data)?.len(), 1);
+    for stale in [old, [current.as_slice(), b" "].concat()] {
+        app_catalog::verify_catalog_envelope(&stale)?;
+        fs::write(&file, stale)?;
+        assert_eq!(post("home").await?.status(), StatusCode::FORBIDDEN);
+        assert_eq!(fs::read(&cursor)?, saved);
+        assert!(load_revocations(&data)?.contains_key(&revoked));
+    }
+    fs::write(&file, current)?;
+    fs::write(&cursor, b"{}")?;
+    assert_eq!(post("home").await?.status(), StatusCode::FORBIDDEN);
+    fs::remove_file(&cursor)?;
+    let copy = data.join("copy");
+    fs::write(&copy, saved)?;
+    std::os::unix::fs::symlink(copy, &cursor)?;
+    assert_eq!(post("home").await?.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() -> anyhow::Result<()>
+{
+    use crate::app_catalog::{publish_catalog_app, publish_catalog_revocation};
+    use crate::app_catalog_sync::{refresh_publisher_catalog, RefreshError};
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let home = Home::trusting(&[]).await;
+    let data = home.data();
+    let runtime = &home.runtime;
+    let source = catalog_source(&data, key.did())?;
+    let refresh = || {
+        CATALOG_LOOPBACK.scope(
+            remote.to_owned(),
+            refresh_publisher_catalog(runtime, &data, key.did(), &source),
+        )
+    };
+    assert_eq!(
+        refresh().await.unwrap_err().to_string(),
+        "Unapproved publisher"
+    );
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await?;
+    let old = stage_notes(&home, key.signing_key(), "0.1.0", &["read"]).await;
+    crate::app_install::install_or_update_staged_app(runtime, &data, &old).await?;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let resident = home
+        .staged(
+            "withdrawn",
+            &v2_manifest("withdrawn", json!([])),
+            &bytes,
+            key.signing_key(),
+        )
+        .await;
+    let start = |cid| {
+        runtime.start_resident_by_bundle(
+            &data,
+            cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+        )
+    };
+    let (handle, _) = start(&resident).await?;
+    wait_capsule_running(runtime, handle.id.as_str()).await;
+    let dep = home.bundle("dep", &v2_manifest("dependency", json!([])), &bytes);
+    publish_catalog_app(remote, &dep)?;
+    let pin = bundle_cid(&dep)?;
+    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", json!([])))?;
+    app["version"] = json!("0.2.0");
+    app["requires"] = json!([{"name":"dependency","kind":"capsule","cid":pin}]);
+    let folder = home.bundle("new", &app.to_string(), &bytes);
+    let catalog = publish_catalog_app(remote, &folder)?;
+    let entry = catalog.entries.last().unwrap();
+    publish_catalog_revocation(remote, &resident, "Withdrawn")?;
+    let archive =
+        elastos_common::localhost::publisher_artifacts_path(remote).join(&entry.archive_path);
+    let good = fs::read(&archive)?;
+    fs::remove_file(&archive)?;
+    assert_eq!(
+        refresh().await.unwrap_err().downcast_ref::<RefreshError>(),
+        Some(&RefreshError::Download)
+    );
+    assert_eq!(
+        runtime
+            .get_capsule(handle.id.as_str())
+            .await
+            .unwrap()
+            .cause
+            .as_deref(),
+        Some("revoked")
+    );
+    assert!(crate::bundle_revocation::load_revocations(&data)?
+        .contains_key(&(key.did().into(), resident.clone())));
+    assert!(matches!(
+        start(&resident).await,
+        Err(BundleRefusal::Revoked { .. })
+    ));
+    assert_eq!(notes_summary(&data)["active_cid"], old);
+    let (active, _) = start(&old).await?;
+    wait_capsule_running(runtime, active.id.as_str()).await;
+    runtime.stop_capsule_by_id(active.id.as_str()).await?;
+    fs::write(&archive, vec![0; good.len()])?;
+    assert_eq!(
+        refresh().await.unwrap_err().downcast_ref::<RefreshError>(),
+        Some(&RefreshError::Stage)
+    );
+    assert_eq!(notes_summary(&data)["active_cid"], old);
+    fs::write(&archive, good)?;
+    assert_eq!(refresh().await?, 3);
+    assert!(home.slot_file(&pin, ENTRYPOINT).is_file());
+    assert_eq!(notes_summary(&data)["active_cid"], entry.bundle_cid);
+    assert_eq!(notes_summary(&data)["version"], "0.2.0");
+    Ok(())
+}
