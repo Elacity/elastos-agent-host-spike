@@ -75,6 +75,10 @@ pub(super) fn run_hermetic_cargo(
 pub(super) use platform::{run_hermetic_cargo, stage_hermetic_source};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "hermetic_vendor.rs"]
+mod hermetic_vendor;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use std::ffi::CStr;
     use std::fs::{self, File, Permissions};
@@ -91,7 +95,7 @@ mod platform {
     use nix::sys::stat::{fstatat, Mode, SFlag};
 
     use super::super::{self as build, BUILD_ENV, TARGET};
-    use super::{BuilderImage, Path};
+    use super::{hermetic_vendor, BuilderImage, Path};
 
     const CONFIG: &str = r#"[net]
 offline = true
@@ -103,7 +107,7 @@ directory = "/vendor"
 
     // Keep the directory open while listing its children. Each openat below
     // uses the same handle even if the original path is renamed.
-    fn visit(dir: &OwnedFd, mut child: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    pub(super) fn visit(dir: &OwnedFd, mut child: impl FnMut(&str) -> Result<()>) -> Result<()> {
         let copy = nix::unistd::dup(dir)?;
         // SAFETY: fdopendir takes ownership of the duplicate only on success.
         let stream = unsafe { libc::fdopendir(copy.as_raw_fd()) };
@@ -139,7 +143,7 @@ directory = "/vendor"
         bytes: u64,
     }
 
-    const READ: OFlag = OFlag::O_RDONLY
+    pub(super) const READ: OFlag = OFlag::O_RDONLY
         .union(OFlag::O_NOFOLLOW)
         .union(OFlag::O_NONBLOCK)
         .union(OFlag::O_CLOEXEC);
@@ -357,7 +361,21 @@ directory = "/vendor"
                 stage(source, &dest, None).context("cannot stage --vendor directory")?;
                 dest
             }
-            None => workspace.join("vendor"),
+            None if workspace.join("vendor").try_exists()? => workspace.join("vendor"),
+            None => {
+                let dest = root.join("vendor");
+                let home = std::env::var_os("CARGO_HOME")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or(PathBuf::from(build::home_folder()?).join(".cargo"));
+                hermetic_vendor::check_path_dependencies(&workspace)?;
+                hermetic_vendor::materialize_vendor_from_cargo_cache(
+                    &fs::read(workspace.join("Cargo.lock"))?,
+                    &home,
+                    &dest,
+                )?;
+                dest
+            }
         };
         ensure!(
             vendor.is_dir(),
