@@ -107,7 +107,7 @@ const ENDING_EXECUTION_BOUND: &str = "execution-bound";
 #[cfg(test)]
 const V2_RESIDENT_CAP: usize = 2;
 #[cfg(not(test))]
-const V2_RESIDENT_CAP: usize = 8;
+const V2_RESIDENT_CAP: usize = 16;
 /// The named ending of a run that used up its fuel.
 const ENDING_FUEL_EXHAUSTED: &str = "fuel-exhausted";
 /// The named ending of a run that a stop request ended.

@@ -360,6 +360,18 @@ pub fn validate_model_content_path(path: &str) -> Result<(), String> {
 pub struct CapsuleRequirement {
     pub name: String,
     pub kind: RequirementKind,
+    /// A content ID identifies the requested bytes. Admission verifies the bundle.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "declared_cid"
+    )]
+    pub cid: Option<String>,
+}
+
+// An absent pin is optional. An explicit null must not turn into a name-only dependency.
+fn declared_cid<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(reader).map(Some)
 }
 
 /// Requirement kind for manifest `requires`.
@@ -566,6 +578,11 @@ impl CapsuleManifest {
         bounds.into_iter().map(AuthorityBound::from).collect()
     }
 
+    /// Name-only launch paths cannot establish the identity of a pinned dependency.
+    pub fn has_pinned_requirements(&self) -> bool {
+        self.requires.iter().any(|req| req.cid.is_some())
+    }
+
     /// Validate manifest fields after deserialization.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(model) = &self.model_content {
@@ -738,9 +755,23 @@ impl CapsuleManifest {
             }
         }
 
+        let pinned = self.has_pinned_requirements();
+        let mut names = BTreeSet::new();
+        let mut pins = BTreeSet::new();
         for req in &self.requires {
             if req.name.trim().is_empty() {
                 return Err("requirement name must not be empty".to_string());
+            }
+            if pinned && !names.insert(&req.name) {
+                return Err(format!("requirement_duplicate: {}", req.name));
+            }
+            if let Some(cid) = &req.cid {
+                if req.kind != RequirementKind::Capsule || !crate::cid_form::requirement_cid(cid) {
+                    return Err(format!("pin_form_invalid: {}", req.name));
+                }
+                if !pins.insert(cid) {
+                    return Err(format!("requirement_duplicate: {}", req.name));
+                }
             }
         }
 
@@ -3306,6 +3337,36 @@ mod tests {
     }
 
     #[test]
+    fn content_manifest_validates_pinned_viewer_cid() {
+        let mut value = serde_json::json!({
+            "schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "gba-ucity", "role": "content", "type": "data",
+            "entrypoint": "ucity.gba", "viewer": "gba-emulator",
+            "requires": [{"name": "gba-emulator", "kind": "capsule",
+                "cid": "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa"}]
+        });
+        let parsed = serde_json::from_value::<CapsuleManifest>(value.clone());
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let manifest = parsed.unwrap();
+        assert!(manifest.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(manifest).unwrap()["requires"],
+            value["requires"]
+        );
+
+        for cid in [
+            "not-a-cid",
+            "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxb",
+        ] {
+            value["requires"][0]["cid"] = serde_json::json!(cid);
+            let invalid: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
+            assert!(invalid.validate().unwrap_err().contains("pin_form_invalid"));
+        }
+        value["requires"][0]["cid"] = Value::Null;
+        assert!(serde_json::from_value::<CapsuleManifest>(value).is_err());
+    }
+
+    #[test]
     fn test_parse_data_capsule_with_viewer() {
         let json = r#"{
             "schema": "elastos.capsule/v1",
@@ -3512,7 +3573,8 @@ mod tests {
             manifest.requires,
             vec![CapsuleRequirement {
                 name: "kubo".to_string(),
-                kind: RequirementKind::External
+                kind: RequirementKind::External,
+                cid: None,
             }]
         );
         assert_eq!(manifest.provides, Some("elastos://ipfs/*".to_string()));

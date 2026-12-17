@@ -19,9 +19,20 @@ const ROOT_PREFIX: [u8; 4] = [0x01, 0x70, 0x12, 0x20];
 /// spelling of the same bytes: a character more, or an unused low bit set in
 /// the last character. A length and a prefix alone would accept those.
 pub fn cid_form(text: &str) -> Option<[u8; 32]> {
+    digest_with_prefix(text, &ROOT_PREFIX)
+}
+
+/// Metadata can identify raw content. Bundle admission still requires a directory root.
+pub(crate) fn requirement_cid(text: &str) -> bool {
+    const RAW_PREFIX: [u8; 4] = [0x01, 0x55, 0x12, 0x20];
+    text.len() == 59
+        && (cid_form(text).is_some() || digest_with_prefix(text, &RAW_PREFIX).is_some())
+}
+
+fn digest_with_prefix(text: &str, prefix: &[u8; 4]) -> Option<[u8; 32]> {
     let digits = text.strip_prefix('b')?;
     let bytes = decode_base32(digits)?;
-    let digest: [u8; 32] = bytes.strip_prefix(&ROOT_PREFIX)?.try_into().ok()?;
+    let digest: [u8; 32] = bytes.strip_prefix(prefix)?.try_into().ok()?;
     (encode_base32(&bytes) == digits).then_some(digest)
 }
 

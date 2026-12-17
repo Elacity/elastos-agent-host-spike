@@ -895,16 +895,12 @@ fn prepare_launch_principal(
             ))
         }
     };
-    // A grantless start refuses a pin before the launch entry.
-    if launch_grant.is_none() {
-        if let Err(err) =
-            serde_json::from_slice::<elastos_common::CapsuleManifest>(walked.manifest_bytes())
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("launch_name_not_walked: parse the launching capsule's manifest: {err}"),
-            ));
-        }
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(walked.manifest_bytes())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
     }
     let capsule_name = walked.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
@@ -2087,8 +2083,7 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected =
-            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
+        let expected = "launch_name_not_walked: pinned requirements need a launch grant";
         assert!(message.starts_with(expected), "{message}");
         assert!(audit_log.recent_events(2).is_empty());
     }

@@ -793,6 +793,10 @@ fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
 
 fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsule> {
     let manifest = load_capsule_manifest(dir, expected_name)?;
+    // A name-only document lookup has no proof of the pinned closure.
+    if manifest.has_pinned_requirements() {
+        return None;
+    }
 
     if manifest.capsule_type == CapsuleType::Data
         && manifest.entrypoint.ends_with(".html")

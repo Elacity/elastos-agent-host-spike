@@ -5477,6 +5477,7 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             manifest.requires.push(elastos_common::CapsuleRequirement {
                 name: "dep".into(),
                 kind: elastos_common::RequirementKind::Capsule,
+                cid: None,
             });
         } else {
             elastos_runtime::signature::sign_capsule(

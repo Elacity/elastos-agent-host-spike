@@ -1,11 +1,8 @@
 //! A manifest read together with the CIDs it pins.
 //!
-//! A capsule may pin a capsule it requires: `requires[i].cid`. The ordinary
-//! manifest type has no such key and refuses it, so no start path can read a
-//! pin and ignore it. This second type is the only reader of pins. It checks
-//! each pin, then reads everything else as an ordinary manifest, so every
-//! rule of the ordinary type holds here too. It starts nothing, and it gives
-//! no way to take the ordinary manifest out.
+//! A capsule may pin a capsule it requires: `requires[i].cid`. Bundle admission
+//! requires canonical directory roots and checks for repeated keys in the
+//! original bytes before it uses the ordinary manifest rules.
 
 use crate::cid_form::cid_form;
 use crate::manifest::{CapsuleManifest, CapsuleRole, CapsuleType};
@@ -245,12 +242,14 @@ mod tests {
     }
 
     #[test]
-    fn one_valid_pin_is_read_and_the_ordinary_type_refuses_the_same_bytes() {
+    fn both_manifest_readers_keep_the_same_package_root() {
         let bytes = requires(json!([pinned("viewer", ROOT_A)]));
         let parsed = PinnedManifest::parse(&bytes).unwrap();
         assert_eq!(parsed.name(), "pin-fixture");
         assert_eq!(parsed.pins(), [("viewer".to_string(), ROOT_A.to_string())]);
-        assert!(ordinary_error(&bytes).contains("unknown field `cid`"));
+        let ordinary: CapsuleManifest = serde_json::from_slice(&bytes).unwrap();
+        ordinary.validate().unwrap();
+        assert_eq!(ordinary.requires[0].cid.as_deref(), Some(ROOT_A));
     }
 
     #[test]
