@@ -75,6 +75,10 @@ pub async fn run_capsule(
         );
     }
 
+    let expected_cid = cid
+        .as_deref()
+        .map(crate::requested_bundle_cid)
+        .transpose()?;
     let capsule_dir = resolve_capsule_dir(path, cid).await?;
     // A pinned Component manifest has keys the legacy manifest reader does
     // not know. Select this path by its type and ABI; staged admission reads
@@ -83,7 +87,7 @@ pub async fn run_capsule(
         return if dev_unsigned_component {
             run_unsigned_development_component(&capsule_dir, capsule_args).await
         } else {
-            run_staged_component(&capsule_dir, capsule_args).await
+            run_staged_component(&capsule_dir, capsule_args, expected_cid.as_ref()).await
         };
     }
     if dev_unsigned_component {
@@ -106,7 +110,19 @@ pub async fn run_capsule(
                 anyhow::bail!("Native provider '{}' is launched only through trusted Runtime components; capsule manifests grant no native execution", manifest.name);
             }
             elastos_common::CapsuleType::MicroVM => {
-                return run_microvm_via_operator_runtime(manifest, &capsule_args).await;
+                let runtime =
+                    crate::create_folder_runtime(crate::default_data_dir().join("storage")).await?;
+                let admission = runtime
+                    .admit_folder_with_signer(&capsule_dir, expected_cid.as_ref())
+                    .await?;
+                let admitted =
+                    elastos_server::bundle_admission::ordinary_manifest(admission.manifest())?;
+                anyhow::ensure!(
+                    admitted.execution_type() == elastos_common::CapsuleType::MicroVM,
+                    "bundle_cid_mismatch: capsule type changed before admission"
+                );
+                return run_microvm_via_operator_runtime(&admitted, admission.cid(), &capsule_args)
+                    .await;
             }
             elastos_common::CapsuleType::Wasm => {
                 if !manifest.is_component_capsule() {
@@ -115,22 +131,36 @@ pub async fn run_capsule(
                         manifest.name
                     );
                 }
-                return run_staged_component(&capsule_dir, capsule_args).await;
+                return run_staged_component(&capsule_dir, capsule_args, expected_cid.as_ref())
+                    .await;
             }
             elastos_common::CapsuleType::Data => {
                 let data_dir = crate::default_data_dir();
+                let host_lock = elastos_server::host_lock::acquire_host_process_lock(
+                    &data_dir,
+                    "run",
+                    "pending admission",
+                )?;
+                let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
+                let folders =
+                    crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid.as_ref())
+                        .await?;
+                anyhow::ensure!(
+                    folders.manifest.execution_type() == elastos_common::CapsuleType::Data,
+                    "bundle_cid_mismatch: capsule type changed before admission"
+                );
                 let addr = crate::find_free_local_addr()?;
-                let _host_lock =
-                    elastos_server::host_lock::acquire_host_process_lock(&data_dir, "run", &addr)?;
-                let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-                return crate::serve_web_capsule(runtime, capsule_dir, &addr, true, Some(20)).await;
+                host_lock.set_host_process_addr(&addr)?;
+                return crate::serve_web_capsule(runtime, folders, &addr, true, Some(20)).await;
             }
             _ => {}
         }
     }
 
-    let runtime = crate::create_runtime(crate::default_data_dir().join("storage")).await?;
-    let handle = runtime.run_local(&capsule_dir, capsule_args).await?;
+    let runtime = crate::create_folder_runtime(crate::default_data_dir().join("storage")).await?;
+    let handle = runtime
+        .run_signed_folder(&capsule_dir, capsule_args, expected_cid.as_ref())
+        .await?;
 
     match handle.manifest.capsule_type {
         elastos_common::CapsuleType::Wasm => {}
@@ -260,7 +290,7 @@ async fn load_valid_manifest_if_present(
     }
 
     let data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
-    let manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&data)?;
+    let manifest = elastos_server::bundle_admission::ordinary_manifest(&data)?;
     manifest
         .validate()
         .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
@@ -272,7 +302,8 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
     if !manifest.exists() {
         return Ok(false);
     }
-    let value: serde_json::Value = serde_json::from_slice(&tokio::fs::read(manifest).await?)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&elastos_common::capsule_manifest_file::read(&manifest)?)?;
     if value.get("bus_contract").and_then(|item| item.as_str())
         == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
     {
@@ -285,17 +316,22 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
     )
 }
 
-async fn run_staged_component(capsule_dir: &Path, capsule_args: Vec<String>) -> anyhow::Result<()> {
+async fn run_staged_component(
+    capsule_dir: &Path,
+    capsule_args: Vec<String>,
+    expected_cid: Option<&elastos_bundle_identity::LabCid>,
+) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
     configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
-    let (handle, _) = elastos_server::stage_cmd::run_staged_folder(
+    let (handle, _) = elastos_server::stage_cmd::run_staged_folder_expected(
         &runtime,
         &data_dir,
         capsule_dir,
         capsule_args,
+        expected_cid,
     )
     .await
     .map_err(|error| match error {
@@ -342,6 +378,7 @@ async fn operator_runtime_coords() -> anyhow::Result<crate::runtime_control::Run
 #[cfg(unix)]
 async fn run_microvm_via_operator_runtime(
     manifest: &elastos_common::CapsuleManifest,
+    admitted_cid: &str,
     capsule_args: &[String],
 ) -> anyhow::Result<()> {
     let coords = operator_runtime_coords().await?;
@@ -361,12 +398,16 @@ async fn run_microvm_via_operator_runtime(
         .header("Authorization", format!("Bearer {}", tokens.shell_token))
         .json(&serde_json::json!({
             "name": &manifest.name,
+            "admitted_cid": admitted_cid,
             "config": {},
             "interactive": true,
             "capsule_args": capsule_args,
         }))
         .send()
         .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Launch failed: {}", resp.text().await?);
+    }
     let body: serde_json::Value = resp.json().await?;
     if body.get("status").and_then(|s| s.as_str()) != Some("ok") {
         anyhow::bail!(
@@ -394,6 +435,7 @@ async fn run_microvm_via_operator_runtime(
 #[cfg(windows)]
 async fn run_microvm_via_operator_runtime(
     _manifest: &elastos_common::CapsuleManifest,
+    _admitted_cid: &str,
     _capsule_args: &[String],
 ) -> anyhow::Result<()> {
     Err(elastos_server::supervisor::MicroVmUnavailable.into())
@@ -402,6 +444,21 @@ async fn run_microvm_via_operator_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_rejects_unverifiable_cid_before_fetch() {
+        let error = run_capsule(
+            None,
+            Some("QmYwAPJzv5CZsnAzt8auVZRnGawJ2tPdQZysTmvyM5KqgA".into()),
+            vec![],
+            None,
+            false,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
+    }
 
     #[tokio::test]
     async fn run_refuses_projection_and_arbitrary_native_manifests() {
@@ -443,6 +500,100 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_refuses_unadmitted_data_and_microvm_folders() {
+        use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
+        let _guard = HOME_CMD_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _home = ScopedEnvVar::set("HOME", home.clone());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+        let store = crate::default_data_dir();
+        let trusted = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("config.toml"),
+            format!(
+                "trusted_keys = [\"{}\"]\n",
+                hex::encode(trusted.verifying_key().to_bytes())
+            ),
+        )
+        .unwrap();
+
+        for (kind, role) in [("data", "content"), ("microvm", "app")] {
+            let folder = temp.path().join(kind);
+            std::fs::create_dir(&folder).unwrap();
+            let mut manifest = serde_json::json!({
+                "schema":"elastos.capsule/v1", "version":"0.1.0", "name":"run-fixture",
+                "role":role, "type":kind, "entrypoint":"entry"
+            });
+            for (plant, code) in [
+                (0, "bundle_walk_no_manifest"),
+                (1, "bundle_unsigned"),
+                (2, "bundle_signature_not_accepted"),
+                (3, "bundle_unsigned"),
+                (4, "bundle_requirement_unpinned"),
+            ] {
+                if plant == 4 {
+                    manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+                }
+                if plant > 0 {
+                    std::fs::write(
+                        folder.join("capsule.json"),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    )
+                    .unwrap();
+                    std::fs::write(folder.join("entry"), b"a").unwrap();
+                }
+                match plant {
+                    2 => {
+                        crate::tests::sign_folder(
+                            &store,
+                            &folder,
+                            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+                        );
+                    }
+                    3 => {
+                        crate::tests::sign_folder(&store, &folder, &trusted);
+                        std::fs::write(folder.join("entry"), b"b").unwrap();
+                    }
+                    4 => {
+                        crate::tests::sign_folder(&store, &folder, &trusted);
+                    }
+                    _ => {}
+                }
+                let error = run_capsule(Some(folder.clone()), None, vec![], None, false, vec![])
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains(code),
+                    "{kind} plant {plant}: {error}"
+                );
+            }
+        }
+        // A conflicting host must be refused before checking this unadmitted data folder.
+        let _host =
+            elastos_server::host_lock::acquire_host_process_lock(&store, "update", "offline")
+                .unwrap();
+        let error = run_capsule(
+            Some(temp.path().join("data")),
+            None,
+            vec![],
+            None,
+            false,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another ElastOS host already owns"),
+            "{error}"
+        );
+    }
+
     // A Component requirement with a CID pin needs the staged manifest reader.
     const PINNED: &str = r#"{"schema":"elastos.capsule/v1","name":"pinned-fixture","version":"0.1.0","role":"app","type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@v1","wit_world_sha256":"7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2","execution":"component","projections":["cli"],"entrypoint":"app.wasm","requires":[{"name":"viewer","kind":"capsule","cid":"bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"}]}"#;
 
@@ -468,6 +619,8 @@ mod tests {
         }
 
         let run = production_text(include_str!("run_cmd.rs"));
+        assert_eq!(run.matches("\"admitted_cid\": admitted_cid,").count(), 1);
+        assert!(run.contains("run_microvm_via_operator_runtime(&admitted, admission.cid(),"));
         assert_eq!(run.matches("\"config\": {},").count(), 1, "run config");
         assert_eq!(
             run.matches("\"interactive\": true,").count(),

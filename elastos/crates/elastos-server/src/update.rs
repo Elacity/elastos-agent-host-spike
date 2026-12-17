@@ -3368,6 +3368,204 @@ mod tests {
         }
     }
 
+    fn cutover_fixture() -> (tempfile::TempDir, PathBuf, TrustedSource) {
+        let (fixture, data, binary, mut source) = default_apply_fixture(EMPTY_COMPONENTS);
+        source.installed_version = "3.0.0".into();
+        std::fs::write(&binary, b"#!/bin/sh\nprintf 'elastos 3.0.0\\n'\n").unwrap();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.upsert_source(source.clone());
+        save_trusted_sources(&data, &sources).unwrap();
+        publish_installed_fixture(&data, &binary, &source, EMPTY_COMPONENTS);
+        (fixture, data, source)
+    }
+
+    fn unsigned_envelopes(signed: &[u8]) -> Vec<(Vec<u8>, &'static str)> {
+        use serde_json::{json, Value};
+        let envelope: Value = serde_json::from_slice(signed).unwrap();
+        let payload = &envelope["payload"];
+        let signer = &envelope["signer_did"];
+        [
+            (json!({"payload":payload}), "Missing signer_did in envelope"),
+            (
+                json!({"payload":payload,"signer_did":signer}),
+                "Missing signature in envelope",
+            ),
+            (
+                json!({"payload":payload,"signer_did":signer,"signature":""}),
+                "Invalid Ed25519 signature",
+            ),
+            (payload.clone(), "Missing signer_did in envelope"),
+            (
+                json!({"payload":payload,"signer_did":signer,"signature":"00".repeat(64)}),
+                "Signed envelope signature verification failed",
+            ),
+        ]
+        .into_iter()
+        .map(|(value, reason)| (serde_json::to_vec(&value).unwrap(), reason))
+        .collect()
+    }
+
+    fn old_rollback_head() -> (Vec<u8>, String) {
+        let release = binding_envelope(
+            serde_json::json!({
+                "schema":"elastos.release/v1", "version":"2.0.2", "channel":"stable"
+            }),
+            "elastos.release.v1",
+        );
+        let mut payload = binding_head(&release);
+        payload["version"] = serde_json::json!("2.0.2");
+        (
+            binding_envelope(payload, "elastos.release.head.v1"),
+            raw_cid(&release),
+        )
+    }
+
+    #[tokio::test]
+    async fn unsigned_rollback_heads_fail_explicit_selection() {
+        let (fixture, data, _) = cutover_fixture();
+        let before = installer::files(fixture.path(), false);
+        for (head, reason) in unsigned_envelopes(&old_rollback_head().0) {
+            let head_cid = raw_cid(&head);
+            let fetch: FetchFn = Box::new(move |cid| {
+                assert_eq!(cid, raw_cid(&head), "only the head may be fetched");
+                let bytes = head.clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let err = run_update_for_data_dir(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(head_cid),
+                "3.0.0",
+                true,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().starts_with(reason), "{err:#}");
+            assert_eq!(installer::files(fixture.path(), false), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn unsigned_rollback_heads_fail_carrier_discovery() {
+        use tokio::io::AsyncBufReadExt;
+        let (fixture, _, source) = cutover_fixture();
+        let before = installer::files(fixture.path(), false);
+        let (signed, release_cid) = old_rollback_head();
+        let heads = unsigned_envelopes(&signed);
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .alpns(vec![b"elastos/carrier/1".to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let address = crate::carrier::tests::wait_for_direct_endpoint_addr(&server).await;
+        let serve = async {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            for (head, _) in &heads {
+                for op in ["release_head", "content_fetch"] {
+                    let (mut send, recv) = conn.accept_bi().await.unwrap();
+                    let mut line = String::new();
+                    tokio::io::BufReader::new(recv)
+                        .read_line(&mut line)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["op"], op);
+                    if op == "release_head" {
+                        let reply = serde_json::json!({"ok":true,"release":{
+                            "head_cid":raw_cid(head),"release_cid":release_cid}});
+                        send.write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    } else {
+                        assert_eq!(request["cid"], raw_cid(head));
+                        send.write_all(&(head.len() as u64).to_be_bytes())
+                            .await
+                            .unwrap();
+                        send.write_all(head).await.unwrap();
+                    }
+                    send.finish().unwrap();
+                }
+            }
+            conn.closed().await;
+        };
+        let check = async {
+            let client = crate::carrier::CarrierClient::connect_endpoint_addr(address, 15)
+                .await
+                .unwrap();
+            for (_, reason) in &heads {
+                let err = discover_carrier_release_head(&client, &source)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().starts_with(reason), "{err:#}");
+                assert_eq!(installer::files(fixture.path(), false), before);
+            }
+            client.close().await;
+        };
+        tokio::join!(serve, check);
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn unsigned_rollback_release_stops_before_artifacts_even_with_a_signed_head() {
+        let (fixture, data, source) = cutover_fixture();
+        let before = installer::files(fixture.path(), false);
+        let old = published_release_with_version(b"older runtime", EMPTY_COMPONENTS, None, "2.0.2");
+        let signed: serde_json::Value =
+            serde_json::from_slice(&old.content[&old.head_cid]).unwrap();
+        let cid = signed["payload"]["latest_release_cid"].as_str().unwrap();
+        for (release, reason) in unsigned_envelopes(&old.content[cid]) {
+            let mut payload = binding_head(&release);
+            payload["version"] = serde_json::json!("2.0.2");
+            let bytes = binding_envelope(payload, "elastos.release.head.v1");
+            let head = verify_release_envelope(
+                &bytes,
+                "elastos.release.head.v1",
+                &source.publisher_dids[0],
+            )
+            .unwrap();
+            let cid = raw_cid(&release);
+            let fetch: FetchFn = Box::new(move |requested| {
+                assert_eq!(
+                    requested,
+                    raw_cid(&release),
+                    "only the release may be fetched"
+                );
+                let bytes = release.clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let err = run_upgrade_from_head(
+                &fetch,
+                &head,
+                &bytes,
+                Some(&raw_cid(&bytes)),
+                "2.0.2",
+                &cid,
+                None,
+                "3.0.0",
+                &source,
+                &data,
+                false,
+                true,
+                true,
+                "rollback (--rollback-to)",
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().starts_with(reason), "{err:#}");
+            assert_eq!(installer::files(fixture.path(), false), before);
+        }
+    }
+
     #[tokio::test]
     async fn older_signed_release_needs_explicit_rollback() {
         let release = binding_envelope(

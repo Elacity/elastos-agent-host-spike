@@ -277,6 +277,7 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 
 /// Capture only identities whose bytes this process admitted. Alias links may
 /// select the verified target; changed target bytes require another admission.
+#[cfg(test)]
 pub(crate) fn verified_seed_identity(
     rootfs: &Path,
     platform: &str,
@@ -284,28 +285,47 @@ pub(crate) fn verified_seed_identity(
     verified_seed_identity_in(verified_sets(), rootfs, platform)
 }
 
+#[cfg(test)]
 fn verified_seed_identity_in(
     cache: &Mutex<VecDeque<VerifiedSet>>,
     rootfs: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
+    Ok(verified_launch_image_in(cache, rootfs, platform)?.0)
+}
+
+pub(crate) fn verified_launch_image(
+    rootfs: &Path,
+    platform: &str,
+) -> anyhow::Result<super::VerifiedBrowserImage> {
+    verified_launch_image_in(verified_sets(), rootfs, platform)
+}
+
+fn verified_launch_image_in(
+    cache: &Mutex<VecDeque<VerifiedSet>>,
+    rootfs: &Path,
+    platform: &str,
+) -> anyhow::Result<super::VerifiedBrowserImage> {
     let identity = BrowserVmSeedIdentity::read(rootfs)?;
     let keys = cache
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .iter()
-        .filter(|entry| entry.verification.result.get().is_some_and(Result::is_ok))
-        .map(|entry| entry.key.clone())
+        .filter(|e| e.key.platform == platform && e.key.identities[1].1 == identity.target)
+        .filter_map(|e| {
+            let hashes = e.verification.result.get()?.as_ref().ok()?;
+            Some((e.key.clone(), hashes.clone()))
+        })
         .collect::<Vec<_>>();
-    ensure!(
-        keys.iter().any(|key| {
-            key.platform == platform
-                && key.identities[1].1 == identity.target
-                && image_identities(&key.paths).is_ok_and(|current| current == key.identities)
-        }),
-        "Browser rootfs seed has no current Runtime admission; retry Browser open"
-    );
-    Ok(identity)
+    let mut current = keys.into_iter().filter_map(|(key, hashes)| {
+        (image_identities(&key.paths).ok()? == key.identities).then_some(hashes)
+    });
+    let hashes = current
+        .next()
+        .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
+    ensure!(current.all(|h| h == hashes), "Conflicting VM images");
+    let [_, kernel, initrd] = hashes;
+    Ok((identity, [kernel, initrd]))
 }
 
 fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, FileIdentity)>> {
@@ -697,20 +717,11 @@ fn verify_legacy_with_cancel(
     // Existing source-home installations own these paths. Verify their bytes and
     // receipt in place; setup acquisition neither copies nor rewrites them.
     let image_aliases = aliases(platform);
-    let mut kernel = data.join(image_aliases[2].0);
-    if platform.starts_with("linux-")
-        && matches!(fs::symlink_metadata(&kernel), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-    {
-        // Source Home staged the guest kernel here before release image aliases.
-        // The receipt must still bind its bytes; an existing Browser alias wins,
-        // including a broken or corrupt alias that requires repair.
-        kernel = data.join("bin/vmlinux");
-    }
     let paths = [
         data.join(image_aliases[1].0),
         data.join(image_aliases[0].0),
-        kernel,
-        data.join(image_aliases[3].0),
+        elastos_common::browser_vm_seed::boot_path(data, platform, "vmlinux"),
+        elastos_common::browser_vm_seed::boot_path(data, platform, "initrd"),
     ];
     verify_cached_payload(&paths, platform, "legacy", cancelled, || verify_payload_paths_with_cancel(&paths, platform, cancelled))
         .map(|_| ())
@@ -2984,6 +2995,9 @@ JSON
                 fs::remove_file(data.join("browser-vm/vmlinux")).unwrap();
                 fs::write(data.join("bin/vmlinux"), b"kernel").unwrap();
                 verify_legacy_or_missing_release(data, platform).unwrap();
+                fs::rename(data.join("browser-vm/initrd"), data.join("bin/initrd")).unwrap();
+                verify_legacy_or_missing_release(data, platform).unwrap();
+                fs::rename(data.join("bin/initrd"), data.join("browser-vm/initrd")).unwrap();
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(
                     source.join("missing-kernel"),
@@ -3602,6 +3616,19 @@ JSON
                 verify_payload_paths(&paths, platform)
             })
             .unwrap();
+            let prepend = |result| {
+                let verification = Arc::new(ImageVerification::default());
+                verification.result.set(result).unwrap();
+                let mut entries = cache.lock().unwrap();
+                let key = entries[0].key.clone();
+                entries.push_front(VerifiedSet { key, verification });
+            };
+            prepend(Err((false, "failed".into())));
+            let select = || verified_launch_image_in(&cache, &alias, platform);
+            assert_eq!(select().unwrap().1, [sha(b"kernel"), sha(b"initrd")]);
+            prepend(Ok(Default::default()));
+            assert!(select().is_err());
+            cache.lock().unwrap().pop_front();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
             wait_for_later_ctime(std::slice::from_ref(&alias));

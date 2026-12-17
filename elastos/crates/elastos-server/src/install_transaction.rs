@@ -187,6 +187,26 @@ pub(crate) struct RestartRecord {
     pub process_start: Option<String>,
 }
 
+/// Conditions that can clear as the previous controller finishes a restart.
+#[derive(Debug)]
+pub(crate) enum WriterUnavailable {
+    #[cfg(unix)]
+    Busy,
+    PendingRecovery,
+}
+
+impl std::fmt::Display for WriterUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Busy => f.write_str("another writer owns the installation lock"),
+            Self::PendingRecovery => f.write_str(
+                "A signed update requires recovery; preserve its release files and support.",
+            ),
+        }
+    }
+}
+
 /// Serializes installation writers at an absolute, resolved binary parent.
 /// Writers resolve the parent once and use the same path for their destinations.
 /// The lock path stays in place after the guard releases the flock and closes its file.
@@ -199,6 +219,16 @@ pub(crate) struct InstallationGuard {
 impl InstallationGuard {
     #[cfg(unix)]
     pub(crate) fn acquire(binary_parent: &Path) -> anyhow::Result<Self> {
+        Self::acquire_with_busy(binary_parent, |_| InstallationLockBusy.into())
+    }
+
+    // Home repair waits on a typed lock race. Archive publication also needs
+    // the original WouldBlock error when its deadline expires.
+    #[cfg(unix)]
+    fn acquire_with_busy(
+        binary_parent: &Path,
+        busy: fn(std::io::Error) -> anyhow::Error,
+    ) -> anyhow::Result<Self> {
         if !binary_parent.is_absolute() {
             bail!("installation binary parent must be an absolute existing path");
         }
@@ -213,15 +243,13 @@ impl InstallationGuard {
             .open(&lock_path)
             .context("open installation lock")?;
         check_file(&lock, &lock_path, true)?;
-        let lock = match crate::host_lock::FileLock::try_exclusive(lock) {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return Err(InstallationLockBusy.into());
+        let lock = crate::host_lock::FileLock::try_exclusive(lock).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                busy(err)
+            } else {
+                anyhow::Error::new(err).context("lock installation")
             }
-            Err(error) => {
-                return Err(error).context("installation lock could not be acquired");
-            }
-        };
+        })?;
         Ok(Self {
             _lock: lock,
             binary_parent: binary_parent.to_path_buf(),
@@ -350,11 +378,14 @@ pub(crate) fn acquire_installed_writer(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    #[cfg(unix)]
+    let guard = InstallationGuard::acquire_with_busy(&parent, |err| {
+        anyhow::Error::new(err).context(WriterUnavailable::Busy)
+    })?;
+    #[cfg(windows)]
     let guard = InstallationGuard::acquire(&parent)?;
     match fs::symlink_metadata(parent.join(JOURNAL)) {
-        Ok(_) => {
-            bail!("A signed update requires recovery; preserve its release files and support.")
-        }
+        Ok(_) => bail!(WriterUnavailable::PendingRecovery),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -466,13 +497,15 @@ impl SupportActivation<'_> {
 }
 
 impl InstallTransaction {
+    pub(crate) fn pending_recovery_path(binary: &Path) -> Option<PathBuf> {
+        Some(binary.parent()?.join(JOURNAL))
+    }
+
     pub(crate) fn has_pending_recovery(binary: &Path) -> bool {
-        binary
-            .parent()
-            .is_some_and(|parent| match fs::symlink_metadata(parent.join(JOURNAL)) {
-                Ok(_) => true,
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            })
+        Self::pending_recovery_path(binary).is_some_and(|path| match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
     }
     pub(crate) fn acquire(data_dir: &Path, binary: &Path) -> anyhow::Result<Self> {
         if !data_dir.is_absolute() || !binary.is_absolute() {

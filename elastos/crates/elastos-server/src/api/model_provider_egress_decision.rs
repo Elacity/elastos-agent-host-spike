@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use super::model_provider_config::archive_hosted_egress_decision;
 use super::model_provider_config::{
     load_hosted_validate_fixtures, load_model_provider_operator_offers,
@@ -29,11 +29,11 @@ static DECISION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TRANSITION_GATES: OnceLock<super::model_provider_config::HostedHomeGates> = OnceLock::new();
 
 pub(super) struct ActiveDecision {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub id: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub owner_proof_binding_id: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub expires_at_ms: u64,
 }
 
@@ -115,7 +115,7 @@ pub(super) struct HostedRouteSummary {
     expires_at: u64,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[derive(Serialize)]
 pub(super) struct StagedConnectionSummary {
     id: String,
@@ -123,7 +123,7 @@ pub(super) struct StagedConnectionSummary {
     status: &'static str,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(super) fn staged_connections(data_dir: &Path) -> anyhow::Result<Vec<StagedConnectionSummary>> {
     let now = now_ms()?;
     let file = read(data_dir)?;
@@ -236,7 +236,7 @@ fn validate_scope(scope: &EgressScope) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn archive_expired(data_dir: &Path, file: &mut DecisionFile, now: u64) -> anyhow::Result<()> {
     let expired = file
         .decisions
@@ -258,7 +258,7 @@ fn archive_expired(data_dir: &Path, file: &mut DecisionFile, now: u64) -> anyhow
     Ok(())
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(super) fn request(
     data_dir: &Path,
     scope: &EgressScope,
@@ -324,7 +324,7 @@ fn validate_connection(scope: &EgressScope, connection: &ConnectionScope) -> any
     Ok(())
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(super) fn request_connection(
     data_dir: &Path,
     scope: &EgressScope,
@@ -612,7 +612,7 @@ pub(super) fn realtime_signature(data_dir: &Path) -> anyhow::Result<Vec<String>>
 }
 
 /// Ids of decisions that still carry authority; grants of any other decision are dead.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn approved_ids(data_dir: &Path) -> anyhow::Result<std::collections::HashSet<String>> {
     let file = read(data_dir)?;
     let now = now_ms()?;
@@ -659,11 +659,11 @@ pub(super) fn active(
         "hosted egress owner unavailable"
     );
     Ok(ActiveDecision {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         id: decision.id.clone(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         owner_proof_binding_id: owner.to_string(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         expires_at_ms: decision.expires_at_ms,
     })
 }
@@ -704,16 +704,16 @@ pub(super) fn active_connection(
         "hosted egress owner unavailable"
     );
     Ok(ActiveDecision {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         id: decision.id.clone(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         owner_proof_binding_id: owner.to_string(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         expires_at_ms: decision.expires_at_ms,
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(super) fn connection_state(
     data_dir: &Path,
     scope: &EgressScope,
@@ -738,7 +738,7 @@ pub(super) fn connection_state(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn refusal_state(
     data_dir: &Path,
     scope: &EgressScope,

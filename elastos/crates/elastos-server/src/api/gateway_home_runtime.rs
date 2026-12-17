@@ -132,22 +132,26 @@ pub(super) async fn home_launch(
         .await
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
+    let mut local_frame = false;
     if target_summary.is_none() || installed_target {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let required = target_summary.is_none() && !installed_target;
-        ensure_home_target_package(&state.data_dir, target, required)
-            .await
-            .map_err(home_launch_package_refusal)?;
-        target_summary = {
-            let data = state.data_dir.clone();
-            let target = target.to_string();
-            let platform = platform.to_string();
-            blocking_capsule_inventory(move || {
-                home_launch_target_for_platform(&data, &target, &platform)
-            })
-            .await
-        };
+        match ensure_home_target_package(&state.data_dir, target, required).await {
+            Ok(()) => {
+                let data = state.data_dir.clone();
+                let target = target.to_string();
+                let platform = platform.to_string();
+                target_summary = blocking_capsule_inventory(move || {
+                    home_launch_target_for_platform(&data, &target, &platform)
+                })
+                .await;
+            }
+            Err(err) if runtime_owns_local_frame(target_summary.as_ref(), &err) => {
+                local_frame = true;
+            }
+            Err(err) => return Err(home_target_package_error(err)),
+        }
     }
 
     let Some(target_summary) = target_summary else {
@@ -162,7 +166,7 @@ pub(super) async fn home_launch(
             crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
-            .map_err(home_launch_package_refusal)?;
+            .map_err(home_target_package_error)?;
     }
 
     // Launch is the authenticated mutation boundary for state that used to
@@ -217,13 +221,20 @@ pub(super) async fn home_launch(
         }
     }
 
-    let launch = launch_runtime_backed_home_target(
-        &state.data_dir,
-        target_summary.target.as_str(),
-        &context,
-        document.as_ref(),
-    )
-    .await;
+    let launch = if local_frame {
+        // Runtime checks the walked component's signature, requirements and
+        // install CID. Its refusal is a failed launch with an empty route.
+        launch_runtime_home_target(&state.data_dir, target, &context, document.as_ref(), true).await
+    } else {
+        launch_runtime_backed_home_target(
+            &state.data_dir,
+            target_summary.target.as_str(),
+            &context,
+            document.as_ref(),
+        )
+        .await
+        .map_err(home_package_error)?
+    };
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -601,20 +612,47 @@ pub(super) fn apply_room_access(
     summary.browser_access_block_reason = access.block_reason;
 }
 
+pub(super) fn runtime_owns_local_frame(
+    summary: Option<&HomeTargetSummary>,
+    err: &anyhow::Error,
+) -> bool {
+    let Some(target) = summary else { return false };
+    target.attach_kind == "component"
+        && target.role == CapsuleRole::App
+        && target.viewer.is_none()
+        && target.route.is_empty()
+        && err
+            .downcast_ref::<crate::setup::CapsuleAdmissionRefused>()
+            .and_then(|refusal| refusal.0.downcast_ref::<crate::setup::LocalCapsuleOnly>())
+            .is_some_and(|local| local.0 == target.target)
+}
+
 pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
     document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
-) -> Option<GatewayRuntimeLaunchOutcome> {
+) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
-        return Some(GatewayRuntimeLaunchOutcome {
+        if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+            return Err(err);
+        }
+        return Ok(Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
             capsule_id: None,
-            detail: Some(err),
-        });
+            detail: Some(format!("{err:#}")),
+        }));
     }
+    Ok(launch_runtime_home_target(data_dir, target, context, document_uri, false).await)
+}
 
+async fn launch_runtime_home_target(
+    data_dir: &FsPath,
+    target: &str,
+    context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    local_frame: bool,
+) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".into(),
@@ -623,6 +661,15 @@ pub(super) async fn launch_runtime_backed_home_target(
         });
     };
     let Some(manifest) = crate::api::capsule_inventory::load_capsule_manifest(&capsule_dir, target)
+        .filter(|manifest| {
+            !local_frame
+                || (manifest.role == CapsuleRole::App
+                    && manifest.capsule_type == CapsuleType::Wasm
+                    && crate::api::browser_capsules::is_typed_frame_contract(
+                        manifest.runtime_abi.as_ref(),
+                        manifest.bus_contract.as_deref(),
+                    ))
+        })
     else {
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".into(),
@@ -1234,19 +1281,47 @@ async fn stop_answer(response: reqwest::Response) -> anyhow::Result<RuntimeAgent
     })
 }
 
-async fn ensure_home_target_package(
+fn home_package_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "capsule_admission_refused",
+                "error": format!("{err:#}"),
+            })),
+        );
+    }
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({ "error": format!("{err:#}") })),
+    )
+}
+
+fn home_target_package_error(error: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    if error.is::<crate::setup::CapsuleAdmissionRefused>() {
+        home_package_error(error)
+    } else {
+        home_launch_package_refusal(format!("{error:#}"))
+    }
+}
+
+pub(super) async fn ensure_home_target_package(
     data_dir: &FsPath,
     target: &str,
     required: bool,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
-        return Ok(());
+        return crate::setup::verify_installed_launch_closure(data_dir, target)
+            .await
+            .map_err(crate::setup::capsule_admission_error);
     }
 
     crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)
         .await
         .map(|_| ())
-        .map_err(|err| format!("Home target package materialization failed: {err}"))
+        .context("Home target package materialization failed")
 }
 
 pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSummary {
@@ -2791,11 +2866,13 @@ mod tests {
     /// launch and nothing is started or written for one. (There is no
     /// control here: the same capsule without the pin would start a real
     /// Runtime from this test.)
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pinned_manifest_gets_no_runtime_launch_from_home() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true").unwrap();
         write_fixture_capsule(&data_dir.join("capsules"), PINNED_MANIFEST);
         std::fs::write(
             data_dir.join("components.json"),
@@ -2823,13 +2900,70 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .is_none()
         );
-        let outcome =
-            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None).await;
+        let outcome = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
+            .await
+            .unwrap();
         let outcome = outcome.expect("a named launch refusal");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
         assert!(!crate::runtime_control::home_runtime_coord_path(data_dir).exists());
         assert!(!data_dir.join("managed-runtimes").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn optional_home_package_requires_release_or_explicit_source_home() {
+        let data = tempfile::tempdir().unwrap();
+        assert!(ensure_home_target_package(data.path(), "fixture", false)
+            .await
+            .is_err());
+        std::fs::write(data.path().join("config.toml"), "dev_mode = true").unwrap();
+        assert!(ensure_home_target_package(data.path(), "fixture", false)
+            .await
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn optional_home_package_stays_bound_to_the_signed_manifest() {
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "fixture",
+                "version": "0.1.0",
+                "role": "app",
+                "type": "data",
+                "entrypoint": "index.html"
+            }),
+            &[("index.html", b"<!doctype html>")],
+        );
+        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "fixture", archive,
+        );
+        ensure_home_target_package(&home.data, "fixture", false)
+            .await
+            .unwrap();
+        assert!(ensure_home_target_package(&home.data, "unlisted", false)
+            .await
+            .is_err());
+
+        let path = home.data.join("components.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for row in manifest["external"]["fixture"]["platforms"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            row.as_object_mut().unwrap().retain(|key, _| key != "cid");
+        }
+        std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!crate::setup::capsule_component_has_release_identity(
+            &home.data, "fixture"
+        ));
+        assert!(ensure_home_target_package(&home.data, "fixture", false)
+            .await
+            .is_err());
     }
 
     #[test]
@@ -2846,10 +2980,12 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_shell_metadata_refuses_generic_home_launch_before_runtime_start() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true").unwrap();
         let capsule_dir = data_dir.join("capsules/shell");
         std::fs::create_dir_all(&capsule_dir).unwrap();
         std::fs::write(
@@ -2875,6 +3011,7 @@ mod tests {
         );
         let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(outcome.status, "failed");
         assert!(outcome.capsule_id.is_none());

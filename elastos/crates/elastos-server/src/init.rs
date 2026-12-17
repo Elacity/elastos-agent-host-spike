@@ -1,6 +1,6 @@
 //! Capsule scaffolding commands (`elastos init`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const BUS_V2_WIT: &str = include_str!("../../../wit-bus-v2/elastos-bus-v2.wit");
 
@@ -54,26 +54,7 @@ fn content_manifest(name: &str) -> serde_json::Value {
         "role": "content",
         "type": "data",
         "entrypoint": "README.md",
-        "viewer": "documents",
-        "interfaces": [{
-            "id": format!("{}.content", name),
-            "version": "1.0.0",
-            "description": format!("{} documents", name),
-            "methods": [{
-                "id": "document.open",
-                "description": "Open these documents",
-                "risk": "launch",
-                "approval": "runtime_policy",
-                "audit": "event",
-                "resource": "elastos://documents/document",
-                "operation": "open",
-                "output_schema": {
-                    "schema": "elastos.documents.content-opened/v1",
-                    "content_type": "text/markdown",
-                    "viewer": "documents"
-                }
-            }]
-        }]
+        "viewer": "documents"
     })
 }
 
@@ -276,8 +257,13 @@ export!(Capsule);
 
 /// Scaffold a content capsule containing Markdown documents.
 pub fn init_content_capsule(name: &str) -> anyhow::Result<()> {
+    init_content_capsule_in(Path::new("."), name)
+}
+
+/// Scaffold content in an explicit parent directory.
+pub fn init_content_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> {
     validate_capsule_name(name)?;
-    let dir = PathBuf::from(name);
+    let dir = parent.join(name);
     if dir.exists() {
         anyhow::bail!("Directory '{}' already exists", name);
     }
@@ -633,6 +619,7 @@ mod tests {
         manifest.validate().unwrap();
         assert_eq!(value["entrypoint"], "README.md");
         assert_eq!(value["viewer"], "documents");
+        assert_eq!(manifest.active_fields(), vec!["viewer"]);
     }
 
     #[test]
