@@ -53,7 +53,7 @@ pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TE
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
-const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &["shell"];
+const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &[];
 
 #[cfg(any(unix, test))]
 enum ManagedRuntimeStart {
@@ -1455,8 +1455,6 @@ async fn ensure_managed_runtime(
     }
 
     // 2. Check that the minimal host provider binaries exist.
-    //    Native chat needs: localhost-provider (storage), shell (capability approval),
-    //    and did-provider (identity). These are provisioned by `elastos setup`.
     //    components.json alone is not sufficient — it's written by install.sh before
     //    any provider binaries are installed.
     let mut missing: Vec<&str> = Vec::new();
@@ -1509,7 +1507,6 @@ async fn ensure_managed_runtime(
         .arg("--addr")
         .arg(&managed_addr)
         .env("ELASTOS_POLICY_FILE", &policy_path)
-        .env("ELASTOS_SHELL_MODE", "agent")
         .env("ELASTOS_RUNTIME_KIND", runtime_kind)
         .env("ELASTOS_RUNTIME_BINARY_SHA256", &binary_sha256)
         .env("ELASTOS_RUNTIME_POLICY_SHA256", &policy_sha256)
@@ -1668,7 +1665,7 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
     let fixture = crate::installed_release::tests::Fixture::new();
     fixture.substitute_runtime();
     let bins = tempfile::tempdir().unwrap();
-    for name in ["localhost-provider", "did-provider", "shell"] {
+    for name in ["localhost-provider", "did-provider"] {
         let path = bins.path().join(name);
         std::fs::write(&path, b"provider").unwrap();
         let key = format!(
@@ -2361,10 +2358,11 @@ mod tests {
                 Some(child_binary)
             );
         }
-        let shell_binary = child_data_dir.join("bin").join("shell");
+        let parent_data_dir = tmp.path();
+        let shell_binary = parent_data_dir.join("bin/shell");
         assert_eq!(std::fs::read(&shell_binary).unwrap(), b"shell-binary");
         crate::binaries::verify_component_binary_with_data_dir(
-            &child_data_dir,
+            parent_data_dir,
             "shell",
             &shell_binary,
         )
@@ -2565,7 +2563,14 @@ mod tests {
     #[test]
     fn signed_home_child_starts_localhost_provider_and_did_provider() {
         let parent = sign_managed_provider_home();
+        assert!(parent.data.join("bin/shell").is_file());
         let child = sync_managed_child(&parent.data);
+        assert!(!child.join("bin/shell").exists());
+        // A previous Home can leave a helper in the child as well.
+        let leftover = child.join("bin/shell");
+        std::fs::write(&leftover, b"old helper").unwrap();
+        assert_eq!(sync_managed_child(&parent.data), child);
+        assert_eq!(std::fs::read(leftover).unwrap(), b"old helper");
         for name in ["localhost-provider", "did-provider"] {
             let child_sum = start_signed_provider(&child, name);
             let parent_sum = start_signed_provider(&parent.data, name);
@@ -2589,7 +2594,7 @@ mod tests {
             0o600
         );
         assert_eq!(projected_mode(head.parent().unwrap()), 0o700);
-        for name in ["localhost-provider", "did-provider", "shell"] {
+        for name in ["localhost-provider", "did-provider"] {
             assert_eq!(
                 projected_mode(&child.join("bin").join(name)),
                 0o755,
@@ -3052,17 +3057,31 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn subordinate_managed_runtime_requires_verified_parent_provider_binary() {
+    fn managed_home_sync_succeeds_without_shell_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
         write_managed_runtime_parent_support_artifacts(tmp.path());
         std::fs::remove_file(tmp.path().join("bin/shell")).unwrap();
 
+        let result = sync_managed_runtime_child_components_manifest(tmp.path(), &home);
+        assert!(matches!(result, Ok(())), "{result:?}");
+        let child = managed_runtime_child_data_dir(&home);
+        assert!(!child.join("bin/shell").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subordinate_managed_runtime_requires_verified_parent_provider_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
+        write_managed_runtime_parent_support_artifacts(tmp.path());
+        std::fs::remove_file(tmp.path().join("bin/did-provider")).unwrap();
+
         let error = sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap_err();
 
         assert!(error
             .to_string()
-            .contains("managed home runtime requires verified 'shell' install"));
+            .contains("managed home runtime requires verified 'did-provider' install"));
     }
 
     #[test]

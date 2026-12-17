@@ -2219,7 +2219,6 @@ fn web_preview_url(
 
 /// Serve a web capsule (or data capsule with viewer) with full runtime infrastructure.
 ///
-/// Sets up sessions, shell, storage providers, and the API server.
 /// Used by both `Commands::Run` (for data capsules) and `Commands::Serve` (for web capsules).
 async fn serve_web_capsule(
     runtime: Runtime,
@@ -2250,11 +2249,6 @@ async fn serve_web_capsule(
             }
         });
 
-        // Create sessions
-        let shell_session = infra
-            .session_registry
-            .create_session(session::SessionType::Shell, None)
-            .await;
         let app_session = infra
             .session_registry
             .create_session(session::SessionType::Capsule, None)
@@ -2270,40 +2264,6 @@ async fn serve_web_capsule(
                 s.owner = Some(stable_owner);
             })
             .await;
-
-        // Spawn shell capsule (decision engine for capability requests)
-        let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
-            let prepared = elastos_server::setup::verify_installed_component_start(
-                &elastos_server::sources::default_data_dir(),
-                "shell",
-                &shell_path,
-            )?;
-            let api_url = format!("http://{}", addr);
-            let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
-                prepared.exec_path(),
-                &api_url,
-                &shell_session.token,
-                std::env::var("ELASTOS_SHELL_MODE").ok(),
-            );
-            prepared.attach_tokio(&mut command, false)?;
-            match command.spawn() {
-                Ok(child) => {
-                    tracing::info!(
-                        "Spawned shell capsule (PID {}, mode={})",
-                        child.id().unwrap_or(0),
-                        shell_mode
-                    );
-                    Some(child)
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to spawn shell capsule: {}", e);
-                    None
-                }
-            }
-        } else {
-            tracing::info!("Shell capsule not found, skipping spawn");
-            None
-        };
 
         let capsule_name = manifest.name.as_str();
         let local_url = format!("http://{}", addr);

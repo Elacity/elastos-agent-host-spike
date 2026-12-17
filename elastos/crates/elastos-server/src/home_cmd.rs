@@ -50,7 +50,6 @@ const COMPONENTS: &[(&str, &str)] = &[
     ("ipfs-provider", "provider"),
     ("site-provider", "provider"),
     ("tunnel-provider", "provider"),
-    ("shell", "system capsule"),
     ("cloudflared", "external"),
     ("kubo", "external"),
     ("crosvm", "external"),
@@ -81,11 +80,6 @@ const PLATFORM_LAYERS: &[(&str, &str)] = &[
 ];
 
 const SYSTEM_SERVICES: &[SystemServiceSpec] = &[
-    SystemServiceSpec {
-        name: "Home Session",
-        role: "Keeps Home persistent while launched apps return back here when they exit.",
-        backing: &["shell"],
-    },
     SystemServiceSpec {
         name: "Local World",
         role: "Provides rooted localhost:// spaces such as Users, UsersAI, and Public.",

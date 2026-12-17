@@ -543,17 +543,6 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/main.rs",
-            function: "serve_web_capsule",
-            call: "spawn()",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
             file: "elastos-server/src/page_launch.rs",
             function: "start_and_fill",
             call: "bundle start",
@@ -948,17 +937,6 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
-            function: "run_serve",
-            call: "spawn()",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/serve_cmd.rs",
             function: "load_serve_microvm",
             call: "provider.load",
             class: "n/a",
@@ -977,17 +955,6 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "signed-capsule-folder",
             verified_when: "at-every-start",
             evidence: [".start(", "&handle)"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/serve_cmd.rs",
-            function: "shell_capsule_command",
-            call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new", "(shell_path)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1572,22 +1539,6 @@ struct Handoff {
 
 fn handoffs() -> Vec<Handoff> {
     vec![
-        Handoff {
-            file: "elastos-server/src/serve_cmd.rs",
-            function: "shell_capsule_command",
-            call: "command",
-            caller_file: "elastos-server/src/serve_cmd.rs",
-            caller_function: "run_serve",
-            check: ["verify_installed_", "component_start("].concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/serve_cmd.rs",
-            function: "shell_capsule_command",
-            call: "command",
-            caller_file: "elastos-server/src/main.rs",
-            caller_function: "serve_web_capsule",
-            check: ["verify_installed_", "component_start("].concat(),
-        },
         Handoff {
             file: "elastos-server/src/server_infra.rs",
             function: "spawn_browser_local_exit",
@@ -2382,15 +2333,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    // Main's 139 columns plus the two signed folder rows this slice adds.
-    assert_eq!(columns.len(), 141);
+    // Retiring the helper removes one command and two signed starts.
+    assert_eq!(columns.len(), 138);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&68));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&21));
+    assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2400,13 +2351,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&27));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("none"), Some(&26));
+        assert_eq!(roots.get("release-signature"), Some(&49));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&37));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("none"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&39));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2421,22 +2372,21 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&88));
+    assert_eq!(times.get("at-every-start"), Some(&86));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&78));
+        assert_eq!(times.get("at-every-start"), Some(&76));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    // Main's 34 never rows, minus the seven this slice moved to at-every-start.
-    assert_eq!(times.get("never"), Some(&27));
+    assert_eq!(times.get("never"), Some(&26));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 16);
+    assert_eq!(to_gate, 15);
     #[cfg(windows)]
-    assert_eq!(to_gate, 21);
+    assert_eq!(to_gate, 20);
 }
 
 #[test]
@@ -2483,13 +2433,11 @@ fn installed_component_start_callers_keep_the_signed_gate() {
     );
     for (file, function) in [
         ("elastos-server/src/home_cmd.rs", "run_home_cli_renderer"),
-        ("elastos-server/src/main.rs", "serve_web_capsule"),
         (
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
         ),
         ("elastos-server/src/publish.rs", "start"),
-        ("elastos-server/src/serve_cmd.rs", "run_serve"),
         (
             "elastos-server/src/setup/browser_config.rs",
             "native_host_available",
