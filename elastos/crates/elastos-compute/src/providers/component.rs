@@ -103,11 +103,14 @@ const V2_TEST_EPOCH_TICKS: u64 = 30;
 const ENDING_EPOCH_DEADLINE: &str = "epoch-deadline";
 /// The named ending of a run whose spent fuel added up to the tick budget.
 const ENDING_EXECUTION_BOUND: &str = "execution-bound";
-/// How many v2 guests may run at once. The refusal names this cap.
-#[cfg(test)]
-const V2_RESIDENT_CAP: usize = 2;
-#[cfg(not(test))]
-const V2_RESIDENT_CAP: usize = 8;
+/// How many v2 guests may run at once. One shell plus migrated apps used to
+/// fill 8. Sixteen covers that set and leaves headroom. The refusal names
+/// this cap. A test that needs a smaller ceiling sets it on the provider.
+const V2_RESIDENT_CAP_PRODUCTION: usize = 16;
+
+fn v2_resident_start_refused(running: usize, cap: usize) -> bool {
+    running >= cap
+}
 /// The named ending of a run that used up its fuel.
 const ENDING_FUEL_EXHAUSTED: &str = "fuel-exhausted";
 /// The named ending of a run that a stop request ended.
@@ -647,6 +650,8 @@ pub struct ComponentProvider {
     revoke_gate: Mutex<Option<Arc<TestGate>>>,
     bridge_principals: Arc<RwLock<HashMap<CapsuleId, Option<String>>>>,
     host_state: Arc<HostState>,
+    /// How many v2 guests may run at once. `new` uses the production ceiling.
+    v2_resident_cap: usize,
     /// Test only: a frame read waits this long instead of the route deadline.
     #[cfg(test)]
     frame_read_bound: Mutex<Option<Duration>>,
@@ -697,6 +702,7 @@ impl ComponentProvider {
             revoke_gate: Mutex::new(None),
             bridge_principals: Arc::new(RwLock::new(HashMap::new())),
             host_state,
+            v2_resident_cap: V2_RESIDENT_CAP_PRODUCTION,
             #[cfg(test)]
             frame_read_bound: Mutex::new(None),
             read_budget: super::bus2_stream::ReadBudget::new(),
@@ -710,6 +716,13 @@ impl ComponentProvider {
             #[cfg(test)]
             threads_live: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// A test ceiling. Production `new` stays on [`V2_RESIDENT_CAP_PRODUCTION`].
+    #[cfg(test)]
+    fn with_resident_cap(mut self, cap: usize) -> Self {
+        self.v2_resident_cap = cap;
+        self
     }
 
     pub fn set_bus_hostcall(&self, hostcall: BridgeHostcall) {
@@ -1530,10 +1543,9 @@ impl ComponentProvider {
         let frames = self.host_state.frames.clone();
         let mut entries = self.instances.write().await;
         let running = entries.values().filter(|item| v2_slot(item)).count();
-        if running >= V2_RESIDENT_CAP {
-            return Err(ElastosError::Compute(format!(
-                "v2 resident cap {V2_RESIDENT_CAP}"
-            )));
+        let cap = self.v2_resident_cap;
+        if v2_resident_start_refused(running, cap) {
+            return Err(ElastosError::Compute(format!("v2 resident cap {cap}")));
         }
         let instance = entries
             .get_mut(&handle.id)
@@ -5287,10 +5299,56 @@ mod tests {
         }
     }
 
+    /// A new provider uses the production ceiling. Changing that ceiling, or
+    /// selecting another value in `new`, fails this test.
+    #[test]
+    fn v2_resident_production_cap_is_the_provider_default() {
+        let provider = ComponentProvider::new();
+        assert_eq!(provider.v2_resident_cap, 16);
+        assert_eq!(provider.v2_resident_cap, V2_RESIDENT_CAP_PRODUCTION);
+    }
+
+    /// Sixteen residents is the production ceiling: more than the old cap of
+    /// eight, with headroom, and a start at that ceiling is refused.
+    #[test]
+    fn v2_resident_production_cap_covers_headroom_and_refuses_overflow() {
+        let cap = V2_RESIDENT_CAP_PRODUCTION;
+        assert_eq!(cap, 16);
+        assert!(cap > 8);
+        assert!(!v2_resident_start_refused(8, cap));
+        assert!(!v2_resident_start_refused(cap - 1, cap));
+        assert!(v2_resident_start_refused(cap, cap));
+        assert!(v2_resident_start_refused(cap + 1, cap));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_default_provider_runs_nine_residents() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let mut guests = Vec::new();
+        for _ in 0..9 {
+            let guest = load_v2_fixture(&provider, bytes.clone()).await;
+            provider.start(&guest).await.unwrap();
+            guests.push(guest);
+        }
+        for guest in &guests {
+            assert_eq!(
+                provider.status(guest).await.unwrap(),
+                CapsuleStatus::Running
+            );
+        }
+        for guest in guests {
+            provider.stop(&guest).await.unwrap();
+        }
+    }
+
     /// Two residents may run. The next start is refused, and the refusal names the cap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_resident_cap_is_refused_by_name() {
-        let provider = ComponentProvider::new();
+        let provider = ComponentProvider::new().with_resident_cap(2);
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
@@ -5315,7 +5373,7 @@ mod tests {
     /// while the first guest is still inside its host wait.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_a_stopping_guest_still_occupies_the_cap() {
-        let provider = Arc::new(ComponentProvider::new());
+        let provider = Arc::new(ComponentProvider::new().with_resident_cap(2));
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
@@ -11516,7 +11574,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_held_at_the_gate_counts_toward_the_cap() {
-        let provider = Arc::new(ComponentProvider::new());
+        let provider = Arc::new(ComponentProvider::new().with_resident_cap(2));
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
