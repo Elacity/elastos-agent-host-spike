@@ -3878,6 +3878,40 @@ fn home_services_local_exit_shared(
         .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID))
 }
 
+// The owner can stop sharing for the whole Home. Grant checks above still
+// require the account that issued the grant to share its own Exit.
+pub(super) fn shared_exit_settings_time(data_dir: &std::path::Path) -> anyhow::Result<Option<u64>> {
+    let mut latest = None;
+    let mut unreadable = false;
+    for (principal, _) in exit_principals(data_dir)? {
+        let Some(context) = ctx_or_warn(data_dir, &principal, "shared_exit_settings_time") else {
+            continue;
+        };
+        let selection = match home_services_selection_state(data_dir, &context) {
+            Ok(selection) => selection,
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %principal.principal_id,
+                    error = %err,
+                    "shared_exit_settings_time: services state unreadable; skipped"
+                );
+                unreadable = true;
+                continue;
+            }
+        };
+        if selection
+            .local_offer_ids
+            .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID)
+        {
+            latest = latest.max(Some(selection.updated_at));
+        }
+    }
+    if unreadable && latest.is_none() {
+        anyhow::bail!("shared Exit settings are unreadable");
+    }
+    Ok(latest)
+}
+
 fn home_services_supported_request(kind: &str, uri: &str) -> bool {
     (kind == HOME_REMOTE_EXIT_SERVICE_KIND && uri == HOME_BROWSER_EXIT_PEER_SERVICE_URI)
         || (kind == crate::carrier::ENGINE_SERVICE_KIND
@@ -5045,6 +5079,17 @@ fn ctx_or_warn(
         .ok()
 }
 
+fn exit_principals(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<(crate::auth::PrincipalRecord, bool)>> {
+    let principals = crate::auth::active_passkey_principals(data_dir)?;
+    anyhow::ensure!(
+        principals.len() <= 64,
+        "Exit authority scope is unavailable"
+    );
+    Ok(passkey_principals_once(principals))
+}
+
 pub(crate) fn authorize_home_service_exit(
     data_dir: &std::path::Path,
     network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
@@ -5052,15 +5097,12 @@ pub(crate) fn authorize_home_service_exit(
     request: &serde_json::Value,
     now: u64,
 ) -> anyhow::Result<crate::carrier::BrowserExitGrant> {
-    let principals = crate::auth::active_passkey_principals(data_dir)?;
-    anyhow::ensure!(
-        principals.len() <= 64,
-        "Exit authority scope is unavailable"
-    );
+    let _exit = crate::carrier::BrowserExitPermit::admit(data_dir)?;
+    let principals = exit_principals(data_dir)?;
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .ok_or_else(|| anyhow::anyhow!("Exit signing identity unavailable"))?;
     let mut authorized = None;
-    for (principal, _) in passkey_principals_once(principals) {
+    for (principal, _) in principals {
         let Some(context) = ctx_or_warn(data_dir, &principal, "authorize_home_service_exit") else {
             continue;
         };
@@ -6735,9 +6777,19 @@ async fn home_realtime_snapshot(
         .entries
         .iter()
         .map(|entry| {
+            let action = entry
+                .action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
+            let secondary = entry
+                .secondary_action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
             format!(
-                "{}:{}:{}:{}",
-                entry.id, entry.kind, entry.severity, entry.read
+                "{}:{}:{}:{}:{}:{}",
+                entry.id, entry.kind, entry.severity, entry.read, action, secondary
             )
         })
         .collect::<Vec<_>>();
