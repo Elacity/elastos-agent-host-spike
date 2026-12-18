@@ -1542,6 +1542,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-capsule-os"
+version = "2.0.2"
+dependencies = [
+ "elastos-frame-rules",
+]
+
+[[package]]
 name = "elastos-common"
 version = "2.0.2"
 dependencies = [
