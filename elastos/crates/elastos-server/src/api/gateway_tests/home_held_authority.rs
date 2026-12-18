@@ -701,7 +701,7 @@ fn rows() -> Vec<HeldRow> {
         "verify_frame_principal",
         "require_carried_home_launch_token",
         1,
-        mark("home-own", "carried Home token", "Home frame", "The frame check verifies the carried Home token names this principal"),
+        mark("home-own", "carried Home token", "Home frame", "The frame check reads the principal from the carried Home token"),
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",

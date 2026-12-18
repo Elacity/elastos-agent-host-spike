@@ -7445,33 +7445,34 @@ mod tests {
                 shells: Default::default(),
             });
         let saved: RuntimeCoords = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for (principal, expected) in [
-            ("", StatusCode::OK),
-            (owner.principal_id.as_str(), StatusCode::FORBIDDEN),
-            ("person:local:unknown", StatusCode::FORBIDDEN),
-        ] {
-            let (status, _, _) = guided_owner_http(
+        let id = owner.principal_id.as_str();
+        let token =
+            issue_home_launch_token_for_auth_grant(root.path(), HOME_CAPSULE_ID, &owner).unwrap();
+        let request = |principal: &str, proof: Option<&str>| {
+            guided_owner_http(
                 &app,
                 "/api/auth/attach",
                 "",
                 json!({
-                    "secret":saved.attach_secret, "scope":"shell", "principal":principal
+                    "secret": saved.attach_secret,
+                    "scope": "shell",
+                    "principal": principal,
+                    "home_token": proof,
                 }),
             )
-            .await;
-            assert_eq!(status, expected);
+        };
+        for name in [id, "person:other", "device:did:x", "agent:v2:x", "other"] {
+            assert_eq!(request(name, None).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(request(name, Some(&token)).await.0, StatusCode::FORBIDDEN);
         }
+        assert_eq!(request("", None).await.0, StatusCode::OK);
+        assert_eq!(request("", Some("invalid")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(request("", Some(&token)).await.0, StatusCode::OK);
         // An enrolled human can also have a legacy ID outside the person namespace.
         let fresh = local_profile_fixture_root();
         let _fresh_auth = super::super::gateway::set_test_home_launch_auth_data_dir(fresh.path());
         let guest = crate::auth::store_test_human_principal(fresh.path(), "legacy:guest");
-        let (status, _, _) = guided_owner_http(
-            &app,
-            "/api/auth/attach",
-            "",
-            json!({"secret":saved.attach_secret,"scope":"shell","principal":guest.principal_id}),
-        )
-        .await;
+        let (status, _, _) = request(guest.principal_id.as_str(), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 

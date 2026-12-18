@@ -739,28 +739,41 @@ async fn owned_frame_attach_requires_the_matching_live_frame_grant() {
         secret: "fixture".into(),
         shells: Default::default(),
     };
-    let request = |scope: &str, token: &str| {
+    let request = |scope: &str, token: &str, principal: &str| {
         attach(
             State(state.clone()),
             Json(AttachRequest {
                 secret: state.secret.clone(),
-                principal: guest.principal_id.clone(),
+                principal: principal.into(),
                 scope: scope.into(),
                 home_token: Some(token.into()),
             }),
         )
     };
-    for (scope, token) in [
-        ("shell", &owner.home_token),
-        ("client", &guest.home_token),
-        ("shell", &guest.system_token),
+    for (scope, token, principal) in [
+        ("client", guest.home_token.as_str(), ""),
+        ("shell", guest.system_token.as_str(), ""),
+        (
+            "shell",
+            guest.home_token.as_str(),
+            guest.principal_id.as_str(),
+        ),
+        ("shell", guest.home_token.as_str(), "person:other"),
+        (
+            "shell",
+            owner.home_token.as_str(),
+            guest.principal_id.as_str(),
+        ),
     ] {
         assert_eq!(
-            request(scope, token).await.into_response().status(),
+            request(scope, token, principal)
+                .await
+                .into_response()
+                .status(),
             StatusCode::FORBIDDEN
         );
     }
-    let frame = || request("shell", &guest.home_token);
+    let frame = || request("shell", &guest.home_token, "");
     assert_eq!(frame().await.into_response().status(), StatusCode::OK);
     assert_eq!(
         state

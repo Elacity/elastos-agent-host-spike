@@ -1742,15 +1742,10 @@ struct FrameAttachResponse {
     token: String,
 }
 
-pub(super) fn frame_attach_body(
-    attach_secret: &str,
-    context: &HomeLaunchTokenContext,
-    home_token: &str,
-) -> serde_json::Value {
+pub(super) fn frame_attach_body(attach_secret: &str, home_token: &str) -> serde_json::Value {
     serde_json::json!({
         "secret": attach_secret,
         "scope": "shell",
-        "principal": context.principal_id(),
         "home_token": home_token,
     })
 }
@@ -1761,12 +1756,11 @@ async fn home_attach_frame_shell(
     client: &reqwest::Client,
     api_url: &str,
     attach_secret: &str,
-    context: &HomeLaunchTokenContext,
     home_token: &str,
 ) -> anyhow::Result<String> {
     Ok(client
         .post(format!("{}/api/auth/attach", api_url))
-        .json(&frame_attach_body(attach_secret, context, home_token))
+        .json(&frame_attach_body(attach_secret, home_token))
         .send()
         .await?
         .error_for_status()?
@@ -1852,7 +1846,7 @@ async fn frame_shell(
         }
         FrameLookup::Mint(client, guard) => (client, guard),
     };
-    let token = home_attach_frame_shell(&client, api_url, secret, context, home_token)
+    let token = home_attach_frame_shell(&client, api_url, secret, home_token)
         .await
         .ok();
     if let Some(token) = &token {

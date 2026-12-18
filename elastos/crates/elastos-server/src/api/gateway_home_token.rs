@@ -1355,22 +1355,17 @@ pub(crate) fn require_home_token(
     require_home_token_context(data_dir, headers).map(|_| ())
 }
 
-/// Runtime checks the carried credential against its own trusted Home.
+/// Runtime reads the principal from the carried Home credential.
 pub(in crate::api) fn verify_frame_principal(
     data_dir: &std::path::Path,
     token: &str,
-    principal: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let launch = require_carried_home_launch_token(data_dir, token, &[HOME_CAPSULE_ID])?;
     refuse_agent_principal(&launch.context)?;
-    anyhow::ensure!(
-        launch.context.principal_id() == principal,
-        "different frame principal"
-    );
     if let Some(reason) = home_frame_binding_refusal(data_dir, &launch.context) {
         anyhow::bail!(reason);
     }
-    Ok(())
+    Ok(launch.context.principal_id().to_owned())
 }
 
 /// Forward only the Home token selected by browser admission. If both

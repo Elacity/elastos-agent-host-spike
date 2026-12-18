@@ -2258,9 +2258,9 @@ async fn check_owner_frame(child: bool) {
         } else {
             headers.insert("x-elastos-home-token", owner.home_token.parse().unwrap());
         }
-        let (context, token) =
+        let (_context, token) =
             gateway_home_token::require_frame_launch(dir.path(), headers).unwrap();
-        let body = gateway_home_system::frame_attach_body("frame-secret", &context, &token);
+        let body = gateway_home_system::frame_attach_body("frame-secret", &token);
         let response = app
             .clone()
             .oneshot(

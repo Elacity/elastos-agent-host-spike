@@ -85,9 +85,7 @@ pub struct AttachRequest {
     /// Requested scope: "shell" or "client" (default: "client").
     #[serde(default = "default_scope")]
     pub scope: String,
-    /// The principal a frame shell is bound to. Empty for every other attach.
-    ///
-    /// The device owns the session. Human principals require Home sign-in.
+    /// Legacy field. Runtime only accepts an empty value.
     #[serde(default)]
     pub principal: String,
     /// Gateway carries the signed Home credential only for a frame shell.
@@ -104,33 +102,6 @@ pub struct AttachResponse {
     pub session_type: String,
 }
 
-fn principal_allowed(state: &AttachState, body: &AttachRequest) -> bool {
-    use crate::api::gateway;
-    let principal = body.principal.as_str();
-    if principal.is_empty() {
-        return body.home_token.is_none();
-    }
-    let Some(dir) = state.data_dir.as_deref() else {
-        return false;
-    };
-    if principal.trim() != principal {
-        return false;
-    }
-    if let Some(token) = &body.home_token {
-        return body.scope == "shell"
-            && gateway::verify_frame_principal(dir, token, principal).is_ok();
-    }
-    // Keep local diagnostics separate from Home sign-in.
-    crate::auth::reads::verify_ready(&gateway::home_launch_auth_data_dir(dir)).is_ok_and(|auth| {
-        if auth.owner_setup_completed() && principal.starts_with("person:") {
-            return false;
-        }
-        !auth.state().principals.iter().any(|record| {
-            record.kind == crate::auth::PrincipalKind::Human && record.principal_id == principal
-        })
-    })
-}
-
 /// POST /api/auth/attach
 ///
 /// Compares the posted secret with the process secret and returns a session token.
@@ -138,21 +109,24 @@ pub async fn attach(
     State(state): State<AttachState>,
     Json(body): Json<AttachRequest>,
 ) -> impl IntoResponse {
-    if body.secret != state.secret {
+    if body.secret != state.secret || !body.principal.is_empty() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "invalid attach secret"})),
+            Json(serde_json::json!({"error": "invalid attach request"})),
         )
             .into_response();
     }
 
-    if !principal_allowed(&state, &body) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Sign in to Home to use this principal."})),
-        )
-            .into_response();
-    }
+    let principal = match (body.home_token, state.data_dir, body.scope.as_str()) {
+        (None, _, _) => None,
+        (Some(token), Some(dir), "shell") => {
+            let Ok(id) = crate::api::gateway::verify_frame_principal(&dir, &token) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            Some(id)
+        }
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    };
 
     let session_type = match body.scope.as_str() {
         "shell" => SessionType::Shell,
@@ -163,10 +137,10 @@ pub async fn attach(
         .session_registry
         .create_session(session_type, None)
         .await;
-    if session.is_shell() && !body.principal.is_empty() {
+    if let Some(principal) = principal {
         // The dropped shell is a dead session. The next poll is 401 and
         // attaches once more. An ordinary shell is not in this list.
-        if let Some(old) = state.shells.note_frame(&session.token, &body.principal) {
+        if let Some(old) = state.shells.note_frame(&session.token, &principal) {
             state.session_registry.invalidate_session(&old).await;
         }
     }
@@ -270,11 +244,24 @@ mod tests {
                 listener: None,
             })
             .unwrap();
-            for (principal, expected) in [
-                ("", StatusCode::OK),
-                ("person:local:unknown", StatusCode::FORBIDDEN),
+            for principal in [
+                "",
+                "person:local:unknown",
+                "person:other",
+                "device:did:x",
+                "agent:v2:x",
+                "other",
             ] {
-                let body = serde_json::json!({"secret":"test-secret", "scope":"shell", "principal":principal});
+                let expected = if principal.is_empty() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                let body = serde_json::json!({
+                    "secret":"test-secret",
+                    "scope":"shell",
+                    "principal":principal
+                });
                 let response = app
                     .clone()
                     .oneshot(
@@ -285,7 +272,11 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_eq!(response.status(), expected, "agents_only={agents_only}");
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "agents_only={agents_only} principal={principal}"
+                );
             }
         }
     }
