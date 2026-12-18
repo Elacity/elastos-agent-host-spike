@@ -530,6 +530,7 @@ mod platform {
     #[cfg(test)]
     thread_local! {
         static ACCESS_STATUS_OVERRIDE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+        static FIND_STATUS_OVERRIDE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     }
 
     fn copied_access(item: &SecKeychainItem) -> Result<SecAccess> {
@@ -607,6 +608,11 @@ mod platform {
         service: &str,
         account: &str,
     ) -> Result<(CopiedPassword, SecKeychainItem)> {
+        // A test supplies the OS read result. The caller still decides what it means.
+        #[cfg(test)]
+        if let Some(status) = FIND_STATUS_OVERRIDE.take() {
+            return Err(status_error(status, "cannot read Home key"));
+        }
         let mut password = CopiedPassword {
             data: std::ptr::null_mut(),
             len: 0,
@@ -772,7 +778,7 @@ mod platform {
             {
                 Ok(None)
             }
-            Err(error) => Err(error).context("cannot read Home key"),
+            Err(error) => Err(error),
         }
     }
 
@@ -1069,6 +1075,7 @@ mod platform {
         impl Drop for ResetLogin {
             fn drop(&mut self) {
                 TEST_LOGIN.set(None);
+                FIND_STATUS_OVERRIDE.set(None);
             }
         }
 
@@ -1184,6 +1191,35 @@ mod platform {
                     write
                 );
             }
+            Ok(())
+        }
+
+        fn home_key_read_contexts(error: &anyhow::Error) -> usize {
+            format!("{error:#}").matches("cannot read Home key").count()
+        }
+
+        #[test]
+        fn existing_platform_kek_returns_the_keychain_read_error_once() -> Result<()> {
+            let _serial = hold_keychain_tests();
+            let _reset = ResetLogin;
+            let _restore = RestorePromptFlag(prompts_allowed()?);
+            let home = tempfile::tempdir()?;
+            let did = elastos_identity::derive_did(&[9; 32]).1;
+            TEST_LOGIN.set(Some(injected_login(
+                home.path(),
+                errSecSuccess,
+                UNLOCKED | READABLE,
+            )?));
+            FIND_STATUS_OVERRIDE.set(Some(errSecItemNotFound));
+            assert!(existing_platform_kek(&did)?.is_none());
+            // errSecAuthFailed. find_password already records this context.
+            FIND_STATUS_OVERRIDE.set(Some(-25293));
+            let error = existing_platform_kek(&did).expect_err("read error became a key");
+            assert_eq!(
+                error.downcast_ref::<Error>().map(|item| item.code()),
+                Some(-25293)
+            );
+            assert_eq!(home_key_read_contexts(&error), 1, "{error:#}");
             Ok(())
         }
 
@@ -1560,5 +1596,58 @@ mod platform {
             drop(fixture);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod login_keychain_ci {
+    #[test]
+    fn macos_lab_gate_runs_the_login_keychain_fact_tests() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.github/workflows/ci.yml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let marker = "name: macOS Home key module without a login session";
+        let start = text.find(marker).expect("Home key CI step");
+        let step = &text[start..];
+        let guard_at = step.find("test result: ok").expect("Home key result guard");
+        let guard_end = step[guard_at..]
+            .find('\n')
+            .map(|offset| guard_at + offset)
+            .unwrap_or(step.len());
+        let body = &step[..guard_end];
+        assert!(
+            body.contains("--exact"),
+            "Home key CI step is not an exact list"
+        );
+        let selected: Vec<&str> = body
+            .lines()
+            .filter_map(|line| {
+                let name = line.trim().trim_end_matches('\\').trim();
+                name.contains("::").then_some(name)
+            })
+            .collect();
+        let required = [
+            "home_kek_platform::platform::tests::existing_platform_kek_returns_the_keychain_read_error_once",
+            "home_kek_platform::platform::tests::login_keychain_checks_session_result_before_open",
+            "home_kek_platform::platform::tests::login_keychain_checks_status_for_each_access_mode",
+            "home_kek_platform::platform::tests::login_keychain_refuses_locked_status_before_home_key_access",
+        ];
+        for name in required {
+            let hits = selected.iter().filter(|item| **item == name).count();
+            assert_eq!(hits, 1, "CI selection {selected:?} has {hits} of {name}");
+        }
+        let guard = body.lines().last().expect("guard line");
+        let at = guard.find(" passed").expect("passed count");
+        let digits_at = guard[..at]
+            .rfind(|ch: char| !ch.is_ascii_digit())
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let count: usize = guard[digits_at..at].parse().expect("passed count");
+        assert_eq!(
+            count,
+            selected.len(),
+            "CI guard does not match the exact list"
+        );
     }
 }
