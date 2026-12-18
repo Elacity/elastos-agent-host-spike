@@ -316,3 +316,52 @@ for (const engine of ["chromium", "webkit"]) {
     }
   });
 }
+
+for (const engine of ["chromium", "webkit"]) {
+  test(`observeCopiedFeedback ignores an unrelated DOM mutation while the copy button already says Copied in ${engine}`, {
+    skip: windowTestOptions(engine).skip,
+  }, async () => {
+    const f = await browserFixture(engine);
+    try {
+      await f.page.evaluate(() => {
+        document.querySelector("#mount").innerHTML = [
+          '<button id="copy" class="wallet-copy-icon" title="Copied" aria-label="Copied"></button>',
+          '<p id="status"></p>',
+          '<div id="accounts"></div>',
+        ].join("");
+      });
+      const feedback = await observeCopiedFeedback(f.page, "#copy");
+      try {
+        await f.page.evaluate(() => {
+          const status = document.querySelector("#status");
+          status.textContent = "Could not copy that address.";
+          status.setAttribute("title", "status");
+          document.querySelector("#accounts").replaceChildren(document.createElement("article"));
+        });
+        await assert.rejects(
+          feedback.wait(50),
+          /Timeout/,
+          "an unrelated DOM mutation does not count as Copied feedback",
+        );
+        await f.page.evaluate(() => {
+          const mount = document.querySelector("#mount");
+          const button = document.createElement("button");
+          button.id = "copy";
+          button.className = "wallet-copy-icon";
+          button.title = "Copied";
+          button.setAttribute("aria-label", "Copied");
+          mount.replaceChildren(
+            button,
+            document.querySelector("#status"),
+            document.querySelector("#accounts"),
+          );
+        });
+        await feedback.wait(50);
+      } finally {
+        await feedback.close();
+      }
+    } finally {
+      await f.close();
+    }
+  });
+}
