@@ -1,7 +1,7 @@
 //! Runtime owns a disposable installation. Only the Home end of the
 //! socket pair crosses exec. The child has its own empty Home directory.
 use super::managed::{Endpoint, ManagedStartup, VerifiedInstall};
-use elastos_server::managed::{Peer, Role};
+use elastos_server::managed::{AdmittedIdentity, Peer, Role};
 use std::fs;
 use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
+const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
 const LIMIT: Duration = Duration::from_secs(10);
 
 const RUNTIME: Peer = Peer {
@@ -38,7 +39,7 @@ fn admit(root: &Path, expected: &str, stream: UnixStream) -> anyhow::Result<Mana
     )
 }
 
-fn receive(stream: UnixStream) -> anyhow::Result<String> {
+fn receive(stream: UnixStream) -> anyhow::Result<AdmittedIdentity> {
     Endpoint {
         peer: RUNTIME,
         stream,
@@ -46,14 +47,19 @@ fn receive(stream: UnixStream) -> anyhow::Result<String> {
     .request_identity(HOME)
 }
 
+fn home_identity() -> Option<AdmittedIdentity> {
+    use std::os::fd::AsFd;
+    std::env::var_os("ELASTOS_TEST_MANAGED_HOME")?;
+    let home = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    Some(receive(home).unwrap())
+}
+
 #[test]
 fn home_identity_probe() {
-    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+    let Some(identity) = home_identity() else {
         return;
-    }
-    use std::os::fd::AsFd;
-    let home = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-    let did = receive(home).unwrap();
+    };
+    let did = identity.did();
     assert!(!Path::new("identity").exists());
     fs::write("received", format!("{} {did}", std::process::id())).unwrap();
 }
@@ -63,6 +69,7 @@ fn start(
     expected: &str,
     home_dir: &Path,
     children: &mut Vec<u32>,
+    probe: &str,
 ) -> anyhow::Result<()> {
     let (runtime, home) = UnixStream::pair().unwrap();
     runtime.set_write_timeout(Some(LIMIT)).unwrap();
@@ -71,7 +78,7 @@ fn start(
     home.set_write_timeout(Some(LIMIT)).unwrap();
     let startup = admit(root, expected, runtime)?;
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", PROBE, "--nocapture"])
+        .args(["--exact", probe, "--nocapture"])
         .env_clear()
         .env("HOME", home_dir)
         .env("XDG_DATA_HOME", home_dir)
@@ -111,7 +118,7 @@ fn missing_identity_preserves_root() {
     let inode = fs::metadata(&lock).unwrap().ino();
     let mut children = vec![];
 
-    start(root, &did, home.path(), &mut children).unwrap();
+    start(root, &did, home.path(), &mut children, PROBE).unwrap();
     assert_eq!(children.len(), 1);
     assert_ne!(children[0], std::process::id());
     let received = home.path().join("received");
@@ -125,7 +132,7 @@ fn missing_identity_preserves_root() {
     assert!(!identity.join("credentials.json").try_exists().unwrap());
     fs::remove_file(&key).unwrap();
     assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
-    let result = start(root, &did, home.path(), &mut children);
+    let result = start(root, &did, home.path(), &mut children, PROBE);
     let recreated = key.try_exists().unwrap();
     assert!(
         result.is_err(),
@@ -137,6 +144,58 @@ fn missing_identity_preserves_root() {
     assert!(!recreated);
     assert_eq!(fs::metadata(lock).unwrap().ino(), inode);
     assert_eq!(fs::read_dir(identity).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn home_owner_probe() {
+    let Some(identity) = home_identity() else {
+        return;
+    };
+    let did = identity.did();
+    let root = Path::new(".");
+    // Deny the key only after admission. The legacy loader creates the lock
+    // before opening device.key, even if the caller discards the read error.
+    fs::create_dir("identity").unwrap();
+    std::os::unix::fs::symlink("device.key", "identity/device.key").unwrap();
+    let lock = root.join("identity/identity.lock");
+    assert!(!lock.try_exists().unwrap());
+
+    let audit = std::sync::Arc::new(super::primitives::audit::AuditLog::new());
+    let registry = super::managed::session_registry(&identity, audit).await;
+    let session = registry
+        .create_session(super::session::SessionType::Shell, None)
+        .await;
+    let owner = registry
+        .validate_token(&session.token)
+        .await
+        .unwrap()
+        .owner
+        .unwrap();
+    assert_eq!(owner, did);
+    assert!(!lock.try_exists().unwrap(), "Home attempted a key read");
+    fs::write("owner", format!("{} {owner}", std::process::id())).unwrap();
+
+    // Reconnect the legacy call under the same denial to check the witness.
+    assert!(super::local_session_owner(root).is_err());
+    assert!(lock.is_file());
+}
+
+#[test]
+fn owner_uses_admitted_did() {
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    assert_eq!(super::local_session_owner(root).unwrap(), did);
+    let mut children = vec![];
+    start(root, &did, home.path(), &mut children, OWNER_PROBE).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_ne!(children[0], std::process::id());
+    assert_eq!(
+        fs::read_to_string(home.path().join("owner")).unwrap(),
+        format!("{} {did}", children[0])
+    );
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
 }
 
 #[test]
