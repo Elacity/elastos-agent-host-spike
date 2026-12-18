@@ -1455,13 +1455,54 @@ pub(super) async fn home_v2_frame_press(
     headers: HeaderMap,
     Json(press): Json<crate::api::routes::ResidentFramePress>,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, &headers) {
+    forward_frame_input(&state, &headers, || Ok(press), "press").await
+}
+
+pub(super) async fn home_v2_frame_submit(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        || crate::api::routes::ResidentFrameSubmit::parse(&body),
+        "submit",
+    )
+    .await
+}
+
+pub(super) async fn home_v2_frame_change(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        || crate::api::routes::ResidentFrameChange::parse(&body),
+        "change",
+    )
+    .await
+}
+
+async fn forward_frame_input<T: serde::Serialize>(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
+    kind: &str,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, headers) {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
     if home_frame_guest(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
+    let input = match input() {
+        Ok(input) => input,
+        Err(refusal) => return refusal.into_response(),
+    };
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1476,14 +1517,14 @@ pub(super) async fn home_v2_frame_press(
     else {
         return unavailable();
     };
-    // Only reads renew and retry. A lost press reply can follow a delivered event.
+    // Only reads renew and retry. A lost input reply can follow a delivered event.
     let Ok(response) = client
         .post(format!(
-            "{}/api/residents/frame/press",
+            "{}/api/residents/frame/{kind}",
             coords.api_url.trim_end_matches('/')
         ))
         .bearer_auth(shell)
-        .json(&press)
+        .json(&input)
         .send()
         .await
     else {
@@ -1491,7 +1532,12 @@ pub(super) async fn home_v2_frame_press(
     };
     let status = response.status();
     if status == StatusCode::OK {
-        return Json(serde_json::json!({ "pressed": true })).into_response();
+        let key = match kind {
+            "submit" => "submitted",
+            "change" => "changed",
+            _ => "pressed",
+        };
+        return Json(serde_json::json!({ key: true })).into_response();
     }
     if status == StatusCode::UNAUTHORIZED {
         drop_frame_shell(
@@ -3832,6 +3878,40 @@ fn home_services_local_exit_shared(
         .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID))
 }
 
+// The owner can stop sharing for the whole Home. Grant checks above still
+// require the account that issued the grant to share its own Exit.
+pub(super) fn shared_exit_settings_time(data_dir: &std::path::Path) -> anyhow::Result<Option<u64>> {
+    let mut latest = None;
+    let mut unreadable = false;
+    for (principal, _) in exit_principals(data_dir)? {
+        let Some(context) = ctx_or_warn(data_dir, &principal, "shared_exit_settings_time") else {
+            continue;
+        };
+        let selection = match home_services_selection_state(data_dir, &context) {
+            Ok(selection) => selection,
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %principal.principal_id,
+                    error = %err,
+                    "shared_exit_settings_time: services state unreadable; skipped"
+                );
+                unreadable = true;
+                continue;
+            }
+        };
+        if selection
+            .local_offer_ids
+            .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID)
+        {
+            latest = latest.max(Some(selection.updated_at));
+        }
+    }
+    if unreadable && latest.is_none() {
+        anyhow::bail!("shared Exit settings are unreadable");
+    }
+    Ok(latest)
+}
+
 fn home_services_supported_request(kind: &str, uri: &str) -> bool {
     (kind == HOME_REMOTE_EXIT_SERVICE_KIND && uri == HOME_BROWSER_EXIT_PEER_SERVICE_URI)
         || (kind == crate::carrier::ENGINE_SERVICE_KIND
@@ -4226,7 +4306,7 @@ fn home_services_send_access_decision(
             "id": home_services_remote_exit_id(&request.service_display_name, &request.request_id),
             "grant_id": home_services_remote_exit_grant_id(&request.request_id),
             "peer_did": &runtime.peer_id,
-            "carrier_service": "elastos://exit/open_stream",
+            "carrier_service": crate::config_file::browser_exit_binding(data_dir)?.service(),
             "allowed_schemes": ["tcp", "tls"],
             "allowed_ports": [80, 443],
             "expires_at": request.grant_expires_at,
@@ -4391,7 +4471,13 @@ fn home_services_sync_access_decisions(
         {
             continue;
         }
-        match home_services_merge_access_decision(context, &mut state, &payload, &runtime.peer_id) {
+        match home_services_merge_access_decision(
+            data_dir,
+            context,
+            &mut state,
+            &payload,
+            &runtime.peer_id,
+        ) {
             Ok(merged) => changed |= merged,
             // Keep going. Returning here would drop decisions already merged
             // in this batch: gossip_recv has advanced, and the save is below.
@@ -4480,6 +4566,7 @@ fn home_services_merge_model_catalog(
 }
 
 fn home_services_merge_access_decision(
+    data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     state: &mut HomeServicesSelectionState,
     payload: &serde_json::Value,
@@ -4568,7 +4655,12 @@ fn home_services_merge_access_decision(
         remote_exit: if decision == "approved"
             && record.service_kind == HOME_REMOTE_EXIT_SERVICE_KIND
         {
-            Some(home_services_remote_exit_grant(context, record, payload)?)
+            Some(home_services_remote_exit_grant(
+                &crate::config_file::browser_exit_binding(data_dir)?,
+                context,
+                record,
+                payload,
+            )?)
         } else {
             None
         },
@@ -4726,11 +4818,12 @@ pub(in crate::api::gateway) fn home_services_refresh_exit_config(
         && tokio::runtime::Handle::current().block_on(
             crate::setup::walletconnect::browser_helper_running(config, platform),
         );
-    let config = crate::setup::walletconnect::exit_config(
+    let config = crate::setup::walletconnect::runtime_exit_config(
+        data_dir,
         config.clone(),
         walletconnect.as_ref().map(|(_, provider)| provider),
         browser_running,
-    );
+    )?;
     let request_id = hex::encode(Sha256::digest(serde_json::to_vec(&config)?));
     let request =
         serde_json::json!({"op":"refresh_config", "request_id":request_id, "config":config});
@@ -4986,6 +5079,17 @@ fn ctx_or_warn(
         .ok()
 }
 
+fn exit_principals(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<(crate::auth::PrincipalRecord, bool)>> {
+    let principals = crate::auth::active_passkey_principals(data_dir)?;
+    anyhow::ensure!(
+        principals.len() <= 64,
+        "Exit authority scope is unavailable"
+    );
+    Ok(passkey_principals_once(principals))
+}
+
 pub(crate) fn authorize_home_service_exit(
     data_dir: &std::path::Path,
     network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
@@ -4993,15 +5097,12 @@ pub(crate) fn authorize_home_service_exit(
     request: &serde_json::Value,
     now: u64,
 ) -> anyhow::Result<crate::carrier::BrowserExitGrant> {
-    let principals = crate::auth::active_passkey_principals(data_dir)?;
-    anyhow::ensure!(
-        principals.len() <= 64,
-        "Exit authority scope is unavailable"
-    );
+    let _exit = crate::carrier::BrowserExitPermit::admit(data_dir)?;
+    let principals = exit_principals(data_dir)?;
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .ok_or_else(|| anyhow::anyhow!("Exit signing identity unavailable"))?;
     let mut authorized = None;
-    for (principal, _) in passkey_principals_once(principals) {
+    for (principal, _) in principals {
         let Some(context) = ctx_or_warn(data_dir, &principal, "authorize_home_service_exit") else {
             continue;
         };
@@ -5192,6 +5293,7 @@ fn home_services_exit_provider_config_path(data_dir: &std::path::Path) -> std::p
 }
 
 fn home_services_remote_exit_grant(
+    binding: &exit_provider::ExitBinding,
     context: &HomeLaunchTokenContext,
     record: &HomeServicesRemoteOfferRequestRecord,
     payload: &serde_json::Value,
@@ -5206,6 +5308,13 @@ fn home_services_remote_exit_grant(
             anyhow::anyhow!("approved Browser Exit decision did not include a remote Exit grant")
         })?;
     refuse_service_decision_ticket(grant)?;
+    let service = match grant.get("carrier_service") {
+        None => exit_provider::DEFAULT_REMOTE_CARRIER_EXIT_SERVICE,
+        Some(value) => value
+            .as_str()
+            .filter(|service| binding.accepts(service))
+            .ok_or_else(|| anyhow::anyhow!("Browser Exit grant names an unbound service"))?,
+    };
     let provider_peer_id = home_services_payload_text(grant, "peer_did", 256)
         .or_else(|| home_services_payload_text(payload, "provider_peer_id", 256))
         .ok_or_else(|| anyhow::anyhow!("approved Browser Exit grant is missing a provider peer"))?;
@@ -5247,7 +5356,7 @@ fn home_services_remote_exit_grant(
         "id": &id,
         "grant_id": &grant_id,
         "peer_did": provider_peer_id,
-        "carrier_service": "elastos://exit/open_stream",
+        "carrier_service": service,
         "allowed_principals": [context.principal_id()],
         "allowed_hosts": ["*"],
         "allowed_schemes": ["tcp", "tls"],
@@ -6668,9 +6777,19 @@ async fn home_realtime_snapshot(
         .entries
         .iter()
         .map(|entry| {
+            let action = entry
+                .action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
+            let secondary = entry
+                .secondary_action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
             format!(
-                "{}:{}:{}:{}",
-                entry.id, entry.kind, entry.severity, entry.read
+                "{}:{}:{}:{}:{}:{}",
+                entry.id, entry.kind, entry.severity, entry.read, action, secondary
             )
         })
         .collect::<Vec<_>>();
@@ -11988,6 +12107,7 @@ mod service_decision_ticket_tests {
             });
             exit["connect_ticket"] = ticket.clone();
             let err = home_services_remote_exit_grant(
+                &Default::default(),
                 &context,
                 &record,
                 &serde_json::json!({"created_at": now, "remote_exit_grant": exit}),
@@ -12040,6 +12160,7 @@ mod service_decision_ticket_tests {
         }
 
         let exit = home_services_remote_exit_grant(
+            &Default::default(),
             &context,
             &record,
             &serde_json::json!({"created_at": now, "remote_exit_grant": {
@@ -12081,6 +12202,79 @@ mod service_decision_ticket_tests {
         )
         .expect("a model decision with no ticket is a grant");
         assert!(model.get("connect_ticket").is_none(), "{model}");
+    }
+
+    #[test]
+    fn an_unbound_exit_service_is_refused() {
+        let peer = iroh::SecretKey::from_bytes(&[0x44; 32])
+            .public()
+            .to_string();
+        let now = now_ts();
+        let context = context();
+        let record = record(&peer);
+        let expiry = now + 120;
+        let exit_id = home_services_remote_exit_grant_id(&record.request_id);
+        let bound = exit_provider::ExitBinding::numbered("01-02").expect("01-02");
+        let payload = |service: serde_json::Value| {
+            serde_json::json!({
+                "created_at": now,
+                "remote_exit_grant": {
+                    "schema": "elastos.service.remote-exit-grant/v1",
+                    "peer_did": peer,
+                    "grant_id": exit_id,
+                    "expires_at": expiry,
+                    "max_active_streams": 4,
+                    "max_active_streams_per_principal": 2,
+                    "carrier_service": service,
+                }
+            })
+        };
+        let numbered = "elastos://exit:01-02/open_stream";
+        let accepted = home_services_remote_exit_grant(
+            &bound,
+            &context,
+            &record,
+            &payload(serde_json::json!(numbered)),
+        )
+        .expect("the bound number is a grant");
+        assert_eq!(accepted["carrier_service"], numbered);
+        let alias = exit_provider::DEFAULT_REMOTE_CARRIER_EXIT_SERVICE;
+        let accepted = home_services_remote_exit_grant(
+            &bound,
+            &context,
+            &record,
+            &payload(serde_json::json!(alias)),
+        )
+        .expect("the wire alias stays accepted");
+        assert_eq!(accepted["carrier_service"], alias);
+
+        let unbound = exit_provider::ExitBinding::default();
+        for (binding, service, label) in [
+            (
+                &bound,
+                serde_json::json!("elastos://exit:99-99/open_stream"),
+                "wrong number",
+            ),
+            (
+                &unbound,
+                serde_json::json!("elastos://exit:01-02/open_stream"),
+                "unbound Home",
+            ),
+            (
+                &bound,
+                serde_json::json!("elastos://peer/browser-exit"),
+                "stored peer approval uri",
+            ),
+            (&bound, serde_json::json!(99), "non-string"),
+        ] {
+            let err =
+                home_services_remote_exit_grant(binding, &context, &record, &payload(service))
+                    .expect_err(label);
+            assert!(
+                err.to_string().contains("unbound service"),
+                "{label}: {err}"
+            );
+        }
     }
 }
 
