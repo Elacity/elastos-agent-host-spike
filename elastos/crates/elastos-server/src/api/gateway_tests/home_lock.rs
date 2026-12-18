@@ -798,3 +798,49 @@ async fn owned_frame_attach_requires_the_matching_live_frame_grant() {
         StatusCode::FORBIDDEN
     );
 }
+
+/// Owner unlock (`HomeKeyVault::open` with a session check) is the path
+/// `POST /api/auth/home/unlock` takes after it has seen an envelope. If that
+/// envelope is gone before the directory lock, unlock must not wrap plaintext
+/// or mint a new envelope.
+#[tokio::test]
+async fn gateway_unlock_refuses_to_mint_or_wrap_when_the_envelope_is_absent() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let plain = plain_key(dir);
+    crate::auth_state_files::ensure_regular_auth_parent(dir, plain.parent().unwrap()).unwrap();
+    let enc = plain.with_extension("key.enc");
+    let open = |dir: &Path| {
+        crate::HomeKeyVault::open(
+            dir,
+            Zeroizing::new(PHRASE.to_string()),
+            Some(&|| Ok("auth:owner-session".to_string())),
+        )
+    };
+    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    let error = open(dir).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Run elastos security wrap-keys to wrap this Home's recovery key."
+    );
+    assert!(!enc.exists(), "owner unlock wrote a wrapped key");
+    assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+
+    std::fs::remove_file(&plain).unwrap();
+    let error = open(dir).unwrap_err();
+    assert_eq!(error.to_string(), "This Home has no wrapped recovery key");
+    assert!(!enc.exists(), "owner unlock minted a wrapped key");
+    assert!(!plain.exists(), "owner unlock created a plaintext key");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+
+    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    unlock_phrase(dir);
+    crate::HomeKeyVault::lock(dir);
+    assert!(enc.exists());
+    open(dir).unwrap();
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+    crate::HomeKeyVault::lock(dir);
+}

@@ -92,6 +92,7 @@ pub(crate) fn unlock(
     dir: &Path,
     backend: impl HomeKekBackend,
     wrap_check: Option<&dyn Fn() -> Result<()>>,
+    existing_only: bool,
 ) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     ensure!(
@@ -122,6 +123,16 @@ pub(crate) fn unlock(
             "the wrapped recovery key changed"
         );
         envelope = current;
+    }
+    // Gateway unlock sets existing_only. A missing envelope must not be wrapped
+    // or minted on that path. wrap-keys and unlock_with_kek leave it false.
+    if existing_only && envelope.is_none() {
+        let plaintext = observe_optional_regular_file_identity(&path, PURPOSE)?.is_some();
+        anyhow::bail!(if plaintext {
+            crate::home_key_custody::PLAINTEXT_PRESENT
+        } else {
+            crate::home_key_custody::NO_WRAPPED_KEY
+        });
     }
     let archive = if let Some(envelope) = envelope {
         envelope.open(&did, &kek)?
@@ -257,6 +268,7 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
         dir,
         zeroize::Zeroizing::new(String::from("twelve chars")),
         None,
+        false,
     )?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(

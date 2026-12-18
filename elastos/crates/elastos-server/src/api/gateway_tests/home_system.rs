@@ -2701,12 +2701,10 @@ async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
     for _ in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
         client
             .post(format!("{api_url}/api/auth/attach"))
-            .json(&json!({
-                "secret": secret,
-                "scope": "shell",
-                "principal": owner.principal_id,
-                "home_token": owner.home_token,
-            }))
+            .json(&gateway_home_system::frame_attach_body(
+                secret,
+                &owner.home_token,
+            ))
             .send()
             .await
             .unwrap()
@@ -2942,12 +2940,10 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
     for _ in 0..9 {
         client
             .post(format!("{api_url}/api/auth/attach"))
-            .json(&json!({
-                "secret": secret,
-                "scope": "shell",
-                "principal": owner.principal_id,
-                "home_token": owner.home_token,
-            }))
+            .json(&gateway_home_system::frame_attach_body(
+                secret,
+                &owner.home_token,
+            ))
             .send()
             .await
             .unwrap()

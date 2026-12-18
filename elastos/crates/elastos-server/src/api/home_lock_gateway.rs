@@ -2,7 +2,8 @@
 use super::gateway::{self, GatewayState};
 use crate::auth::{self, reads::verify_ready};
 use crate::home_key_custody::{
-    self as custody, HomeKeyVault, HomeVaultPoisonedError, PASSPHRASE_UNLOCK_DISABLED,
+    self as custody, HomeKeyVault, HomeVaultPoisonedError, NO_WRAPPED_KEY,
+    PASSPHRASE_UNLOCK_DISABLED, PLAINTEXT_PRESENT,
 };
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{OriginalUri, State};
@@ -14,8 +15,6 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const OWNER_REQUIRED: &str = "A signed-in Home owner is required";
-const PLAINTEXT_PRESENT: &str = "Run elastos security wrap-keys to wrap this Home's recovery key.";
-const NO_WRAPPED_KEY: &str = "This Home has no wrapped recovery key";
 const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
 const STATUS_UNAVAILABLE: &str = "Home lock status is unavailable";
 const LENGTH: &str = "Use 12 to 128 characters";

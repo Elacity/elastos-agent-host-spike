@@ -25,6 +25,9 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
 
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
     "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
+pub(crate) const PLAINTEXT_PRESENT: &str =
+    "Run elastos security wrap-keys to wrap this Home's recovery key.";
+pub(crate) const NO_WRAPPED_KEY: &str = "This Home has no wrapped recovery key";
 
 pub trait HomeKekBackend {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
@@ -237,7 +240,7 @@ impl HomeKeyVault {
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
         let (mut vault, directory) =
-            crate::auth::recovery_archive_custody::unlock(&dir, backend, None)?;
+            crate::auth::recovery_archive_custody::unlock(&dir, backend, None, check.is_some())?;
         let held = if let Some(check) = check {
             // Root reads take the directory lock themselves. The lifecycle
             // guard still serializes this operation with lock and startup.
@@ -449,6 +452,7 @@ pub(crate) fn wrap(
         dir,
         backend,
         Some(&check),
+        false,
     )?);
     let was_open = HomeKeyVault::remove(&home_key(dir));
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
