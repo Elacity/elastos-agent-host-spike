@@ -1,5 +1,5 @@
-// Replay receipt reads through the same proxy in both targets. A mined
-// transaction needs another receipt read, never an automatic second mint.
+// Replay receipt reads through the library proxy (managed_spend_tests).
+// A mined transaction needs another receipt read, never an automatic second mint.
 #[tokio::test]
 async fn chain_creator_mint_across_resolver_change() {
     use elastos_server::managed::ChainOpen;

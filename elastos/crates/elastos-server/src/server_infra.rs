@@ -968,8 +968,6 @@ macro_rules! cli_only {
 }
 #[cfg(all(test, unix))]
 mod managed_tests;
-#[cfg(all(test, unix))]
-include!("server_infra/chain_receipt_tests.rs");
 
 // Each composition exposes a small Send future. The startup implementation,
 // including model refresh settlement, proves Send once at this boundary.

@@ -3209,22 +3209,3 @@ async fn legacy_chain_control() -> anyhow::Result<()> {
     registry.unregister_sub_provider("chain").await?;
     Ok(())
 }
-
-cli_only! {
-// The CLI observes the registry reply directly. The library also checks
-// the Wallet HTTP status and the custody consumer's failure classification.
-pub(super) async fn assert_mint_receipts(home: Arc<ProviderRegistry>, receipt: serde_json::Value) {
-    use elastos_runtime::provider::ProviderError;
-    for expected in ["chain_resolver_changed", "chain_resolver_changed", "chain_call_failed"] {
-        let error = home.send_raw("chain", &receipt).await.unwrap_err();
-        assert!(matches!(error, ProviderError::Provider(code) if code == expected));
-    }
-    let refused = home.send_raw("chain", &receipt).await.unwrap();
-    assert_eq!(refused["status"], "error");
-    assert_eq!(refused["code"], "invalid_receipt");
-    assert_eq!(refused["message"], "wrong creator");
-    let accepted = home.send_raw("chain", &receipt).await.unwrap();
-    assert_eq!(accepted["data"]["minted"], true);
-}
-
-}
