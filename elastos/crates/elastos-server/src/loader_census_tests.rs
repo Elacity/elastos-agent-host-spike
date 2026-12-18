@@ -259,6 +259,15 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/api/browser_capsules.rs",
+            "serve_browser_capsule_asset",
+            "browser capsule admission",
+            "browser asset",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
             "elastos-server/src/api/gateway_home_runtime.rs",
             "ensure_home_target_package",
             "Home install",
@@ -292,6 +301,15 @@ fn rows() -> Vec<Row> {
             "host process",
             "none",
             "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/api/viewer_gateway.rs",
+            "viewer_content",
+            "browser capsule admission",
+            "viewer content",
+            "CID+DID+closure",
+            "P2-2",
             1,
         ),
         // `elastos build-capsule` runs cargo from PATH without byte admission.
@@ -619,10 +637,28 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
+            "run_signed_folder",
+            "folder start",
+            "folder capsule",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
+            "run_admitted_wasm_folder",
+            "folder start",
+            "WASM folder",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
             "run_local_admitted_mode",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -631,7 +667,7 @@ fn rows() -> Vec<Row> {
             "run_local_with_signer",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -658,7 +694,7 @@ fn rows() -> Vec<Row> {
             "run_signer",
             "provider.load",
             "capsule compute",
-            "none",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -694,7 +730,7 @@ fn rows() -> Vec<Row> {
             "start_loaded",
             "provider.start",
             "capsule compute",
-            "none",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -703,7 +739,7 @@ fn rows() -> Vec<Row> {
             "start_local_with_signer",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -783,8 +819,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "load_serve_microvm",
             "provider.load",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "MicroVM folder",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -792,8 +828,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "vm_provider.start",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "MicroVM folder",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1043,7 +1079,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/share_cmd.rs",
-            "run_open",
+            "materialize_share_preview",
             "content import",
             "content import",
             "CID",
@@ -1070,7 +1106,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/stage_cmd.rs",
-            "run_staged_folder",
+            "run_staged_folder_expected",
             "bundle start",
             "WASM bundle",
             "CID+DID+closure",
@@ -1216,7 +1252,7 @@ fn rows() -> Vec<Row> {
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         "run",
         "start_provider.start",
-        "VM host launch",
+        "VM host launch after rootfs identity and kernel/initrd SHA-256 preflight and verified copies",
         "none",
         "P2-8",
         1,
@@ -1252,15 +1288,22 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         let bundle_start = [".start_by", "_bundle("].concat();
         let bundle_run = [".run_by", "_bundle("].concat();
         let staged_folder = ["::run_staged", "_folder("].concat();
+        let staged_folder_expected = ["::run_staged", "_folder_expected("].concat();
         for (label, needle) in [
             ("command", "Command::new("),
             ("confined start", "super::os_entry::start_path_allow("),
             ("content import", "prepare_capsule_from_content_provider("),
+            (
+                "content import",
+                "elastos_server::content::materialize_capsule_for_preview(",
+            ),
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),
             ("staged folder start", staged_folder.as_str()),
+            ("staged folder start", staged_folder_expected.as_str()),
             ("folder start", ".run_signer("),
             ("Home install", "ensure_capsule_component_for_home_launch("),
+            ("browser capsule admission", "admit_browser_capsule_folder("),
             ("release capsule", "verify_installed_release_capsule("),
             ("component install", "download_component("),
             ("signed stage", "stage_bundle_observed("),
@@ -1805,7 +1848,10 @@ fn binds() -> Vec<Bind> {
         needle: "admit_capsule(".to_owned(),
     });
     for row in rows() {
-        if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+        if row.checks == "CID+DID+closure"
+            && row.function != "start_loaded"
+            && !(row.function == "run_signer" && row.call == "component.load_admitted")
+        {
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
                 "ensure_home_target_package",
@@ -1815,7 +1861,9 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if row.file == "elastos-server/src/supervisor.rs" {
+            let needle = if row.call == "browser capsule admission" {
+                "admit_browser_capsule_folder("
+            } else if row.file == "elastos-server/src/supervisor.rs" {
                 if row.function == "handle_request" {
                     ".launch_capsule("
                 } else {
@@ -1825,6 +1873,20 @@ fn binds() -> Vec<Bind> {
                 || (row.file == "elastos-server/src/carrier_service.rs" && row.function == "spawn")
             {
                 "verify_installed_release_capsule("
+            } else if row.function == "run_admitted_wasm_folder" {
+                "FolderLaunchPolicy::ServeWasm("
+            } else if row.function == "run_local_admitted_mode" {
+                "verify_capsule_signature("
+            } else if matches!(
+                row.function,
+                "run_signed_folder"
+                    | "run_local_with_signer"
+                    | "start_local_with_signer"
+                    | "run_signer"
+            ) {
+                "admit_folder_with_signer("
+            } else if matches!(row.function, "run_serve" | "load_serve_microvm") {
+                ".admit_folder_with_signer("
             } else if row.function == "stage_bundle" {
                 "close_staged_bundle("
             } else if agent_host.contains(&row.function) {
@@ -1849,6 +1911,7 @@ fn binds() -> Vec<Bind> {
         needle: "close_walked_launch(".to_owned(),
     });
     for (function, needle) in [
+        ("admit_browser_capsule_folder", "judge_installed_closure("),
         (
             "admit_installed_release_capsule",
             "judge_installed_closure(",
@@ -1866,6 +1929,30 @@ fn binds() -> Vec<Bind> {
             function,
             call: String::new(),
             needle: needle.to_string(),
+        });
+    }
+    for (file, function, needle) in [
+        ("run_cmd.rs", "run_capsule", ".admit_folder_with_signer("),
+        ("share_cmd.rs", "open_capsule_dir", "admitted_web_folders("),
+        ("run_cmd.rs", "run_capsule", "admitted_web_folders("),
+        (
+            "main.rs",
+            "admitted_web_folders",
+            ".admit_folder_with_signer(",
+        ),
+        ("runtime.rs", "admit_folder_on_unix", "admit_capsule("),
+    ] {
+        let file = match file {
+            "run_cmd.rs" => "elastos-server/src/run_cmd.rs",
+            "share_cmd.rs" => "elastos-server/src/share_cmd.rs",
+            "main.rs" => "elastos-server/src/main.rs",
+            _ => "elastos-server/src/runtime.rs",
+        };
+        binds.push(Bind {
+            file,
+            function,
+            call: String::new(),
+            needle: needle.to_owned(),
         });
     }
     binds.push(Bind {
@@ -2033,6 +2120,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         matches!(
             bind.needle.as_str(),
             "verify_installed_release_capsule("
+                | "admit_browser_capsule_folder("
                 | "judge_installed_closure("
                 | "admit_capsule("
                 | "admit_installed_release_capsule("
@@ -2045,7 +2133,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 30, "a closure row was added or dropped");
+    assert_eq!(closure, 34, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2053,7 +2141,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        30,
+        34,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2061,7 +2149,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             .iter()
             .filter(|row| row.function == "run_signer" && row.checks == "CID+DID+closure")
             .count(),
-        1
+        2
     );
     assert_eq!(
         rows()
@@ -2111,9 +2199,11 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
+    // The CLI adds 13 binds and the browser adds 3 to the original 43.
+    // Stored-bundle admission adds two `admit_capsule` binds.
     assert_eq!(
         binds.len(),
-        45,
+        61,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
