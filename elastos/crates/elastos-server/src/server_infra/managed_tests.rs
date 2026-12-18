@@ -3176,21 +3176,22 @@ fn main() {
 
 // Both targets use this fixture. The binary control used to start the whole
 // control plane, which saw no Chain registration when that start failed.
+// Keep the installed probe at bin/chain-provider (same path ChainConfig::load
+// uses). Replacing it with the product binary fails Init before the ownership
+// assertion under ELASTOS_TEST_RESTORE_HOME_CHAIN=1.
 #[cfg(feature = "product-bundle")]
 async fn legacy_chain_control() -> anyhow::Result<()> {
     let root = super::default_data_dir();
     elastos_server::protected_content_config::ensure_default_chain_provider_config(&root)?;
     let issuer = elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&root)?;
-    let binary =
-        elastos_server::binaries::resolve_verified_native_provider_binary("chain-provider")?
-            .ok_or_else(|| anyhow::anyhow!("missing Chain control"))?;
-    let admitted = elastos_server::binaries::AdmittedProvider::admit_path(
-        &root,
-        "chain-provider",
-        binary.path(),
-    )?
-    .ok_or_else(|| anyhow::anyhow!("missing signed Chain probe"))?;
-    assert_eq!(admitted.path(), root.join("bin/chain-provider"));
+    let path = root.join("bin/chain-provider");
+    let admitted =
+        elastos_server::binaries::AdmittedProvider::admit_path(&root, "chain-provider", &path)?
+            .ok_or_else(|| anyhow::anyhow!("missing signed Chain probe"))?;
+    assert_eq!(admitted.path(), path);
+    let binary = admitted
+        .checked_executable(&root)
+        .map_err(anyhow::Error::msg)?;
     let generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
     let bridge = ManagedStartup::launch_chain(&admitted, &binary, &root, generic).await?;
     let protected = super::chain_provider_protected_startup_config(&root, &issuer).unwrap();

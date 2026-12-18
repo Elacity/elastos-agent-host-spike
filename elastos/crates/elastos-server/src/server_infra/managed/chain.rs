@@ -88,7 +88,11 @@ impl ManagedStartup {
             tokio::time::timeout(Duration::from_secs(10), proxy::line(&mut stream)).await??;
         let ChainOpen::Chain { home } = serde_json::from_slice(&hello)?;
         ensure!(home == expected, "wrong Chain peer");
-        let Some(config) = ChainConfig::load(&self.root, &self.did)? else {
+        let root = self.root.clone();
+        let did = self.did.clone();
+        let Some(config) =
+            tokio::task::spawn_blocking(move || ChainConfig::load(&root, &did)).await??
+        else {
             return proxy::send(stream.get_mut(), (self.runtime, false)).await;
         };
         #[cfg(all(test, feature = "product-bundle"))]
@@ -138,6 +142,8 @@ impl ManagedStartup {
         };
         // A failed protocol shutdown still reaps the child. Settle the
         // registry entry with the bridge's idempotent shutdown in that case.
+        // Managed Chain keeps a single owner, so name removal matches this
+        // registration until concurrent lifecycle needs a token.
         let stopped = bridge.shutdown().await;
         registry.unregister_sub_provider("chain").await?;
         stopped?;

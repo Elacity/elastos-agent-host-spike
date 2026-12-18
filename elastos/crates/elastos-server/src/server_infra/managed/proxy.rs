@@ -382,6 +382,9 @@ impl Endpoint {
             }
         }
         .await;
+        // Managed Chain keeps a single Home owner for this proxy, so name
+        // removal matches this registration until concurrent lifecycle needs
+        // a token.
         registry.unregister_sub_provider("chain").await?;
         result
     }
