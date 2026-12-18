@@ -924,6 +924,13 @@ fn archive_launch_principal(
                 format!("launch_name_not_walked: {error:#}"),
             )
         })?;
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(&verified.manifest_bytes)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
+    }
     let capsule_name = verified.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
     Ok((principal, Some(capsule_name), document))

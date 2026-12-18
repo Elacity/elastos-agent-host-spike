@@ -5813,6 +5813,145 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
     }
 }
 
+/// An oversized signed component keeps its pin in the archive bytes. The
+/// manifest the launch compares is the ordinary one, with the pin taken off,
+/// and a grantless API launch stops before that component starts.
+#[tokio::test]
+async fn a_pinned_archive_component_strips_the_pin_and_refuses_a_grantless_launch() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let dep = pack_manifest(
+        &closure_manifest("dep", &[]),
+        &[("payload.bin", b"dependency")],
+    );
+    let pin = bundle_cid_of(&dep);
+    let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+        &crate::runtime::tests::component_manifest_json("large-component"),
+    )
+    .unwrap();
+    manifest.requires.push(elastos_common::CapsuleRequirement {
+        name: "dep".into(),
+        kind: elastos_common::RequirementKind::Capsule,
+        cid: Some(pin),
+    });
+    let wasm = crate::runtime::tests::quiet_component();
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
+    elastos_runtime::signature::sign_capsule(
+        &key,
+        &mut manifest,
+        &elastos_runtime::signature::hash_content(&wasm),
+    )
+    .unwrap();
+    let sizes = [33 * 1024 * 1024, 33 * 1024 * 1024];
+    let payloads: Vec<Vec<u8>> = sizes.iter().map(|size| vec![b'x'; *size]).collect();
+    let archive = pack_manifest(
+        &serde_json::to_value(&manifest).unwrap(),
+        &[
+            (manifest.entrypoint.as_str(), wasm.as_slice()),
+            ("large-a", payloads[0].as_slice()),
+            ("large-b", payloads[1].as_slice()),
+        ],
+    );
+    let archive_cid = catalog_head_cid(&archive).unwrap();
+    let (home, admission, _) = signed_closure_with_paths(
+        &[
+            ("large-component".into(), archive.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+        Some([93; 32]),
+        &[],
+        &[("large-component", &archive_cid)],
+        ClosureExtras {
+            archive_cids: &[("large-component", &archive_cid)],
+            ..ClosureExtras::default()
+        },
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let row = install_row(&home, &admission, "large-component", &archive, true).await;
+    let dest = home.data.join("capsules/large-component");
+    let record = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .record(&row)
+        .unwrap()
+        .clone();
+    let verified = crate::release_closure::verify_installed_archive_component(
+        &home.data, &dest, &row, &record,
+    )
+    .unwrap();
+    assert!(
+        crate::agent_admission::manifest_has_pins(&verified.manifest_bytes),
+        "the archive bytes keep the pin"
+    );
+    let ordinary = crate::bundle_admission::ordinary_manifest(&verified.manifest_bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(&verified.manifest).unwrap(),
+        serde_json::to_value(&ordinary).unwrap(),
+        "the launch manifest must match the ordinary manifest the signature check parses"
+    );
+    assert!(verified
+        .manifest
+        .requires
+        .iter()
+        .all(|req| req.cid.is_none()));
+    assert!(verified.manifest.signature.is_some());
+
+    let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        std::sync::Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                .await
+                .unwrap(),
+        ),
+        Vec::new(),
+        Some(std::sync::Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    ));
+    runtime
+        .configure_capsule_admission(
+            &home.data,
+            &[hex::encode(key.verifying_key().to_bytes())],
+            false,
+        )
+        .await
+        .unwrap();
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::post,
+        Extension, Router,
+    };
+    use tower::ServiceExt;
+    let api = Router::new()
+        .route("/api/capsules", post(crate::api::routes::launch_capsule))
+        .layer(Extension(runtime))
+        .layer(Extension(Some(home.data.clone())))
+        .layer(Extension(std::sync::Arc::new(
+            elastos_runtime::primitives::audit::AuditLog::new(),
+        )));
+    let response = api
+        .oneshot(
+            Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"path": dest}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("launch_name_not_walked: pinned requirements need a launch grant"),
+        "{body}"
+    );
+}
+
 /// The normal apply must finish the same support that the new binary repairs,
 /// including when a bootstrap install has no Home document yet.
 #[tokio::test]
