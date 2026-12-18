@@ -19885,6 +19885,10 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     let unsigned = serde_json::to_vec(&unsigned).unwrap();
     let recorded = crate::setup::recorded_install_cid(dir, &folder).unwrap();
     assert_eq!(recorded, crate::stage_cmd::bundle_cid(&folder).unwrap());
+    crate::setup::verify_installed_launch_closure(dir, "documents")
+        .await
+        .unwrap();
+    let signature_calls = super::super::gateway_home_token::home_launch_signature_calls_for_test;
     let home_request = || {
         Request::builder()
             .method("POST")
@@ -19910,13 +19914,16 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             mismatch = format!(
                 "bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for documents: record {recorded}, folder {changed}"
             );
+            let before = signature_calls(dir);
             let response = app.clone().oneshot(home_request()).await.unwrap();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
             let reply: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(reply["code"], "launch_package_refused", "{reply}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+            assert_eq!(reply["code"], "capsule_admission_refused", "{reply}");
+            assert_eq!(signature_calls(dir), before, "Home signed a launch token");
             assert!(
                 reply["error"].as_str().unwrap().contains(&mismatch),
                 "{reply}"
