@@ -82,6 +82,9 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     write_component_capsule(&dir, name, bus2)?;
 
     let core_artifact = name.replace('-', "_");
+    if !bus2 {
+        println!("{}", bus_v1_scaffold_notice());
+    }
     if bus2 {
         println!("Bus v2 is a draft; a hash change needs a rebuild and reinstall");
         let sysroot = std::process::Command::new("rustc")
@@ -144,6 +147,10 @@ fn bus2_launch_instructions() -> String {
              -H 'Content-Type: application/json' \\\n\
              --data-raw '{body}'"
     )
+}
+
+fn bus_v1_scaffold_notice() -> String {
+    elastos_common::bus_v1_deprecation_notice()
 }
 
 fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
@@ -436,6 +443,24 @@ mod tests {
         let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
         with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
         serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+    }
+
+    #[test]
+    fn bus_v1_scaffold_notice_states_the_removal_date() {
+        let notice = bus_v1_scaffold_notice();
+        assert!(
+            notice.contains(elastos_common::BUS_V1_REMOVAL_DATE),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(elastos_common::ELASTOS_BUS_V1_CONTRACT),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+            "{notice}"
+        );
+        assert_eq!(notice, elastos_common::bus_v1_deprecation_notice());
     }
 
     #[test]

@@ -279,6 +279,33 @@ export function checkBusWit() {
     assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
   }
 
+  // Bus v1 removal date: one constant in manifest.rs, same calendar day in both
+  // capsule docs. The check fails closed when any of the three disagree.
+  const manifestSource = readFileSync(
+    resolve(repoRoot, "elastos/crates/elastos-common/src/manifest.rs"),
+    "utf8",
+  );
+  const removalDateMatch = manifestSource.match(
+    /\bpub const BUS_V1_REMOVAL_DATE\s*:\s*&str\s*=\s*"(\d{4}-\d{2}-\d{2})"\s*;/,
+  );
+  assert.ok(removalDateMatch, "BUS_V1_REMOVAL_DATE missing");
+  const removalDate = removalDateMatch[1];
+  const authoringDoc = readFileSync(
+    resolve(repoRoot, "docs/CAPSULE_AUTHORING.md"),
+    "utf8",
+  );
+  const modelDoc = readFileSync(resolve(repoRoot, "docs/CAPSULE_MODEL.md"), "utf8");
+  includes(
+    authoringDoc,
+    removalDate,
+    `CAPSULE_AUTHORING.md must state BUS_V1_REMOVAL_DATE ${removalDate}`,
+  );
+  includes(
+    modelDoc,
+    removalDate,
+    `CAPSULE_MODEL.md must state BUS_V1_REMOVAL_DATE ${removalDate}`,
+  );
+
   console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
 }
 

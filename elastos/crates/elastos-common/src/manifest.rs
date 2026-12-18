@@ -1,6 +1,8 @@
 //! Capsule manifest types
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -494,9 +496,15 @@ pub const ELASTOS_BUS_V1_WORLD: &str = "product-capsule-v1";
 pub const ELASTOS_BUS_V2_CONTRACT: &str = "elastos:bus@2.0.0";
 pub const ELASTOS_BUS_V2_WORLD: &str = "product-capsule-v2";
 pub const ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT: &str = "elastos.runtime-projection/v1";
+/// UTC calendar day when Runtime refuses new and existing `elastos:bus@v1`
+/// capsules. Docs and `scripts/check-elastos-bus-wit.mjs` must match this exact
+/// string. Chosen as the earlier of the plan's example dates (stricter sunset).
+pub const BUS_V1_REMOVAL_DATE: &str = "2027-03-31";
 
 const ELASTOS_BUS_V1_WIT: &[u8] = include_bytes!("../../../wit/elastos-bus-v1.wit");
 const ELASTOS_BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
+
+static BUS_V1_DEPRECATION_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub fn elastos_bus_v1_wit_sha256() -> String {
     hex::encode(Sha256::digest(ELASTOS_BUS_V1_WIT))
@@ -504,6 +512,106 @@ pub fn elastos_bus_v1_wit_sha256() -> String {
 
 pub fn elastos_bus_v2_wit_sha256() -> String {
     hex::encode(Sha256::digest(ELASTOS_BUS_V2_WIT))
+}
+
+/// Plain-word notice naming the Bus v1 removal date. Scaffolding and admission
+/// print this before the date; user text keeps contract ids only.
+pub fn bus_v1_deprecation_notice() -> String {
+    format!(
+        "{ELASTOS_BUS_V1_CONTRACT} is deprecated and will be removed on {BUS_V1_REMOVAL_DATE}. Use {ELASTOS_BUS_V2_CONTRACT}."
+    )
+}
+
+/// Refuse `elastos:bus@v1` when `today_yyyymmdd` is on or after
+/// [`BUS_V1_REMOVAL_DATE`]. Lexicographic compare is safe for `YYYY-MM-DD`.
+pub fn validate_bus_v1_sunset(today_yyyymmdd: &str) -> Result<(), String> {
+    if !is_yyyy_mm_dd(today_yyyymmdd) {
+        return Err(format!(
+            "Bus v1 sunset check needs a UTC YYYY-MM-DD date, got {today_yyyymmdd:?}"
+        ));
+    }
+    if today_yyyymmdd >= BUS_V1_REMOVAL_DATE {
+        return Err(format!(
+            "{ELASTOS_BUS_V1_CONTRACT} was removed on {BUS_V1_REMOVAL_DATE}. Use {ELASTOS_BUS_V2_CONTRACT}."
+        ));
+    }
+    Ok(())
+}
+
+fn is_yyyy_mm_dd(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..].iter().all(u8::is_ascii_digit)
+}
+
+/// Apply the Bus v1 sunset gate for today's UTC date: warn once before the
+/// removal day, refuse on or after it.
+pub fn enforce_bus_v1_sunset_for_today() -> Result<(), String> {
+    enforce_bus_v1_sunset_as_of(&utc_ymd_today())
+}
+
+fn enforce_bus_v1_sunset_as_of(today_yyyymmdd: &str) -> Result<(), String> {
+    validate_bus_v1_sunset(today_yyyymmdd)?;
+    if !BUS_V1_DEPRECATION_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("{}", bus_v1_deprecation_notice());
+    }
+    Ok(())
+}
+
+fn utc_ymd_today() -> String {
+    #[cfg(test)]
+    if let Some(override_date) = test_utc_ymd_override() {
+        return override_date;
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    utc_ymd_from_unix_secs(secs)
+}
+
+/// Civil YYYY-MM-DD from Unix seconds (UTC), Howard Hinnant algorithm.
+fn utc_ymd_from_unix_secs(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_UTC_YMD_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_utc_ymd_override() -> Option<String> {
+    TEST_UTC_YMD_OVERRIDE.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+fn with_utc_ymd_override<R>(date: &str, body: impl FnOnce() -> R) -> R {
+    TEST_UTC_YMD_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = Some(date.to_string());
+    });
+    let result = body();
+    TEST_UTC_YMD_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    result
 }
 
 impl CapsuleManifest {
@@ -1020,6 +1128,7 @@ impl CapsuleManifest {
             }
             let (expected_hash, world) = match self.bus_contract.as_deref() {
                 Some(ELASTOS_BUS_V1_CONTRACT) => {
+                    enforce_bus_v1_sunset_for_today()?;
                     (elastos_bus_v1_wit_sha256(), ELASTOS_BUS_V1_WORLD)
                 }
                 Some(ELASTOS_BUS_V2_CONTRACT) => {
@@ -2372,6 +2481,53 @@ mod tests {
             manifest.wit_world_sha256.as_deref(),
             Some(elastos_bus_v1_wit_sha256().as_str())
         );
+    }
+
+    #[test]
+    fn bus_v1_sunset_refuses_on_and_after_removal_date() {
+        assert_eq!(BUS_V1_REMOVAL_DATE, "2027-03-31");
+        assert!(validate_bus_v1_sunset("2027-03-30").is_ok());
+        let on_date = validate_bus_v1_sunset(BUS_V1_REMOVAL_DATE).unwrap_err();
+        assert!(on_date.contains(BUS_V1_REMOVAL_DATE), "{on_date}");
+        assert!(on_date.contains(ELASTOS_BUS_V1_CONTRACT), "{on_date}");
+        assert!(on_date.contains(ELASTOS_BUS_V2_CONTRACT), "{on_date}");
+        let after = validate_bus_v1_sunset("2027-04-01").unwrap_err();
+        assert!(after.contains(BUS_V1_REMOVAL_DATE), "{after}");
+        assert!(validate_bus_v1_sunset("bad-date").is_err());
+        assert!(bus_v1_deprecation_notice().contains(BUS_V1_REMOVAL_DATE));
+        assert_eq!(utc_ymd_from_unix_secs(0), "1970-01-01");
+        assert_eq!(utc_ymd_from_unix_secs(1_766_016_000), "2025-12-18");
+        assert_eq!(utc_ymd_from_unix_secs(1_797_552_000), "2026-12-18");
+    }
+
+    #[test]
+    fn capsule_manifest_validate_refuses_bus_v1_on_removal_date() {
+        let json = format!(
+            r#"{{
+            "schema": "elastos.capsule/v1",
+            "version": "0.1.0",
+            "name": "component-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "bus_contract": "{}",
+            "wit_world_sha256": "{}",
+            "execution": "component",
+            "entrypoint": "main.component.wasm"
+        }}"#,
+            ELASTOS_BUS_V1_CONTRACT,
+            elastos_bus_v1_wit_sha256()
+        );
+        let manifest: CapsuleManifest = serde_json::from_str(&json).unwrap();
+        with_utc_ymd_override("2027-03-30", || {
+            manifest.validate().unwrap();
+        });
+        let refused =
+            with_utc_ymd_override(BUS_V1_REMOVAL_DATE, || manifest.validate().unwrap_err());
+        assert!(refused.contains(BUS_V1_REMOVAL_DATE), "{refused}");
+        assert!(refused.contains(ELASTOS_BUS_V2_CONTRACT), "{refused}");
+        let later = with_utc_ymd_override("2027-06-30", || manifest.validate().unwrap_err());
+        assert!(later.contains(BUS_V1_REMOVAL_DATE), "{later}");
     }
 
     #[test]

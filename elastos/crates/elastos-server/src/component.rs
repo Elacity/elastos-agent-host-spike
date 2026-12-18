@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use elastos_common::{
-    CapsuleManifest, ElastosError, Result, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
+    enforce_bus_v1_sunset_for_today, CapsuleManifest, ElastosError, Result,
+    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
 };
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
 
@@ -187,6 +188,9 @@ pub(crate) fn validate_component_imports_for_manifest(
         .bus_contract
         .as_deref()
         .unwrap_or(ELASTOS_BUS_V1_CONTRACT);
+    if contract == ELASTOS_BUS_V1_CONTRACT {
+        enforce_bus_v1_sunset_for_today()?;
+    }
     validate_component_imports_for_contract(bytes, contract)
 }
 
