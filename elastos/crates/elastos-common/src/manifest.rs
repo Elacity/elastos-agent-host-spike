@@ -2428,6 +2428,54 @@ mod tests {
         assert!(error.contains(&elastos_bus_v1_wit_sha256()), "{error}");
     }
 
+    /// BUS-1 unit 1A: modular WIT packages exist with independent digests.
+    #[test]
+    fn modular_wit_packages_exist_with_distinct_digests() {
+        fn first_package_line(bytes: &[u8]) -> String {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//"))
+                .unwrap_or("")
+                .to_string()
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/packages");
+        let core_path = root.join("core-0.1/package.wit");
+        let ui_path = root.join("ui-0.2/package.wit");
+        assert!(
+            core_path.is_file(),
+            "missing modular core package at {}",
+            core_path.display()
+        );
+        assert!(
+            ui_path.is_file(),
+            "missing modular ui package at {}",
+            ui_path.display()
+        );
+        let core_bytes = std::fs::read(&core_path).expect("read core package.wit");
+        let ui_bytes = std::fs::read(&ui_path).expect("read ui package.wit");
+        assert_eq!(
+            first_package_line(&core_bytes),
+            "package elastos:core@0.1.0;"
+        );
+        assert_eq!(first_package_line(&ui_bytes), "package elastos:ui@0.2.0;");
+        let core_digest = hex::encode(Sha256::digest(&core_bytes));
+        let ui_digest = hex::encode(Sha256::digest(&ui_bytes));
+        assert_ne!(core_digest, ui_digest);
+        assert_ne!(core_digest, elastos_bus_v2_wit_sha256());
+        assert_ne!(ui_digest, elastos_bus_v2_wit_sha256());
+        assert_eq!(
+            crate::wit_interface_sha256("elastos:core@0.1").as_deref(),
+            Some(core_digest.as_str())
+        );
+        assert_eq!(
+            crate::wit_interface_sha256("elastos:ui@0.2").as_deref(),
+            Some(ui_digest.as_str())
+        );
+        assert!(crate::wit_interface_sha256("elastos:unknown@0.1").is_none());
+    }
+
     #[test]
     fn capsule_authoring_templates_validate() {
         for json in [
