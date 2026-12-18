@@ -15,6 +15,86 @@ use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
 
+/// Plain-word refusal when a peer or carrier URI names a host, port, or URL.
+pub const DIRECT_ADDRESSING_REFUSAL: &str =
+    "direct TCP/IP or URL addressing is refused; address peers by DID";
+
+/// Refuse `elastos://peer/...` and `elastos://carrier/...` URIs that name an
+/// IP literal, `host:port`, or a URL scheme before any provider lookup.
+pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
+    let Some(rest) = uri.strip_prefix("elastos://") else {
+        return Ok(());
+    };
+    let (scheme, path) = match rest.split_once('/') {
+        Some((scheme, path)) => (scheme, path),
+        None => return Ok(()),
+    };
+    if scheme != "peer" && scheme != "carrier" {
+        return Ok(());
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path_has_direct_addressing(path) {
+        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+    }
+    Ok(())
+}
+
+fn path_has_direct_addressing(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "tcp://", "udp://"] {
+        if lower.contains(scheme) {
+            return true;
+        }
+    }
+    path.split('/').any(segment_is_direct_address)
+}
+
+fn segment_is_direct_address(segment: &str) -> bool {
+    if segment.is_empty() || segment.starts_with("did:") {
+        return false;
+    }
+    if segment.starts_with('[') {
+        return true;
+    }
+    if looks_like_ipv4_host(segment) {
+        return true;
+    }
+    looks_like_host_port(segment)
+}
+
+fn looks_like_ipv4_host(text: &str) -> bool {
+    let host = text.split_once(':').map(|(host, _)| host).unwrap_or(text);
+    let mut parts = host.split('.');
+    let mut count = 0usize;
+    for part in parts.by_ref() {
+        count += 1;
+        if count > 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return false;
+        }
+        if part.parse::<u32>().map(|value| value > 255).unwrap_or(true) {
+            return false;
+        }
+    }
+    count == 4
+}
+
+fn looks_like_host_port(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Build the capability resource string for a provider request.
 ///
 /// First-party `elastos://` sub-providers use `elastos://<scheme>/...`.

@@ -58,6 +58,8 @@ mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
 mod managed_tests;
+#[cfg(test)]
+mod no_tcp_tripwire_tests;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
