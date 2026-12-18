@@ -60,6 +60,8 @@ pub use manifest::{
     ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V1_WORLD, ELASTOS_BUS_V2_CONTRACT, ELASTOS_BUS_V2_WORLD,
     MAX_MODEL_TOKENS, SCHEMA_V1,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use manifest::{with_system_time_override, with_utc_ymd_override};
 pub use pinned_manifest::{
     PinnedManifest, PinnedManifestError, PIN_FORM_INVALID, REQUIREMENT_DUPLICATE,
 };

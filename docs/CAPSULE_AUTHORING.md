@@ -120,7 +120,7 @@ Bus requests, chooses providers, and records audit events.
 (`BUS_V1_REMOVAL_DATE`). Before that day, `elastos init` and Runtime admission
 print a deprecation notice while still admitting existing Bus v1 capsules. On or
 after that day, Runtime refuses `elastos:bus@v1` and requires
-`elastos:bus@2.0.0`. Prefer Bus v2 for new capsules (`elastos init --type bus2`).
+`elastos:bus@2.0.0`. Prefer Bus v2 for new capsules (`elastos init <name> --type bus2`).
 
 Shipped first-party manifests retain legacy labels for update compatibility:
 web projections use `type=wasm`, and native providers and the host shell helper

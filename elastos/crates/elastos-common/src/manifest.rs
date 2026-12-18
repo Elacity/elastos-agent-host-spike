@@ -523,7 +523,8 @@ pub fn bus_v1_deprecation_notice() -> String {
 }
 
 /// Refuse `elastos:bus@v1` when `today_yyyymmdd` is on or after
-/// [`BUS_V1_REMOVAL_DATE`]. Lexicographic compare is safe for `YYYY-MM-DD`.
+/// [`BUS_V1_REMOVAL_DATE`]. The argument must be a real UTC `YYYY-MM-DD`
+/// day. Lexicographic compare is safe for that form.
 pub fn validate_bus_v1_sunset(today_yyyymmdd: &str) -> Result<(), String> {
     if !is_yyyy_mm_dd(today_yyyymmdd) {
         return Err(format!(
@@ -540,18 +541,47 @@ pub fn validate_bus_v1_sunset(today_yyyymmdd: &str) -> Result<(), String> {
 
 fn is_yyyy_mm_dd(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[..4].iter().all(u8::is_ascii_digit)
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[8..].iter().all(u8::is_ascii_digit)
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(year) = value[0..4].parse::<u16>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u8>() else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
+}
+
+fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_gregorian_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn is_gregorian_leap_year(year: u16) -> bool {
+    let year = u32::from(year);
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 /// Apply the Bus v1 sunset gate for today's UTC date: warn once before the
-/// removal day, refuse on or after it.
+/// removal day, refuse on or after it. A clock that cannot name a UTC day
+/// refuses admission.
 pub fn enforce_bus_v1_sunset_for_today() -> Result<(), String> {
-    enforce_bus_v1_sunset_as_of(&utc_ymd_today())
+    enforce_bus_v1_sunset_as_of(&utc_ymd_today()?)
 }
 
 fn enforce_bus_v1_sunset_as_of(today_yyyymmdd: &str) -> Result<(), String> {
@@ -562,16 +592,31 @@ fn enforce_bus_v1_sunset_as_of(today_yyyymmdd: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn utc_ymd_today() -> String {
-    #[cfg(test)]
-    if let Some(override_date) = test_utc_ymd_override() {
-        return override_date;
+/// Today's UTC `YYYY-MM-DD`, or a refusal when the host clock is before
+/// 1970-01-01 UTC or does not yield that form.
+fn utc_ymd_today() -> Result<String, String> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(clock) = test_clock_override() {
+        return match clock {
+            TestClock::Ymd(date) => Ok(date),
+            TestClock::Instant(now) => utc_ymd_from_system_time(now),
+        };
     }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    utc_ymd_from_unix_secs(secs)
+    utc_ymd_from_system_time(SystemTime::now())
+}
+
+fn utc_ymd_from_system_time(now: SystemTime) -> Result<String, String> {
+    let secs = now.duration_since(UNIX_EPOCH).map_err(|_| {
+        "host clock is before 1970-01-01 UTC; Bus v1 admission is refused".to_string()
+    })?;
+    let ymd = utc_ymd_from_unix_secs(secs.as_secs());
+    if !is_yyyy_mm_dd(&ymd) {
+        return Err(
+            "host clock did not yield a UTC YYYY-MM-DD date; Bus v1 admission is refused"
+                .to_string(),
+        );
+    }
+    Ok(ymd)
 }
 
 /// Civil YYYY-MM-DD from Unix seconds (UTC), Howard Hinnant algorithm.
@@ -591,27 +636,57 @@ fn utc_ymd_from_unix_secs(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-#[cfg(test)]
+/// Tests pin either a calendar day or a host clock. Product builds compile
+/// neither this hook nor its call.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone)]
+enum TestClock {
+    Ymd(String),
+    Instant(SystemTime),
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static TEST_UTC_YMD_OVERRIDE: std::cell::RefCell<Option<String>> =
+    static TEST_CLOCK: std::cell::RefCell<Option<TestClock>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-fn test_utc_ymd_override() -> Option<String> {
-    TEST_UTC_YMD_OVERRIDE.with(|slot| slot.borrow().clone())
+#[cfg(any(test, feature = "test-hooks"))]
+fn test_clock_override() -> Option<TestClock> {
+    TEST_CLOCK.with(|slot| slot.borrow().clone())
 }
 
-#[cfg(test)]
-fn with_utc_ymd_override<R>(date: &str, body: impl FnOnce() -> R) -> R {
-    TEST_UTC_YMD_OVERRIDE.with(|slot| {
-        *slot.borrow_mut() = Some(date.to_string());
+#[cfg(any(test, feature = "test-hooks"))]
+struct ClearTestClock;
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for ClearTestClock {
+    fn drop(&mut self) {
+        TEST_CLOCK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn with_test_clock<R>(clock: TestClock, body: impl FnOnce() -> R) -> R {
+    TEST_CLOCK.with(|slot| {
+        *slot.borrow_mut() = Some(clock);
     });
-    let result = body();
-    TEST_UTC_YMD_OVERRIDE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
-    result
+    let _clear = ClearTestClock;
+    body()
+}
+
+/// Run `body` as if today's UTC date were `date`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_utc_ymd_override<R>(date: &str, body: impl FnOnce() -> R) -> R {
+    with_test_clock(TestClock::Ymd(date.to_string()), body)
+}
+
+/// Run `body` as if `SystemTime::now` were `now`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_system_time_override<R>(now: SystemTime, body: impl FnOnce() -> R) -> R {
+    with_test_clock(TestClock::Instant(now), body)
 }
 
 impl CapsuleManifest {
@@ -2498,6 +2573,153 @@ mod tests {
         assert_eq!(utc_ymd_from_unix_secs(0), "1970-01-01");
         assert_eq!(utc_ymd_from_unix_secs(1_766_016_000), "2025-12-18");
         assert_eq!(utc_ymd_from_unix_secs(1_797_552_000), "2026-12-18");
+    }
+
+    #[test]
+    fn validate_bus_v1_sunset_refuses_impossible_calendar_days() {
+        for day in [
+            "2027-00-00",
+            "2027-00-01",
+            "2027-13-01",
+            "2027-02-29",
+            "2027-04-31",
+            "2027-03-00",
+            "1900-02-29",
+            "2100-02-29",
+        ] {
+            let err = validate_bus_v1_sunset(day).unwrap_err();
+            assert!(
+                err.contains("YYYY-MM-DD"),
+                "{day} must be refused as a calendar day, got {err}"
+            );
+            assert!(
+                !err.contains("was removed"),
+                "{day} is not a removal-day refusal: {err}"
+            );
+        }
+        assert!(validate_bus_v1_sunset("2024-02-29").is_ok());
+        assert!(validate_bus_v1_sunset("2000-02-29").is_ok());
+        let leap_after = validate_bus_v1_sunset("2028-02-29").unwrap_err();
+        assert!(
+            leap_after.contains("was removed"),
+            "2028-02-29 is a real day after removal: {leap_after}"
+        );
+    }
+
+    #[test]
+    fn utc_ymd_today_refuses_a_clock_before_unix_epoch() {
+        let before = UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before 1970-01-01");
+        let err = utc_ymd_from_system_time(before).unwrap_err();
+        assert!(err.contains("1970-01-01"), "{err}");
+        assert!(err.contains("refused"), "{err}");
+        let admitted = with_system_time_override(before, enforce_bus_v1_sunset_for_today);
+        let admitted = admitted.unwrap_err();
+        assert!(admitted.contains("1970-01-01"), "{admitted}");
+        assert!(admitted.contains("refused"), "{admitted}");
+        let far_secs = 253_402_300_800u64;
+        let formatted = utc_ymd_from_unix_secs(far_secs);
+        assert_ne!(formatted.len(), 10, "{formatted}");
+        let far = UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(far_secs))
+            .expect("year 10000 instant");
+        let far_err = utc_ymd_from_system_time(far).unwrap_err();
+        assert!(far_err.contains("YYYY-MM-DD"), "{far_err}");
+        assert!(far_err.contains("refused"), "{far_err}");
+    }
+
+    #[test]
+    fn capsule_manifest_validate_refuses_bus_v1_when_the_clock_is_before_unix_epoch() {
+        let manifest = bus_v1_component_manifest();
+        let before = UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before 1970-01-01");
+        let err = with_system_time_override(before, || manifest.validate().unwrap_err());
+        assert!(err.contains("1970-01-01"), "{err}");
+        assert!(err.contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn enforce_bus_v1_sunset_as_of_warns_once_before_removal_and_not_on_or_after() {
+        const CHILD: &str = "ELASTOS_BUS_V1_SUNSET_NOTICE_CHILD";
+        if let Ok(phase) = std::env::var(CHILD) {
+            match phase.as_str() {
+                "before" => {
+                    enforce_bus_v1_sunset_as_of("2027-03-30").unwrap();
+                    enforce_bus_v1_sunset_as_of("2027-03-30").unwrap();
+                }
+                "on" => {
+                    let err = enforce_bus_v1_sunset_as_of(BUS_V1_REMOVAL_DATE).unwrap_err();
+                    assert!(err.contains(BUS_V1_REMOVAL_DATE), "{err}");
+                    assert!(err.contains(ELASTOS_BUS_V2_CONTRACT), "{err}");
+                }
+                "after" => {
+                    let err = enforce_bus_v1_sunset_as_of("2027-04-01").unwrap_err();
+                    assert!(err.contains(BUS_V1_REMOVAL_DATE), "{err}");
+                }
+                other => panic!("unknown sunset notice phase {other}"),
+            }
+            return;
+        }
+        let notice = bus_v1_deprecation_notice();
+        let test = std::thread::current()
+            .name()
+            .expect("the harness names this test")
+            .to_owned();
+        let run = |phase: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture"])
+                .env(CHILD, phase)
+                .output()
+                .unwrap()
+        };
+        let before = run("before");
+        let before_err = String::from_utf8_lossy(&before.stderr);
+        assert!(
+            before.status.success(),
+            "{}\n{before_err}",
+            String::from_utf8_lossy(&before.stdout)
+        );
+        assert_eq!(
+            before_err.matches(notice.as_str()).count(),
+            1,
+            "{before_err}"
+        );
+        for phase in ["on", "after"] {
+            let output = run(phase);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{phase}\n{}\n{stderr}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_eq!(
+                stderr.matches(notice.as_str()).count(),
+                0,
+                "{phase}: {stderr}"
+            );
+        }
+    }
+
+    fn bus_v1_component_manifest() -> CapsuleManifest {
+        let json = format!(
+            r#"{{
+            "schema": "elastos.capsule/v1",
+            "version": "0.1.0",
+            "name": "component-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "bus_contract": "{}",
+            "wit_world_sha256": "{}",
+            "execution": "component",
+            "entrypoint": "main.component.wasm"
+        }}"#,
+            ELASTOS_BUS_V1_CONTRACT,
+            elastos_bus_v1_wit_sha256()
+        );
+        serde_json::from_str(&json).unwrap()
     }
 
     #[test]
