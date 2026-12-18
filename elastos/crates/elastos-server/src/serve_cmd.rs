@@ -60,576 +60,573 @@ pub async fn run_serve(
         any(target_os = "linux", target_os = "macos")
     ))]
     let _proof = host_shutdown::activate(enclaves.as_ref(), &data_dir);
-    let result = serve_runtime(addr, storage_path, capsule, cid, data_dir, subordinate_host).await;
-    enclave::shutdown_host_enclaves(enclaves.as_ref());
-    result
-}
+    let result: anyhow::Result<()> = async {
+        #[cfg(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if std::env::var_os("ELASTOS_ENCLAVE_REPORT").is_some() {
+            return tests::serve_until_host_stop().await;
+        }
+        let (_runtime_config, is_first_run) = bootstrap::RuntimeConfig::load(&data_dir);
+        if is_first_run {
+            crate::print_first_run_welcome(&data_dir);
+        }
 
-async fn serve_runtime(
-    addr: String,
-    storage_path: PathBuf,
-    capsule: Option<PathBuf>,
-    cid: Option<String>,
-    data_dir: PathBuf,
-    subordinate_host: bool,
-) -> anyhow::Result<()> {
-    #[cfg(all(
-        test,
-        not(elastos_unsupported_os_check),
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        any(target_os = "linux", target_os = "macos")
-    ))]
-    if std::env::var_os("ELASTOS_ENCLAVE_REPORT").is_some() {
-        return tests::serve_until_host_stop().await;
-    }
-    let (_runtime_config, is_first_run) = bootstrap::RuntimeConfig::load(&data_dir);
-    if is_first_run {
-        crate::print_first_run_welcome(&data_dir);
-    }
+        eprintln!(
+            "ElastOS Runtime v{} starting on {}",
+            crate::ELASTOS_VERSION,
+            addr
+        );
+        tracing::info!(
+            "Starting ElastOS Runtime server v{} on {}",
+            crate::ELASTOS_VERSION,
+            addr
+        );
 
-    eprintln!(
-        "ElastOS Runtime v{} starting on {}",
-        crate::ELASTOS_VERSION,
-        addr
-    );
-    tracing::info!(
-        "Starting ElastOS Runtime server v{} on {}",
-        crate::ELASTOS_VERSION,
-        addr
-    );
+        let runtime = crate::create_runtime(&storage_path).await?;
 
-    let runtime = crate::create_runtime(&storage_path).await?;
-
-    let capsule_dir = if let Some(ref cid_str) = cid {
-        tracing::info!("Loading capsule from CID: {}", cid_str);
-        let content_registry = crate::get_content_registry().await?;
-        Some(
-            elastos_server::content::prepare_capsule_from_content_provider(
-                &content_registry,
-                cid_str,
+        let capsule_dir = if let Some(ref cid_str) = cid {
+            tracing::info!("Loading capsule from CID: {}", cid_str);
+            let content_registry = crate::get_content_registry().await?;
+            Some(
+                elastos_server::content::prepare_capsule_from_content_provider(
+                    &content_registry,
+                    cid_str,
+                )
+                .await?,
             )
-            .await?,
-        )
-    } else {
-        capsule.clone()
-    };
+        } else {
+            capsule.clone()
+        };
 
-    if let Some(capsule_dir) = capsule_dir {
-        let manifest_path = capsule_dir.join("capsule.json");
-        if manifest_path.exists() {
-            let manifest_data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
-            let manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_data)?;
-            manifest
-                .validate()
-                .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+        if let Some(capsule_dir) = capsule_dir {
+            let manifest_path = capsule_dir.join("capsule.json");
+            if manifest_path.exists() {
+                let manifest_data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
+                let manifest: elastos_common::CapsuleManifest =
+                    serde_json::from_slice(&manifest_data)?;
+                manifest
+                    .validate()
+                    .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
 
-            if matches!(
-                manifest.execution_type(),
-                elastos_common::CapsuleType::WebProjection
-                    | elastos_common::CapsuleType::NativeProvider
-                    | elastos_common::CapsuleType::NativeHost
-            ) {
-                anyhow::bail!("Web projections and native helpers use their existing Runtime-owned host paths");
-            }
+                if matches!(
+                    manifest.execution_type(),
+                    elastos_common::CapsuleType::WebProjection
+                        | elastos_common::CapsuleType::NativeProvider
+                        | elastos_common::CapsuleType::NativeHost
+                ) {
+                    anyhow::bail!("Web projections and native helpers use their existing Runtime-owned host paths");
+                }
 
-            #[cfg(windows)]
-            if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
-                return Err(elastos_server::supervisor::MicroVmUnavailable.into());
-            }
+                #[cfg(windows)]
+                if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
+                    return Err(elastos_server::supervisor::MicroVmUnavailable.into());
+                }
 
-            #[cfg(unix)]
-            if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
-                tracing::info!("Launching MicroVM capsule: {}", manifest.name);
+                #[cfg(unix)]
+                if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
+                    tracing::info!("Launching MicroVM capsule: {}", manifest.name);
 
-                let vm_provider = CrosvmProvider::new(CrosvmConfig::default())
-                    .map_err(|e| anyhow::anyhow!("Failed to create crosvm provider: {}", e))?;
-                vm_provider
-                    .init()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
+                    let vm_provider = CrosvmProvider::new(CrosvmConfig::default())
+                        .map_err(|e| anyhow::anyhow!("Failed to create crosvm provider: {}", e))?;
+                    vm_provider
+                        .init()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
 
-                let infra = crate::setup_server_infrastructure(&runtime).await?;
-                let shutdown_registry = infra.provider_registry.clone();
-                let runtime = Arc::new(runtime);
-                let provider_updates = (!subordinate_host).then(|| {
-                    elastos_server::provider_install::watch_updates(
+                    let infra = crate::setup_server_infrastructure(&runtime).await?;
+                    let shutdown_registry = infra.provider_registry.clone();
+                    let runtime = Arc::new(runtime);
+                    let provider_updates = (!subordinate_host).then(|| {
+                        elastos_server::provider_install::watch_updates(
+                            &runtime,
+                            &infra.provider_registry,
+                            &data_dir,
+                        )
+                    });
+                    let session_runtime = Arc::clone(&runtime);
+                    let result = async move {
+                        let mut collaboration_service = infra.collaboration_service;
+                        let mut carrier_service = infra.carrier_service;
+                        let audit_log = infra.audit_log.clone();
+                        let session_registry = infra.session_registry.clone();
+                        let capability_manager = infra.capability_manager.clone();
+                        let pending_store = infra.pending_store.clone();
+                        let tls_config = infra.tls_config;
+
+                        let handle = load_serve_microvm(
+                            &session_runtime,
+                            &vm_provider,
+                            &capsule_dir,
+                            manifest.clone(),
+                            &manifest_data,
+                        )
+                        .await?;
+
+                        if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
+                            let vm_session =
+                                create_initial_vm_session(&session_registry, &vm_id).await;
+
+                            let needs_tap = manifest.permissions.guest_network;
+                            if needs_tap {
+                                let network = elastos_crosvm::NetworkConfig::new(&vm_id);
+                                vm_provider
+                                    .set_network_for_vm(&handle.id, network.clone())
+                                    .await
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("Failed to configure guest network: {}", e)
+                                    })?;
+                            }
+
+                            if needs_tap {
+                                let api_port = addr
+                                    .rsplit(':')
+                                    .next()
+                                    .and_then(|p| p.parse::<u16>().ok())
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("Invalid serve address: {}", addr)
+                                    })?;
+                                let net = vm_provider
+                                    .get_network_for_vm(&handle.id)
+                                    .await
+                                    .ok_or_else(|| anyhow::anyhow!("network not configured"))?;
+                                let api_addr = format!("http://{}:{}", net.host_ip, api_port);
+                                vm_provider
+                                    .set_session_for_vm(&handle.id, &vm_session.token, &api_addr)
+                                    .await
+                                    .map_err(|e| anyhow::anyhow!("Failed to set session: {}", e))?;
+                            } else {
+                                vm_provider
+                                    .append_boot_args_for_vm(
+                                        &handle.id,
+                                        &format!("elastos.token={}", vm_session.token),
+                                    )
+                                    .await
+                                    .map_err(|e| anyhow::anyhow!("Failed to set token: {}", e))?;
+                            }
+
+                            tracing::info!("Created session for VM {}: tap={}", vm_id, needs_tap,);
+                        }
+
+                        vm_provider
+                            .start(&handle)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
+
+                        let vm_port = handle
+                            .manifest
+                            .microvm
+                            .as_ref()
+                            .and_then(|m| m.http_port)
+                            .unwrap_or(4100);
+
+                        let runtime_arc = session_runtime;
+                        let capsule_info = elastos_server::runtime::RunningCapsuleInfo {
+                            id: handle.id.0.clone(),
+                            name: handle.manifest.name.clone(),
+                            status: "running".to_string(),
+                            capsule_type: handle.manifest.capsule_type.clone(),
+                            handle: Some(handle.clone()),
+                            session_id: handle.id.0.clone(),
+                            principal: None,
+                            cause: None,
+                            ended_at: None,
+                        };
+                        runtime_arc.register_capsule(capsule_info).await;
+
+                        if tls_config.is_some() {
+                            tracing::warn!(
+                                "TLS proxy not available on the current VM path. Using plain HTTP."
+                            );
+                        }
+
+                        let scheme = if tls_config.is_some() {
+                            "https"
+                        } else {
+                            "http"
+                        };
+                        println!("MicroVM capsule '{}' started", handle.manifest.name);
+                        println!("  API server: {}://{}", scheme, addr);
+                        println!("  VM service: {}://localhost:{}", scheme, vm_port);
+                        println!("  Session: configured (capsule mode)");
+                        println!("Press Ctrl+C to stop...");
+
+                        let api_bind_addr = if addr.starts_with("127.0.0.1:") {
+                            addr.replacen("127.0.0.1", "0.0.0.0", 1)
+                        } else if addr.starts_with("localhost:") {
+                            addr.replacen("localhost", "0.0.0.0", 1)
+                        } else {
+                            addr.clone()
+                        };
+                        tracing::info!("API server will bind to {}", api_bind_addr);
+
+                        let provider_registry = infra.provider_registry;
+                        let namespace_store = infra.namespace_store;
+                        let identity_state = infra.identity_state;
+                        let capability_store = infra.capability_store;
+                        let host_helpers = infra.host_helpers;
+
+                        let local_apps_dir = data_dir.clone();
+                        let api_handle = tokio::spawn({
+                            let runtime = runtime_arc.clone();
+                            let session_registry = session_registry.clone();
+                            let capability_manager = capability_manager.clone();
+                            let pending_store = pending_store.clone();
+                            async move {
+                                if let Err(e) =
+                                    elastos_server::api::server::start_server_with_sessions(
+                                        elastos_server::api::server::ServerConfig {
+                                            runtime,
+                                            session_registry,
+                                            capability_manager,
+                                            capability_store,
+                                            pending_store,
+                                            namespace_store: Some(namespace_store),
+                                            provider_registry: Some(provider_registry),
+                                            audit_log: Some(audit_log),
+                                            identity_state,
+                                            docs_dir: std::env::current_dir().ok().and_then(|d| {
+                                                let docs = d.join("..");
+                                                if docs.join("ROADMAP.md").exists() {
+                                                    Some(docs)
+                                                } else {
+                                                    None
+                                                }
+                                            }),
+                                            addr: api_bind_addr,
+                                            capsule_dir: None,
+                                            data_dir: None,
+                                            local_apps_dir: Some(local_apps_dir),
+                                            tls_config,
+                                            supervisor: None,
+                                            ready_tx: None,
+                                            attach_secret: None,
+                                            host_helpers,
+                                            agents_only: false,
+                                            listener: None,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    tracing::error!("API server error: {}", e);
+                                }
+                            }
+                        });
+
+                        elastos_server::api::server::host_stop_signal()?.await;
+                        println!("\nStopping...");
+                        api_handle.abort();
+                        runtime_arc.unregister_capsule(&handle.id.0).await;
+                        if let Err(e) = vm_provider.stop(&handle).await {
+                            tracing::warn!("Error stopping VM: {}", e);
+                        }
+                        if let Some(service) = collaboration_service.as_mut() {
+                            service.shutdown().await?;
+                        }
+                        if let Some(service) = carrier_service.as_mut() {
+                            service.shutdown().await?;
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if let Some(provider_updates) = provider_updates {
+                        provider_updates.shutdown().await;
+                    }
+                    elastos_server::provider_install::shutdown_approved_providers(
                         &runtime,
-                        &infra.provider_registry,
-                        &data_dir,
+                        &shutdown_registry,
                     )
-                });
-                let session_runtime = Arc::clone(&runtime);
-                let result = async move {
+                    .await;
+                    if result.is_ok() {
+                        println!("MicroVM stopped.");
+                    }
+                    return result;
+                }
+
+                if manifest.capsule_type == elastos_common::CapsuleType::Wasm {
+                    refuse_bounded_v2(&manifest)?;
+                    let infra = crate::setup_server_infrastructure(&runtime).await?;
                     let mut collaboration_service = infra.collaboration_service;
                     let mut carrier_service = infra.carrier_service;
-                    let audit_log = infra.audit_log.clone();
-                    let session_registry = infra.session_registry.clone();
-                    let capability_manager = infra.capability_manager.clone();
-                    let pending_store = infra.pending_store.clone();
-                    let tls_config = infra.tls_config;
+                    runtime
+                        .set_provider_registry(
+                            infra.provider_registry.clone(),
+                            infra.capability_manager.clone(),
+                            infra.pending_store.clone(),
+                            data_dir.clone(),
+                        )
+                        .await;
 
-                    let handle = load_serve_microvm(
-                        &session_runtime,
-                        &vm_provider,
-                        &capsule_dir,
-                        manifest.clone(),
-                        &manifest_data,
+                    eprintln!(
+                        "[serve] WASM capsule '{}' with resource bridge active",
+                        manifest.name
+                    );
+
+                    let run_result = runtime.run_local(&capsule_dir, vec![]).await;
+                    elastos_server::provider_install::shutdown_approved_providers(
+                        &runtime,
+                        &infra.provider_registry,
                     )
-                    .await?;
-
-                    if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
-                        let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
-
-                        let needs_tap = manifest.permissions.guest_network;
-                        if needs_tap {
-                            let network = elastos_crosvm::NetworkConfig::new(&vm_id);
-                            vm_provider
-                                .set_network_for_vm(&handle.id, network.clone())
-                                .await
-                                .map_err(|e| {
-                                    anyhow::anyhow!("Failed to configure guest network: {}", e)
-                                })?;
-                        }
-
-                        if needs_tap {
-                            let api_port = addr
-                                .rsplit(':')
-                                .next()
-                                .and_then(|p| p.parse::<u16>().ok())
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("Invalid serve address: {}", addr)
-                                })?;
-                            let net = vm_provider
-                                .get_network_for_vm(&handle.id)
-                                .await
-                                .ok_or_else(|| anyhow::anyhow!("network not configured"))?;
-                            let api_addr = format!("http://{}:{}", net.host_ip, api_port);
-                            vm_provider
-                                .set_session_for_vm(&handle.id, &vm_session.token, &api_addr)
-                                .await
-                                .map_err(|e| anyhow::anyhow!("Failed to set session: {}", e))?;
-                        } else {
-                            vm_provider
-                                .append_boot_args_for_vm(
-                                    &handle.id,
-                                    &format!("elastos.token={}", vm_session.token),
-                                )
-                                .await
-                                .map_err(|e| anyhow::anyhow!("Failed to set token: {}", e))?;
-                        }
-
-                        tracing::info!("Created session for VM {}: tap={}", vm_id, needs_tap,);
-                    }
-
-                    vm_provider
-                        .start(&handle)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
-
-                    let vm_port = handle
-                        .manifest
-                        .microvm
-                        .as_ref()
-                        .and_then(|m| m.http_port)
-                        .unwrap_or(4100);
-
-                    let runtime_arc = session_runtime;
-                    let capsule_info = elastos_server::runtime::RunningCapsuleInfo {
-                        id: handle.id.0.clone(),
-                        name: handle.manifest.name.clone(),
-                        status: "running".to_string(),
-                        capsule_type: handle.manifest.capsule_type.clone(),
-                        handle: Some(handle.clone()),
-                        session_id: handle.id.0.clone(),
-                        principal: None,
-                        cause: None,
-                        ended_at: None,
-                    };
-                    runtime_arc.register_capsule(capsule_info).await;
-
-                    if tls_config.is_some() {
-                        tracing::warn!(
-                            "TLS proxy not available on the current VM path. Using plain HTTP."
-                        );
-                    }
-
-                    let scheme = if tls_config.is_some() {
-                        "https"
-                    } else {
-                        "http"
-                    };
-                    println!("MicroVM capsule '{}' started", handle.manifest.name);
-                    println!("  API server: {}://{}", scheme, addr);
-                    println!("  VM service: {}://localhost:{}", scheme, vm_port);
-                    println!("  Session: configured (capsule mode)");
-                    println!("Press Ctrl+C to stop...");
-
-                    let api_bind_addr = if addr.starts_with("127.0.0.1:") {
-                        addr.replacen("127.0.0.1", "0.0.0.0", 1)
-                    } else if addr.starts_with("localhost:") {
-                        addr.replacen("localhost", "0.0.0.0", 1)
-                    } else {
-                        addr.clone()
-                    };
-                    tracing::info!("API server will bind to {}", api_bind_addr);
-
-                    let provider_registry = infra.provider_registry;
-                    let namespace_store = infra.namespace_store;
-                    let identity_state = infra.identity_state;
-                    let capability_store = infra.capability_store;
-                    let host_helpers = infra.host_helpers;
-
-                    let local_apps_dir = data_dir.clone();
-                    let api_handle = tokio::spawn({
-                        let runtime = runtime_arc.clone();
-                        let session_registry = session_registry.clone();
-                        let capability_manager = capability_manager.clone();
-                        let pending_store = pending_store.clone();
-                        async move {
-                            if let Err(e) = elastos_server::api::server::start_server_with_sessions(
-                                elastos_server::api::server::ServerConfig {
-                                    runtime,
-                                    session_registry,
-                                    capability_manager,
-                                    capability_store,
-                                    pending_store,
-                                    namespace_store: Some(namespace_store),
-                                    provider_registry: Some(provider_registry),
-                                    audit_log: Some(audit_log),
-                                    identity_state,
-                                    docs_dir: std::env::current_dir().ok().and_then(|d| {
-                                        let docs = d.join("..");
-                                        if docs.join("ROADMAP.md").exists() {
-                                            Some(docs)
-                                        } else {
-                                            None
-                                        }
-                                    }),
-                                    addr: api_bind_addr,
-                                    capsule_dir: None,
-                                    data_dir: None,
-                                    local_apps_dir: Some(local_apps_dir),
-                                    tls_config,
-                                    supervisor: None,
-                                    ready_tx: None,
-                                    attach_secret: None,
-                                    host_helpers,
-                                    agents_only: false,
-                                    listener: None,
-                                },
-                            )
-                            .await
-                            {
-                                tracing::error!("API server error: {}", e);
-                            }
-                        }
-                    });
-
-                    elastos_server::api::server::host_stop_signal()?.await;
-                    println!("\nStopping...");
-                    api_handle.abort();
-                    runtime_arc.unregister_capsule(&handle.id.0).await;
-                    if let Err(e) = vm_provider.stop(&handle).await {
-                        tracing::warn!("Error stopping VM: {}", e);
-                    }
+                    .await;
                     if let Some(service) = collaboration_service.as_mut() {
                         service.shutdown().await?;
                     }
                     if let Some(service) = carrier_service.as_mut() {
                         service.shutdown().await?;
                     }
-                    Ok(())
+                    let handle =
+                        run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
+
+                    eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
+                    return Ok(());
                 }
-                .await;
-                if let Some(provider_updates) = provider_updates {
-                    provider_updates.shutdown().await;
-                }
-                elastos_server::provider_install::shutdown_approved_providers(
-                    &runtime,
-                    &shutdown_registry,
-                )
-                .await;
-                if result.is_ok() {
-                    println!("MicroVM stopped.");
-                }
-                return result;
             }
 
-            if manifest.capsule_type == elastos_common::CapsuleType::Wasm {
-                refuse_bounded_v2(&manifest)?;
-                let infra = crate::setup_server_infrastructure(&runtime).await?;
-                let mut collaboration_service = infra.collaboration_service;
-                let mut carrier_service = infra.carrier_service;
-                runtime
-                    .set_provider_registry(
-                        infra.provider_registry.clone(),
-                        infra.capability_manager.clone(),
-                        infra.pending_store.clone(),
-                        data_dir.clone(),
-                    )
-                    .await;
-
-                eprintln!(
-                    "[serve] WASM capsule '{}' with resource bridge active",
-                    manifest.name
-                );
-
-                let run_result = runtime.run_local(&capsule_dir, vec![]).await;
-                elastos_server::provider_install::shutdown_approved_providers(
-                    &runtime,
-                    &infra.provider_registry,
-                )
-                .await;
-                if let Some(service) = collaboration_service.as_mut() {
-                    service.shutdown().await?;
-                }
-                if let Some(service) = carrier_service.as_mut() {
-                    service.shutdown().await?;
-                }
-                let handle =
-                    run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
-
-                eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
-                return Ok(());
-            }
+            tracing::info!("Serving web capsule from: {}", capsule_dir.display());
+            return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
         }
 
-        tracing::info!("Serving web capsule from: {}", capsule_dir.display());
-        return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
-    }
+        let infra = crate::setup_server_infrastructure(&runtime).await?;
+        let collaboration_context = infra.collaboration_context.clone();
+        let mut collaboration_service = infra.collaboration_service;
+        let mut carrier_service = infra.carrier_service;
+        runtime
+            .set_provider_registry(
+                infra.provider_registry.clone(),
+                infra.capability_manager.clone(),
+                infra.pending_store.clone(),
+                data_dir.clone(),
+            )
+            .await;
 
-    let infra = crate::setup_server_infrastructure(&runtime).await?;
-    let collaboration_context = infra.collaboration_context.clone();
-    let mut collaboration_service = infra.collaboration_service;
-    let mut carrier_service = infra.carrier_service;
-    runtime
-        .set_provider_registry(
-            infra.provider_registry.clone(),
-            infra.capability_manager.clone(),
-            infra.pending_store.clone(),
-            data_dir.clone(),
-        )
-        .await;
-
-    let runtime = Arc::new(runtime);
-    let provider_runtime = Arc::clone(&runtime);
-    let shutdown_registry = infra.provider_registry.clone();
-    let docs_dir = std::env::current_dir().ok().and_then(|d| {
-        let docs = d.join("..");
-        if docs.join("ROADMAP.md").exists() {
-            Some(docs)
-        } else {
-            None
-        }
-    });
-
-    let shell_session = infra
-        .session_registry
-        .create_session(session::SessionType::Shell, None)
-        .await;
-    let _app_session = infra
-        .session_registry
-        .create_session(session::SessionType::Capsule, None)
-        .await;
-
-    let _shell_child = if let Some(shell_path) = crate::find_installed_provider_binary("shell") {
-        let admitted = crate::setup::verify_installed_component_start(
-            &crate::sources::default_data_dir(),
-            "shell",
-            &shell_path,
-        );
-        if let Err(e) = &admitted {
-            tracing::warn!("Skipping shell capsule due to verification failure: {}", e);
-            None
-        } else {
-            let prepared = admitted?;
-            let api_url = format!("http://{}", addr);
-            let (mut command, shell_mode) = shell_capsule_command(
-                prepared.exec_path(),
-                &api_url,
-                &shell_session.token,
-                std::env::var("ELASTOS_SHELL_MODE").ok(),
-            );
-            prepared.attach_tokio(&mut command, false)?;
-            match command.spawn() {
-                Ok(child) => {
-                    tracing::info!(
-                        "Spawned shell capsule (PID {}, mode={})",
-                        child.id().unwrap_or(0),
-                        shell_mode
-                    );
-                    Some(child)
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to spawn shell capsule: {}", e);
-                    None
-                }
-            }
-        }
-    } else {
-        tracing::info!("Shell capsule not found, skipping spawn");
-        None
-    };
-
-    println!("ElastOS Runtime");
-    println!("  Capsule  localhost-provider  {}", infra.provider_cid);
-    if let Some(ref cid) = infra.shell_cid {
-        println!("  Capsule  shell           {}", cid);
-    }
-    println!("  API:     http://{}", addr);
-    // A piped stdout is block-buffered. Bind first; apply() prints the health
-    // or refusal line when the file check finishes.
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-
-    let components_path = data_dir.join("components.json");
-    let sup = if components_path.exists() {
-        let components_data = tokio::fs::read_to_string(&components_path).await?;
-        if let Ok(registry) =
-            serde_json::from_str::<elastos_server::setup::ComponentsManifest>(&components_data)
-        {
-            let mut s = elastos_server::supervisor::Supervisor::new(data_dir.clone(), registry);
-            s.set_session(
-                shell_session.token.clone(),
-                addr.clone(),
-                infra.session_registry.clone(),
-            );
-            s.set_provider_registry(infra.provider_registry.clone());
-            if let Some(port) = collaboration_context.chat_product_port.clone() {
-                s.set_collaboration_chat_product_port(port);
-            }
-            if let Some(port) = collaboration_context.presence_product_port.clone() {
-                s.set_collaboration_presence_product_port(port);
-            }
-            if let Some(endpoint) = collaboration_context.carrier_endpoint.clone() {
-                s.set_carrier_endpoint(endpoint);
-            }
-            if let Some(service) = collaboration_context.discovery_service.clone() {
-                s.set_collaboration_discovery_service(service);
-            }
-            s.set_capability_manager(infra.capability_manager.clone());
-            s.set_pending_store(infra.pending_store.clone());
-            s.set_host_state(Some(runtime.host_state()));
-            Some(Arc::new(s))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let attach_secret = {
-        let mut buf = [0u8; 32];
-        getrandom::getrandom(&mut buf).expect("getrandom failed");
-        hex::encode(buf)
-    };
-    let runtime_kind = std::env::var("ELASTOS_RUNTIME_KIND")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| crate::runtime_control::RUNTIME_KIND_OPERATOR.to_string());
-    let binary_sha256 = current_binary_sha256()?;
-    if let Ok(expected) = std::env::var("ELASTOS_RUNTIME_BINARY_SHA256") {
-        anyhow::ensure!(
-            expected.trim().is_empty() || expected == binary_sha256,
-            "Running Runtime digest differs from the managed start digest."
-        );
-    }
-    let policy_sha256 = std::env::var("ELASTOS_RUNTIME_POLICY_SHA256").unwrap_or_default();
-    let dependency_sha256 = std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
-    let coords = crate::runtime_control::RuntimeCoords {
-        api_url: format!(
-            "http://127.0.0.1:{}",
-            addr.rsplit(':').next().unwrap_or("3000")
-        ),
-        attach_secret: attach_secret.clone(),
-        pid: std::process::id(),
-        runtime_kind: runtime_kind.clone(),
-        binary_sha256,
-        policy_sha256,
-        dependency_sha256,
-        generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
-        process_start: String::new(),
-        home_url: String::new(),
-    };
-    let coords_path = crate::runtime_control::runtime_coord_path(&data_dir);
-    if let Err(e) = crate::runtime_control::write_runtime_coords(&coords_path, &coords) {
-        eprintln!("[serve] Warning: failed to write runtime coords: {}", e);
-    } else if runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_CHAT {
-        eprintln!("[serve] Managed chat runtime ready");
-    } else {
-        eprintln!("[serve] Attach commands (elastos run, elastos capsule) ready");
-    }
-
-    {
-        let registry = infra.session_registry.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                let removed = registry.cleanup_stale_sessions(600).await;
-                if removed > 0 {
-                    tracing::debug!("Cleaned up {} idle attach sessions", removed);
-                }
+        let runtime = Arc::new(runtime);
+        let provider_runtime = Arc::clone(&runtime);
+        let shutdown_registry = infra.provider_registry.clone();
+        let docs_dir = std::env::current_dir().ok().and_then(|d| {
+            let docs = d.join("..");
+            if docs.join("ROADMAP.md").exists() {
+                Some(docs)
+            } else {
+                None
             }
         });
-    }
 
-    let provider_updates = (!subordinate_host).then(|| {
-        elastos_server::provider_install::watch_updates(
+        let shell_session = infra
+            .session_registry
+            .create_session(session::SessionType::Shell, None)
+            .await;
+        let _app_session = infra
+            .session_registry
+            .create_session(session::SessionType::Capsule, None)
+            .await;
+
+        let _shell_child =
+            if let Some(shell_path) = crate::find_installed_provider_binary("shell") {
+                let admitted = crate::setup::verify_installed_component_start(
+                    &crate::sources::default_data_dir(),
+                    "shell",
+                    &shell_path,
+                );
+                if let Err(e) = &admitted {
+                    tracing::warn!("Skipping shell capsule due to verification failure: {}", e);
+                    None
+                } else {
+                    let prepared = admitted?;
+                    let api_url = format!("http://{}", addr);
+                    let (mut command, shell_mode) = shell_capsule_command(
+                        prepared.exec_path(),
+                        &api_url,
+                        &shell_session.token,
+                        std::env::var("ELASTOS_SHELL_MODE").ok(),
+                    );
+                    prepared.attach_tokio(&mut command, false)?;
+                    match command.spawn() {
+                        Ok(child) => {
+                            tracing::info!(
+                                "Spawned shell capsule (PID {}, mode={})",
+                                child.id().unwrap_or(0),
+                                shell_mode
+                            );
+                            Some(child)
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn shell capsule: {}", e);
+                            None
+                        }
+                    }
+                }
+            } else {
+                tracing::info!("Shell capsule not found, skipping spawn");
+                None
+            };
+
+        println!("ElastOS Runtime");
+        println!("  Capsule  localhost-provider  {}", infra.provider_cid);
+        if let Some(ref cid) = infra.shell_cid {
+            println!("  Capsule  shell           {}", cid);
+        }
+        println!("  API:     http://{}", addr);
+        // A piped stdout is block-buffered. Bind first; apply() prints the health
+        // or refusal line when the file check finishes.
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+
+        let components_path = data_dir.join("components.json");
+        let sup = if components_path.exists() {
+            let components_data = tokio::fs::read_to_string(&components_path).await?;
+            if let Ok(registry) =
+                serde_json::from_str::<elastos_server::setup::ComponentsManifest>(&components_data)
+            {
+                let mut s = elastos_server::supervisor::Supervisor::new(data_dir.clone(), registry);
+                s.set_session(
+                    shell_session.token.clone(),
+                    addr.clone(),
+                    infra.session_registry.clone(),
+                );
+                s.set_provider_registry(infra.provider_registry.clone());
+                if let Some(port) = collaboration_context.chat_product_port.clone() {
+                    s.set_collaboration_chat_product_port(port);
+                }
+                if let Some(port) = collaboration_context.presence_product_port.clone() {
+                    s.set_collaboration_presence_product_port(port);
+                }
+                if let Some(endpoint) = collaboration_context.carrier_endpoint.clone() {
+                    s.set_carrier_endpoint(endpoint);
+                }
+                if let Some(service) = collaboration_context.discovery_service.clone() {
+                    s.set_collaboration_discovery_service(service);
+                }
+                s.set_capability_manager(infra.capability_manager.clone());
+                s.set_pending_store(infra.pending_store.clone());
+                s.set_host_state(Some(runtime.host_state()));
+                Some(Arc::new(s))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let attach_secret = {
+            let mut buf = [0u8; 32];
+            getrandom::getrandom(&mut buf).expect("getrandom failed");
+            hex::encode(buf)
+        };
+        let runtime_kind = std::env::var("ELASTOS_RUNTIME_KIND")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| crate::runtime_control::RUNTIME_KIND_OPERATOR.to_string());
+        let binary_sha256 = current_binary_sha256()?;
+        if let Ok(expected) = std::env::var("ELASTOS_RUNTIME_BINARY_SHA256") {
+            anyhow::ensure!(
+                expected.trim().is_empty() || expected == binary_sha256,
+                "Running Runtime digest differs from the managed start digest."
+            );
+        }
+        let policy_sha256 = std::env::var("ELASTOS_RUNTIME_POLICY_SHA256").unwrap_or_default();
+        let dependency_sha256 =
+            std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
+        let coords = crate::runtime_control::RuntimeCoords {
+            api_url: format!(
+                "http://127.0.0.1:{}",
+                addr.rsplit(':').next().unwrap_or("3000")
+            ),
+            attach_secret: attach_secret.clone(),
+            pid: std::process::id(),
+            runtime_kind: runtime_kind.clone(),
+            binary_sha256,
+            policy_sha256,
+            dependency_sha256,
+            generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
+            process_start: String::new(),
+            home_url: String::new(),
+        };
+        let coords_path = crate::runtime_control::runtime_coord_path(&data_dir);
+        if let Err(e) = crate::runtime_control::write_runtime_coords(&coords_path, &coords) {
+            eprintln!("[serve] Warning: failed to write runtime coords: {}", e);
+        } else if runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_CHAT {
+            eprintln!("[serve] Managed chat runtime ready");
+        } else {
+            eprintln!("[serve] Attach commands (elastos run, elastos capsule) ready");
+        }
+
+        {
+            let registry = infra.session_registry.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let removed = registry.cleanup_stale_sessions(600).await;
+                    if removed > 0 {
+                        tracing::debug!("Cleaned up {} idle attach sessions", removed);
+                    }
+                }
+            });
+        }
+
+        let provider_updates = (!subordinate_host).then(|| {
+            elastos_server::provider_install::watch_updates(
+                &provider_runtime,
+                &shutdown_registry,
+                &data_dir,
+            )
+        });
+        let server_result = elastos_server::api::server::start_server_with_sessions(
+            elastos_server::api::server::ServerConfig {
+                runtime,
+                session_registry: infra.session_registry,
+                capability_manager: infra.capability_manager,
+                capability_store: infra.capability_store,
+                pending_store: infra.pending_store,
+                namespace_store: Some(infra.namespace_store),
+                provider_registry: Some(infra.provider_registry),
+                audit_log: Some(infra.audit_log),
+                identity_state: infra.identity_state,
+                docs_dir,
+                addr,
+                capsule_dir: None,
+                data_dir: Some(data_dir.clone()),
+                local_apps_dir: Some(data_dir.clone()),
+                tls_config: None,
+                supervisor: sup,
+                ready_tx: None,
+                attach_secret: Some(attach_secret),
+                host_helpers: infra.host_helpers,
+                agents_only: false,
+                listener: None,
+            },
+        )
+        .await;
+        if let Some(provider_updates) = provider_updates {
+            provider_updates.shutdown().await;
+        }
+        elastos_server::provider_install::shutdown_approved_providers(
             &provider_runtime,
             &shutdown_registry,
-            &data_dir,
         )
-    });
-    let server_result = elastos_server::api::server::start_server_with_sessions(
-        elastos_server::api::server::ServerConfig {
-            runtime,
-            session_registry: infra.session_registry,
-            capability_manager: infra.capability_manager,
-            capability_store: infra.capability_store,
-            pending_store: infra.pending_store,
-            namespace_store: Some(infra.namespace_store),
-            provider_registry: Some(infra.provider_registry),
-            audit_log: Some(infra.audit_log),
-            identity_state: infra.identity_state,
-            docs_dir,
-            addr,
-            capsule_dir: None,
-            data_dir: Some(data_dir.clone()),
-            local_apps_dir: Some(data_dir.clone()),
-            tls_config: None,
-            supervisor: sup,
-            ready_tx: None,
-            attach_secret: Some(attach_secret),
-            host_helpers: infra.host_helpers,
-            agents_only: false,
-            listener: None,
-        },
-    )
-    .await;
-    if let Some(provider_updates) = provider_updates {
-        provider_updates.shutdown().await;
-    }
-    elastos_server::provider_install::shutdown_approved_providers(
-        &provider_runtime,
-        &shutdown_registry,
-    )
-    .await;
-    drop(shutdown_registry);
-    drop(provider_runtime);
-    let collaboration_shutdown = async {
-        if let Some(service) = collaboration_service.as_mut() {
-            service.shutdown().await?;
+        .await;
+        drop(shutdown_registry);
+        drop(provider_runtime);
+        let collaboration_shutdown = async {
+            if let Some(service) = collaboration_service.as_mut() {
+                service.shutdown().await?;
+            }
+            if let Some(service) = carrier_service.as_mut() {
+                service.shutdown().await?;
+            }
+            Ok::<(), anyhow::Error>(())
         }
-        if let Some(service) = carrier_service.as_mut() {
-            service.shutdown().await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    server_result?;
-    collaboration_shutdown?;
+        .await;
+        server_result?;
+        collaboration_shutdown?;
 
-    Ok(())
+        Ok(())
+    }
+    .await;
+    enclave::shutdown_host_enclaves(enclaves.as_ref());
+    result
 }
 
 /// The command that starts the shell capsule for a server's own API, and the
