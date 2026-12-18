@@ -6884,7 +6884,7 @@ async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before
 }
 
 #[cfg(unix)]
-mod approved_provider_start {
+pub(crate) mod approved_provider_start {
     use super::*;
     use crate::provider_install::{
         self as install, start_approved_provider_bundle as start,
@@ -7180,6 +7180,16 @@ int main(void) {
             home.stage(&source, &publisher).await
         };
         (home, cid)
+    }
+
+    /// A staged `example` provider with no approval yet. The caller writes the
+    /// grant while a live watcher is already running.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn fresh_example_provider(
+    ) -> (Arc<Runtime>, PathBuf, String, Arc<tempfile::TempDir>) {
+        let (home, cid) = fixture(true).await;
+        let data = home.data();
+        (home.runtime, data, cid, home.dir)
     }
 
     async fn approve(home: &Home, cid: &str) {
@@ -7754,7 +7764,7 @@ int main(void) {
             let runtime = Arc::clone(&home.runtime);
             let registry = Arc::new(ProviderRegistry::new());
             let worker = install::watch_updates(&runtime, &registry, &home.data());
-            // The live worker only starts replacements, never an ordinary grant.
+            // Bytes that cannot run never leave a provider directory behind.
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
             assert!(!home.data().join(format!("provider-{old}")).exists());
             let new = update_manifest(&home, &old, "example", !same_asks, |m| {
@@ -7909,19 +7919,13 @@ int main(void) {
                 install::watch_updates(&runtime, &registry, &home.data())
             })
             .await;
-            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
-            assert!(
-                !registry.has_provider("example").await,
-                "update worker started an ordinary grant"
-            );
-            crate::test_support::on_provider_runtime(start(
-                &home.runtime,
-                &registry,
-                &home.data(),
-                &old,
-            ))
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while !registry.has_provider("example").await {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
             .await
-            .unwrap();
+            .expect("a newly approved provider starts while Home is running");
             let pid = probe(&registry).await;
             let new = update(&home, &old, "example", !same_asks).await;
             if !same_asks {
