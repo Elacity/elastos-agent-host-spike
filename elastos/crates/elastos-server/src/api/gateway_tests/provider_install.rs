@@ -131,7 +131,12 @@ async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["title"], "Install example");
-    assert_eq!(cards[0]["body"], format!("Scheme: example\nOperations: get\nAsks: elastos://network/photos/* (read)\nRights: storage\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"));
+    assert_eq!(
+        cards[0]["body"],
+        format!(
+            "This provider offers the example service.\nIt can run: get.\nRead the photos service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"
+        )
+    );
     assert_eq!(cards[0]["request_binding"], request);
     assert_eq!(cards[0]["source_app"], "inbox");
     assert_eq!(cards[0]["read"], false);

@@ -6679,7 +6679,12 @@ async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_ci
         .collect();
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].0, format!("provider-install-request:{cid}"));
-    assert_eq!(cards[0].2, format!("Scheme: example\nOperations: get, put\nAsks: {PROBE} (read, write)\nRights: bound-executable, storage\nBundle CID: {cid}\nPublisher: {signer}"));
+    assert_eq!(
+        cards[0].2,
+        format!(
+            "This provider offers the example service.\nIt can run: get, put.\nRead and Write the test service.\nRun a bound helper program.\nKeep files in its own isolated storage.\nBundle CID: {cid}\nPublisher: {signer}"
+        )
+    );
     assert!(!cards[0].2.contains("HOSTILE"));
     crate::api::gateway::approve_bundle_for_start_test(&home.data(), &cid).await;
     home.stage(&source, &publisher).await;
@@ -7245,10 +7250,9 @@ int main(void) {
         let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
         assert_eq!(card["title"], "Update updated");
         assert!(
-            card["body"]
-                .as_str()
-                .unwrap()
-                .starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            card["body"].as_str().unwrap().starts_with(
+                "This provider offers the updated service.\nIt can run: put.\nKeep files in its own isolated storage:"
+            ),
             "{card}"
         );
         crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, false).await;
@@ -7308,7 +7312,9 @@ int main(void) {
         assert_eq!(card["title"], "Update updated");
         let body = card["body"].as_str().unwrap();
         assert!(
-            body.starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            body.starts_with(
+                "This provider offers the updated service.\nIt can run: put.\nKeep files in its own isolated storage:"
+            ),
             "poll walked the bundle instead of using the stored delta card: {card}"
         );
         assert!(!body.contains("Update details could not be read"), "{card}");
@@ -7588,10 +7594,9 @@ int main(void) {
         let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
         assert_eq!(card["title"], "Update updated");
         assert!(
-            card["body"]
-                .as_str()
-                .unwrap()
-                .starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            card["body"].as_str().unwrap().starts_with(
+                "This provider offers the updated service.\nIt can run: put.\nKeep files in its own isolated storage:"
+            ),
             "{card}"
         );
         assert!(!card["body"].as_str().unwrap().contains("bound-executable"));
