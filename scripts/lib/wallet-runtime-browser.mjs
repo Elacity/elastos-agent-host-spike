@@ -110,6 +110,11 @@ export async function runtimeView(t, app, state = {}) {
         }
         return json({ message });
       }
+      const review = state.transactionReview;
+      if (review && request.method() === "GET" &&
+          url.pathname === `/api/apps/wallet/wallet/approvals/${encodeURIComponent(review.request_id)}/review`) {
+        return json(review);
+      }
       if (url.pathname.endsWith("/reject")) {
         const id = decodeURIComponent(url.pathname.split("/").at(-2));
         const current = state.approvals.find(r => r.request_id === id);

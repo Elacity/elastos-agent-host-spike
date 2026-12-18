@@ -187,11 +187,11 @@ pub(crate) fn read_signed_release(
 }
 
 #[cfg(unix)]
-pub(crate) fn read_catalogue_components(
+pub(crate) fn read_catalogue_release(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     require_source_match(&crate::sources::load_catalogue_sources(data)?, source)?;
     anyhow::ensure!(
         Path::new(&source.install_path).is_absolute(),
@@ -199,7 +199,7 @@ pub(crate) fn read_catalogue_components(
     );
     crate::install_transaction::authorize_catalogue_probe(data, binary)?;
     read_signed_release_after_gate(data, binary, source, false, true)
-        .map(|(_, components, _)| components)
+        .map(|(installed, components, _)| (installed.release, components))
 }
 
 /// Tests drive the host-start gate with an explicit update generation and
@@ -1020,6 +1020,89 @@ fn remove_tree_nofollow(path: &Path) -> Result<()> {
         fs::remove_dir(path).map_err(Into::into)
     }
     walk(path, 0)
+}
+
+#[cfg(all(
+    unix,
+    any(
+        test,
+        all(
+            feature = "browser-vm-joined-launch",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )
+    )
+))]
+pub(crate) fn sign_recorded_test_install(
+    data_dir: &Path,
+    capsule_records: Option<serde_json::Value>,
+) {
+    use ed25519_dalek::SigningKey;
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    let cid = |bytes: &[u8]| {
+        cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
+        )
+        .to_string()
+    };
+    let descriptor = |bytes: &[u8]| {
+        serde_json::json!({
+            "cid":cid(bytes), "sha256":hex::encode(Sha256::digest(bytes)), "size":bytes.len()
+        })
+    };
+    let key = SigningKey::from_bytes(&[0x71; 32]);
+    let publisher = crate::crypto::encode_signing_key_did(&key);
+    let signed = |payload: serde_json::Value, domain: &str| {
+        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+            &key,
+            domain,
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        serde_json::to_vec(&serde_json::json!({
+            "payload":payload, "signature":signature, "signer_did":signer_did
+        }))
+        .unwrap()
+    };
+    let runtime = data_dir.join("fixture-runtime-bin");
+    let runtime_bytes = b"fixture runtime";
+    std::fs::write(&runtime, runtime_bytes).unwrap();
+    let components = std::fs::read(data_dir.join("components.json")).unwrap();
+    let mut payload = serde_json::json!({
+        "schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
+        "platforms":{(crate::update::detect_release_platform()):{
+            "binary":descriptor(runtime_bytes), "components":descriptor(&components)
+        }}
+    });
+    if let Some(records) = capsule_records {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(records.as_object().unwrap().clone());
+    }
+    let release = signed(payload, "elastos.release.v1");
+    let head = signed(
+        serde_json::json!({
+            "schema":"elastos.release.head/v1", "version":"0.7.0", "channel":"stable",
+            "latest_release_cid":cid(&release), "release_sha256":hex::encode(Sha256::digest(&release))
+        }),
+        "elastos.release.head.v1",
+    );
+    let head_path = publisher_release_head_path(data_dir);
+    std::fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+    std::fs::write(head_path, &head).unwrap();
+    std::fs::write(publisher_release_manifest_path(data_dir), &release).unwrap();
+    std::fs::write(
+        data_dir.join("sources.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.trusted-sources/v1", "default_source":"fixture", "sources":[{
+                "name":"fixture", "publisher_dids":[publisher], "channel":"stable",
+                "installed_version":"0.7.0", "install_path":runtime, "head_cid":cid(&head)
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 
 #[cfg(all(test, unix))]

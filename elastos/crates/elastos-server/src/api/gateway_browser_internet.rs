@@ -147,7 +147,14 @@ async fn retire_generation(generation: &Generation) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 pub(in crate::api::gateway) fn granted_fixture(
     data: &FsPath,
     principal_id: &str,
