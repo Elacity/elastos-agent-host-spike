@@ -1,7 +1,7 @@
 # Wallet layout smoke, 20-run loop
 
-Commit: 2c8c218da4d71643b1421fcf344f65ac3e8d461c
-Tree at that commit: ebd953343992fa326994dabd593624835f9310a1
+Commit: 0a9288b7add2c03bbd1d6c57814c0add1934a4fe
+Tree at that commit: 4325a78c4ab381bcd5366cc6399bb6fea3ff5730
 
 Command, 20 times, CI unset:
 
@@ -14,213 +14,217 @@ Command, 20 times, CI=true:
 Result: 20/20 PASS with CI unset and 20/20 PASS with CI=true.
 Each run printed PASS for chromium and PASS for webkit.
 40 chromium PASS lines, 40 webkit PASS lines, fail=0.
-The log started 2026-12-18T10:29:00Z and finished 2026-12-18T11:00:22Z.
-Commit 2c8c218da was created at 16:45 +0700. The following commit, 9878fc368, was created at 21:40 +0700. The log ran in that interval, while 2c8c218da was HEAD.
+The log started 2026-12-18T18:37:35Z and finished 2026-12-18T19:09:17Z.
+Commit 0a9288b7a was created at 2026-12-19 01:28:12 +0700 (2026-12-18 18:28:12Z). The log started at 2026-12-18T18:37:35Z, while that commit was HEAD and the worktree was clean.
 
-Source log sha256: 9812507d01c8b70fe7fb321c95ed26affe9f4c71de756b520177df96b8e23703
+node --test scripts/lib/wallet-copy-feedback.test.mjs scripts/lib/browser-wait-timeout.test.mjs
+at this commit and tree: 11 passed, 0 failed. It started 2026-12-18T18:37:10Z. The runner reported duration_ms 4373.2685.
+
+Source log sha256: c211762d5e00f4944cc38df01445c586acf873f309c3e8bd9eefc6fcc6eabb18
 
 The transcript below is that log. `.audit/` is gitignored, so this file is added to the commit explicitly and the review diff contains the 20/20 lines.
 
-head 2c8c218da4d71643b1421fcf344f65ac3e8d461c
-started 2026-12-18T10:29:00Z
-=== local run 1 17:29:00 CI=unset ===
+head 0a9288b7add2c03bbd1d6c57814c0add1934a4fe
+tree 4325a78c4ab381bcd5366cc6399bb6fea3ff5730
+started 2026-12-18T18:37:35Z
+=== local run 1 01:37:35 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 1 PASS
-=== local run 2 17:29:49 CI=unset ===
+=== local run 2 01:38:15 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 2 PASS
-=== local run 3 17:30:36 CI=unset ===
+=== local run 3 01:38:58 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 3 PASS
-=== local run 4 17:31:22 CI=unset ===
+=== local run 4 01:39:41 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 4 PASS
-=== local run 5 17:32:09 CI=unset ===
+=== local run 5 01:40:23 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 5 PASS
-=== local run 6 17:32:55 CI=unset ===
+=== local run 6 01:41:18 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 6 PASS
-=== local run 7 17:33:41 CI=unset ===
+=== local run 7 01:42:03 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 7 PASS
-=== local run 8 17:34:27 CI=unset ===
+=== local run 8 01:43:14 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 8 PASS
-=== local run 9 17:35:15 CI=unset ===
+=== local run 9 01:44:00 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 9 PASS
-=== local run 10 17:36:01 CI=unset ===
+=== local run 10 01:44:43 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 10 PASS
-=== local run 11 17:36:45 CI=unset ===
+=== local run 11 01:45:37 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 11 PASS
-=== local run 12 17:37:31 CI=unset ===
+=== local run 12 01:46:50 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 12 PASS
-=== local run 13 17:38:16 CI=unset ===
+=== local run 13 01:47:47 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 13 PASS
-=== local run 14 17:39:10 CI=unset ===
+=== local run 14 01:49:00 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 14 PASS
-=== local run 15 17:39:57 CI=unset ===
+=== local run 15 01:50:14 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 15 PASS
-=== local run 16 17:40:43 CI=unset ===
+=== local run 16 01:50:58 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 16 PASS
-=== local run 17 17:41:30 CI=unset ===
+=== local run 17 01:51:41 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 17 PASS
-=== local run 18 17:42:17 CI=unset ===
+=== local run 18 01:52:25 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 18 PASS
-=== local run 19 17:43:03 CI=unset ===
+=== local run 19 01:53:09 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 19 PASS
-=== local run 20 17:43:51 CI=unset ===
+=== local run 20 01:53:54 CI=unset ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 local run 20 PASS
-=== ci run 1 17:44:41 CI=true ===
+=== ci run 1 01:54:34 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 1 PASS
-=== ci run 2 17:45:29 CI=true ===
+=== ci run 2 01:55:17 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 2 PASS
-=== ci run 3 17:46:16 CI=true ===
+=== ci run 3 01:56:10 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 3 PASS
-=== ci run 4 17:47:04 CI=true ===
+=== ci run 4 01:56:54 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 4 PASS
-=== ci run 5 17:47:52 CI=true ===
+=== ci run 5 01:57:38 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 5 PASS
-=== ci run 6 17:48:38 CI=true ===
+=== ci run 6 01:58:22 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 6 PASS
-=== ci run 7 17:49:27 CI=true ===
+=== ci run 7 01:59:06 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 7 PASS
-=== ci run 8 17:50:16 CI=true ===
+=== ci run 8 01:59:49 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 8 PASS
-=== ci run 9 17:51:04 CI=true ===
+=== ci run 9 02:00:32 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 9 PASS
-=== ci run 10 17:51:48 CI=true ===
+=== ci run 10 02:01:13 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 10 PASS
-=== ci run 11 17:52:32 CI=true ===
+=== ci run 11 02:01:56 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 11 PASS
-=== ci run 12 17:53:20 CI=true ===
+=== ci run 12 02:02:39 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 12 PASS
-=== ci run 13 17:54:06 CI=true ===
+=== ci run 13 02:03:22 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 13 PASS
-=== ci run 14 17:54:52 CI=true ===
+=== ci run 14 02:04:05 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 14 PASS
-=== ci run 15 17:55:38 CI=true ===
+=== ci run 15 02:04:49 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 15 PASS
-=== ci run 16 17:56:23 CI=true ===
+=== ci run 16 02:05:35 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 16 PASS
-=== ci run 17 17:57:09 CI=true ===
+=== ci run 17 02:06:19 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 17 PASS
-=== ci run 18 17:57:57 CI=true ===
+=== ci run 18 02:07:04 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 18 PASS
-=== ci run 19 17:58:44 CI=true ===
+=== ci run 19 02:07:48 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 19 PASS
-=== ci run 20 17:59:34 CI=true ===
+=== ci run 20 02:08:34 CI=true ===
 wallet-product-layout-smoke: PASS chromium (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 wallet-product-layout-smoke: PASS webkit (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)
 Browser launch summary: 0 relaunch(es); limit 3; PASS
 ci run 20 PASS
-finished 2026-12-18T11:00:22Z fail=0
+finished 2026-12-18T19:09:17Z fail=0
