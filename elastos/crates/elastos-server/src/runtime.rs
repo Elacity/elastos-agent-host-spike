@@ -3120,6 +3120,12 @@ impl Runtime {
             .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
         let installed = pins.is_some();
         let outside = || ElastosError::InvalidManifest("bundle_not_release_row".into());
+        let walk = |by_cid| {
+            bundle_admission::walk_folder(
+                path,
+                crate::stage_cmd::folder_walk_budget(bundle_admission::BUNDLE_WALK_BUDGET, by_cid),
+            )
+        };
         if let Some(pins) = pins.filter(|pins| pins.member(&bundle_store, path)) {
             let name = std::fs::canonicalize(path)?
                 .file_name()
@@ -3143,7 +3149,6 @@ impl Runtime {
             // Only an archive-named component needs the launch verifier. The
             // disk manifest selects a path, never the bytes we admit below.
             let archive_named = record.bundle_cid == record.cid;
-            let budget = bundle_admission::BUNDLE_WALK_BUDGET;
             let archive;
             let source = if archive_named
                 && bundle_admission::ordinary_manifest(
@@ -3151,7 +3156,7 @@ impl Runtime {
                 )
                 .is_ok_and(|m| m.is_component_capsule())
             {
-                match bundle_admission::walk_folder(path, budget) {
+                match walk(false) {
                     Ok(walked) => CapsuleSource::HeldWalk(path, Box::new(walked)),
                     Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
                         let data = bundle_store.clone();
@@ -3181,7 +3186,7 @@ impl Runtime {
                     pins: &pins,
                     row: &row,
                 },
-                budget,
+                bundle_admission::BUNDLE_WALK_BUDGET,
                 &bundle_store,
             )
             .await
@@ -3199,14 +3204,7 @@ impl Runtime {
                 release_publisher: admitted.publisher,
             });
         }
-        let walked = bundle_admission::walk_folder(
-            path,
-            crate::stage_cmd::folder_walk_budget(
-                bundle_admission::BUNDLE_WALK_BUDGET,
-                expected_cid.is_some(),
-            ),
-        )
-        .map_err(map_error)?;
+        let walked = walk(expected_cid.is_some()).map_err(map_error)?;
         if installed
             && bundle_admission::read_manifest(&walked.bundle)
                 .is_some_and(|m| m.is_component_capsule())
@@ -4810,13 +4808,8 @@ impl Runtime {
             ));
         }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
-            self.walk_folder_start(
-                path,
-                serve_wasm.map(FolderAdmission::cid),
-                before_folder_walk,
-                after_folder_walk,
-            )
-            .await?
+            self.walk_folder_start(path, serve_wasm, before_folder_walk, after_folder_walk)
+                .await?
         } else {
             None
         };
@@ -5179,11 +5172,16 @@ impl Runtime {
     async fn walk_folder_start(
         &self,
         path: &Path,
-        expected_cid: Option<&str>,
+        serve_wasm: Option<&FolderAdmission<'_>>,
         before_walk: impl FnOnce(&Path),
         after_walk: impl FnOnce(&CheckedBundle),
     ) -> Result<Option<FolderStart>> {
+        let expected_cid = serve_wasm.map(FolderAdmission::cid);
         let signed_cli = expected_cid.is_some();
+        // Only a published folder can carry an extra transport manifest.
+        // Release starts must reach archive verification at the same limit
+        // that selected the archive CID during admission.
+        let by_cid = serve_wasm.is_some_and(|a| matches!(a.signer, Signer::Key { .. }));
         let data_dir = {
             let admission = self.unsigned_capsules.read().await;
             match &*admission {
@@ -5197,7 +5195,7 @@ impl Runtime {
         before_walk(path);
         let mut walked = match bundle_admission::walk_folder(
             path,
-            crate::stage_cmd::folder_walk_budget(bundle_admission::BUNDLE_WALK_BUDGET, signed_cli),
+            crate::stage_cmd::folder_walk_budget(bundle_admission::BUNDLE_WALK_BUDGET, by_cid),
         ) {
             Ok(walked) => walked,
             #[cfg(unix)]

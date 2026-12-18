@@ -1064,9 +1064,7 @@ pub(crate) async fn admit_capsule(
         CapsuleSource::HeldArchive(archive) => {
             compare_cid(&archive.cid, "signed archive CID")?;
             archive_signature(&archive.cid)?;
-            if manifest_bytes_are_carrier(&archive.manifest_bytes) {
-                return Err(BundleRefusal::RecordMissing);
-            }
+            check_archive_record(&archive.manifest_bytes)?;
             (
                 archive.manifest_bytes.clone(),
                 archive.remaining_closure_budget,
@@ -1121,10 +1119,8 @@ pub(crate) async fn admit_capsule(
                         )),
                     )
                 })?;
-            if walked.is_none() && manifest_bytes_are_carrier(&manifest) {
-                return Err(BundleRefusal::RecordUnparsed(
-                    "a Carrier bundle was not walked, so its record cannot be checked".into(),
-                ));
+            if walked.is_none() {
+                check_archive_record(&manifest)?;
             }
             let report = walked.map(|walked| walked.report).unwrap_or(WalkReport {
                 entries,
@@ -1279,6 +1275,16 @@ pub(crate) fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     // plain `CapsuleManifest` parse refuses `requires[].cid`, so a pinned
     // bundle would look like it had no manifest.
     ordinary_manifest(bytes).ok()
+}
+
+#[cfg(unix)]
+fn check_archive_record(manifest: &[u8]) -> Result<(), BundleRefusal> {
+    if manifest_bytes_are_carrier(manifest) {
+        return Err(BundleRefusal::RecordUnparsed(
+            "a Carrier bundle was not walked, so its record cannot be checked".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -5481,6 +5481,95 @@ async fn a_native_only_provider_still_refuses_a_capsule_requirement() {
     assert!(!home.data.join("capsules/root").exists());
 }
 
+/// Split the padding across two files so only the total byte limit is crossed.
+async fn installed_archive_at_walk_size(
+    bytes: usize,
+    carrier: bool,
+) -> (
+    crate::installed_release::tests::Fixture,
+    crate::runtime::Runtime,
+    PathBuf,
+) {
+    let name = "large-component";
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json(name)).unwrap();
+    if carrier {
+        let provider = supervisor_manifest("carrier", "provider");
+        for field in ["role", "provides", "authority"] {
+            manifest[field] = provider[field].clone();
+        }
+    }
+    let wasm = crate::runtime::tests::quiet_component();
+    // The walk includes the raw CID and hex SHA-256 receipts, each with a newline.
+    let receipts = catalog_head_cid(&[]).unwrap().len() + 1 + 64 + 1;
+    let padding = bytes - receipts - wasm.len() - serde_json::to_vec(&manifest).unwrap().len();
+    let pad = vec![b'x'; padding.div_ceil(2)];
+    let archive = pack_manifest(
+        &manifest,
+        &[
+            (manifest["entrypoint"].as_str().unwrap(), &wasm),
+            ("large-a", &pad),
+            ("large-b", &pad[..padding / 2]),
+        ],
+    );
+    let (home, admission, _) = signed_closure_fixture(&[(name.into(), archive.clone())], &[], &[]);
+    install_row(&home, &admission, name, &archive, true).await;
+    let dest = home.data.join("capsules").join(name);
+    let installed: u64 = fs::read_dir(&dest)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert_eq!(installed, bytes as u64);
+    let runtime = crate::runtime::Runtime::with_providers_and_component(
+        std::sync::Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                .await
+                .unwrap(),
+        ),
+        Vec::new(),
+        Some(std::sync::Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    );
+    runtime
+        .configure_capsule_admission(&home.data, &[], false)
+        .await
+        .unwrap();
+    (home, runtime, dest)
+}
+
+#[tokio::test]
+async fn serve_launches_release_archives_between_64_and_65_mib() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    use crate::bundle_admission::tests::DECISIONS;
+    for bytes in [64 * 1024 * 1024 + 512 * 1024, 65 * 1024 * 1024] {
+        let (_home, runtime, dest) = installed_archive_at_walk_size(bytes, false).await;
+        DECISIONS.set(0);
+        let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
+        runtime
+            .run_admitted_wasm_folder(&dest, &admission)
+            .await
+            .unwrap_or_else(|error| panic!("{bytes} bytes: {error}"));
+        assert_eq!(DECISIONS.get(), 1);
+    }
+}
+
+#[tokio::test]
+async fn carrier_archive_reports_an_unparsed_record_on_both_paths() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (home, runtime, dest) = installed_archive_at_walk_size(65 * 1024 * 1024, true).await;
+    let folder = admit_installed_release_capsule(&home.data, "large-component", &dest)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(folder.starts_with("bundle_record_unparsed:"), "{folder}");
+    let held = runtime
+        .admit_folder_with_signer(&dest, None)
+        .await
+        .unwrap_err();
+    assert!(held.to_string().contains(&folder), "{held}");
+}
+
 #[tokio::test]
 async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
     let _heavy = crate::test_support::enter_heavy_test().await;
