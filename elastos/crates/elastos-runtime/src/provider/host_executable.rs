@@ -106,6 +106,31 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt as _;
 
+    // A sibling test can fork while verify_at_spawn is writing the private
+    // copy and keep it open for writing, causing ETXTBSY on Linux. Run the
+    // whole fixture alone so only the child creates and executes the copy.
+    fn ran_in_isolated_child(name: &str) -> bool {
+        const ISOLATED: &str = "ELASTOS_HOST_EXECUTABLE_ISOLATED_TEST";
+        let test = format!("provider::host_executable::tests::{name}");
+        if std::env::var(ISOLATED).as_deref() == Ok(test.as_str()) {
+            return false;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env(ISOLATED, &test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "isolated {test} failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     struct Fixture {
         root: tempfile::TempDir,
         key: ed25519_dalek::SigningKey,
@@ -204,6 +229,12 @@ mod tests {
 
     #[test]
     fn installed_helpers_admit_group_writable_home_channel_changes_and_legacy_pair() {
+        if ran_in_isolated_child(
+            "installed_helpers_admit_group_writable_home_channel_changes_and_legacy_pair",
+        ) {
+            return;
+        }
+
         let checksum = format!(
             "sha256:{}",
             hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"))
@@ -392,6 +423,9 @@ mod tests {
 
     #[test]
     fn checked_executable_release_prepared_helpers_launch_only_with_correct_signed_pins() {
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
         // Use the real native release producer, with local disposable inputs.
         // The fixture key signs the same components descriptor as publication.
         let producer = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -477,10 +511,24 @@ print(json.dumps(manifest))
                 let prepared = prepared.unwrap();
                 let mut command = std::process::Command::new(prepared.exec_path());
                 let _executable = prepared.bind_command(&mut command).unwrap();
-                assert!(
-                    command.status().unwrap().success(),
-                    "{name} failed to launch"
-                );
+                // A concurrent fork can hold the private copy open for writing
+                // until exec. Retry only the launch of this same verified copy.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let status = loop {
+                    match command.status() {
+                        Ok(status) => break status,
+                        Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                            assert!(
+                                Instant::now() < deadline,
+                                "{name} still busy after 5s: {err}"
+                            );
+                        }
+                        Err(err) => panic!("{name} failed to launch: {err}"),
+                    }
+                };
+                assert!(status.success(), "{name} exited with {status}");
             }
         }
     }
@@ -564,6 +612,12 @@ print(json.dumps(manifest))
 
     #[test]
     fn checked_executable_host_command_runs_held_bytes_after_source_swap() {
+        if ran_in_isolated_child(
+            "checked_executable_host_command_runs_held_bytes_after_source_swap",
+        ) {
+            return;
+        }
+
         let correct = format!(
             "sha256:{}",
             hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"))

@@ -21,7 +21,8 @@ const RECEIPT_HASH: &str = ".elastos-image-manifest-sha256";
 const SIGNED_IMAGE: &str = ".elastos-signed-image.json";
 const FILES: [&str; 4] = [RECEIPT, "rootfs.ext4", "vmlinux", "initrd"];
 // An exact stamped size bounds each disk-backed transfer independently of RAM.
-const MAX_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+// The release signer and VZ launch use this same signed-image bound.
+const MAX_ARCHIVE_SIZE: u64 = elastos_common::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
 const IO_CHUNK_SIZE: usize = 64 * 1024;
 const STAGING_PREFIX: &str = ".browser-image-stage-";
 // Each image-set directory owns its admission budget across releases/platforms.
@@ -277,6 +278,7 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 
 /// Capture only identities whose bytes this process admitted. Alias links may
 /// select the verified target; changed target bytes require another admission.
+#[cfg(test)]
 pub(crate) fn verified_seed_identity(
     rootfs: &Path,
     platform: &str,
@@ -284,28 +286,47 @@ pub(crate) fn verified_seed_identity(
     verified_seed_identity_in(verified_sets(), rootfs, platform)
 }
 
+#[cfg(test)]
 fn verified_seed_identity_in(
     cache: &Mutex<VecDeque<VerifiedSet>>,
     rootfs: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
+    Ok(verified_launch_image_in(cache, rootfs, platform)?.0)
+}
+
+pub(crate) fn verified_launch_image(
+    rootfs: &Path,
+    platform: &str,
+) -> anyhow::Result<super::VerifiedBrowserImage> {
+    verified_launch_image_in(verified_sets(), rootfs, platform)
+}
+
+fn verified_launch_image_in(
+    cache: &Mutex<VecDeque<VerifiedSet>>,
+    rootfs: &Path,
+    platform: &str,
+) -> anyhow::Result<super::VerifiedBrowserImage> {
     let identity = BrowserVmSeedIdentity::read(rootfs)?;
     let keys = cache
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .iter()
-        .filter(|entry| entry.verification.result.get().is_some_and(Result::is_ok))
-        .map(|entry| entry.key.clone())
+        .filter(|e| e.key.platform == platform && e.key.identities[1].1 == identity.target)
+        .filter_map(|e| {
+            let hashes = e.verification.result.get()?.as_ref().ok()?;
+            Some((e.key.clone(), hashes.clone()))
+        })
         .collect::<Vec<_>>();
-    ensure!(
-        keys.iter().any(|key| {
-            key.platform == platform
-                && key.identities[1].1 == identity.target
-                && image_identities(&key.paths).is_ok_and(|current| current == key.identities)
-        }),
-        "Browser rootfs seed has no current Runtime admission; retry Browser open"
-    );
-    Ok(identity)
+    let mut current = keys.into_iter().filter_map(|(key, hashes)| {
+        (image_identities(&key.paths).ok()? == key.identities).then_some(hashes)
+    });
+    let hashes = current
+        .next()
+        .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
+    ensure!(current.all(|h| h == hashes), "Conflicting VM images");
+    let [_, kernel, initrd] = hashes;
+    Ok((identity, [kernel, initrd]))
 }
 
 fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, FileIdentity)>> {
@@ -697,20 +718,11 @@ fn verify_legacy_with_cancel(
     // Existing source-home installations own these paths. Verify their bytes and
     // receipt in place; setup acquisition neither copies nor rewrites them.
     let image_aliases = aliases(platform);
-    let mut kernel = data.join(image_aliases[2].0);
-    if platform.starts_with("linux-")
-        && matches!(fs::symlink_metadata(&kernel), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-    {
-        // Source Home staged the guest kernel here before release image aliases.
-        // The receipt must still bind its bytes; an existing Browser alias wins,
-        // including a broken or corrupt alias that requires repair.
-        kernel = data.join("bin/vmlinux");
-    }
     let paths = [
         data.join(image_aliases[1].0),
         data.join(image_aliases[0].0),
-        kernel,
-        data.join(image_aliases[3].0),
+        elastos_common::browser_vm_seed::boot_path(data, platform, "vmlinux"),
+        elastos_common::browser_vm_seed::boot_path(data, platform, "initrd"),
     ];
     verify_cached_payload(&paths, platform, "legacy", cancelled, || verify_payload_paths_with_cancel(&paths, platform, cancelled))
         .map(|_| ())
@@ -1019,7 +1031,14 @@ pub(super) async fn install_via_carrier(
     .map_err(|error| BrowserVmImageInvalid::new(error).into())
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 fn install_archive(
     data: &Path,
     bytes: &[u8],
@@ -1106,7 +1125,7 @@ fn install_archive_reader(
                     <= if name == RECEIPT {
                         1024 * 1024
                     } else {
-                        64 * 1024 * 1024 * 1024
+                        MAX_ARCHIVE_SIZE
                     },
             "Browser image archive file size is outside the package bound"
         );
@@ -1312,23 +1331,24 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
     bail!("Browser image free-space check requires a supported Unix host")
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
+#[path = "browser_vm_image_fixture.rs"]
+pub(super) mod fixture;
+
 #[cfg(test)]
 pub(super) mod tests {
+    use super::fixture::{
+        archive, fixture, fixture_for_platform, install_signed_browser_vm_image_fixture, sha,
+    };
     use super::*;
     use crate::test_support::wait_for_later_ctime;
-    use sha2::Digest;
-
-    fn sha(bytes: &[u8]) -> String {
-        hex::encode(sha2::Sha256::digest(bytes))
-    }
-
-    fn fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
-        fixture_for_platform(rootfs, &super::super::detect_platform())
-    }
-
-    fn arm64_fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
-        fixture_for_platform(rootfs, "linux-arm64")
-    }
 
     /// Installs of entry-less unsigned fixtures exercise the dev-branch, which
     /// only `signed_image_for_home` grants inside a dev-marked source Home.
@@ -1337,110 +1357,12 @@ pub(super) mod tests {
         fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
     }
 
-    fn fixture_for_platform(rootfs: &[u8], platform: &str) -> Vec<(String, Vec<u8>)> {
-        let target = guest_platform(platform).unwrap();
-        let mut receipt = json!({
-            "schema":"elastos.browser.vm-rootfs-build/v1", "ok":true, "target_platform":target,
-            "inputs_sha256":"c".repeat(64),
-            "recipe_options":{"target_platform":target, "rootfs_size":"8192M",
-                "debian_suite":"bookworm", "debian_mirror":"https://deb.debian.org/debian",
-                "cdp_timeout_ms":"20000"},
-            "size":rootfs.len(), "sha256":sha(rootfs),
-            "kernel":{"size":6,"sha256":sha(b"kernel")},
-            "initrd":{"size":6,"sha256":sha(b"initrd")},
-            "preflight":{"ok":true,"audio_default_ready":true,"missing":[],"manifest_errors":[],"script_errors":[],
-                "manifest":{"schema":"elastos.browser.vm-target/v1","engine":"chromium_microvm","network_mode":"runtime_net_only","direct_network":false,"wallet_injection":false,"media_transport":"runtime_relay","display_mode":"webrtc_remote_display","guarantee_level":"mechanism_microvm","control_transport":"vsock_relay","control_port":19092,"runtime_exit_transport":"vsock_relay","display_backend":"vm_selkies_gstreamer_webrtc"}}
-        });
-        for (group, names) in [("required", "manifest init native_proxy runtime_relay guest_control_bridge control_service selkies_start node chromium xvfb python3 gst_inspect"), ("optional_audio", "pipewire pipewire_pulse wireplumber pw_cli")] {
-            receipt["preflight"][group] = names.split_whitespace().map(|name| (name.to_owned(), json!({"ok":true}))).collect::<serde_json::Map<_,_>>().into();
-        }
-        vec![
-            (RECEIPT.into(), serde_json::to_vec(&receipt).unwrap()),
-            ("rootfs.ext4".into(), rootfs.into()),
-            ("vmlinux".into(), b"kernel".to_vec()),
-            ("initrd".into(), b"initrd".to_vec()),
-        ]
-    }
-
-    fn archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, PlatformInfo) {
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        for (name, bytes) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, format!("{NAME}/{name}"), &bytes[..])
-                .unwrap();
-        }
-        let bytes = builder.into_inner().unwrap().finish().unwrap();
-        let info = serde_json::from_value(json!({"install_path":INSTALL_PATH,"extract_path":NAME,"strategy":NAME,"release_path":"test/browser-image.tar.gz","checksum":format!("sha256:{}",sha(&bytes)),"size":bytes.len()})).unwrap();
-        (bytes, info)
+    fn arm64_fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
+        fixture_for_platform(rootfs, "linux-arm64")
     }
 
     fn manifest(info: &PlatformInfo) -> ComponentsManifest {
         serde_json::from_value(json!({"external":{NAME:{"install_path":INSTALL_PATH,"platforms":{"darwin-arm64":info}}},"profiles":{}})).unwrap()
-    }
-
-    pub(crate) fn install_signed_browser_vm_image_fixture(data: &Path) {
-        let rootfs = b"signed-image";
-        let (archive, mut info) = archive(&fixture(rootfs));
-        info.cid = Some(super::super::catalog_head_cid(&archive).unwrap());
-        info.extra.insert(
-            "vm_image".into(),
-            json!({
-                "path":"rootfs.ext4", "size":rootfs.len(), "sha256":sha(rootfs),
-                "cid":super::super::catalog_head_cid(rootfs).unwrap(),
-                "kernel":{"path":"vmlinux","size":6,"sha256":sha(b"kernel")},
-                "initrd":{"path":"initrd","size":6,"sha256":sha(b"initrd")}
-            }),
-        );
-        let platform = super::super::detect_platform();
-        let manifest_path = data.join("components.json");
-        let mut components: Value = if manifest_path.exists() {
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap()
-        } else {
-            json!({"external":{},"profiles":{}})
-        };
-        components["external"][NAME] = json!({
-            "install_path":INSTALL_PATH,"platforms":{(platform.clone()):info}
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&components).unwrap()).unwrap();
-        let record_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
-        let checksum = info
-            .checksum
-            .as_deref()
-            .unwrap()
-            .strip_prefix("sha256:")
-            .unwrap();
-        let cid = info.cid.clone().unwrap();
-        let record = crate::capsule_record::signed_record_v2(
-            &record_key,
-            json!({
-                "schema": "elastos.capsule.record/v2",
-                "name": NAME,
-                "platform": platform.clone(),
-                "capsule_version": serde_json::Value::Null,
-                "sha256": checksum,
-                "size": info.size.unwrap(),
-                "cid": cid.clone(),
-                "bundle_cid": cid,
-                "release_path": info.release_path.as_deref().unwrap(),
-                "signer_did": crate::crypto::encode_signing_key_did(&record_key),
-            }),
-        );
-        crate::installed_release::tests::sign_recorded_test_install(
-            data,
-            Some(crate::capsule_record::record_release_fields(
-                &record_key,
-                vec![record],
-            )),
-        );
-        install_archive(data, &archive, &info, &platform).unwrap();
-        verify_installed(data, &info, &platform).unwrap();
     }
 
     #[tokio::test]
@@ -2984,6 +2906,9 @@ JSON
                 fs::remove_file(data.join("browser-vm/vmlinux")).unwrap();
                 fs::write(data.join("bin/vmlinux"), b"kernel").unwrap();
                 verify_legacy_or_missing_release(data, platform).unwrap();
+                fs::rename(data.join("browser-vm/initrd"), data.join("bin/initrd")).unwrap();
+                verify_legacy_or_missing_release(data, platform).unwrap();
+                fs::rename(data.join("bin/initrd"), data.join("browser-vm/initrd")).unwrap();
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(
                     source.join("missing-kernel"),
@@ -3602,6 +3527,19 @@ JSON
                 verify_payload_paths(&paths, platform)
             })
             .unwrap();
+            let prepend = |result| {
+                let verification = Arc::new(ImageVerification::default());
+                verification.result.set(result).unwrap();
+                let mut entries = cache.lock().unwrap();
+                let key = entries[0].key.clone();
+                entries.push_front(VerifiedSet { key, verification });
+            };
+            prepend(Err((false, "failed".into())));
+            let select = || verified_launch_image_in(&cache, &alias, platform);
+            assert_eq!(select().unwrap().1, [sha(b"kernel"), sha(b"initrd")]);
+            prepend(Ok(Default::default()));
+            assert!(select().is_err());
+            cache.lock().unwrap().pop_front();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
             wait_for_later_ctime(std::slice::from_ref(&alias));

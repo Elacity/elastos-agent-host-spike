@@ -87,7 +87,7 @@ class KuboCacheTests(unittest.TestCase):
 
 
 class AptRetryTests(unittest.TestCase):
-    def run_install(self, corrupt=False, bad_download=False, update_failures=0):
+    def run_install(self, corrupt=False, bad_download=False, failures=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             apt_cache = root / 'apt-cache'
@@ -100,6 +100,7 @@ class AptRetryTests(unittest.TestCase):
             (archives / 'fixture_1_all.deb').write_bytes(b'x' * len(payload) if corrupt else payload)
             commands = {
                 'sudo': 'os.execvp(args[0], args)',
+                'dpkg': "print('amd64')",
                 'chown': 'pass',
                 'install': "if '-d' in args:\n    for path in args[args.index('-m') + 2:]:\n        pathlib.Path(path).mkdir(parents=True, exist_ok=True)",
                 'dpkg-deb': "print('fixture 1 all')",
@@ -107,10 +108,12 @@ class AptRetryTests(unittest.TestCase):
                 'timeout': "os.execvp(args[2], args[2:])",
                 'sleep': 'pass',
                 'apt-get': '''
-if 'update' in args:
+if '--no-download' not in args:
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    failed = sum(c['command'] == 'apt-get' and 'update' in c['args'] for c in calls) - 1
-    if failed < int(os.environ['FIXTURE_UPDATE_FAILURES']):
+    attempt = sum(c['command'] == 'apt-get' and 'update' in c['args'] for c in calls)
+    failures = json.loads(os.environ['FIXTURE_FAILURES'])
+    phase = 'update' if 'update' in args else 'download'
+    if attempt <= len(failures) and failures[attempt - 1] == phase:
         sys.exit(100)
 if '--download-only' in args:
     pathlib.Path(os.environ['FIXTURE_ARCHIVES'], 'fixture_1_all.deb').write_bytes(
@@ -126,13 +129,18 @@ if '--download-only' in args:
                 shim.chmod(0o700)
             script = (ROOT / 'scripts/ci-apt-prerequisites.sh').read_text()
             script = script.replace('/var/cache/apt', str(apt_cache)).replace('/etc/apt', str(etc))
+            if sys.platform == 'darwin':
+                script = script.replace('sed -i -e', "sed -i '' -e")
+            # Advance the retry clock without waiting for real mirror outages.
+            script = ('clock=0\nsleep() { command sleep "$1"; clock=$((clock + $1)); }\n'
+                      + script.replace('SECONDS', 'clock'))
             self.assertNotIn('/var/cache/apt', script)
             result = subprocess.run(['bash', '-c', script], text=True, capture_output=True, timeout=15,
                 env={**os.environ, 'PATH': str(shims) + os.pathsep + os.environ['PATH'],
                      'CI_APT_PACKAGES': 'coturn e2fsprogs ffmpeg musl-tools nasm pkg-config',
                      'FIXTURE_LOG': str(root / 'log'), 'FIXTURE_SHA256': hashlib.sha256(payload).hexdigest(),
                      'FIXTURE_BAD_DOWNLOAD': '1' if bad_download else '0',
-                     'FIXTURE_UPDATE_FAILURES': str(update_failures),
+                     'FIXTURE_FAILURES': json.dumps(failures),
                      'FIXTURE_ARCHIVES': str(archives), 'GITHUB_OUTPUT': str(root / 'output')})
             events = [json.loads(line) for line in (root / 'log').read_text().splitlines()]
             output = (root / 'output').read_text() if (root / 'output').exists() else ''
@@ -157,16 +165,37 @@ if '--download-only' in args:
         self.assertEqual(output, 'changed=true\n')
 
     def test_default_mirror_failure_uses_fallback(self):
-        result, events, output = self.run_install(update_failures=1)
+        result, events, output = self.run_install(failures=['update'])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum('update' in e['args'] for e in events if e['command'] == 'apt-get'), 2)
         self.assertEqual([e['args'] for e in events if e['command'] == 'sleep'], [])
         self.assertEqual(output, 'changed=true\n')
 
-    def test_both_mirrors_failing_stops_after_two_attempts(self):
-        result, events, output = self.run_install(update_failures=2)
+    def test_download_then_fallback_update_failure_restarts_with_default(self):
+        result, events, output = self.run_install(failures=['download', 'update'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirrors = [Path(arg).name for e in events if e['command'] == 'apt-get' and 'update' in e['args']
+                   for arg in e['args'] if arg.startswith('Dir::Etc::sourceparts=')]
+        self.assertEqual(mirrors, ['default', 'fallback', 'default'])
+        self.assertEqual(sum(e['command'] == 'sleep' for e in events), 1)
+        self.assertIn('round 2, trying default', result.stdout)
+        installs = [e['args'] for e in events if e['command'] == 'apt-get' and 'install' in e['args']]
+        self.assertIn('--no-download', installs[-1])
+        self.assertNotIn('--download-only', installs[-1])
+        for args in installs:
+            self.assertEqual(args[-6:], ['coturn', 'e2fsprogs', 'ffmpeg', 'musl-tools', 'nasm', 'pkg-config'])
+        self.assertEqual(output, 'changed=true\n')
+
+    def test_persistent_outage_exhausts_shared_budget(self):
+        result, events, output = self.run_install(failures=['update'] * 100)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(sum('update' in e['args'] for e in events if e['command'] == 'apt-get'), 2)
+        waits = [int(e['args'][0]) for e in events if e['command'] == 'sleep']
+        self.assertTrue(540 <= sum(waits) <= 600, waits)
+        self.assertLess(waits[0], waits[1])
+        limits = [e['args'][1] for e in events if e['command'] == 'timeout']
+        self.assertEqual(limits[-1], f'{600 - sum(waits)}s')
+        self.assertIn('both Ubuntu mirrors failed', result.stderr)
+        self.assertFalse(any('install' in e['args'] for e in events if e['command'] == 'apt-get'))
         self.assertEqual(output, '')
 
 
