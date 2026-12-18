@@ -750,7 +750,8 @@ pub fn publish_preview(
     mut addr: std::net::SocketAddr,
 ) -> anyhow::Result<(String, impl Drop)> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    if addr.ip().is_unspecified() {
+    // Content may bind on LAN or 0.0.0.0; Inbox attach stays on loopback.
+    if !addr.ip().is_loopback() {
         addr.set_ip(match addr.ip() {
             IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
             IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
@@ -2318,6 +2319,55 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == "ELASTOS_POLICY_FILE" && value.is_none()));
         }
+        // Restoring the obsolete policy-file write alone must fail this pin.
+        let source = include_str!("runtime_control.rs");
+        let helper = source
+            .find("fn managed_runtime_command(")
+            .expect("managed_runtime_command");
+        let helper_body = &source[helper..];
+        let helper_end = helper_body
+            .find("\nasync fn ensure_managed_runtime(")
+            .expect("ensure_managed_runtime follows the helper");
+        let helper_body = &helper_body[..helper_end];
+        assert!(
+            helper_body.contains(".env_remove(\"ELASTOS_POLICY_FILE\")"),
+            "managed_runtime_command must clear a parent policy file"
+        );
+        assert!(
+            !helper_body.contains(".env(\"ELASTOS_POLICY_FILE\""),
+            "managed_runtime_command must not set ELASTOS_POLICY_FILE"
+        );
+        let ensure = source
+            .find("async fn ensure_managed_runtime(")
+            .expect("unix ensure_managed_runtime");
+        let ensure_body = &source[ensure..];
+        let ensure_end = ensure_body
+            .find("\n#[cfg(windows)]\nasync fn ensure_managed_runtime(")
+            .or_else(|| ensure_body.find("\nfn runtime_notices_enabled("))
+            .unwrap_or(ensure_body.len());
+        let ensure_body = &ensure_body[..ensure_end];
+        assert!(
+            !ensure_body.contains("ELASTOS_POLICY_FILE"),
+            "ensure_managed_runtime must not name ELASTOS_POLICY_FILE"
+        );
+        assert!(
+            !ensure_body.contains("policy_dir.join(")
+                && !ensure_body.contains("std::fs::write(&policy_path"),
+            "ensure_managed_runtime must not write a shell policy file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_preview_rewrites_lan_bind_to_loopback_for_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let lan: std::net::SocketAddr = "192.168.50.20:8765".parse().unwrap();
+        let (secret, guard) = publish_preview(dir.path(), lan).unwrap();
+        assert!(!secret.is_empty());
+        let coords = preview_coords(dir.path()).unwrap();
+        assert_eq!(coords.api_url, "http://127.0.0.1:8765");
+        drop(guard);
+        assert!(!dir.path().join("preview-coords.json").exists());
     }
 
     #[test]

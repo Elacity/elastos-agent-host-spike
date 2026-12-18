@@ -166,7 +166,7 @@ enum Commands {
     /// Start the runtime daemon with HTTP API
     #[command(hide = true)]
     Serve {
-        /// Address to bind to (use 0.0.0.0:3000 for LAN access)
+        /// Address to bind (0.0.0.0/[::] or a LAN IP serves content; Inbox stays on loopback)
         #[arg(short, long, default_value = "0.0.0.0:3000")]
         addr: String,
 
@@ -2386,20 +2386,19 @@ async fn serve_web_capsule(
             open_browser(public_preview.as_deref().unwrap_or(&local_preview));
         }
 
-        {
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                loop {
-                    interval.tick().await;
-                    let removed = registry.cleanup_stale_sessions(600).await;
-                    if removed > 0 {
-                        tracing::debug!("Cleaned up {} idle attach sessions", removed);
-                    }
+        let cleanup = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let removed = registry.cleanup_stale_sessions(600).await;
+                if removed > 0 {
+                    tracing::debug!("Cleaned up {} idle attach sessions", removed);
                 }
-            });
-        }
+            }
+        });
 
         let server_result = server.await;
+        cleanup.abort();
 
         if let Some(tunnel) = public_tunnel {
             let _ = tunnel.shutdown().await;
@@ -3633,6 +3632,26 @@ mod tests {
     #[tokio::test]
     async fn serve_web_capsule_without_shell_requires_inbox_approval() {
         use super::{api::gateway::preview_inbox, runtime_control};
+        // Private coords must not mint the requesting client for this journey.
+        let this = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+        let start = this
+            .find("async fn serve_web_capsule_without_shell_requires_inbox_approval")
+            .expect("preview approval test");
+        let body = &this[start..];
+        let end = body
+            .find("\n    async fn serve_web_capsule_with_starts_when_bound_to_an_explicit_lan_address")
+            .or_else(|| body.find("\n    async fn preview_config"))
+            .unwrap_or(body.len());
+        let body = &body[..end];
+        let banned = ["attach", "_to_", "runtime"].concat();
+        assert!(
+            !body.contains(&banned),
+            "preview approval must use the Capsule session, not private-coord attach"
+        );
+        assert!(
+            body.contains("SessionType::Capsule") && body.contains("preview_inbox"),
+            "preview approval must keep the Capsule request and Inbox path"
+        );
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         assert!(!home.join("bin/shell").exists());
@@ -3640,6 +3659,17 @@ mod tests {
         let mut config = preview_config(&dir, None).await;
         let pending = config.pending_store.clone();
         let sessions = config.session_registry.clone();
+        // Same Capsule session the preview creates for the served app; do not
+        // mint a synthetic client through private Runtime coordinates.
+        let app_session = sessions
+            .create_session(super::session::SessionType::Capsule, None)
+            .await;
+        sessions
+            .get_session_mut(&app_session.token, |session| {
+                session.owner = Some("preview-app".into());
+            })
+            .await;
+        let capsule_token = app_session.token.clone();
         config.addr = listener.local_addr().unwrap().to_string();
         config.listener = Some(listener);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -3655,13 +3685,11 @@ mod tests {
         );
         ready_rx.await.unwrap();
         let coords = runtime_control::preview_coords(home).unwrap();
-        let tokens = runtime_control::attach_to_runtime(&coords).await.unwrap();
-        let attached = sessions.session_count().await;
+        let before_inbox = sessions.session_count().await;
         let client = reqwest::Client::new();
         use super::chat_cmd::request_attached_capability as ask;
         let url = &coords.api_url;
-        let token = &tokens.client_token;
-        let request = ask(&client, url, token, "elastos://peer/*", "execute");
+        let request = ask(&client, url, &capsule_token, "elastos://peer/*", "execute");
         let decide = async {
             let row = loop {
                 if let Some(row) = pending.list_pending().await.pop() {
@@ -3678,7 +3706,7 @@ mod tests {
         use tokio::time::{timeout, Duration};
         let grant = timeout(Duration::from_secs(5), check).await.unwrap();
         assert!(!grant.is_empty());
-        let denied = ask(&client, url, token, "elastos://peer/*", "execute");
+        let denied = ask(&client, url, &capsule_token, "elastos://peer/*", "execute");
         let refuse = async {
             let row = loop {
                 if let Some(row) = pending.list_pending().await.pop() {
@@ -3699,11 +3727,36 @@ mod tests {
         assert!(message.to_ascii_lowercase().contains("denied"), "{message}");
         assert_eq!(
             sessions.session_count().await,
-            attached,
+            before_inbox,
             "preview inbox releases its shell session"
         );
         server.abort();
         let _ = server.await;
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_with_starts_when_bound_to_an_explicit_lan_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = preview_config(&dir, None).await;
+        // Explicit LAN bind must not stop preview startup; Inbox stays loopback.
+        config.addr = "192.168.200.50:0".into();
+        super::serve_web_capsule_with(
+            config,
+            home,
+            super::PREVIEW_INBOX_SUPPORTED,
+            async |config| {
+                let coords = super::runtime_control::preview_coords(home).unwrap();
+                assert_eq!(coords.api_url, "http://127.0.0.1:0");
+                assert!(config.attach_secret.is_some());
+                Ok(())
+            },
+        )
+        .unwrap()
+        .await
+        .unwrap();
         assert!(!home.join("preview-coords.json").exists());
     }
 

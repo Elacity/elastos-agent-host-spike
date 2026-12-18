@@ -2608,6 +2608,17 @@ fn assert_managed_runtime_command_binding(code: &str, evidence: &str, key: (&str
         first.starts_with("prepared.exec_path()"),
         "managed runtime command must exec the prepared path: {key:?}"
     );
+    // Production may call the helper only from ensure_managed_runtime.
+    for (offset, _) in code.match_indices("managed_runtime_command(") {
+        if code[..offset].ends_with("fn ") {
+            continue;
+        }
+        let enclosing = source::enclosing_fn(code, offset);
+        assert_eq!(
+            enclosing, caller,
+            "managed_runtime_command must stay inside {caller}, found in {enclosing}: {key:?}"
+        );
+    }
 }
 
 #[test]
