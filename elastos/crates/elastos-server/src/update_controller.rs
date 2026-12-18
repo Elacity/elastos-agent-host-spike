@@ -2812,6 +2812,11 @@ pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>
 
 /// Controllers through 2.0.2 freeze capsules without their archives. A controller
 /// can own several updates in one session, so use its signed receipt for the version.
+///
+/// After cutover the receipt can already name the new release (for example 3.0.0)
+/// while those archives are still missing. Browser admission still needs the
+/// anonymous restart copies until deferred repair writes them; otherwise System
+/// reloads into a refused `/apps/system` document and never reconnects.
 #[cfg(unix)]
 pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
     let path = data.join(DIRECTORY).join(RECEIPT);
@@ -2819,13 +2824,7 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
         return Ok(false);
     }
     let receipt: Receipt = read_private_json(&path)?;
-    let freezes_without_archives =
-        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
-            version
-                .cmp_precedence(&semver::Version::new(2, 0, 2))
-                .is_le()
-        });
-    if !freezes_without_archives || !InstallTransaction::has_pending_recovery(&receipt.binary) {
+    if !InstallTransaction::has_pending_recovery(&receipt.binary) {
         return Ok(false);
     }
     anyhow::ensure!(
@@ -2833,7 +2832,48 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
         "Controller receipt belongs to another Home"
     );
     validate_retained_receipt(&receipt)?;
-    Ok(true)
+    let freezes_without_archives =
+        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
+            version
+                .cmp_precedence(&semver::Version::new(2, 0, 2))
+                .is_le()
+        });
+    if freezes_without_archives {
+        return Ok(true);
+    }
+    cutover_misses_a_signed_capsule_archive(data)
+}
+
+/// True when an installed capsule folder still has no signed archive file.
+/// RestartArchives::prepare fetches anonymous copies for those rows.
+#[cfg(unix)]
+fn cutover_misses_a_signed_capsule_archive(data: &Path) -> Result<bool> {
+    let Some(pins) = crate::setup::installed_launch_release_pins(data)? else {
+        return Ok(false);
+    };
+    let Ok(entries) = fs::read_dir(data.join("capsules")) else {
+        return Ok(false);
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(row) = pins.resolve(&name, false) else {
+            continue;
+        };
+        if !entry.path().join("capsule.json").is_file() {
+            continue;
+        }
+        let path = crate::release_closure::archive_path(data, &row)?;
+        if !path.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Host preflight keeps the prior receipt's installation while a signed controller repair is pending.

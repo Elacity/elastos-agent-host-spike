@@ -644,6 +644,130 @@ fn restart_archives_cover_controllers_through_2_0_2() {
     }
 }
 
+/// A v2.0.2 System update cuts over onto 3.0.0 and leaves capsule folders
+/// without `capsules/.archives`. The receipt already names 3.0.0, so the
+/// legacy version gate alone would skip RestartArchives and browser admission
+/// would refuse System until deferred repair restarts Home. The hop then sees
+/// `#runtime-update` stay hidden. Keep anonymous archives when any installed
+/// capsule folder still lacks its signed archive file.
+#[tokio::test]
+async fn a_cutover_onto_3_0_0_still_needs_restart_archives_when_capsule_archives_are_missing() {
+    let (home, _, served) = crate::setup::release_closure_tests::installed_without_archives().await;
+    assert!(
+        crate::setup::admit_browser_capsule_folder(&home.data, "root")
+            .await
+            .is_err(),
+        "missing archives must refuse browser admission before restart copies"
+    );
+
+    let mut source = installed_source(&home.data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let directory = controller_directory(&home.data).unwrap();
+    fs::create_dir_all(&directory).unwrap();
+    let expected = digest(&fs::read(&binary).unwrap());
+    copy_controller(&binary, &directory.join("runtime"), &expected).unwrap();
+    let launch = LaunchPlan {
+        args: vec![BASE64.encode(b"home"), BASE64.encode(b"--browser")],
+        environment: Vec::new(),
+        cwd: BASE64.encode(home.data.as_os_str().as_bytes()),
+    };
+    // Receipt admission uses this source's publisher DIDs against
+    // signed_controller_release; keep them on the controller test key.
+    source.publisher_dids = vec![crate::crypto::encode_signing_key_did(&test_key())];
+    source.installed_version = "3.0.0".into();
+    let receipt = Receipt {
+        schema: "elastos.update-controller/v1".into(),
+        data_dir: home.data.clone(),
+        binary: binary.clone(),
+        controller: directory.join("runtime"),
+        controller_sha256: expected.clone(),
+        signed_controller_release: BASE64.encode(signed_release_for_version(&expected, "3.0.0")),
+        trusted_source: source,
+        launch_sha256: launch.sha256().unwrap(),
+        launch,
+    };
+    write_private(&directory.join(RECEIPT), &receipt).unwrap();
+    use crate::install_transaction::ReleaseFile;
+    // Keep the signed 3.0.0 closure bytes. The hop only needs a pending
+    // recovery journal; swapping in unsigned candidate bytes would drop the
+    // pins that cutover_misses_a_signed_capsule_archive and RestartArchives use.
+    let runtime = fs::read(&binary).unwrap();
+    let components = fs::read(home.data.join("components.json")).unwrap();
+    let sources = fs::read(home.data.join("sources.json")).unwrap();
+    let head = fs::read(installation_release_head_path(&home.data)).unwrap();
+    let manifest = fs::read(installation_release_manifest_path(&home.data)).unwrap();
+    let writer = InstallTransaction::acquire(&home.data, &binary).unwrap();
+    writer
+        .prepare(&[
+            (ReleaseFile::RuntimeBinary, runtime.as_slice()),
+            (ReleaseFile::Components, components.as_slice()),
+            (ReleaseFile::Sources, sources.as_slice()),
+            (ReleaseFile::ReleaseHead, head.as_slice()),
+            (ReleaseFile::ReleaseManifest, manifest.as_slice()),
+        ])
+        .unwrap();
+    writer
+        .prepare_restart(RestartPlan {
+            request_id: "c".repeat(32),
+            controller_sha256: expected.clone(),
+            launch_plan_sha256: digest(b"fixture launch"),
+            support_sha256: digest(b"fixture support"),
+            support_paths: Default::default(),
+            previous_version: "2.0.2".into(),
+            candidate_version: "3.0.0".into(),
+            previous_binary_sha256: expected,
+        })
+        .unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    let generation = writer.claim_start(false).unwrap().generation;
+    drop(writer);
+
+    // Launch pin reads (needs_restart_archives → cutover check, and
+    // RestartArchives::prepare) authorize the controller's claimed generation,
+    // the same way Home does after the host lock admits this start.
+    struct RestoreUpdateEnv {
+        generation: Option<OsString>,
+        restart: Option<OsString>,
+    }
+    impl Drop for RestoreUpdateEnv {
+        fn drop(&mut self) {
+            match self.generation.take() {
+                Some(value) => std::env::set_var("ELASTOS_UPDATE_GENERATION", value),
+                None => std::env::remove_var("ELASTOS_UPDATE_GENERATION"),
+            }
+            match self.restart.take() {
+                Some(value) => std::env::set_var("ELASTOS_UPDATE_RESTART", value),
+                None => std::env::remove_var("ELASTOS_UPDATE_RESTART"),
+            }
+        }
+    }
+    let _restore = RestoreUpdateEnv {
+        generation: std::env::var_os("ELASTOS_UPDATE_GENERATION"),
+        restart: std::env::var_os("ELASTOS_UPDATE_RESTART"),
+    };
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
+    std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
+
+    assert!(
+        needs_restart_archives(&home.data).unwrap(),
+        "a 3.0.0 cutover with missing capsule archives must still prepare restart archives"
+    );
+
+    let archives = crate::setup::release_closure_tests::transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&home.data),
+        )
+        .await
+        .unwrap();
+    let admission = crate::setup::admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .expect("System reconnect needs browser admission while archives stay private");
+    let payload = admission.data_dir().join("capsules/root/payload.bin");
+    assert_eq!(admission.read_asset(payload).await.unwrap(), b"root");
+    drop(archives);
+}
+
 #[test]
 fn restart_archives_require_the_published_controller_and_a_pending_update() {
     let fixture = PrivateFixture::new();
