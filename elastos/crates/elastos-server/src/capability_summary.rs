@@ -1,5 +1,6 @@
 //! One human-readable formatter for capsule asks and provider install cards.
 //! Marketplace and Inbox share this path so the same ask always reads the same.
+//! Resource names, folder names, and operations stay as the manifest wrote them.
 
 use crate::provider_install::InstallRequest;
 use elastos_common::ManifestAsk;
@@ -151,70 +152,58 @@ fn action_word(action: &str) -> String {
     }
 }
 
+/// Segments after the `scheme://` prefix.
+///
+/// Empty segments and `.` are dropped, the same way `ResourceId::normalize`
+/// collapses them before `ResourceId::matches`. A final `*` segment is the
+/// only wildcard: that match treats a trailing `/*` as recursive and leaves
+/// a `*` inside a name, such as `acme*`, as a literal.
+fn authority_segments(after_scheme: &str) -> (Vec<&str>, bool) {
+    let mut parts: Vec<&str> = after_scheme
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let wildcard = parts.last().copied() == Some("*");
+    if wildcard {
+        parts.pop();
+    }
+    (parts, wildcard)
+}
+
 fn personal_folder(resource: &str) -> Option<String> {
     let rest = resource.strip_prefix("localhost://")?;
-    let (users, path) = rest.split_once('/')?;
+    let (parts, wildcard) = authority_segments(rest);
+    let mut parts = parts.into_iter();
+    let users = parts.next()?;
     if !users.eq_ignore_ascii_case("users") {
         return None;
     }
-    let trimmed = path.trim_end_matches('/').trim_end_matches('*');
-    let trimmed = trimmed.trim_end_matches('/');
-    let mut parts = trimmed.split('/').filter(|part| !part.is_empty());
     let owner = parts.next()?;
-    let sub: Vec<&str> = parts.collect();
-    let owner = sanitize_visible(owner);
-    if sub.is_empty() {
-        return Some(format!("{owner}'s Home folder"));
-    }
-    let folder = sub
-        .iter()
-        .map(|part| sanitize_visible(part))
-        .collect::<Vec<_>>()
-        .join("/");
-    let wildcard = resource.ends_with('*');
-    if wildcard {
-        Some(format!("{owner}'s {folder} folder and below"))
+    let folder = parts.map(escape_single_line).collect::<Vec<_>>().join("/");
+    let owner = escape_single_line(owner);
+    let scope = if folder.is_empty() {
+        format!("{owner}'s Home folder")
     } else {
-        Some(format!("{owner}'s {folder} folder"))
+        format!("{owner}'s {folder} folder")
+    };
+    if wildcard {
+        Some(format!("{scope} and below"))
+    } else {
+        Some(scope)
     }
 }
 
 fn service_name(resource: &str) -> Option<String> {
     let rest = resource.strip_prefix("elastos://")?;
-    let wildcard = rest.ends_with("/*") || rest.ends_with('*');
-    let (host, path) = match rest.split_once('/') {
-        Some((host, path)) => (host, path),
-        None => (rest.trim_end_matches("/*").trim_end_matches('*'), ""),
-    };
-    let host = host.trim_end_matches("/*").trim_end_matches('*');
-    if host.is_empty() {
+    let (parts, wildcard) = authority_segments(rest);
+    if parts.is_empty() {
         return None;
     }
-    let host_label = if is_reserved_user_word(host) {
-        "service".to_string()
-    } else {
-        sanitize_visible(host)
-    };
-    let path_clean = path
-        .trim_end_matches('/')
-        .trim_end_matches('*')
-        .trim_end_matches('/');
-    let path_parts: Vec<String> = path_clean
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            if is_reserved_user_word(part) {
-                "service".to_string()
-            } else {
-                sanitize_visible(part)
-            }
-        })
-        .collect();
-    let mut name = host_label;
-    if !path_parts.is_empty() {
-        name.push('/');
-        name.push_str(&path_parts.join("/"));
-    }
+    let mut name = parts
+        .into_iter()
+        .map(escape_single_line)
+        .collect::<Vec<_>>()
+        .join("/");
     if wildcard {
         name.push_str("/*");
     }
@@ -242,16 +231,10 @@ fn describe_right(right: &str) -> String {
     }
 }
 
-fn is_reserved_user_word(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "internet" | "network" | "carrier"
-    )
-}
-
-/// Keep one Inbox line: escape controls, scrub reserved product words, keep spaces.
+/// One Inbox line. Controls are escaped so a value cannot forge a fact row.
+/// The manifest's own names are not rewritten.
 fn sanitize_visible(text: &str) -> String {
-    scrub_reserved_words(&escape_single_line(text))
+    escape_single_line(text)
 }
 
 fn escape_single_line(text: &str) -> String {
@@ -271,27 +254,6 @@ fn escape_single_line(text: &str) -> String {
     out
 }
 
-fn scrub_reserved_words(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(|c: char| c.is_ascii_alphabetic()) {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(rest.len());
-        let word = &rest[..end];
-        if is_reserved_user_word(word) {
-            out.push_str("service");
-        } else {
-            out.push_str(word);
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 fn sanitize_label(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for part in text.split(|c: char| c.is_whitespace() || c == '/' || c == ':') {
@@ -301,12 +263,7 @@ fn sanitize_label(text: &str) -> String {
         if !out.is_empty() {
             out.push('-');
         }
-        let escaped = escape_single_line(part);
-        if is_reserved_user_word(&escaped) {
-            out.push_str("service");
-        } else {
-            out.push_str(&escaped);
-        }
+        out.push_str(&escape_single_line(part));
     }
     if out.is_empty() {
         "named".into()
@@ -321,12 +278,7 @@ fn sanitize_resource(resource: &str) -> String {
         if !out.is_empty() {
             out.push('/');
         }
-        let escaped = escape_single_line(part);
-        if is_reserved_user_word(&escaped) {
-            out.push_str("service");
-        } else {
-            out.push_str(&escaped);
-        }
+        out.push_str(&escape_single_line(part));
     }
     out
 }
@@ -355,8 +307,7 @@ mod tests {
         let text = summarize_manifest_asks(&asks).render();
         assert!(text.contains("Read personal files in me's Notes folder and below."));
         assert!(text.contains("Read and Write the acme-notes/* service."));
-        assert!(text.contains("Read the service/photos/* service."));
-        assert!(!text.contains("network"));
+        assert!(text.contains("Read the network/photos/* service."));
         assert!(!text.contains("Internet"));
         assert!(!text.contains("Carrier"));
     }
@@ -402,14 +353,14 @@ mod tests {
         );
         assert!(text.contains("\\nPublisher: did:key:trusted"));
         assert!(!text.contains("\nPublisher: did:key:trusted\n"));
-        for word in ["Internet", "Carrier"] {
+        for word in ["Internet", "Carrier", "network"] {
             let injected = format!("storage: touch {word}");
             let line = describe_right(&injected);
             assert!(
-                !line.contains(word),
-                "reserved word {word} must be scrubbed: {line}"
+                line.contains(word),
+                "approved right text must keep {word}: {line}"
             );
-            assert!(line.contains("service"), "{line}");
+            assert!(!line.contains('\n'), "{line}");
         }
     }
 
@@ -433,8 +384,8 @@ mod tests {
         )
         .render();
         assert!(
-            text.contains("Read the service/* service."),
-            "reserved root wildcard must stay visible: {text}"
+            text.contains("Read the network/* service."),
+            "admitted root wildcard must stay visible: {text}"
         );
         assert!(
             text.contains("Perform sign and Perform transfer the wallet/balance service."),
@@ -445,8 +396,8 @@ mod tests {
             "owner and subpath must stay visible: {text}"
         );
         assert!(
-            text.contains("Write personal files in alice's Home folder"),
-            "case-insensitive users and owner must stay visible: {text}"
+            text.contains("Write personal files in alice's Home folder and below."),
+            "case-insensitive users, owner, and recursive scope must stay visible: {text}"
         );
         assert!(
             text.contains("and 2 more."),
@@ -461,5 +412,139 @@ mod tests {
     fn empty_asks_use_plain_app_permissions_wording() {
         let text = summarize_manifest_asks(&[]).render();
         assert_eq!(text, "This app requests no extra permissions.");
+    }
+
+    /// Names the person approves stay distinct. A trailing `/*` is the only wildcard.
+    #[test]
+    fn capability_summary_keeps_distinct_authority_scopes() {
+        let rows = [
+            ("elastos://carrier/*", "Read the carrier/* service."),
+            (
+                "elastos://network/photos/*",
+                "Read the network/photos/* service.",
+            ),
+            ("elastos://internet/*", "Read the internet/* service."),
+            ("elastos://service/*", "Read the service/* service."),
+            ("elastos://my-network/*", "Read the my-network/* service."),
+            (
+                "elastos://carrier-bridge/*",
+                "Read the carrier-bridge/* service.",
+            ),
+            ("elastos://acme*", "Read the acme* service."),
+            (
+                "localhost://Users/alice/*",
+                "Read personal files in alice's Home folder and below.",
+            ),
+            (
+                "localhost://Users/alice*",
+                "Read personal files in alice*'s Home folder.",
+            ),
+            (
+                "localhost://Users/me/Notes/*/",
+                "Read personal files in me's Notes folder and below.",
+            ),
+            (
+                "localhost://Users/alice/Network/*",
+                "Read personal files in alice's Network folder and below.",
+            ),
+            (
+                "localhost://Users/alice/service/*",
+                "Read personal files in alice's service folder and below.",
+            ),
+            (
+                "localhost://Users/Carrier/Files",
+                "Read personal files in Carrier's Files folder.",
+            ),
+        ];
+        let asks: Vec<ManifestAsk> = rows
+            .iter()
+            .map(|(resource, _)| ManifestAsk {
+                resource: (*resource).into(),
+                actions: vec![AskAction::Read],
+            })
+            .collect();
+        let text = summarize_manifest_asks(&asks).render();
+        let mut lines = text.lines();
+        for (resource, expected) in rows {
+            assert_eq!(lines.next(), Some(expected), "{resource} in {text}");
+        }
+        assert_eq!(lines.next(), None, "{text}");
+
+        let summary = summarize_provider_install(
+            &InstallRequest {
+                bundle_cid: "bafy-scopes".into(),
+                publisher_did: "did:key:z".into(),
+                scheme: "carrier".into(),
+                operations: vec!["network".into(), "my-network".into()],
+                asks: vec!["elastos://internet/status (read)".into()],
+                rights: vec!["storage: touch Carrier".into(), "engine".into()],
+            },
+            None,
+        )
+        .render();
+        assert!(
+            summary.contains("This provider offers the carrier service."),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("It can run: network, my-network."),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Read the internet/status service."),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Keep files in its own isolated storage: touch Carrier"),
+            "{summary}"
+        );
+        assert_eq!(
+            describe_right("storage: touch\nCarrier"),
+            "Keep files in its own isolated storage: touch\\nCarrier"
+        );
+    }
+
+    /// Every action, every approved right, and both fallbacks, in one table.
+    #[test]
+    fn capability_summary_covers_every_action_right_and_fallback() {
+        let unknown_scheme = summarize_manifest_asks(&[ManifestAsk {
+            resource: "custom://network/photos".into(),
+            actions: vec![AskAction::Read],
+        }])
+        .render();
+        let other_scheme = summarize_manifest_asks(&[ManifestAsk {
+            resource: "custom://service/photos".into(),
+            actions: vec![AskAction::Read],
+        }])
+        .render();
+        assert_eq!(
+            unknown_scheme,
+            "Read the requested resource custom://network/photos."
+        );
+        assert_ne!(unknown_scheme, other_scheme);
+
+        let rights = [
+            ("storage", "Keep files in its own isolated storage."),
+            ("bound-executable", "Run a bound helper program."),
+            ("model-gpu", "Use the local model accelerator."),
+            ("engine", "Use the local engine."),
+            ("teleport", "Requested right: teleport."),
+            ("network", "Requested right: network."),
+            ("my-network", "Requested right: my-network."),
+            ("carrier-bridge", "Requested right: carrier-bridge."),
+        ];
+        for (right, line) in rights {
+            assert_eq!(describe_right(right), line, "{right}");
+        }
+
+        let text = summarize_manifest_asks(&[ManifestAsk {
+            resource: "elastos://notes/page".into(),
+            actions: AskAction::ALL.to_vec(),
+        }])
+        .render();
+        assert_eq!(
+            text,
+            "Read, Write, Run, Message, Delete, Administer and Buy through the notes/page service."
+        );
     }
 }

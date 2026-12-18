@@ -134,7 +134,7 @@ async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     assert_eq!(
         cards[0]["body"],
         format!(
-            "This provider offers the example service.\nIt can run: get.\nRead the service/photos/* service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"
+            "This provider offers the example service.\nIt can run: get.\nRead the network/photos/* service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"
         )
     );
     assert_eq!(cards[0]["request_binding"], request);
