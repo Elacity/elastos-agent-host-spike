@@ -135,3 +135,9 @@ for forbidden in (sys.argv[2].encode(), sys.argv[3].encode()):
         raise SystemExit(f"{artifact} contains an unremapped host path")
 print(f"{hashlib.sha256(data).hexdigest()}  {artifact}")
 PY
+
+# PERF-1: Bus v2 app/viewer bundles must stay within standard_app_bundle_mib.
+# Source-home and release builds documents through this script, not capsule build.
+python3 "$ROOT/scripts/standard_app_bundle_budget.py" \
+    "$CAPSULE_DIR" "$ROOT" "$OUT_DIR/$ENTRYPOINT"
+

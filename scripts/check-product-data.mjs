@@ -2,7 +2,7 @@
 
 // Validate shipped data. Runtime and UI behaviour belongs in executable tests.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -393,9 +393,30 @@ function loadStandardAppBundleBudget(repoRoot) {
 }
 
 function isBusV2StandardAppBundle(manifest) {
-  // Done means covers Bus v2 component capsules. Checked-in documents is role
-  // "viewer" while new scaffolds are role "app"; both share this execution shape.
-  return manifest.execution === "component" && manifest.bus_contract === "elastos:bus@2.0.0";
+  // Checked-in documents is role "viewer"; new scaffolds are role "app".
+  // Both share this Bus v2 component shape and the PERF-1 bundle budget.
+  return (manifest.role === "app" || manifest.role === "viewer")
+    && manifest.execution === "component"
+    && manifest.bus_contract === "elastos:bus@2.0.0";
+}
+
+function standardAppBundleFileBytes(repoRoot, capsuleDir, relative) {
+  const capsuleRoot = realpathSync(resolve(repoRoot, capsuleDir));
+  const file = resolve(capsuleRoot, relative);
+  let stat;
+  try {
+    stat = lstatSync(file);
+  } catch (error) {
+    assert.equal(error?.code, "ENOENT", `${capsuleDir}: cannot stat ${relative}: ${error}`);
+    assert.fail(`${capsuleDir}: missing standard app bundle file ${relative}`);
+  }
+  assert(!stat.isSymbolicLink(), `${capsuleDir}: standard app bundle file ${relative} must not be a symlink`);
+  assert(stat.isFile(), `${capsuleDir}: standard app bundle file ${relative} must be a regular file`);
+  assert(
+    realpathSync(file).startsWith(capsuleRoot + sep),
+    `${capsuleDir}: standard app bundle file ${relative} must stay in its capsule`,
+  );
+  return stat.size;
 }
 
 function standardAppBundleBytes(repoRoot, capsuleDir, manifest) {
@@ -407,9 +428,7 @@ function standardAppBundleBytes(repoRoot, capsuleDir, manifest) {
   }
   let total = 0;
   for (const relative of parts) {
-    const file = resolve(repoRoot, capsuleDir, relative);
-    assert(existsSync(file), `${capsuleDir}: missing standard app bundle file ${relative}`);
-    total += statSync(file).size;
+    total += standardAppBundleFileBytes(repoRoot, capsuleDir, relative);
   }
   return total;
 }
@@ -448,10 +467,17 @@ export function checkProductData(repoRoot = root) {
       if (isBusV2StandardAppBundle(manifest)) {
         const capsuleDir = dirname(path);
         const entry = resolve(repoRoot, capsuleDir, manifest.entrypoint);
-        // Checked-in trees omit gitignored *.wasm; build_cmd owns assembly.
-        // When the entrypoint is present (fixture, local build, release tree),
-        // the full declared bundle must stay within the PERF-1 budget.
-        if (existsSync(entry)) {
+        // Checked-in trees omit gitignored *.wasm; build_cmd and
+        // build-component-capsule.sh own assembly. Skip only a true absence.
+        // A dangling symlink, escaping link, or non-file fails closed.
+        let entryStat;
+        try {
+          entryStat = lstatSync(entry);
+        } catch (error) {
+          if (error?.code === "ENOENT") entryStat = null;
+          else throw error;
+        }
+        if (entryStat !== null) {
           const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest);
           assert(
             total <= budget.bytes,

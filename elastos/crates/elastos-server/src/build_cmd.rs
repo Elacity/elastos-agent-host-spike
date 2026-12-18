@@ -15,12 +15,14 @@ const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit
 const PERF_BUDGETS_JSON: &str = include_str!("../../../perf-budgets.json");
 const TARGET: &str = "wasm32-unknown-unknown";
 
-/// Bytes allowed for a standard Bus v2 app bundle (`capsule.json` + entrypoint
-/// + declared icons), taken from the single canonical PERF-1 budget table.
-fn standard_app_bundle_max_bytes() -> anyhow::Result<u64> {
+/// Bytes and MiB label for a standard Bus v2 app/viewer bundle
+/// (`capsule.json` + entrypoint + declared icons), from the PERF-1 table.
+fn standard_app_bundle_limit() -> anyhow::Result<(u64, u64)> {
     let mib = parse_standard_app_bundle_mib(PERF_BUDGETS_JSON)?;
-    mib.checked_mul(1024 * 1024)
-        .ok_or_else(|| anyhow::anyhow!("standard_app_bundle_mib overflows a byte budget"))
+    let bytes = mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("standard_app_bundle_mib overflows a byte budget"))?;
+    Ok((bytes, mib))
 }
 
 fn parse_standard_app_bundle_mib(json: &str) -> anyhow::Result<u64> {
@@ -37,6 +39,10 @@ fn parse_standard_app_bundle_mib(json: &str) -> anyhow::Result<u64> {
         "perf-budgets.json standard_app_bundle_mib must be positive"
     );
     Ok(mib)
+}
+
+fn is_standard_app_bundle_role(role: &CapsuleRole) -> bool {
+    matches!(role, CapsuleRole::App | CapsuleRole::Viewer)
 }
 
 pub struct BuildOptions {
@@ -288,13 +294,12 @@ fn assemble_clean_bundle(
 
     let dest = bundle_destination(dir, out_dir)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
-    let standard_app = manifest.role == CapsuleRole::App;
-    let limit = if standard_app {
-        BUNDLE_WALK_BUDGET
-            .max_total_bytes
-            .min(standard_app_bundle_max_bytes()?)
+    let standard_app = is_standard_app_bundle_role(&manifest.role);
+    let (limit, mib) = if standard_app {
+        let (max_bytes, mib) = standard_app_bundle_limit()?;
+        (BUNDLE_WALK_BUDGET.max_total_bytes.min(max_bytes), Some(mib))
     } else {
-        BUNDLE_WALK_BUDGET.max_total_bytes
+        (BUNDLE_WALK_BUDGET.max_total_bytes, None)
     };
     let mut used = 0u64;
     let mut charge = |bytes: u64| -> anyhow::Result<()> {
@@ -302,8 +307,7 @@ fn assemble_clean_bundle(
             .checked_add(bytes)
             .ok_or_else(|| anyhow::anyhow!("bundle exceeds byte budget"))?;
         if used > limit {
-            if standard_app {
-                let mib = parse_standard_app_bundle_mib(PERF_BUDGETS_JSON)?;
+            if let Some(mib) = mib {
                 anyhow::bail!(
                     "standard app bundle is {used} bytes; the limit is {limit} bytes ({mib} MiB)"
                 );
@@ -1495,6 +1499,112 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             "refusal must name the 2 MiB standard app bundle limit: {err}"
         );
         assert!(!out.exists(), "oversized bundle must not be written");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn assemble_clean_bundle_refuses_viewer_over_2_mib() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        let project = project.canonicalize().unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(project.join("capsule.json")).unwrap()).unwrap();
+        value["role"] = "viewer".into();
+        let manifest_bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(project.join("capsule.json"), &manifest_bytes).unwrap();
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest.role, elastos_common::CapsuleRole::Viewer);
+        let out = project.with_file_name("out-viewer-oversize");
+        let oversized = vec![0u8; 2 * 1024 * 1024 + 1];
+        let err =
+            super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, &oversized, &out)
+                .expect_err("viewer standard app bundle over 2 MiB must be refused");
+        let err = err.to_string();
+        assert!(
+            err.contains("2 MiB"),
+            "refusal must name the 2 MiB standard app bundle limit: {err}"
+        );
+        assert!(!out.exists(), "oversized viewer bundle must not be written");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn assemble_clean_bundle_refuses_cumulative_standard_app_over_2_mib() {
+        use std::io::Write;
+
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        let project = project.canonicalize().unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(project.join("capsule.json")).unwrap()).unwrap();
+        value["icon"] = "icons".into();
+        let manifest_bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(project.join("capsule.json"), &manifest_bytes).unwrap();
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        let icons = project.join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        let limit = 2 * 1024 * 1024;
+        let component = vec![0u8; 1024 * 1024 + 1];
+        let icon_bytes = limit - component.len() - manifest_bytes.len() + 1;
+        assert!(component.len() < limit);
+        assert!(icon_bytes < limit);
+        assert!(manifest_bytes.len() + component.len() + icon_bytes > limit);
+        for size in [32, 64, 128, 256] {
+            let mut file = std::fs::File::create(icons.join(format!("icon-{size}.png"))).unwrap();
+            if size == 32 {
+                file.write_all(&vec![0u8; icon_bytes]).unwrap();
+            } else {
+                file.write_all(b"x").unwrap();
+            }
+        }
+        let out = project.with_file_name("out-cumulative");
+        let err =
+            super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, &component, &out)
+                .expect_err("cumulative standard app bundle over 2 MiB must be refused");
+        let err = err.to_string();
+        assert!(
+            err.contains("2 MiB"),
+            "refusal must name the 2 MiB standard app bundle limit: {err}"
+        );
+        assert!(
+            !out.exists(),
+            "oversized cumulative bundle must not be written"
+        );
+    }
+
+    #[test]
+    fn parse_standard_app_bundle_mib_refuses_invalid_or_zero() {
+        let err = super::parse_standard_app_bundle_mib("{")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not valid JSON"),
+            "invalid JSON must fail closed: {err}"
+        );
+        let err = super::parse_standard_app_bundle_mib(
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":0,"home_idle_ram_mib":250}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("must be positive"),
+            "zero budget must fail closed: {err}"
+        );
+        let err = super::parse_standard_app_bundle_mib(
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"home_idle_ram_mib":250}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("must declare standard_app_bundle_mib"),
+            "missing budget must fail closed: {err}"
+        );
+        assert_eq!(
+            super::parse_standard_app_bundle_mib(super::PERF_BUDGETS_JSON).unwrap(),
+            2
+        );
     }
 
     #[test]

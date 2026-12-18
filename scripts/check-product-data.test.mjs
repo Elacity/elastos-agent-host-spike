@@ -2,7 +2,7 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -369,6 +369,78 @@ test("product data refuses a Bus v2 standard app bundle over 2 MiB", () => {
     );
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a cumulative Bus v2 standard app bundle over 2 MiB", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    assert.equal(manifest.role, "viewer");
+    const wasm = resolve(capsuleDir, manifest.entrypoint);
+    mkdirSync(dirname(wasm), { recursive: true });
+    const limit = 2 * 1024 * 1024;
+    const manifestBytes = readFileSync(manifestPath).length;
+    const iconBytes = [32, 64, 128, 256].reduce(
+      (sum, size) => sum + readFileSync(resolve(capsuleDir, manifest.icon, `icon-${size}.png`)).length,
+      0,
+    );
+    const componentBytes = limit - manifestBytes - iconBytes + 1;
+    assert.ok(componentBytes > 0);
+    assert.ok(componentBytes < limit);
+    assert.ok(manifestBytes + componentBytes + iconBytes > limit);
+    writeFileSync(wasm, Buffer.alloc(componentBytes));
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a symlinked standard app bundle entrypoint", () => {
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (existsSync(wasm)) unlinkSync(wasm);
+    const target = resolve(fixture, "capsules/documents/outside.wasm");
+    writeFileSync(target, Buffer.alloc(16));
+    symlinkSync(target, wasm);
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a dangling standard app bundle entrypoint symlink", () => {
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (existsSync(wasm)) unlinkSync(wasm);
+    symlinkSync(resolve(fixture, "capsules/documents/missing.wasm"), wasm);
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
