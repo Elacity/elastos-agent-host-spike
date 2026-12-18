@@ -2,7 +2,7 @@
 
 // Validate shipped data. Runtime and UI behaviour belongs in executable tests.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -384,10 +384,41 @@ export function validateConnectionDisclosures(repoRoot = root) {
   assert.equal(findings.length,0,findings.join('\n'));
 }
 
+function loadStandardAppBundleBudget(repoRoot) {
+  const path = "elastos/perf-budgets.json";
+  const budgets = JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  const mib = budgets.standard_app_bundle_mib;
+  assert(Number.isInteger(mib) && mib > 0, `${path}: standard_app_bundle_mib must be a positive integer`);
+  return { mib, bytes: mib * 1024 * 1024 };
+}
+
+function isBusV2StandardAppBundle(manifest) {
+  // Done means covers Bus v2 component capsules. Checked-in documents is role
+  // "viewer" while new scaffolds are role "app"; both share this execution shape.
+  return manifest.execution === "component" && manifest.bus_contract === "elastos:bus@2.0.0";
+}
+
+function standardAppBundleBytes(repoRoot, capsuleDir, manifest) {
+  const parts = ["capsule.json", manifest.entrypoint];
+  if (manifest.icon !== undefined) {
+    for (const size of [32, 64, 128, 256]) {
+      parts.push(`${manifest.icon}/icon-${size}.png`);
+    }
+  }
+  let total = 0;
+  for (const relative of parts) {
+    const file = resolve(repoRoot, capsuleDir, relative);
+    assert(existsSync(file), `${capsuleDir}: missing standard app bundle file ${relative}`);
+    total += statSync(file).size;
+  }
+  return total;
+}
+
 export function checkProductData(repoRoot = root) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
   const json = (path) => JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  const budget = loadStandardAppBundleBudget(repoRoot);
   const manifests = {};
   const manifestPaths = [];
   for (const base of ["capsules", "elastos/capsules"]) {
@@ -412,6 +443,20 @@ export function checkProductData(repoRoot = root) {
           const bytes = readFileSync(icon);
           same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
           same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
+        }
+      }
+      if (isBusV2StandardAppBundle(manifest)) {
+        const capsuleDir = dirname(path);
+        const entry = resolve(repoRoot, capsuleDir, manifest.entrypoint);
+        // Checked-in trees omit gitignored *.wasm; build_cmd owns assembly.
+        // When the entrypoint is present (fixture, local build, release tree),
+        // the full declared bundle must stay within the PERF-1 budget.
+        if (existsSync(entry)) {
+          const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest);
+          assert(
+            total <= budget.bytes,
+            `${path}: standard app bundle is ${total} bytes; the limit is ${budget.bytes} bytes (${budget.mib} MiB)`,
+          );
         }
       }
     }

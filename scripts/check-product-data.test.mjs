@@ -2,7 +2,7 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -327,9 +327,19 @@ function dataFixture() {
       }
     }
     mkdirSync(resolve(fixture, "docs"));
-    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
+    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "elastos/perf-budgets.json", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
+    }
+    for (const path of paths) {
+      const value = json(path);
+      if (value.execution === "component" && value.entrypoint) {
+        const source = resolve(root, dirname(path), value.entrypoint);
+        const dest = resolve(fixture, dirname(path), value.entrypoint);
+        mkdirSync(dirname(dest), { recursive: true });
+        if (existsSync(source)) copyFileSync(source, dest);
+        else writeFileSync(dest, "");
+      }
     }
     for (const name of ['_shared', 'wallet-metamask/browser', 'wallet-unisat/browser', 'wallet-walletconnect/browser', 'home/browser']) {
       for (const asset of walletViewAssets) {
@@ -345,6 +355,24 @@ function dataFixture() {
     throw error;
   }
 }
+
+test("product data refuses a Bus v2 standard app bundle over 2 MiB", () => {
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    writeFileSync(wasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 test("CLI exits unsuccessfully on a broken manifest and missing declared icon fixture", () => {
   const fixture = dataFixture();

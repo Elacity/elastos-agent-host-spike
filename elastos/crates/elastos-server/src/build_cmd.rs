@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
+    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
 };
 use sha2::{Digest, Sha256};
 
@@ -12,7 +12,32 @@ mod encode;
 
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
+const PERF_BUDGETS_JSON: &str = include_str!("../../../perf-budgets.json");
 const TARGET: &str = "wasm32-unknown-unknown";
+
+/// Bytes allowed for a standard Bus v2 app bundle (`capsule.json` + entrypoint
+/// + declared icons), taken from the single canonical PERF-1 budget table.
+fn standard_app_bundle_max_bytes() -> anyhow::Result<u64> {
+    let mib = parse_standard_app_bundle_mib(PERF_BUDGETS_JSON)?;
+    mib.checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("standard_app_bundle_mib overflows a byte budget"))
+}
+
+fn parse_standard_app_bundle_mib(json: &str) -> anyhow::Result<u64> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|err| anyhow::anyhow!("perf-budgets.json is not valid JSON: {err}"))?;
+    let mib = value
+        .get("standard_app_bundle_mib")
+        .and_then(|entry| entry.as_u64())
+        .ok_or_else(|| {
+            anyhow::anyhow!("perf-budgets.json must declare standard_app_bundle_mib as a u64")
+        })?;
+    anyhow::ensure!(
+        mib > 0,
+        "perf-budgets.json standard_app_bundle_mib must be positive"
+    );
+    Ok(mib)
+}
 
 pub struct BuildOptions {
     pub dir: PathBuf,
@@ -263,14 +288,35 @@ fn assemble_clean_bundle(
 
     let dest = bundle_destination(dir, out_dir)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
-    let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
+    let standard_app = manifest.role == CapsuleRole::App;
+    let limit = if standard_app {
+        BUNDLE_WALK_BUDGET
+            .max_total_bytes
+            .min(standard_app_bundle_max_bytes()?)
+    } else {
+        BUNDLE_WALK_BUDGET.max_total_bytes
+    };
+    let mut used = 0u64;
+    let mut charge = |bytes: u64| -> anyhow::Result<()> {
+        used = used
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("bundle exceeds byte budget"))?;
+        if used > limit {
+            if standard_app {
+                let mib = parse_standard_app_bundle_mib(PERF_BUDGETS_JSON)?;
+                anyhow::bail!(
+                    "standard app bundle is {used} bytes; the limit is {limit} bytes ({mib} MiB)"
+                );
+            }
+            anyhow::bail!("bundle exceeds byte budget");
+        }
+        Ok(())
+    };
     for (path, bytes) in [
         ("capsule.json", manifest_bytes),
         (&manifest.entrypoint, component_bytes),
     ] {
-        left = left
-            .checked_sub(bytes.len() as u64)
-            .context("bundle exceeds byte budget")?;
+        charge(bytes.len() as u64)?;
         bundle_file(staging.path(), Path::new(path), true)?.write_all(bytes)?;
     }
     if let Some(icon) = &manifest.icon {
@@ -280,9 +326,7 @@ fn assemble_clean_bundle(
                 .with_context(|| format!("cannot open icon {}", path.display()))?;
             let meta = file.metadata()?;
             anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
-            left = left
-                .checked_sub(meta.len())
-                .context("bundle exceeds byte budget")?;
+            charge(meta.len())?;
             let mut output = bundle_file(staging.path(), &path, true)?;
             let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut output)?;
             anyhow::ensure!(copied == meta.len(), "icon size changed during build");
@@ -1432,6 +1476,29 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
 
     #[test]
     #[cfg(unix)]
+    fn assemble_clean_bundle_refuses_standard_app_over_2_mib() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        let project = project.canonicalize().unwrap();
+        let manifest_bytes = std::fs::read(project.join("capsule.json")).unwrap();
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest.role, elastos_common::CapsuleRole::App);
+        let out = project.with_file_name("out-oversize");
+        let oversized = vec![0u8; 2 * 1024 * 1024 + 1];
+        let err =
+            super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, &oversized, &out)
+                .expect_err("standard app bundle over 2 MiB must be refused");
+        let err = err.to_string();
+        assert!(
+            err.contains("2 MiB"),
+            "refusal must name the 2 MiB standard app bundle limit: {err}"
+        );
+        assert!(!out.exists(), "oversized bundle must not be written");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn default_bundle_keeps_only_declared_icons_and_nested_component() {
         with_set_home(
             "ELASTOS_TEST_DEFAULT_BUNDLE_CHILD",
@@ -1472,9 +1539,10 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             fs::remove_file(&first).unwrap();
             fs::File::create(&first)
                 .unwrap()
-                .set_len(elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes)
+                .set_len(2 * 1024 * 1024 + 1)
                 .unwrap();
-            assert!(build().unwrap_err().to_string().contains("byte budget"));
+            let over = build().unwrap_err().to_string();
+            assert!(over.contains("2 MiB"), "{over}");
             assert!(!out.exists());
             fs::write(first, b"32").unwrap();
             let stray = dir.join("nested/hello.component.wasm");
