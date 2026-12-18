@@ -2370,6 +2370,34 @@ class CliFixtureTests(unittest.TestCase):
                     self.assertIn("CI controller diagnostic is unavailable", str(raised.exception))
                 killed.assert_called_once()
 
+    def test_controller_replaces_status_between_open_and_fstat(self):
+        directory = self.root / "update-controller"
+        directory.mkdir()
+        path = directory / "status.json"
+        replacement = directory / "next.tmp"
+        real_open = os.open
+
+        def open_during_publish(*args):
+            descriptor = real_open(*args)
+            if replacement.exists():
+                replacement.replace(path)
+                self.assertEqual(os.fstat(descriptor).st_nlink, 0)
+            return descriptor
+
+        for mode in (0o600, 0o644):
+            with self.subTest(mode=mode):
+                path.write_text('{"phase":"ready"}')
+                path.chmod(0o600)
+                replacement.write_text('{"phase":"downloading"}')
+                replacement.chmod(mode)
+                with patch.object(observer.os, "open", side_effect=open_during_publish) as opened:
+                    if mode == 0o600:
+                        self.assertEqual(observer.cli_private_json(path), {"phase": "downloading"})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ownership"):
+                            observer.cli_private_json(path)
+                    self.assertEqual(opened.call_count, 2)
+
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
             reply = opener.return_value.open.return_value.__enter__.return_value
