@@ -50,6 +50,7 @@
     "elastos/crates/elastos-server/src/api/handlers/settle.rs",
     "elastos/crates/elastos-server/src/api/handlers/supervisor_api.rs",
     "elastos/crates/elastos-server/src/auth.rs",
+    "elastos/crates/elastos-server/src/auth/setup_lifecycle.rs",
     "elastos/crates/elastos-server/src/auth/recovery_archive_custody.rs",
     "elastos/crates/elastos-server/src/home_key_custody.rs",
     "elastos/crates/elastos-server/src/auth/reads.rs",
