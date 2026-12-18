@@ -1,7 +1,7 @@
 //! Runtime owns a disposable installation. Only the Home end of the
 //! socket pair crosses exec. The child has its own empty Home directory.
-use super::managed::{Endpoint, ManagedStartup, VerifiedInstall};
-use elastos_server::managed::{Peer, Role};
+use super::managed::{Endpoint, LocalRoots, ManagedStartup, VerifiedInstall};
+use elastos_server::managed::{AdmittedIdentity, Peer, Role};
 use std::fs;
 use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
+const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
 const LIMIT: Duration = Duration::from_secs(10);
 
 const RUNTIME: Peer = Peer {
@@ -38,7 +39,7 @@ fn admit(root: &Path, expected: &str, stream: UnixStream) -> anyhow::Result<Mana
     )
 }
 
-fn receive(stream: UnixStream) -> anyhow::Result<String> {
+fn receive(stream: UnixStream) -> anyhow::Result<AdmittedIdentity> {
     Endpoint {
         peer: RUNTIME,
         stream,
@@ -46,14 +47,19 @@ fn receive(stream: UnixStream) -> anyhow::Result<String> {
     .request_identity(HOME)
 }
 
+fn home_identity() -> Option<AdmittedIdentity> {
+    use std::os::fd::AsFd;
+    std::env::var_os("ELASTOS_TEST_MANAGED_HOME")?;
+    let home = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    Some(receive(home).unwrap())
+}
+
 #[test]
 fn home_identity_probe() {
-    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+    let Some(identity) = home_identity() else {
         return;
-    }
-    use std::os::fd::AsFd;
-    let home = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-    let did = receive(home).unwrap();
+    };
+    let did = identity.did();
     assert!(!Path::new("identity").exists());
     fs::write("received", format!("{} {did}", std::process::id())).unwrap();
 }
@@ -63,6 +69,7 @@ fn start(
     expected: &str,
     home_dir: &Path,
     children: &mut Vec<u32>,
+    probe: &str,
 ) -> anyhow::Result<()> {
     let (runtime, home) = UnixStream::pair().unwrap();
     runtime.set_write_timeout(Some(LIMIT)).unwrap();
@@ -70,33 +77,73 @@ fn start(
     runtime.set_read_timeout(Some(LIMIT)).unwrap();
     home.set_write_timeout(Some(LIMIT)).unwrap();
     let startup = admit(root, expected, runtime)?;
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", PROBE, "--nocapture"])
-        .env_clear()
+    let child = spawn_home(home_dir, home, probe);
+    children.push(child.id());
+    let served = if probe == PREPARE_PROBE {
+        // A legacy read on the readable install would produce the same marker.
+        crate::localhost_file_migration::take_legacy_prepare_key_reads();
+        startup
+            .prepare("fixture")
+            .and_then(|prepared| check_second_prepare(root, || prepared.serve_identity()))
+            .map(Some)
+    } else {
+        startup.serve_identity().map(|()| None)
+    };
+    wait_child(child);
+    if let Some((_host, plan)) = served.unwrap() {
+        assert_eq!(
+            crate::localhost_file_migration::take_legacy_prepare_key_reads(),
+            0,
+            "managed prepare read identity/device.key through the Home loader"
+        );
+        assert!(matches!(
+            plan,
+            LocalRoots::Ready(crate::localhost_file_migration::MarkerPlan::Write)
+        ));
+    }
+    Ok(())
+}
+
+fn spawn_home(home_dir: &Path, home: UnixStream, probe: &str) -> std::process::Child {
+    home_command(home_dir, home, probe).spawn().unwrap()
+}
+
+fn home_command(home_dir: &Path, home: UnixStream, probe: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_clear();
+    if probe == CHECK_PROBE {
+        if let Some(mode) = std::env::var_os(RESTORE_CHECK) {
+            command.env(RESTORE_CHECK, mode);
+        }
+    }
+    // The falsifier keeps both Runtime passes and restores Home's old read.
+    if probe == PREPARE_PROBE && std::env::var_os("ELASTOS_TEST_RESTORE_HOME_PREPARE").is_none() {
+        command.env("ELASTOS_TEST_RUNTIME_PREPARE", "1");
+    }
+    command
+        .args(["--exact", probe, "--nocapture"])
         .env("HOME", home_dir)
         .env("XDG_DATA_HOME", home_dir)
         .env("ELASTOS_TEST_MANAGED_HOME", "1")
         .current_dir(home_dir)
-        .stdin(Stdio::from(OwnedFd::from(home)))
-        .spawn()
-        .unwrap();
-    children.push(child.id());
-    let served = startup.serve_identity();
+        .stdin(Stdio::from(OwnedFd::from(home)));
+    command
+}
+
+fn wait_child(mut child: std::process::Child) {
     let deadline = Instant::now() + LIMIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            served.unwrap();
             assert!(status.success());
             break;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             child.wait().unwrap();
-            panic!("Home did not finish");
+            panic!("startup probe did not finish");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 #[test]
@@ -111,7 +158,7 @@ fn missing_identity_preserves_root() {
     let inode = fs::metadata(&lock).unwrap().ino();
     let mut children = vec![];
 
-    start(root, &did, home.path(), &mut children).unwrap();
+    start(root, &did, home.path(), &mut children, PROBE).unwrap();
     assert_eq!(children.len(), 1);
     assert_ne!(children[0], std::process::id());
     let received = home.path().join("received");
@@ -125,7 +172,7 @@ fn missing_identity_preserves_root() {
     assert!(!identity.join("credentials.json").try_exists().unwrap());
     fs::remove_file(&key).unwrap();
     assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
-    let result = start(root, &did, home.path(), &mut children);
+    let result = start(root, &did, home.path(), &mut children, PROBE);
     let recreated = key.try_exists().unwrap();
     assert!(
         result.is_err(),
@@ -137,6 +184,263 @@ fn missing_identity_preserves_root() {
     assert!(!recreated);
     assert_eq!(fs::metadata(lock).unwrap().ino(), inode);
     assert_eq!(fs::read_dir(identity).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn home_owner_probe() {
+    let Some(identity) = home_identity() else {
+        return;
+    };
+    let did = identity.did();
+    let root = Path::new(".");
+    // Deny the key only after admission. The legacy loader creates the lock
+    // before opening device.key, even if the caller discards the read error.
+    fs::create_dir("identity").unwrap();
+    std::os::unix::fs::symlink("device.key", "identity/device.key").unwrap();
+    let lock = root.join("identity/identity.lock");
+    assert!(!lock.try_exists().unwrap());
+
+    let audit = std::sync::Arc::new(super::primitives::audit::AuditLog::new());
+    let registry = super::managed::session_registry(&identity, audit).await;
+    let session = registry
+        .create_session(super::session::SessionType::Shell, None)
+        .await;
+    let owner = registry
+        .validate_token(&session.token)
+        .await
+        .unwrap()
+        .owner
+        .unwrap();
+    assert_eq!(owner, did);
+    assert!(!lock.try_exists().unwrap(), "Home attempted a key read");
+    fs::write("owner", format!("{} {owner}", std::process::id())).unwrap();
+
+    // Reconnect the legacy call under the same denial to check the witness.
+    assert!(super::local_session_owner(root).is_err());
+    assert!(lock.is_file());
+}
+
+#[test]
+fn owner_uses_admitted_did() {
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    assert_eq!(super::local_session_owner(root).unwrap(), did);
+    let mut children = vec![];
+    start(root, &did, home.path(), &mut children, OWNER_PROBE).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_ne!(children[0], std::process::id());
+    assert_eq!(
+        fs::read_to_string(home.path().join("owner")).unwrap(),
+        format!("{} {did}", children[0])
+    );
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
+
+fn check_second_prepare<T>(root: &Path, second: impl FnOnce() -> T) -> T {
+    let marker = root.join(MARKER);
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    let first = fs::read(&marker).unwrap();
+    let inode = fs::metadata(&marker).unwrap().ino();
+    let result = second();
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    assert_eq!(fs::read(&marker).unwrap(), first);
+    assert_eq!(fs::metadata(&marker).unwrap().ino(), inode);
+    result
+}
+
+// The block from PREPARE_PROBE through prepare_uses_runtime_identity also
+// runs unchanged with the identity-only start helper on the parent.
+const PREPARE_PROBE: &str = "server_infra::managed_tests::home_prepare_probe";
+const MARKER: &str = "identity/localhost-file-key-v1";
+
+fn assert_unmade(root: &Path) {
+    for name in ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"] {
+        assert!(!root.join(name).try_exists().unwrap(), "{name}");
+    }
+    assert!(!elastos_server::update_controller::update_can_roll_back(
+        root
+    ));
+}
+
+#[test]
+fn home_prepare_probe() {
+    let Some(identity) = home_identity() else {
+        return;
+    };
+    let root = Path::new(".");
+    assert_unmade(root);
+    let lock = root.join("identity/identity.lock");
+    assert!(!lock.try_exists().unwrap());
+    // S02's identity-only start leaves preparation to Home. S03 delegates it
+    // to Runtime. Reconnect the Home call with the same denial and assertions.
+    if std::env::var_os("ELASTOS_TEST_RUNTIME_PREPARE").is_none() {
+        crate::localhost_file_migration::prepare_localhost_files(root).unwrap();
+    }
+    // The Home loader creates the lock before opening the denied device.key.
+    // The helper returns Ok even when it records a refusal.
+    let refusal = elastos_server::local_apps::local_apps_refusal(root);
+    assert!(
+        !lock.try_exists().unwrap(),
+        "Home attempted to read identity/device.key during prepare: {refusal:?}"
+    );
+    assert_eq!(refusal, None);
+    assert!(!root.join(MARKER).try_exists().unwrap());
+    fs::write(
+        "prepared",
+        format!("{} {}", std::process::id(), identity.did()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn prepare_uses_runtime_identity() {
+    use crate::localhost_file_migration as migration;
+    use elastos_server::{host_lock::active_host_process, local_apps::local_apps_refusal};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let expected = {
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    };
+
+    // Exercise the original entry with a readable key on a separate install.
+    let control = tempfile::tempdir().unwrap();
+    let readable = control.path();
+    let key = elastos_identity::load_or_create_device_key(readable).unwrap();
+    migration::prepare_localhost_files(readable).unwrap();
+    assert_eq!(local_apps_refusal(readable), None);
+    assert_eq!(
+        fs::read(readable.join(MARKER)).unwrap(),
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    );
+
+    assert_unmade(root);
+    assert!(!root.join(MARKER).try_exists().unwrap());
+    fs::create_dir(home.path().join("identity")).unwrap();
+    std::os::unix::fs::symlink("device.key", home.path().join("identity/device.key")).unwrap();
+    let install = root.to_owned();
+    let writers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = writers.clone();
+    struct ClearMarkerHook;
+    impl Drop for ClearMarkerHook {
+        fn drop(&mut self) {
+            migration::set_localhost_migration_before_marker(None);
+        }
+    }
+    let _clear = ClearMarkerHook;
+    migration::set_localhost_migration_before_marker(Some(Box::new(move || {
+        assert_unmade(&install);
+        let host = active_host_process(&install).unwrap().unwrap();
+        assert_eq!(host.pid, std::process::id());
+        observed.borrow_mut().push(host.pid);
+    })));
+    let mut children = vec![];
+    start(root, &did, home.path(), &mut children, PREPARE_PROBE).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_ne!(children[0], std::process::id());
+    assert_eq!(
+        fs::read_to_string(home.path().join("prepared")).unwrap(),
+        format!("{} {did}", children[0])
+    );
+    assert_eq!(*writers.borrow(), [std::process::id()]);
+    assert_eq!(local_apps_refusal(root), None);
+    assert_eq!(fs::read(root.join(MARKER)).unwrap(), expected);
+    assert!(active_host_process(root).unwrap().is_none());
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
+
+fn request_startup(root: &Path, did: &str) -> (ManagedStartup, UnixStream) {
+    use elastos_server::managed::StartupRequest;
+    use std::io::Write;
+
+    let (stream, mut home) = UnixStream::pair().unwrap();
+    home.set_read_timeout(Some(LIMIT)).unwrap();
+    let startup = admit(root, did, stream).unwrap();
+    let request = StartupRequest::Identity { home: HOME };
+    home.write_all(&serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    home.shutdown(std::net::Shutdown::Write).unwrap();
+    (startup, home)
+}
+
+#[test]
+fn prepare_preserves_a_deferred_move_and_clears_it_only_after_success() {
+    use crate::localhost_file_migration::{MarkerPlan, LOCALHOST_FILES_PENDING_UPDATE};
+    use elastos_server::{local_apps::local_apps_refusal, update_controller};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let claim = update_controller::claim_file_move_for_update(root).unwrap();
+    let (startup, _home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    assert_eq!(
+        local_apps_refusal(root).as_deref(),
+        Some(LOCALHOST_FILES_PENDING_UPDATE)
+    );
+    assert!(!root.join(MARKER).try_exists().unwrap());
+    drop(claim);
+    let (host, marker) = prepared.serve_identity().unwrap();
+    assert!(matches!(marker, LocalRoots::Ready(MarkerPlan::Write)));
+    assert!(root.join(MARKER).is_file());
+    assert_eq!(local_apps_refusal(root), None);
+    drop(host);
+
+    let (next, _home) = request_startup(root, &did);
+    let (_host, marker) = next.prepare("fixture").unwrap().serve_identity().unwrap();
+    assert!(matches!(marker, LocalRoots::Ready(MarkerPlan::Keep)));
+}
+
+#[test]
+fn second_prepare_replies_with_the_admitted_identity() {
+    use crate::localhost_file_migration::MarkerPlan;
+    use elastos_server::managed::StartupResult;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let (startup, home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    let (host, plan) = check_second_prepare(root, || prepared.serve_identity()).unwrap();
+    assert!(matches!(plan, LocalRoots::Ready(MarkerPlan::Write)));
+    let reply: StartupResult = serde_json::from_reader(home).unwrap();
+    assert_eq!(reply.public_did(RUNTIME).unwrap(), did);
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+    drop(host);
+    assert!(elastos_server::host_lock::active_host_process(root)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn second_prepare_rechecks_the_admitted_identity_before_replying() {
+    use std::io::Read;
+
+    for replace in [false, true] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let (startup, mut home) = request_startup(root, &did);
+        let prepared = startup.prepare("fixture").unwrap();
+        let first = fs::read(root.join(MARKER)).unwrap();
+        let key = root.join("identity/device.key");
+        fs::remove_file(&key).unwrap();
+        if replace {
+            assert_ne!(elastos_identity::load_or_create_did(root).unwrap().1, did);
+        }
+        assert!(prepared.serve_identity().is_err());
+        assert_eq!(home.read(&mut [0]).unwrap(), 0);
+        assert_eq!(key.try_exists().unwrap(), replace);
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), first);
+        assert!(elastos_server::host_lock::active_host_process(root)
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[test]
@@ -234,5 +538,1150 @@ async fn legacy_browser_and_standalone_still_check_identity_first() {
             .starts_with("identity/device.key cannot be read"));
         assert_eq!(fs::metadata(key).unwrap().len(), 10);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn home_marker_probe() {
+    use std::os::fd::AsFd;
+    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+        return;
+    }
+    let home = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    home.set_read_timeout(Some(LIMIT)).unwrap();
+    let admitted = match receive(home) {
+        Ok(_) => true,
+        Err(err) => {
+            assert!(
+                err.downcast_ref::<serde_json::Error>()
+                    .is_some_and(|e| e.is_eof()),
+                "{err}"
+            );
+            false
+        }
+    };
+    assert_unmade(Path::new("."));
+    assert!(!Path::new("identity").exists());
+    fs::write("result", format!("{} {admitted}", std::process::id())).unwrap();
+}
+
+fn rollback(root: &Path) -> fs::File {
+    let controller = root.join("update-controller");
+    fs::create_dir(&controller).unwrap();
+    let lease = fs::File::create(controller.join("controller.lock")).unwrap();
+    lease.try_lock().unwrap();
+    fs::write(controller.join("active-request.json"), b"{}").unwrap();
+    assert!(elastos_server::update_controller::update_can_roll_back(
+        root
+    ));
+    lease
+}
+
+// On S03 bind marker_start to legacy_marker_start. The probe, read fault and
+// assertions below are identical on both sides of the change.
+fn marker_start(_root: &Path, startup: ManagedStartup) -> bool {
+    matches!(
+        startup
+            .prepare("fixture")
+            .and_then(|prepared| prepared.serve_identity()),
+        Ok((_, LocalRoots::Ready(_)))
+    )
+}
+
+fn legacy_marker_start(root: &Path, startup: ManagedStartup) -> bool {
+    // Run the actual pending && localhost_marker_mismatches gate, including
+    // ensure_file_backed_roots and Auth. An empty install stops at the next
+    // required provider, before any helper can start.
+    super::set_startup_data_dir(Some(root.to_owned()));
+    let error = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(super::setup_server_infrastructure_impl(
+            true,
+            elastos_server::ipfs::IpfsHostRole::User,
+            None,
+        ))
+        .err()
+        .expect("fixture has no localhost-provider");
+    super::set_startup_data_dir(None);
+    assert!(
+        error
+            .to_string()
+            .contains("Home does not start without localhost-provider"),
+        "{error:#}"
+    );
+    startup.serve_identity().unwrap();
+    !elastos_server::local_apps::refusal_leaves_elastos_unmade(root)
+}
+
+#[test]
+fn unknown_marker_keeps_roots_absent() {
+    // Provider resolution uses the process data directory even with a startup
+    // root override. Isolate Runtime as well as the Home peer.
+    const PROBE: &str = "ELASTOS_TEST_MARKER_RUNTIME";
+    const RESTORE: &str = "ELASTOS_TEST_RESTORE_BOOLEAN_MARKER";
+    if let Some(dir) = std::env::var_os(PROBE) {
+        assert!(super::default_data_dir().starts_with(&dir));
+        marker_case(false, legacy_marker_start);
+        if std::env::var_os(RESTORE).is_some() {
+            marker_case(true, legacy_marker_start);
+        } else {
+            marker_case(false, marker_start);
+            marker_case(true, marker_start);
+        }
+        fs::File::create_new(Path::new(&dir).join("complete")).unwrap();
+        return;
+    }
+    let runtime = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_clear();
+    if std::env::var_os(RESTORE).is_some() {
+        command.env(RESTORE, "1");
+    }
+    let child = command
+        .args([
+            "--exact",
+            "server_infra::managed_tests::unknown_marker_keeps_roots_absent",
+            "--nocapture",
+        ])
+        .env("HOME", runtime.path())
+        .env("XDG_DATA_HOME", runtime.path())
+        .env(PROBE, runtime.path())
+        .current_dir(runtime.path())
+        .spawn()
+        .unwrap();
+    wait_child(child);
+    assert!(runtime.path().join("complete").is_file());
+}
+
+fn marker_case(deny: bool, gate: fn(&Path, ManagedStartup) -> bool) {
+    use crate::localhost_file_migration::{FAIL_PENDING_MARKER, LOCALHOST_FILES_PENDING_UPDATE};
+    use elastos_server::local_apps::{local_apps_health_line, local_apps_refusal};
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let marker = root.join(MARKER);
+    let old = b"elastos-localhost-file-v1\n";
+    fs::write(&marker, old).unwrap();
+    assert_unmade(root);
+    let lease = rollback(root);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let startup = admit(root, &did, stream).unwrap();
+    let child = spawn_home(
+        home.path(),
+        peer,
+        "server_infra::managed_tests::home_marker_probe",
+    );
+    let pid = child.id();
+    assert_ne!(pid, std::process::id());
+    FAIL_PENDING_MARKER.set(deny.then_some(0));
+    let eligible = gate(root, startup);
+    let reader = FAIL_PENDING_MARKER.take();
+    wait_child(child);
+    assert_eq!(reader, deny.then(std::process::id));
+    assert_eq!(fs::read(&marker).unwrap(), old);
+    assert!(elastos_server::update_controller::update_can_roll_back(
+        root
+    ));
+    let present: Vec<_> = ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"]
+        .into_iter()
+        .filter(|name| root.join(name).try_exists().unwrap())
+        .collect();
+    let refusal = local_apps_refusal(root).unwrap();
+    if deny {
+        assert!(
+            present.is_empty(),
+            "created {present:?}, object eligible {eligible}, refusal {refusal}"
+        );
+        assert!(!eligible);
+        assert!(elastos_server::local_apps::refusal_leaves_elastos_unmade(
+            root
+        ));
+        for public in ["Public", "MyWebSite"] {
+            assert!(!root.join(public).try_exists().unwrap());
+        }
+        assert!(local_apps_health_line(&refusal)
+            .contains("identity/localhost-file-key-v1 is not readable."));
+    } else {
+        assert_eq!(present.len(), 5);
+        assert!(eligible);
+        assert!(root.join("ElastOS/System/Auth").is_dir());
+        assert_eq!(refusal, LOCALHOST_FILES_PENDING_UPDATE);
+    }
+    assert_eq!(
+        fs::read_to_string(home.path().join("result")).unwrap(),
+        format!("{pid} {}", !deny)
+    );
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+    assert_eq!(
+        fs::read(root.join("update-controller/active-request.json")).unwrap(),
+        b"{}"
+    );
+    drop(lease);
+}
+
+#[test]
+fn pending_foreign_marker_waits_for_replacement_before_creating_roots() {
+    use crate::localhost_file_migration as migration;
+    use elastos_server::local_apps::local_apps_refusal;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let marker = root.join(MARKER);
+    let foreign = migration::localhost_marker_record(&[7; 32]);
+    fs::write(&marker, &foreign).unwrap();
+    let lease = rollback(root);
+    let (startup, _home) = request_startup(root, &did);
+    let (host, roots) = startup
+        .prepare("fixture")
+        .unwrap()
+        .serve_identity()
+        .unwrap();
+    assert!(matches!(roots, LocalRoots::Deferred));
+    assert_eq!(fs::read(&marker).unwrap(), foreign);
+    assert_eq!(
+        local_apps_refusal(root).as_deref(),
+        Some(migration::LOCALHOST_FILES_PENDING_UPDATE)
+    );
+    drop(host);
+    drop(lease);
+    assert_unmade(root);
+    for public in ["Public", "MyWebSite"] {
+        assert!(!root.join(public).try_exists().unwrap());
+    }
+
+    let (next, _home) = request_startup(root, &did);
+    let (_host, roots) = next.prepare("fixture").unwrap().serve_identity().unwrap();
+    assert!(matches!(
+        roots,
+        LocalRoots::Ready(migration::MarkerPlan::Write)
+    ));
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    assert_eq!(
+        fs::read(marker).unwrap(),
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    );
+    assert_eq!(local_apps_refusal(root), None);
+    assert!(root.join("ElastOS/System/Auth").is_dir());
+}
+
+#[test]
+fn matching_marker_cannot_repair_missing_roots_or_bypass_auth() {
+    use crate::localhost_file_migration as migration;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    migration::prepare_localhost_files(root).unwrap();
+    let marker = root.join(MARKER);
+    let original = fs::read(&marker).unwrap();
+    let (startup, _home) = request_startup(root, &did);
+    assert!(startup.prepare("fixture").is_err());
+    assert_unmade(root);
+
+    for name in ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let (next, _home) = request_startup(root, &did);
+    let prepared = next.prepare("fixture").unwrap();
+    fs::remove_dir(root.join("Local")).unwrap();
+    assert!(prepared.serve_identity().is_err());
+    assert!(!root.join("Local").try_exists().unwrap());
+    assert!(!root.join("ElastOS/System/Auth").try_exists().unwrap());
+
+    fs::create_dir(root.join("Local")).unwrap();
+    let auth = elastos_server::auth::auth_state_path(root).unwrap();
+    fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    fs::write(&auth, b"incomplete").unwrap();
+    let (next, _home) = request_startup(root, &did);
+    let prepared = next.prepare("fixture").unwrap();
+    assert!(prepared.serve_identity().is_err());
+    assert_eq!(fs::read(&auth).unwrap(), b"incomplete");
+    fs::remove_file(auth).unwrap();
+    let (next, _home) = request_startup(root, &did);
+    let (_host, roots) = next.prepare("fixture").unwrap().serve_identity().unwrap();
+    assert!(matches!(
+        roots,
+        LocalRoots::Ready(migration::MarkerPlan::Keep)
+    ));
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    assert_eq!(fs::read(marker).unwrap(), original);
+    for public in ["Public", "MyWebSite"] {
+        assert!(!root.join(public).try_exists().unwrap());
+    }
+}
+
+#[test]
+fn an_existing_root_preserves_a_foreign_or_malformed_marker() {
+    use crate::localhost_file_migration::localhost_marker_record;
+    for record in [localhost_marker_record(&[9; 32]), b"invalid".to_vec()] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        fs::create_dir(root.join("Local")).unwrap();
+        fs::write(root.join(MARKER), &record).unwrap();
+        let (startup, _home) = request_startup(root, &did);
+        assert!(startup.prepare("fixture").is_err());
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), record);
+        assert!(!root.join("ElastOS").try_exists().unwrap());
+        assert!(elastos_server::local_apps::local_apps_refusal(root)
+            .unwrap()
+            .contains(MARKER));
+    }
+}
+
+#[test]
+fn pending_local_write_keeps_library_reads_available_without_publishing() {
+    use crate::localhost_file_migration::MarkerPlan;
+    use elastos_server::library::handle_object_provider_raw_request;
+    use serde_json::json;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let _lease = rollback(root);
+    let (startup, _home) = request_startup(root, &did);
+    let (_host, roots) = startup
+        .prepare("fixture")
+        .unwrap()
+        .serve_identity()
+        .unwrap();
+    assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Write)));
+    let device = handle_object_provider_raw_request(
+        root,
+        &json!({"op": "roots", "principal_id": format!("device:{did}")}),
+    );
+    assert_eq!(device["status"], "ok", "{device}");
+    assert!(device["data"]["roots"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty()));
+    let unknown = handle_object_provider_raw_request(
+        root,
+        &json!({"op": "list", "principal_id": "person:local:missing"}),
+    );
+    assert!(
+        unknown.to_string().contains("has no stored record"),
+        "{unknown}"
+    );
+    assert!(!root.join(MARKER).try_exists().unwrap());
+}
+
+use super::provider::{CheckedExecutable, ProviderRegistry};
+use std::sync::Arc;
+
+type Selection = (Arc<ProviderRegistry>, Option<String>);
+const CHECK_PROBE: &str = "server_infra::managed_tests::home_check_probe";
+const FIXTURE_PROVIDER: &[u8] = b"#!/bin/sh\nexit 1\n";
+
+thread_local! {
+    static ARGUMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STOP_AFTER_COPY: std::cell::Cell<Option<tokio::sync::oneshot::Sender<Selection>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_check_argument(_: &[u8; 32]) {
+    ARGUMENTS.set(ARGUMENTS.get() + 1);
+}
+
+pub(super) async fn observe_check_copy(
+    _: &zeroize::Zeroizing<[u8; 32]>,
+    registry: &Arc<ProviderRegistry>,
+    helper: Option<&CheckedExecutable>,
+) {
+    COPIES.set(COPIES.get() + 1);
+    if let Some(tx) = STOP_AFTER_COPY.take() {
+        let cid = helper.map(|binary| provider_digest(&fs::read(binary.path()).unwrap()));
+        assert!(tx.send((registry.clone(), cid)).is_ok());
+        // Stop at the real copy, before the task can run a tick or spawn a helper.
+        std::future::pending::<()>().await;
+    }
+}
+
+fn provider_digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("sha256:{:x}", sha2::Sha256::digest(bytes))
+}
+
+fn readable_install(root: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let binary = root.join("bin/localhost-provider");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, FIXTURE_PROVIDER).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = serde_json::json!({
+        "external": {"localhost-provider": {
+            "version": "test", "install_path": "bin/localhost-provider",
+            "provider_runtime": {
+                "role": "provider", "substrate": "native",
+                "runtime_abi": "elastos.provider-stdio/v1",
+                "execution": "native-provider", "provides": "localhost://*"
+            },
+            "platforms": {elastos_server::setup::detect_platform(): {
+                "checksum": provider_digest(FIXTURE_PROVIDER),
+                "source": binary, "strategy": "local-copy"
+            }}
+        }},
+        "capsules": {}, "profiles": {"home": {"components": ["localhost-provider"]}}
+    });
+    fs::write(root.join("components.json"), manifest.to_string()).unwrap();
+    did
+}
+
+// Drive both inline calls on 6414c6ec4 (server_infra.rs:1732 and :1771).
+async fn legacy_check(full: bool) -> Selection {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    STOP_AFTER_COPY.set(Some(tx));
+    let setup = async {
+        if Path::new("standalone").exists() {
+            super::setup_gateway_infrastructure().await
+        } else {
+            super::setup_server_infrastructure_impl(
+                full,
+                elastos_server::ipfs::IpfsHostRole::User,
+                None,
+            )
+            .await
+        }
+    };
+    tokio::select! {
+        result = setup => panic!("startup missed lc_check: {:?}", result.err()),
+        observed = rx => observed.unwrap(),
+    }
+}
+
+async fn assert_checking(root: &Path, registry: &ProviderRegistry) {
+    use elastos_server::local_apps::{local_apps_refusal, marked_local_apps_refusal};
+    let checking = crate::localhost_file_migration::LOCALHOST_FILES_CHECKING;
+    assert_eq!(local_apps_refusal(root).as_deref(), Some(checking));
+    let claim = registry.get("localhost").await.unwrap();
+    let err = claim
+        .send_raw(&serde_json::json!({"op": "roots"}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&marked_local_apps_refusal(checking)),
+        "{err}"
+    );
+}
+
+use elastos_server::managed::LocalhostProfile;
+
+const RESTORE_CHECK: &str = "ELASTOS_TEST_RESTORE_HOME_CHECK";
+
+// Replace just the Home claim installation. The managed request, Runtime
+// checks, reply and observations still run for both profiles.
+pub(super) async fn restore_check() -> Option<Arc<ProviderRegistry>> {
+    std::env::var_os("ELASTOS_TEST_MANAGED_HOME")?;
+    let full = Path::new("full").exists();
+    let mode = if full { "full" } else { "browser" };
+    if std::env::var(RESTORE_CHECK).as_deref() == Ok(mode) {
+        return Some(legacy_check(full).await.0);
+    }
+    None
+}
+
+fn profile(full: bool) -> LocalhostProfile {
+    if full {
+        LocalhostProfile::CheckedHelper
+    } else {
+        LocalhostProfile::NoHelper
+    }
+}
+
+async fn initial_check(stream: UnixStream, full: bool) -> Selection {
+    let (_, registry, cid) = Endpoint {
+        peer: RUNTIME,
+        stream,
+    }
+    .request_check(HOME, profile(full), &super::default_data_dir())
+    .await
+    .unwrap();
+    (registry, cid)
+}
+
+fn serve_check(startup: ManagedStartup, full: bool, root: &Path, did: &str) {
+    use elastos_server::host_lock::active_host_process;
+    let check = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(startup.start_check("fixture", profile(full)))
+        .unwrap();
+    let host = active_host_process(root).unwrap().unwrap();
+    assert_eq!(host.pid, std::process::id());
+    assert_eq!(host.role, if full { "serve" } else { "gateway" });
+    assert_eq!(check.owner_did(), did);
+    assert!(matches!(check.roots, LocalRoots::Ready(_)));
+    assert_eq!(
+        check.helper.as_ref().map(|binary| binary.path().to_owned()),
+        full.then(|| root.join("bin/localhost-provider"))
+    );
+    drop(check.host);
+    assert!(active_host_process(root).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn home_check_probe() {
+    use std::os::fd::AsFd;
+    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+        return;
+    }
+    let root = super::default_data_dir();
+    assert!(root.starts_with(std::env::var_os("HOME").unwrap()));
+    let did = readable_install(&root);
+    let full = Path::new("full").exists();
+    let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let (registry, cid) = if Path::new("control").exists() || Path::new("standalone").exists() {
+        receive(stream).unwrap();
+        legacy_check(full).await
+    } else {
+        initial_check(stream, full).await
+    };
+    assert_checking(&root, &registry).await;
+    assert_eq!(cid, full.then(|| provider_digest(FIXTURE_PROVIDER)));
+    assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+    let report = (std::process::id(), ARGUMENTS.get(), COPIES.get());
+    fs::write("counts", serde_json::to_vec(&report).unwrap()).unwrap();
+}
+
+fn checking_case(control: Option<&str>, full: bool) -> (usize, usize) {
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let did = readable_install(root);
+    if full {
+        fs::File::create_new(home.path().join("full")).unwrap();
+    }
+    if let Some(name) = control {
+        fs::File::create_new(home.path().join(name)).unwrap();
+    }
+    let (stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    peer.set_read_timeout(Some(LIMIT)).unwrap();
+    let startup = admit(root, &did, stream).unwrap();
+    let child = spawn_home(home.path(), peer, CHECK_PROBE);
+    let pid = child.id();
+    assert_ne!(pid, std::process::id());
+    if control.is_some() {
+        startup.serve_identity().unwrap();
+    } else {
+        serve_check(startup, full, root, &did);
+    }
+    wait_child(child);
+    let (observer, args, copies): (u32, usize, usize) =
+        serde_json::from_slice(&fs::read(home.path().join("counts")).unwrap()).unwrap();
+    assert_eq!(observer, pid);
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+    (args, copies)
+}
+
+#[test]
+fn standalone_checks_without_a_helper_on_its_own_root() {
+    assert_eq!(checking_case(Some("standalone"), false), (1, 1));
+}
+
+#[test]
+fn checking_keeps_key_in_runtime() {
+    let profiles = [false, true];
+    assert_eq!(
+        profiles.map(|full| checking_case(Some("control"), full)),
+        [(1, 1); 2]
+    );
+    assert_eq!(
+        profiles.map(|full| checking_case(None, full)),
+        [(0, 0); 2],
+        "Home key (arguments, copies) for [browser, full server]"
+    );
+}
+
+// Hold the reply open. Home must already refuse local requests while
+// Runtime is still deciding which executable, if any, it can admit.
+#[tokio::test]
+async fn checking_precedes_the_runtime_reply_and_survives_channel_loss() {
+    use elastos_server::{local_apps, managed::CheckLocalhost};
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().to_owned();
+    let (mut runtime, stream) = UnixStream::pair().unwrap();
+    runtime.set_read_timeout(Some(LIMIT)).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let peer = std::thread::spawn(move || {
+        let request: CheckLocalhost = serde_json::from_reader(&mut runtime).unwrap();
+        assert_eq!(request.home, HOME);
+        assert_eq!(request.profile, LocalhostProfile::NoHelper);
+        assert_eq!(
+            local_apps::local_apps_refusal(&root).as_deref(),
+            Some(crate::localhost_file_migration::LOCALHOST_FILES_CHECKING)
+        );
+    });
+    let endpoint = Endpoint {
+        peer: RUNTIME,
+        stream,
+    };
+    assert!(endpoint
+        .request_check(HOME, profile(false), home.path())
+        .await
+        .is_err());
+    peer.join().unwrap();
+    assert!(!home.path().join("identity").exists());
+    local_apps::set_local_apps_refusal(home.path(), None);
+}
+
+#[tokio::test]
+async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
+    use elastos_server::managed::CheckLocalhost;
+    use std::io::Write;
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let did = readable_install(root);
+    fs::write(root.join("bin/localhost-provider"), b"changed").unwrap();
+    let request = |home, full| {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let message = CheckLocalhost {
+            home,
+            profile: profile(full),
+        };
+        peer.write_all(&serde_json::to_vec(&message).unwrap())
+            .unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        (startup, peer)
+    };
+    for (home, full) in [(RUNTIME, false), (HOME, true)] {
+        let (startup, _peer) = request(home, full);
+        assert!(startup
+            .start_check("fixture", profile(false))
+            .await
+            .is_err());
+        assert_unmade(root);
+    }
+    let (startup, _peer) = request(HOME, true);
+    let error = startup
+        .start_check("fixture", profile(true))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("checksum verification"),
+        "{error}"
+    );
+    let (startup, _peer) = request(HOME, false);
+    assert!(startup
+        .start_check("fixture", profile(false))
+        .await
+        .unwrap()
+        .helper
+        .is_none());
+}
+
+const TICK_PROBE: &str = "server_infra::managed_tests::home_tick_probe";
+const OLD_MARKER: &[u8] = b"elastos-localhost-file-v1\n";
+
+async fn observe_tick(root: &Path, registry: &ProviderRegistry, pending: bool) -> bool {
+    use crate::localhost_file_migration::LOCALHOST_FILES_PENDING_UPDATE as PENDING;
+    use elastos_server::local_apps::{local_apps_refusal, marked_local_apps_refusal};
+    let claim = registry.get("localhost").await;
+    let Some(sentence) = local_apps_refusal(root) else {
+        assert!(!pending && claim.is_none());
+        return false;
+    };
+    assert_eq!(sentence == PENDING, pending, "{sentence}");
+    assert_ne!(
+        sentence,
+        crate::localhost_file_migration::LOCALHOST_FILES_CHECKING
+    );
+    let error = claim
+        .unwrap()
+        .send_raw(&serde_json::json!({"op": "roots"}))
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains(&marked_local_apps_refusal(&sentence)));
+    true
+}
+
+// Run the real first check and retry in refuse_localhost (15254ef42,
+// server_infra.rs:944–986). The waiting signal follows the pending claim.
+async fn legacy_ticks(root: &Path) -> bool {
+    let registry = Arc::new(ProviderRegistry::new());
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    super::lc_check(&registry, root, &key, None).await;
+    drop(key);
+    let mut check = super::LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
+    assert_eq!(check.waiting.recv().await, Some(()));
+    observe_tick(root, &registry, true).await;
+    fs::write("pending", std::process::id().to_string()).unwrap();
+    check.task.await.unwrap();
+    observe_tick(root, &registry, false).await
+}
+
+#[tokio::test]
+async fn home_tick_probe() {
+    use std::os::fd::AsFd;
+    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+        return;
+    }
+    let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let (registry, cid) = initial_check(stream, false).await;
+    assert!(cid.is_none());
+    assert_checking(&super::default_data_dir(), &registry).await;
+    let refused = tokio::time::timeout(LIMIT, async {
+        if Path::new("legacy").exists() {
+            return legacy_ticks(&fs::canonicalize("legacy").unwrap()).await;
+        }
+        let root = super::default_data_dir();
+        use std::os::fd::FromRawFd;
+        let fd = std::env::var("TICK_FD").unwrap().parse().unwrap();
+        // The parent passes ownership of this one descriptor across exec.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let watch = async {
+            elastos_server::local_apps::await_local_apps_decision(&root).await;
+            observe_tick(&root, &registry, true).await;
+            fs::write("pending", std::process::id().to_string()).unwrap();
+        };
+        let (result, ()) = tokio::join!(channel.follow_check(HOME, &root, &registry), watch);
+        result.unwrap();
+        assert!(!root.join("identity").exists());
+        observe_tick(&root, &registry, false).await
+    })
+    .await
+    .unwrap();
+    fs::write("terminal", serde_json::to_vec(&refused).unwrap()).unwrap();
+}
+
+async fn pending_case(legacy: bool, remove: bool) {
+    let runtime = tempfile::tempdir().unwrap();
+    pending_case_at(runtime.path(), legacy, remove, || {}).await;
+}
+
+async fn pending_case_at(root: &Path, legacy: bool, remove: bool, while_pending: impl FnOnce()) {
+    let home = tempfile::tempdir().unwrap();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let marker = root.join(MARKER);
+    let key = root.join("identity/device.key");
+    let credentials = root.join("identity/credentials.json");
+    fs::write(&marker, OLD_MARKER).unwrap();
+    let lease = rollback(root);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    peer.set_read_timeout(Some(LIMIT)).unwrap();
+    let startup = admit(root, &did, stream).unwrap();
+    if legacy {
+        std::os::unix::fs::symlink(root, home.path().join("legacy")).unwrap();
+    }
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (stream, events) = UnixStream::pair().unwrap();
+    let mut command = home_command(home.path(), peer, TICK_PROBE);
+    let fd = events.as_raw_fd();
+    command.env("TICK_FD", fd.to_string());
+    // Only change the child's descriptor flags. fcntl is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(command);
+    drop(events);
+    let pid = child.id();
+    let check = startup
+        .start_check("fixture", profile(false))
+        .await
+        .unwrap();
+    let ticks = if legacy {
+        drop(check);
+        None
+    } else {
+        Some(tokio::spawn(
+            check.run_ticks(Endpoint { peer: HOME, stream }),
+        ))
+    };
+    let pending = home.path().join("pending");
+    let deadline = Instant::now() + LIMIT;
+    while fs::read_to_string(&pending).ok() != Some(pid.to_string()) {
+        assert!(Instant::now() < deadline, "missing pending observation");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fs::read(&marker).unwrap(), OLD_MARKER);
+    while_pending();
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+    assert!(!credentials.try_exists().unwrap());
+    if remove {
+        fs::remove_file(&key).unwrap();
+    }
+    drop(lease);
+    let result = if let Some(ticks) = ticks {
+        Some(tokio::time::timeout(LIMIT, ticks).await.unwrap().unwrap())
+    } else {
+        None
+    };
+    wait_child(child);
+    let refused: bool =
+        serde_json::from_slice(&fs::read(home.path().join("terminal")).unwrap()).unwrap();
+    assert!(!credentials.try_exists().unwrap());
+    if remove {
+        assert!(
+            !key.try_exists().unwrap(),
+            "retry recreated identity/device.key"
+        );
+        assert_eq!(fs::read(marker).unwrap(), OLD_MARKER);
+        assert!(refused, "Home must retain a terminal refusal");
+    } else {
+        assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        use crate::localhost_file_migration::{localhost_file_key, localhost_marker_record};
+        assert_eq!(
+            fs::read(marker).unwrap(),
+            localhost_marker_record(&localhost_file_key(&key).unwrap())
+        );
+        assert!(!refused);
+    }
+    if let Some(result) = result {
+        assert_eq!(result.is_err(), remove);
+        drop(result);
+        assert!(elastos_server::host_lock::active_host_process(root)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn pending_tick_cannot_rekey() {
+    pending_case(true, false).await;
+    pending_case(false, true).await;
+}
+
+#[tokio::test]
+async fn pending_tick_with_readable_identity_withdraws_the_refusal() {
+    pending_case(false, false).await;
+}
+
+#[tokio::test]
+async fn tick_requires_the_completed_marker_without_repairing_roots() {
+    use crate::localhost_file_migration::MarkerPlan;
+
+    for existing in [false, true] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        if existing {
+            let (startup, _peer) = request_startup(root, &did);
+            drop(startup.prepare("fixture").unwrap());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let (check, reply) = tokio::join!(
+            startup.start_check("fixture", profile(false)),
+            client.request_check(HOME, profile(false), home.path())
+        );
+        reply.unwrap();
+        let check = check.unwrap();
+        assert!(matches!(
+            (existing, &check.roots),
+            (false, LocalRoots::Ready(MarkerPlan::Write))
+                | (true, LocalRoots::Ready(MarkerPlan::Keep))
+        ));
+        let marker = root.join(MARKER);
+        let local = root.join("Local");
+        let auth = root.join("ElastOS/System/Auth");
+        if auth.try_exists().unwrap() {
+            fs::rename(&auth, root.join("saved-auth")).unwrap();
+        }
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(&local).unwrap();
+        let (stream, _events) = UnixStream::pair().unwrap();
+        let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+            .await
+            .unwrap();
+        assert!(
+            !marker.try_exists().unwrap(),
+            "tick replaced a completed marker"
+        );
+        assert!(!local.try_exists().unwrap());
+        assert!(!auth.try_exists().unwrap());
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("changed during startup"));
+    }
+}
+
+#[tokio::test]
+async fn pending_tick_migrates_a_sealed_user_file_after_rollback() {
+    use crate::localhost_file_migration::localhost_file_key;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let key = elastos_identity::load_or_create_device_key(root).unwrap();
+    let path = root.join("Users/message");
+    fs::create_dir(root.join("Users")).unwrap();
+    let sealed = localhost_provider::encrypt_bytes(&key, b"kept through update").unwrap();
+    fs::write(&path, &sealed).unwrap();
+    pending_case_at(root, false, false, || {
+        assert_eq!(fs::read(&path).unwrap(), sealed);
+    })
+    .await;
+    let migrated = fs::read(path).unwrap();
+    let file_key = localhost_file_key(&key).unwrap();
+    assert_eq!(
+        localhost_provider::decrypt_bytes(&file_key, &migrated).unwrap(),
+        b"kept through update"
+    );
+    assert!(localhost_provider::decrypt_bytes(&key, &migrated).is_err());
+}
+
+#[tokio::test]
+async fn pending_root_failure_leaves_the_next_start_free_to_finish() {
+    check_pending_root_failure(false).await;
+}
+
+#[tokio::test]
+async fn closed_home_socket_preserves_the_root_failure() {
+    check_pending_root_failure(true).await;
+}
+
+async fn check_pending_root_failure(close_home: bool) {
+    use crate::localhost_file_migration as migration;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let marker = root.join(MARKER);
+    let foreign = migration::localhost_marker_record(&[7; 32]);
+    fs::write(&marker, &foreign).unwrap();
+    let lease = rollback(root);
+
+    let start = || async {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let (check, reply) = tokio::join!(
+            startup.start_check("fixture", profile(false)),
+            client.request_check(HOME, profile(false), home.path())
+        );
+        reply.unwrap();
+        check.unwrap()
+    };
+    let check = start().await;
+    assert!(matches!(check.roots, LocalRoots::Deferred));
+    assert_eq!(fs::read(&marker).unwrap(), foreign);
+    // Public comes after Local and before Users in ensure_file_backed_roots.
+    fs::write(root.join("Public"), b"kept").unwrap();
+    drop(lease);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    if close_home {
+        drop(peer);
+    }
+    let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+        .await
+        .unwrap();
+    let err = result.err().unwrap();
+    assert!(
+        err.to_string().contains("cannot prepare local app folders"),
+        "{err}"
+    );
+    assert!(root.join("Local").is_dir());
+    assert!(!root.join("Users").try_exists().unwrap());
+    assert!(!marker.try_exists().unwrap());
+    assert_eq!(fs::read(root.join("Public")).unwrap(), b"kept");
+
+    fs::remove_file(root.join("Public")).unwrap();
+    let check = start().await;
+    assert!(matches!(check.roots, LocalRoots::Ready(_)));
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    );
+    assert!(root.join("Users").is_dir());
+}
+
+#[tokio::test]
+async fn pending_rechecks_after_another_wait_and_stops_on_channel_loss() {
+    use crate::localhost_file_migration::LOCALHOST_FILES_PENDING_UPDATE;
+    use elastos_server::local_apps::await_local_apps_decision;
+    for fault in ["identity", "channel", "roots"] {
+        let runtime = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let lease = rollback(root);
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let (check, response) = tokio::join!(
+            startup.start_check("fixture", profile(false)),
+            client.request_check(HOME, profile(false), home.path())
+        );
+        let (_, registry, _) = response.unwrap();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let ticks = tokio::spawn(check.unwrap().run_ticks(Endpoint { peer: HOME, stream }));
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let path = home.path().to_owned();
+        let claims = registry.clone();
+        let follow = tokio::spawn(async move { channel.follow_check(HOME, &path, &claims).await });
+        assert_eq!(
+            tokio::time::timeout(LIMIT, await_local_apps_decision(home.path()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(LOCALHOST_FILES_PENDING_UPDATE)
+        );
+        match fault {
+            "identity" => {
+                // Keep rollback through one reload. Home rejects duplicate notifications.
+                tokio::time::sleep(super::LOCALHOST_UPDATE_TICK + Duration::from_millis(200)).await;
+                assert!(!follow.is_finished());
+                fs::write(root.join("identity/device.key"), [17; 32]).unwrap();
+            }
+            "channel" => {
+                follow.abort();
+                assert!(follow.await.unwrap_err().is_cancelled());
+                let result = tokio::time::timeout(LIMIT, ticks).await.unwrap().unwrap();
+                assert!(result.err().unwrap().to_string().contains("channel closed"));
+                assert!(!root.join(MARKER).exists());
+                assert!(elastos_server::host_lock::active_host_process(root)
+                    .unwrap()
+                    .is_none());
+                continue;
+            }
+            _ => {
+                fs::remove_dir(root.join("Public")).unwrap();
+                fs::write(root.join("Public"), b"kept").unwrap();
+            }
+        }
+        drop(lease);
+        let result = tokio::time::timeout(LIMIT, ticks).await.unwrap().unwrap();
+        let err = result.err().unwrap().to_string();
+        if fault == "identity" {
+            assert_eq!(err, "installed identity changed");
+            assert!(!root.join(MARKER).exists());
+        } else {
+            assert!(err.contains("cannot prepare local app folders"), "{err}");
+            assert_eq!(fs::read(root.join("Public")).unwrap(), b"kept");
+        }
+        tokio::time::timeout(LIMIT, follow)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(observe_tick(home.path(), &registry, false).await);
+    }
+}
+
+#[tokio::test]
+async fn checked_helper_keeps_the_derived_configuration_in_runtime() {
+    use crate::localhost_file_migration::localhost_file_key;
+    use zeroize::Zeroize;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let did = readable_install(root);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let startup = admit(root, &did, stream).unwrap();
+    let client = Endpoint {
+        peer: RUNTIME,
+        stream: peer,
+    };
+    let (check, response) = tokio::join!(
+        startup.start_check("fixture", profile(true)),
+        client.request_check(HOME, profile(true), home.path())
+    );
+    let (_, registry, cid) = response.unwrap();
+    assert_eq!(cid, Some(provider_digest(FIXTURE_PROVIDER)));
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (_host, config) = tokio::time::timeout(
+        LIMIT,
+        check.unwrap().run_ticks(Endpoint { peer: HOME, stream }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut config, _events) = config.unwrap();
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    assert!(config.encryption_key == hex::encode(localhost_file_key(&key).unwrap()));
+    config.encryption_key.zeroize();
+    assert_eq!(config.extra["file_key"], true);
+    assert_eq!(config.base_path, root.to_string_lossy());
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!(
+        std::io::Read::read(&mut peer, &mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_checking(home.path(), &registry).await;
+    assert!(!home.path().join("identity").exists());
+}
+
+#[tokio::test]
+async fn stale_or_lost_tick_channel_cannot_withdraw_the_claim() {
+    use elastos_server::managed::LocalhostEvent;
+    use std::io::Write;
+    for stale in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = elastos_server::local_apps::RefusingLocalhostProvider::new(
+            crate::localhost_file_migration::LOCALHOST_FILES_CHECKING.into(),
+        );
+        elastos_server::provider_claims::register_builtin(
+            &registry,
+            "localhost",
+            Arc::new(provider),
+        )
+        .await
+        .unwrap();
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        if stale {
+            let old = Peer {
+                generation: NonZeroU64::new(2).unwrap(),
+                ..RUNTIME
+            };
+            let frame = serde_json::to_vec(&(old, LocalhostEvent::Withdraw)).unwrap();
+            peer.write_all(&[frame.len().try_into().unwrap()]).unwrap();
+            peer.write_all(&frame).unwrap();
+        }
+        drop(peer);
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        assert!(channel.follow_check(HOME, root, &registry).await.is_err());
+        assert!(observe_tick(root, &registry, false).await);
     }
 }

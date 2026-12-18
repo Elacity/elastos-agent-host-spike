@@ -106,7 +106,8 @@ const ENVELOPE_HEADER: usize = 64;
 const FINGERPRINT_DOMAIN: &[u8] = b"elastos-localhost-file-key-fingerprint-v1\0";
 /// Local-app roots whose files are sealed. `identity/` and `did/` are not here.
 #[cfg(unix)]
-const LOCALHOST_ENCRYPTED_ROOTS: &[&str] = &["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"];
+pub(crate) const LOCALHOST_ENCRYPTED_ROOTS: &[&str] =
+    &["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"];
 /// Bare files stay plaintext. An old device-key envelope was a `localhost://` write.
 #[cfg(unix)]
 const LOCALHOST_URI_SEALED_ROOTS: &[&str] = &["MyWebSite", "Public"];
@@ -116,6 +117,7 @@ type MigrationReplaceHook = Box<dyn Fn(&Path)>;
 
 #[cfg(all(unix, test))]
 thread_local! {
+    pub(crate) static FAIL_PENDING_MARKER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static WRITE_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static WRITE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static CREATE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
@@ -138,6 +140,7 @@ thread_local! {
     static PROGRESS_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LEGACY_PREPARE_KEY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RESERVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -227,6 +230,11 @@ pub(crate) fn take_localhost_migration_bytes_read() -> u64 {
 #[cfg(all(unix, test))]
 pub(crate) fn take_localhost_migration_opens() -> u64 {
     OPENS.with(|slot| slot.replace(0))
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn take_legacy_prepare_key_reads() -> u64 {
+    LEGACY_PREPARE_KEY_READS.with(|slot| slot.replace(0))
 }
 
 #[cfg(all(unix, test))]
@@ -811,6 +819,16 @@ fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    #[cfg(test)]
+    if path.ends_with(LOCALHOST_MIGRATION_MARKER) && FAIL_PENDING_MARKER.get() == Some(0) {
+        let root = path.parent().unwrap().parent().unwrap();
+        if elastos_server::local_apps::local_apps_refusal(root).as_deref()
+            == Some(LOCALHOST_FILES_PENDING_UPDATE)
+        {
+            FAIL_PENDING_MARKER.set(Some(std::process::id()));
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
     let mut bytes = Vec::new();
     file.by_ref().take(257).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -1564,7 +1582,7 @@ fn migrate_localhost_tree(
 }
 
 #[cfg(unix)]
-enum MarkerPlan {
+pub(crate) enum MarkerPlan {
     Write,
     Keep,
     Mismatch,
@@ -1625,23 +1643,18 @@ fn encrypted_roots_absent(data_dir: &Path) -> anyhow::Result<bool> {
 }
 
 /// A mismatched marker with any root still present refuses before a write.
-/// When all five roots are absent, the marker is rewritten for this Home.
+/// Keep the mismatch distinct until the locked walk can replace it.
 #[cfg(unix)]
 fn plan_for_this_home(
     data_dir: &Path,
     marker: &Path,
     file_key: &[u8; 32],
 ) -> anyhow::Result<MarkerPlan> {
-    match read_marker_plan(marker, file_key)? {
-        MarkerPlan::Mismatch => {
-            if encrypted_roots_absent(data_dir)? {
-                Ok(MarkerPlan::Write)
-            } else {
-                Err(localhost_refused(marker, "mismatch"))
-            }
-        }
-        plan => Ok(plan),
+    let plan = read_marker_plan(marker, file_key)?;
+    if matches!(plan, MarkerPlan::Mismatch) && !encrypted_roots_absent(data_dir)? {
+        return Err(localhost_refused(marker, "mismatch"));
     }
+    Ok(plan)
 }
 
 /// True when `identity/localhost-file-key-v1` names a different file key.
@@ -1805,7 +1818,8 @@ impl Drop for ClearHeld {
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
-) -> anyhow::Result<()> {
+    prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
+) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
     let identity = data_dir.join("identity");
@@ -1822,8 +1836,9 @@ fn migrate_localhost_files_to_file_key(
     let plan = plan_for_this_home(data_dir, &marker, &file_key)?;
     sweep_identity_temps(&identity)?;
     if matches!(plan, MarkerPlan::Keep) {
-        return Ok(());
+        return Ok(plan);
     }
+    let replacing_foreign = matches!(plan, MarkerPlan::Mismatch);
     // The lock is held. Recheck after pass 1, before any rewrite, and again
     // immediately before the marker. An update that starts in those gaps
     // defers, including when pass 1 held no old file.
@@ -1874,17 +1889,10 @@ fn migrate_localhost_files_to_file_key(
     run_before_file_move_claim();
     let rewriting = HELD.with(|slot| slot.get());
     // The claim covers a rewrite and a marker write, including a home with no old file.
-    let _move_guard = if rewriting || matches!(plan, MarkerPlan::Write) {
-        let move_lock = identity.join("localhost-file-move.lock");
-        let claimed = elastos_server::update_controller::try_claim_file_move(data_dir)
-            .map_err(|err| localhost_write_refused(&move_lock, &err.to_string()))?;
-        match claimed {
-            None => return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE)),
-            Some(guard) => Some(guard),
-        }
-    } else {
-        None
-    };
+    let move_lock = identity.join("localhost-file-move.lock");
+    let _move_guard = elastos_server::update_controller::try_claim_file_move(data_dir)
+        .map_err(|err| localhost_write_refused(&move_lock, &err.to_string()))?
+        .ok_or_else(|| anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE))?;
     if rewriting && elastos_server::update_controller::update_can_roll_back(data_dir) {
         return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
     }
@@ -1894,15 +1902,28 @@ fn migrate_localhost_files_to_file_key(
         run_during_pass_two();
         walk()?;
     }
-    if matches!(plan, MarkerPlan::Write) {
-        if elastos_server::update_controller::update_can_roll_back(data_dir) {
-            return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
-        }
-        #[cfg(test)]
-        run_before_marker();
-        write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
+    if elastos_server::update_controller::update_can_roll_back(data_dir) {
+        return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
     }
-    Ok(())
+    #[cfg(test)]
+    run_before_marker();
+    if let Some(prepare) = prepare_roots {
+        // A foreign marker beside even one newly created root would block
+        // a retry. Retire it while the empty store is still provable.
+        if replacing_foreign {
+            if !encrypted_roots_absent(data_dir)? {
+                return Err(localhost_refused(&marker, "mismatch"));
+            }
+            std::fs::remove_file(&marker)
+                .and_then(|_| sync_dir(&identity))
+                .map_err(|err| migration_io(&marker, "cannot be replaced", err))?;
+        }
+        prepare()?;
+        sync_dir(data_dir)
+            .context("Runtime cannot save local app folders. Check permissions and restart.")?;
+    }
+    write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
+    Ok(MarkerPlan::Write)
 }
 
 /// Localhost-provider init config.
@@ -1923,23 +1944,60 @@ pub(crate) fn localhost_provider_bridge_config(
     device_key: &[u8; 32],
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
     #[cfg(unix)]
-    let (device_key_hex, given_file_key) = {
-        use zeroize::Zeroize;
-        migrate_localhost_files_to_file_key(data_dir, device_key)?;
-        let mut file_key = localhost_file_key(device_key)?;
-        let file_key_hex = hex::encode(file_key);
-        file_key.zeroize();
-        (file_key_hex, true)
+    let config = {
+        migrate_localhost_files_to_file_key(data_dir, device_key, None)?;
+        file_key_config(data_dir, device_key)?
     };
     #[cfg(not(unix))]
-    let (device_key_hex, given_file_key) = (hex::encode(device_key), false);
-    Ok(provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: device_key_hex,
-        extra: serde_json::json!({ "file_key": given_file_key }),
-    })
+    let config = LocalhostBringup::localhost_provider_bridge_config(
+        data_dir,
+        hex::encode(device_key),
+        false,
+    );
+    Ok(config)
+}
+
+#[cfg(unix)]
+fn file_key_config(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+) -> anyhow::Result<provider::BridgeProviderConfig> {
+    let key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+    let file_key = hex::encode(&key[..]);
+    Ok(LocalhostBringup::localhost_provider_bridge_config(
+        data_dir, file_key, true,
+    ))
+}
+
+/// A managed tick without permission to prepare roots can only confirm
+/// the existing marker. Decide under the lock before starting any walk.
+#[cfg(all(test, unix))]
+pub(crate) fn migrated_localhost_config(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+    prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
+) -> anyhow::Result<(MarkerPlan, provider::BridgeProviderConfig)> {
+    let plan = match prepare_roots {
+        None => confirm_completed_marker(data_dir, device_key)?,
+        Some(_) => migrate_localhost_files_to_file_key(data_dir, device_key, prepare_roots)?,
+    };
+    Ok((plan, file_key_config(data_dir, device_key)?))
+}
+
+impl LocalhostBringup {
+    fn localhost_provider_bridge_config(
+        data_dir: &Path,
+        device_key_hex: String,
+        given_file_key: bool,
+    ) -> provider::BridgeProviderConfig {
+        provider::BridgeProviderConfig {
+            base_path: data_dir.to_string_lossy().to_string(),
+            allowed_paths: file_backed_prefixes(),
+            read_only: false,
+            encryption_key: device_key_hex,
+            extra: serde_json::json!({ "file_key": given_file_key }),
+        }
+    }
 }
 
 pub(crate) enum LocalhostBringup {
@@ -1977,6 +2035,86 @@ fn refused(data_dir: &Path, fresh: String) -> LocalhostBringup {
     LocalhostBringup::Refuse(kept.unwrap_or(fresh))
 }
 
+/// A completed write belongs to this startup. A deferred migration still
+/// needs a separate read of the original marker for the startup decision.
+#[cfg(all(test, unix))]
+pub(crate) enum StartupMarker {
+    Published,
+    Checked(MarkerPlan),
+    Deferred(MarkerPlan),
+}
+
+#[cfg(all(test, unix))]
+impl StartupMarker {
+    pub(crate) fn completed(&self) -> bool {
+        matches!(self, Self::Published | Self::Checked(MarkerPlan::Keep))
+    }
+
+    pub(crate) fn after_migration(plan: MarkerPlan) -> Self {
+        match plan {
+            MarkerPlan::Write => Self::Published,
+            other => Self::Checked(other),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
+    let marker = data_dir.join("identity").join(LOCALHOST_MIGRATION_MARKER);
+    let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+    plan_for_this_home(data_dir, &marker, &file_key)
+}
+
+#[cfg(all(test, unix))]
+fn confirm_completed_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
+    set_migration_root(data_dir);
+    let _lock = acquire_migration_lock(data_dir)?;
+    let plan = startup_marker(data_dir, device_key)?;
+    anyhow::ensure!(
+        matches!(plan, MarkerPlan::Keep),
+        "Local app files changed during startup. Restart Home."
+    );
+    Ok(plan)
+}
+
+/// Runtime already verified the installed identity. Run only the migration,
+/// without building a provider configuration or exporting the file key.
+#[cfg(all(test, unix))]
+pub(crate) fn prepare_managed_localhost_files(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+    first: Option<&StartupMarker>,
+    prepare_roots: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<StartupMarker> {
+    if first.is_some_and(StartupMarker::completed) {
+        return confirm_completed_marker(data_dir, device_key).map(StartupMarker::Checked);
+    }
+
+    set_migration_root(data_dir);
+    // Existing roots leave the walk to bringup. A deferred walk publishes
+    // only the pending refusal. Neither case reports a completed marker.
+    let result = match encrypted_roots_absent(data_dir) {
+        Ok(false) => return startup_marker(data_dir, device_key).map(StartupMarker::Checked),
+        Ok(true) => migrate_localhost_files_to_file_key(data_dir, device_key, Some(&prepare_roots)),
+        Err(err) => Err(err),
+    };
+    match result {
+        Ok(plan) => {
+            elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
+            Ok(StartupMarker::after_migration(plan))
+        }
+        Err(err) => {
+            let sentence = err.to_string();
+            let pending = sentence == LOCALHOST_FILES_PENDING_UPDATE;
+            refused(data_dir, sentence);
+            if pending {
+                return startup_marker(data_dir, device_key).map(StartupMarker::Deferred);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Decide a mismatched marker before startup creates the five roots.
 ///
 /// When any of AppCapsules, ElastOS, Local, Users, or UsersAI is already
@@ -1993,6 +2131,8 @@ pub(crate) fn prepare_localhost_files(data_dir: &Path) -> anyhow::Result<()> {
             if !encrypted_roots_absent(data_dir)? {
                 return Ok(());
             }
+            #[cfg(test)]
+            LEGACY_PREPARE_KEY_READS.with(|slot| slot.set(slot.get() + 1));
             let device_key = elastos_identity::load_or_create_device_key(data_dir).map_err(|_| anyhow::anyhow!("identity/device.key cannot be read. Make it readable, or restore it with the identity/credentials.json it belongs to, then restart."))?;
             if let LocalhostBringup::Refuse(sentence) = localhost_bringup(data_dir, &device_key) {
                 return Err(anyhow::anyhow!(sentence));
