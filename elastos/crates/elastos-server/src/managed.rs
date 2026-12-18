@@ -44,6 +44,15 @@ pub enum StartupResult {
     Identity { runtime: Peer, did: String },
 }
 
+/// Public identity from the checked Runtime response for this startup.
+pub struct AdmittedIdentity(String);
+
+impl AdmittedIdentity {
+    pub fn did(&self) -> &str {
+        &self.0
+    }
+}
+
 impl StartupRequest {
     pub fn verify(self, expected: Peer) -> Result<()> {
         let Self::Identity { home } = self;
@@ -56,6 +65,10 @@ impl StartupRequest {
 }
 
 impl StartupResult {
+    pub fn admitted_identity(self, expected: Peer) -> Result<AdmittedIdentity> {
+        self.public_did(expected).map(AdmittedIdentity)
+    }
+
     pub fn public_did(self, expected: Peer) -> Result<String> {
         let Self::Identity { runtime, did } = self;
         ensure!(
