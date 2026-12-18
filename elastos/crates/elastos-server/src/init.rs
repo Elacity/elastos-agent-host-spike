@@ -4,6 +4,9 @@ use std::path::Path;
 
 const BUS_V2_WIT: &str = include_str!("../../../wit-bus-v2/elastos-bus-v2.wit");
 
+const BUS_V2_LOCK_TEMPLATE: &str =
+    include_str!("../../../tests/fixtures/components/bus-v2/Cargo.lock");
+
 const BUS_WIT: &str = include_str!("../../../wit/elastos-bus-v1.wit");
 
 fn validate_capsule_name(name: &str) -> anyhow::Result<()> {
@@ -107,17 +110,6 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     println!();
     println!("  cd {}", name);
     if bus2 {
-        println!("  # Set ELASTOS_SOURCE to your Runtime source checkout.");
-        println!("  cargo generate-lockfile");
-        println!("  \"$ELASTOS_SOURCE/scripts/build-component-capsule.sh\" .");
-        println!(
-            "The builder compiles with --locked --lib --target wasm32-unknown-unknown --release,"
-        );
-        println!("then runs this componentize step inside the script (shown for reference):");
-        println!(
-            "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm {}",
-            name, elastos_common::ELASTOS_BUS_V2_CONTRACT
-        );
         println!("{}", bus2_launch_instructions());
     } else {
         println!("  cargo build --release --target wasm32-unknown-unknown");
@@ -133,17 +125,7 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
 }
 
 fn bus2_launch_instructions() -> String {
-    let body = serde_json::json!({ "path": "<installed-capsule-dir>" });
-    format!(
-        "Sign and install the capsule in your Home, then start the resident through the Runtime API.\n\
-         Set RUNTIME_API_URL to the Runtime API URL and SHELL_BEARER_TOKEN to the shell's Bearer token.\n\
-         Replace <installed-capsule-dir> with the installed capsule directory.\n\
-         If Home issued a launch grant, add its token as the optional launch_grant JSON field.\n\
-           curl --fail-with-body -X POST \"$RUNTIME_API_URL/api/capsules\" \\\n\
-             -H \"Authorization: Bearer $SHELL_BEARER_TOKEN\" \\\n\
-             -H 'Content-Type: application/json' \\\n\
-             --data-raw '{body}'"
-    )
+    "  elastos capsule build\n  elastos capsule sign\n  elastos capsule dev".to_string()
 }
 
 fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
@@ -204,6 +186,17 @@ lto = true
     }
     std::fs::write(dir.join("Cargo.toml"), cargo_toml)?;
 
+    if bus2 {
+        let root = "\nname = \"elastos-bus-v2-conformance\"\n";
+        if BUS_V2_LOCK_TEMPLATE.matches(root).count() != 1 {
+            anyhow::bail!(
+                "Bus v2 Cargo.lock template must contain the conformance package name once"
+            );
+        }
+        let lock = BUS_V2_LOCK_TEMPLATE.replace(root, &format!("\nname = \"{name}\"\n"));
+        std::fs::write(dir.join("Cargo.lock"), lock)?;
+    }
+
     let lib_rs = r#"wit_bindgen::generate!({
     path: "wit",
     world: "product-capsule-v1",
@@ -228,19 +221,46 @@ export!(Capsule);
 });
 
 use elastos::bus::types::{BusError, Event};
-use elastos::bus::ui::{Block, Span};
+use elastos::bus::ui::{Block, Button, Span};
 
 struct Capsule;
 
+fn frame(count: u32, note: &str) -> Vec<Block> {
+    vec![
+        Block::Heading((1, vec![Span::Plain("Starter".to_string())])),
+        Block::Paragraph(vec![Span::Plain(format!(
+            "Presses: {count}. Note: {note}"
+        ))]),
+        Block::Button(Button {
+            action: "increment".to_string(),
+            label: vec![Span::Plain("Add one".to_string())],
+            grant: None,
+        }),
+        Block::Composer(Button {
+            action: "note".to_string(),
+            label: vec![Span::Plain("Write a note".to_string())],
+            grant: None,
+        }),
+    ]
+}
+
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(
-            "Hello from Bus v2".to_string(),
-        )])])
-        .await?;
+        let mut count = 0_u32;
+        let mut note = String::new();
+        elastos::bus::ui::present(frame(count, &note)).await?;
         while let Some(event) = events.next().await {
-            if matches!(event, Event::StopRequested | Event::GrantRevoked(_)) {
-                break;
+            match event {
+                Event::Pressed(action) if action == "increment" => {
+                    count = count.saturating_add(1);
+                    elastos::bus::ui::present(frame(count, &note)).await?;
+                }
+                Event::TextSubmitted((action, text)) if action == "note" => {
+                    note = text;
+                    elastos::bus::ui::present(frame(count, &note)).await?;
+                }
+                Event::StopRequested | Event::GrantRevoked(_) => break,
+                _ => {}
             }
         }
         Ok(())
@@ -422,20 +442,24 @@ mod tests {
     #[test]
     fn printed_bus2_launch_body_matches_runtime_request() {
         let instructions = bus2_launch_instructions();
-        assert!(instructions.contains("$RUNTIME_API_URL/api/capsules"));
-        assert!(instructions.contains("Authorization: Bearer $SHELL_BEARER_TOKEN"));
-        assert!(instructions.contains("optional launch_grant JSON field"));
-        let body = instructions
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("--data-raw '"))
-            .unwrap()
-            .strip_suffix('\'')
-            .unwrap();
-        assert_eq!(body, r#"{"path":"<installed-capsule-dir>"}"#);
-        serde_json::from_str::<crate::api::routes::LaunchRequest>(body).unwrap();
-        let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
-        with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
-        serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+        assert!(
+            instructions.contains("elastos capsule build"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("elastos capsule sign"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("elastos capsule dev"),
+            "{instructions}"
+        );
+        assert!(
+            !instructions.contains("ELASTOS_SOURCE")
+                && !instructions.contains("RUNTIME_API_URL")
+                && !instructions.contains("api/capsules"),
+            "{instructions}"
+        );
     }
 
     #[test]
@@ -497,6 +521,20 @@ mod tests {
             generated["dependencies"]["wit-bindgen"],
             fixture["dependencies"]["wit-bindgen"]
         );
+    }
+
+    #[test]
+    fn bus2_scaffold_writes_locked_cargo_lock_and_interactive_guest() {
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let lock_path = temp.path().join("Cargo.lock");
+        assert!(lock_path.is_file(), "Bus v2 scaffold must write Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(lock.contains("name = \"hello\""), "{lock}");
+        assert!(lock.contains("wit-bindgen"), "{lock}");
+        let guest = std::fs::read_to_string(temp.path().join("src/lib.rs")).unwrap();
+        assert!(guest.contains("Block::Button"), "{guest}");
+        assert!(guest.contains("Event::Pressed"), "{guest}");
     }
 
     #[tokio::test]
@@ -606,9 +644,18 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(10), resident.ended())
             .await
             .expect("generated resident stops");
-        assert_eq!(
-            frame.expect("generated guest presents").nodes,
-            vec![Block::text("Hello from Bus v2")]
+        let frame = frame.expect("generated guest presents");
+        assert!(
+            frame.nodes.iter().any(|node| {
+                matches!(
+                    node,
+                    Block::Button {
+                        action,
+                        ..
+                    } if action == "increment"
+                )
+            }),
+            "interactive starter must present the increment button: {frame:?}"
         );
         assert!(
             matches!(
