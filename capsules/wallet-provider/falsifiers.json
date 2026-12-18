@@ -371,7 +371,7 @@
         {
           "file": "../../capsules/wallet-provider/confine.sb",
           "old": "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))",
-          "new": "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))\n(allow file-read* (literal (param \"READ_FIXTURE_KEY\")))"
+          "new": "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))\n(allow file-read* (literal (param \"READ_FIXTURE_STORE\")))"
         }
       ],
       "tests": [
