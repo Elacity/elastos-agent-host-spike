@@ -35,7 +35,8 @@ mod imp {
     use nix::fcntl::{openat, AtFlags, OFlag as F};
     use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
     use nix::unistd::{fsync, geteuid, UnlinkatFlags::NoRemoveDir};
-    use std::ffi::CStr;
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString};
     use std::fs::{File, TryLockError};
     use std::os::fd::OwnedFd;
 
@@ -119,6 +120,27 @@ mod imp {
         Ok(())
     }
 
+    /// One closed root read. The wipe cap stays on slot directories. The root
+    /// keeps reading past that cap, and entries that remain are not read again.
+    fn root_batch(root: &OwnedFd, skip: &HashSet<Vec<u8>>) -> Res<Vec<CString>> {
+        let listed = openat(root, c".", DIR, Mode::empty())?;
+        let mut names = Vec::new();
+        let limit = crate::enclave::store::MAX_ENCLAVE_FILES + 16;
+        for entry in nix::dir::Dir::from_fd(listed)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.to_bytes();
+            if matches!(bytes, b"." | b"..") || skip.contains(bytes) {
+                continue;
+            }
+            names.push(name.to_owned());
+            if names.len() == limit {
+                break;
+            }
+        }
+        Ok(names)
+    }
+
     /// Run under the Home host lock. Root errors stop the sweep. Each slot
     /// failure leaves the other entries eligible for recovery.
     pub fn recover_abandoned_enclaves(data_dir: &Path) -> Res<RecoverySummary> {
@@ -126,11 +148,28 @@ mod imp {
         let Some(root) = crate::enclave::manager::disk::recovery_root(data_dir)? else {
             return Ok(summary);
         };
-        let names = crate::enclave::wipe::snapshot_directory_names(&root)?;
-        for name in names {
-            if let Err(e) = recover(&root, name.as_c_str(), &mut summary) {
-                tracing::warn!("enclave entry recovery failed: {e}");
-                summary.failed_entries += 1;
+        let mut retained = HashSet::new();
+        loop {
+            let names = root_batch(&root, &retained)?;
+            if names.is_empty() {
+                break;
+            }
+            for name in names {
+                let key = name.as_bytes().to_vec();
+                let keep = match recover(&root, &name, &mut summary) {
+                    Ok(()) => !matches!(
+                        fstatat(&root, name.as_c_str(), NOFOLLOW),
+                        Err(Errno::ENOENT)
+                    ),
+                    Err(error) => {
+                        tracing::warn!("enclave entry recovery failed: {error}");
+                        summary.failed_entries += 1;
+                        true
+                    }
+                };
+                if keep {
+                    retained.insert(key);
+                }
             }
         }
         tracing::info!(?summary, "enclave recovery complete");
@@ -229,6 +268,63 @@ mod imp {
             assert_eq!(summary.failed_entries, 0, "{summary:?}");
             assert_eq!(summary.skipped_live, 0, "{summary:?}");
             assert_eq!(fs::read_dir(&root)?.count(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn recovery_wipes_abandoned_slots_when_the_root_listing_exceeds_the_wipe_cap(
+        ) -> anyhow::Result<()> {
+            use crate::enclave::store::MAX_ENCLAVE_FILES;
+            let home = tempfile::tempdir()?;
+            let root = home.path().join("enclaves");
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            // One past the wipe listing cap: recovery must still clean slots.
+            for index in 0..(MAX_ENCLAVE_FILES + 16) {
+                fs::write(root.join(format!("stray{index:04}")), b"x")?;
+            }
+            let slot = root.join("abandoned");
+            fs::create_dir(&slot)?;
+            fs::write(slot.join("blob"), b"ciphertext")?;
+            let summary = recover_abandoned_enclaves(home.path())?;
+            assert_eq!(summary.recovered_slots, 1, "{summary:?}");
+            assert_eq!(summary.failed_entries, 0, "{summary:?}");
+            assert_eq!(
+                summary.removed_strays,
+                MAX_ENCLAVE_FILES + 16,
+                "{summary:?}"
+            );
+            assert_eq!(fs::read_dir(&root)?.count(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn recovery_wipes_the_abandoned_slot_past_damaged_entries_that_fill_the_listing(
+        ) -> anyhow::Result<()> {
+            use crate::enclave::store::MAX_ENCLAVE_FILES;
+            let home = tempfile::tempdir()?;
+            let outside = home.path().join("outside");
+            fs::write(&outside, b"untouched")?;
+            let root = home.path().join("enclaves");
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            let limit = MAX_ENCLAVE_FILES + 16;
+            for index in 0..limit {
+                let damaged = root.join(format!("d{index:04}"));
+                fs::create_dir(&damaged)?;
+                symlink(&outside, damaged.join(LOCK))?;
+            }
+            let slot = root.join("abandoned");
+            fs::create_dir(&slot)?;
+            fs::write(slot.join("blob"), b"ciphertext")?;
+            let summary = recover_abandoned_enclaves(home.path())?;
+            assert_eq!(summary.recovered_slots, 1, "{summary:?}");
+            assert_eq!(summary.failed_entries, limit, "{summary:?}");
+            assert_eq!(summary.skipped_live, 0, "{summary:?}");
+            assert!(!slot.try_exists()?);
+            assert_eq!(fs::read(&outside)?, b"untouched");
+            assert!(root.join("d0000").join(LOCK).is_symlink());
+            assert_eq!(fs::read_dir(&root)?.count(), limit);
             Ok(())
         }
 

@@ -252,7 +252,7 @@ mod imp {
     any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "linux", target_os = "macos")
 ))]
-pub(crate) use imp::{snapshot_directory_names, unlink_name};
+pub(crate) use imp::unlink_name;
 
 #[cfg(any(
     elastos_unsupported_os_check,

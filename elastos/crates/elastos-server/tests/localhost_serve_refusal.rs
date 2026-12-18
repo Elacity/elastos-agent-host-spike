@@ -76,16 +76,40 @@ fn unreadable_users_file_keeps_serve_up_and_storage_answers_503() {
 fn serve_sigterm_drains_an_unfinished_request_before_forced_exit() {
     let temp = tempfile::tempdir().unwrap();
     let (mut serve, addr) = start_serve(temp.path());
-    let mut socket = std::net::TcpStream::connect(&addr).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    write!(socket, "POST /api/auth/attach HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n").unwrap();
-    let mut reply = [0; 12];
-    socket.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply, b"HTTP/1.1 100");
+    let coords = std::fs::read_to_string(serve.data.join("runtime-coords.json")).unwrap();
+    let secret = json_string(&coords, "attach_secret").expect("attach secret");
+    let body = format!(r#"{{"secret":"{secret}","scope":"shell"}}"#);
+    // This request never sends its body, so only the drain timeout can end it.
+    let mut held = open_continue(&addr, 64);
+    assert_eq!(
+        header_status(&mut held),
+        100,
+        "held request was not continued"
+    );
+    let mut finish = open_continue(&addr, body.len());
+    assert_eq!(
+        header_status(&mut finish),
+        100,
+        "finishing request was not continued"
+    );
     let pid = serve.child.id() as i32;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert!(
+        listener_refuses(&addr),
+        "serve did not stop accepting after SIGTERM"
+    );
+    finish.write_all(body.as_bytes()).unwrap_or_else(|err| {
+        panic!("graceful drain dropped the outstanding request: {err}");
+    });
+    let status = header_status(&mut finish);
+    assert_eq!(
+        status, 200,
+        "outstanding request must complete during the grace period"
+    );
+    assert!(
+        serve.child.try_wait().unwrap().is_none(),
+        "serve exited before the unfinished request hit the drain timeout"
+    );
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         if let Some(status) = serve.child.try_wait().unwrap() {
@@ -98,6 +122,70 @@ fn serve_sigterm_drains_an_unfinished_request_before_forced_exit() {
         assert!(Instant::now() < deadline, "serve did not bound the drain");
         std::thread::sleep(Duration::from_millis(25));
     }
+    drop(held);
+}
+
+fn open_continue(addr: &str, length: usize) -> std::net::TcpStream {
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let header = [
+        "POST /api/auth/attach HTTP/1.1\r\nHost: ",
+        addr,
+        "\r\nContent-Type: application/json\r\nContent-Length: ",
+        &length.to_string(),
+        "\r\nExpect: 100-continue\r\n\r\n",
+    ]
+    .concat();
+    socket.write_all(header.as_bytes()).unwrap();
+    socket
+}
+
+fn header_status(stream: &mut std::net::TcpStream) -> u16 {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            let text = String::from_utf8_lossy(&buf);
+            return text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("reading headers failed: {err}"),
+        }
+    }
+    panic!("headers did not finish: {}", String::from_utf8_lossy(&buf));
+}
+
+fn listener_refuses(addr: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let socket_addr = addr.parse().unwrap();
+    while Instant::now() < deadline {
+        match std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)) {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+            Ok(stream) => drop(stream),
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 fn start_serve(root: &Path) -> (Serve, String) {
