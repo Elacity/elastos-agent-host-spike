@@ -1134,16 +1134,30 @@ impl CapsuleManifest {
             }
         }
 
+        let carrier_library = self.runtime_abi == Some(CapsuleRuntimeAbi::CarrierLibraryV1);
+        let native_provider_abi =
+            carrier_library || self.runtime_abi == Some(CapsuleRuntimeAbi::ProviderStdioV1);
         if self.capsule_type == CapsuleType::NativeProvider
             || self.execution.as_ref() == Some(&CapsuleExecution::NativeProvider)
-            || self.runtime_abi.as_ref() == Some(&CapsuleRuntimeAbi::ProviderStdioV1)
+            || native_provider_abi
         {
             if self.capsule_type != CapsuleType::NativeProvider
                 || self.role != CapsuleRole::Provider
                 || self.execution.as_ref() != Some(&CapsuleExecution::NativeProvider)
-                || self.runtime_abi.as_ref() != Some(&CapsuleRuntimeAbi::ProviderStdioV1)
+                || !native_provider_abi
             {
-                return Err("native providers require role=provider, type=native-provider, execution=native-provider and runtime_abi=elastos.provider-stdio/v1".to_string());
+                return Err("native providers require role=provider, type=native-provider, execution=native-provider and runtime_abi=elastos.provider-stdio/v1 or elastos.carrier-library/v1".to_string());
+            }
+            if carrier_library
+                && !matches!(
+                    self.provides.as_deref(),
+                    Some("elastos://carrier" | "elastos://carrier/*")
+                )
+            {
+                return Err(
+                    "Carrier libraries require provides=elastos://carrier or elastos://carrier/*"
+                        .to_string(),
+                );
             }
             if self.microvm.is_some()
                 || self.bus_contract.is_some()
@@ -1574,6 +1588,9 @@ pub enum CapsuleRuntimeAbi {
     NativeHost,
     #[serde(rename = "elastos.provider-stdio/v1")]
     ProviderStdioV1,
+    /// Identifies a Carrier library for bundle naming. Staging requires stdio.
+    #[serde(rename = "elastos.carrier-library/v1")]
+    CarrierLibraryV1,
     #[serde(rename = "wasi-preview1")]
     WasiPreview1,
     #[serde(rename = "elastos.runtime-projection/v1")]

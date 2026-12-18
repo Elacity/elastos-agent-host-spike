@@ -3,7 +3,7 @@
 //!
 //! The answer, from the Runtime's own code (ADOPTION.md, "Runtime ABI for a
 //! bare capsule (wc-008)"), is no: `NO_ABI_FOR_BARE_CAPSULE`. This file
-//! records that gap as SKIPPED, never PASS, shows each of the seven
+//! records that gap as SKIPPED, never PASS, shows each of the
 //! `CapsuleRuntimeAbi` values refused for this capsule with the value's own
 //! reason, and checks that a field the lab might invent is refused by name.
 //! It picks no near-fit ABI and adds no field (PRINCIPLES P11, P13, P18).
@@ -29,9 +29,10 @@ const NO_ABI: &str = "NO_ABI_FOR_BARE_CAPSULE";
 /// Every `CapsuleRuntimeAbi` value. [`abi_rule`]'s `match` has no wildcard
 /// arm, so a new value in the Runtime fails this file's build and forces a
 /// fresh look at the question.
-const ALL_ABIS: [CapsuleRuntimeAbi; 7] = [
+const ALL_ABIS: [CapsuleRuntimeAbi; 8] = [
     CapsuleRuntimeAbi::NativeHost,
     CapsuleRuntimeAbi::ProviderStdioV1,
+    CapsuleRuntimeAbi::CarrierLibraryV1,
     CapsuleRuntimeAbi::WasiPreview1,
     CapsuleRuntimeAbi::RuntimeProjectionV1,
     CapsuleRuntimeAbi::ElastosComponentV1,
@@ -49,6 +50,8 @@ struct AbiRule {
 }
 
 fn abi_rule(abi: &CapsuleRuntimeAbi) -> AbiRule {
+    const NATIVE_PROVIDER_REASON: &str = "native providers require role=provider, type=native-provider, execution=native-provider and runtime_abi=elastos.provider-stdio/v1 or elastos.carrier-library/v1";
+
     match abi {
         CapsuleRuntimeAbi::NativeHost => AbiRule {
             wire: "native-host",
@@ -57,8 +60,13 @@ fn abi_rule(abi: &CapsuleRuntimeAbi) -> AbiRule {
         },
         CapsuleRuntimeAbi::ProviderStdioV1 => AbiRule {
             wire: "elastos.provider-stdio/v1",
-            needs: "native provider metadata (manifest.rs:848-865)",
-            reason: "native providers require role=provider, type=native-provider, execution=native-provider and runtime_abi=elastos.provider-stdio/v1",
+            needs: "native provider metadata (manifest.rs:1088-1101)",
+            reason: NATIVE_PROVIDER_REASON,
+        },
+        CapsuleRuntimeAbi::CarrierLibraryV1 => AbiRule {
+            wire: "elastos.carrier-library/v1",
+            needs: "native provider metadata and a Carrier claim for a bundle CID, staging requires stdio (manifest.rs:1088-1112)",
+            reason: NATIVE_PROVIDER_REASON,
         },
         CapsuleRuntimeAbi::WasiPreview1 => AbiRule {
             wire: "wasi-preview1",
