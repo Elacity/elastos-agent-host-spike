@@ -2,8 +2,8 @@ use crate::agents::{Refused, StoredAgent};
 #[cfg(unix)]
 use crate::auth::{
     decrypt_principal_root_object_envelope_bytes, encrypt_principal_root_object_bytes,
-    ensure_protected_principal_root_object_parent, open_principal_root_object_file,
-    PrincipalRootObjectExpectation, PRINCIPAL_ROOT_OBJECT_SCHEMA,
+    ensure_no_symlink_components, ensure_protected_principal_root_object_parent,
+    open_principal_root_object_file, PrincipalRootObjectExpectation, PRINCIPAL_ROOT_OBJECT_SCHEMA,
 };
 use ed25519_dalek::SigningKey;
 use elastos_common::localhost::rooted_localhost_fs_path;
@@ -18,12 +18,15 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+#[cfg(unix)]
+use zeroize::{Zeroize, Zeroizing};
+#[cfg(unix)]
 pub(crate) const AGENT_SIGNING_KEY_BUNDLE_SCHEMA: &str = "elastos.agent.signing-key-bundle/v1";
+#[cfg(unix)]
 pub(crate) const MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES: usize = 8 * 1024;
 
 #[cfg(not(unix))]
-const PLATFORM_REFUSED: &str = "agent file custody is unsupported on Windows";
+const PLATFORM_REFUSED: &str = "agent file custody is unsupported on this platform";
 #[cfg(unix)]
 const BUNDLE_TOO_LARGE: &str = "agent signing key bundle is too large";
 #[cfg(unix)]
@@ -81,7 +84,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
         {
             anyhow::bail!("agent signing DID collided with the Home device DID");
         }
-        let bundle = AgentSigningKeyBundleV1 {
+        let mut bundle = AgentSigningKeyBundleV1 {
             schema: AGENT_SIGNING_KEY_BUNDLE_SCHEMA.to_string(),
             agent_id: agent_id.to_string(),
             agent_did: agent_did.clone(),
@@ -89,6 +92,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
             created_at,
         };
         let plaintext = Zeroizing::new(serde_json::to_vec(&bundle)?);
+        bundle.signing_seed_hex.zeroize();
         if plaintext.len() > MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES {
             return Err(Refused(BUNDLE_TOO_LARGE.to_string()).into());
         }
@@ -137,12 +141,24 @@ fn open_verified_signing_key(
     }
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         let agent_id = stored.record.principal_id.as_str();
         let localhost_root = stored.record.localhost_root.as_str();
         let object_uri = agent_signing_key_uri(localhost_root);
         let path = agent_signing_key_path(data_dir, localhost_root)?;
+        ensure_no_symlink_components(data_dir, &path)
+            .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
         let (file, len) = open_principal_root_object_file(&path)
             .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Refused(MISSING_BUNDLE.to_string()).into());
+        }
         if len > MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES as u64 * 4 {
             return Err(Refused(BUNDLE_TOO_LARGE.to_string()).into());
         }
@@ -162,24 +178,30 @@ fn open_verified_signing_key(
             object_uri: object_uri.as_str(),
             data_key_id: Some(stored.protection.data_key_id.as_str()),
         };
-        let plaintext =
+        let plaintext = Zeroizing::new(
             decrypt_principal_root_object_envelope_bytes(agent_data_key, &expected, &encrypted)
-                .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
+                .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?,
+        );
         if plaintext.len() > MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES {
             return Err(Refused(BUNDLE_TOO_LARGE.to_string()).into());
         }
-        let bundle: AgentSigningKeyBundleV1 =
+        let mut bundle: AgentSigningKeyBundleV1 =
             serde_json::from_slice(&plaintext).map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
         if bundle.schema != AGENT_SIGNING_KEY_BUNDLE_SCHEMA
             || bundle.agent_id != agent_id
             || bundle.agent_did != recorded_did
         {
+            bundle.signing_seed_hex.zeroize();
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
         }
-        let seed_bytes: [u8; 32] = hex::decode(&bundle.signing_seed_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| Refused(BUNDLE_MISMATCH.to_string()))?;
+        let mut decoded = hex::decode(&bundle.signing_seed_hex)
+            .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
+        bundle.signing_seed_hex.zeroize();
+        let seed_bytes: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
+        decoded.zeroize();
         let seed = Zeroizing::new(seed_bytes);
         let signing_key = SigningKey::from_bytes(&seed);
         let derived = crate::crypto::encode_signing_key_did(&signing_key);
@@ -206,7 +228,7 @@ pub(crate) fn verify_agent_signing_key(
     open_verified_signing_key(data_dir, stored, agent_data_key, recorded_did).map(|(did, _)| did)
 }
 
-#[cfg(all(test, feature = "prototype-agents"))]
+#[cfg(all(test, unix))]
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,
     owner_id: &str,
@@ -224,4 +246,12 @@ pub(crate) fn sign_agent_envelope(
     };
     let (_did, signing_key) = open_verified_signing_key(data_dir, &stored, &key, recorded_did)?;
     crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn sign_agent_envelope_is_reachable() {
+    let err =
+        sign_agent_envelope(Path::new("/"), "", "", "", b"").expect_err("empty ids refuse closed");
+    assert!(!err.to_string().is_empty());
 }

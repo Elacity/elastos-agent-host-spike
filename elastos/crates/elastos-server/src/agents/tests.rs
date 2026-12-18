@@ -416,6 +416,15 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// A distinct valid `did:key` for hand-built test agents, derived from `id`.
+fn test_agent_did_for(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&digest);
+    crate::crypto::encode_signing_key_did(&ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
 /// A hand-built agent of `owner`, shaped as create writes one.
 fn stored_agent(owner: &str, id: &str) -> StoredAgent {
     let binding = ProofBinding::agent_admission(id, 5);
@@ -474,7 +483,7 @@ fn stored_agent(owner: &str, id: &str) -> StoredAgent {
         },
         active: true,
         model_tokens_spent: 0,
-        agent_did: None,
+        agent_did: Some(test_agent_did_for(id)),
     }
 }
 
@@ -2112,6 +2121,21 @@ fn two_racing_creates_with_one_request_id_leave_one_agent() {
     assert_eq!((file.agents.len(), file.sequence), (1, 2));
 }
 
+#[cfg(not(feature = "prototype-agents"))]
+#[test]
+fn sign_agent_envelope_refuses_without_the_feature() {
+    let home = Home::new();
+    let error = crate::agent_signing_key::sign_agent_envelope(
+        home.path(),
+        OWNER_ID,
+        AGENT_A,
+        "elastos.agent.signing-key.test/v1",
+        b"unit-1",
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), FEATURE_OFF);
+}
+
 #[cfg(feature = "prototype-agents")]
 #[test]
 fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
@@ -2181,15 +2205,24 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
     .unwrap()
     .unwrap();
     assert_eq!(admitted.actor_did(), agent_did);
-    assert!(!crate::agent_signing_key::sign_agent_envelope(
+    let domain = "elastos.agent.signing-key.test/v1";
+    let payload = b"unit-1";
+    let signature = crate::agent_signing_key::sign_agent_envelope(
         home.path(),
         OWNER_ID,
         &created.agent_id,
-        "elastos.agent.signing-key.test/v1",
-        b"unit-1",
+        domain,
+        payload,
     )
-    .unwrap()
-    .is_empty());
+    .unwrap();
+    let policy = crate::signature_envelope::SignaturePolicy {
+        required: &["ed25519"],
+        optional: &[],
+    };
+    let (verified_payload, signer_did) =
+        crate::signature_envelope::verify_envelope(&signature, domain, &policy).unwrap();
+    assert_eq!(verified_payload, payload);
+    assert_eq!(signer_did, agent_did);
     let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
     records["agents"][0]
         .as_object_mut()
@@ -2208,6 +2241,188 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
         .unwrap_err()
         .to_string(),
         crate::agent_admission::NO_SIGNING_KEY
+    );
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn admission_refuses_missing_or_tampered_signing_key() {
+    let home = Home::new();
+    let (host, host_cid) = host_capsule(
+        crate::agent_admission::tests::AGENT_HOST,
+        b"agent host entrypoint",
+    );
+    turn_on(&home);
+    let admit_host = |name: &str| {
+        Ok(
+            crate::agent_admission::VerifiedAgentHost::unchecked_for_test(
+                name,
+                crate::agent_admission::tests::AGENT_HOST_CID,
+                &host_cid,
+            ),
+        )
+    };
+    let mut body = request("request-tamper-key");
+    body.agent_host = crate::agent_admission::tests::AGENT_HOST.to_string();
+    let created = create(home.path(), &home.caller(), &body, admit_host, 9).unwrap();
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    let root = crate::auth::principal_kind_localhost_root(&created.agent_id, PrincipalKind::Agent);
+    let key_path = elastos_common::localhost::rooted_localhost_fs_path(
+        home.path(),
+        &crate::agent_signing_key::agent_signing_key_uri(&root),
+    )
+    .unwrap();
+    let original = std::fs::read(&key_path).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    assert!(admit_walked(
+        home.path(),
+        home.path(),
+        host.path(),
+        Some(OWNER_ID),
+        Some(created.agent_id.as_str()),
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("signing key"));
+    std::fs::write(&key_path, &original).unwrap();
+    set_mode(&key_path, 0o600);
+    let mut tampered = original.clone();
+    if let Some(byte) = tampered.last_mut() {
+        *byte ^= 0xff;
+    }
+    std::fs::write(&key_path, &tampered).unwrap();
+    set_mode(&key_path, 0o600);
+    assert!(admit_walked(
+        home.path(),
+        home.path(),
+        host.path(),
+        Some(OWNER_ID),
+        Some(created.agent_id.as_str()),
+    )
+    .is_err());
+    std::fs::write(&key_path, &original).unwrap();
+    set_mode(&key_path, 0o644);
+    assert!(
+        admit_walked(
+            home.path(),
+            home.path(),
+            host.path(),
+            Some(OWNER_ID),
+            Some(created.agent_id.as_str()),
+        )
+        .is_err(),
+        "loose mode must refuse"
+    );
+    set_mode(&key_path, 0o600);
+    let agent_dir = key_path.parent().unwrap();
+    let real_agent_dir = home.path().join("agent-signing-real");
+    std::fs::rename(agent_dir, &real_agent_dir).unwrap();
+    std::os::unix::fs::symlink(&real_agent_dir, agent_dir).unwrap();
+    assert!(
+        admit_walked(
+            home.path(),
+            home.path(),
+            host.path(),
+            Some(OWNER_ID),
+            Some(created.agent_id.as_str()),
+        )
+        .is_err(),
+        "symlink parent must refuse"
+    );
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn check_refuses_invalid_duplicate_and_device_agent_did() {
+    let home = Home::new();
+    let (_, device_did) = elastos_identity::load_or_create_did(home.path()).unwrap();
+    let mut invalid = stored_agent(OWNER_ID, AGENT_A);
+    invalid.agent_did = Some("did:key:not-a-key".to_string());
+    home.plant(&as_json(&enabled_file(vec![invalid])));
+    assert_eq!(home.refusal(), BAD_AGENT_DID);
+
+    let first = stored_agent(OWNER_ID, AGENT_A);
+    let mut second = stored_agent(OWNER_ID, AGENT_B);
+    second.agent_did = first.agent_did.clone();
+    home.plant(&as_json(&enabled_file(vec![first, second])));
+    assert_eq!(home.refusal(), REPEATED_AGENT_DID);
+
+    let mut colliding = stored_agent(OWNER_ID, AGENT_A);
+    colliding.agent_did = Some(device_did);
+    home.plant(&as_json(&enabled_file(vec![colliding])));
+    assert_eq!(home.refusal(), BAD_AGENT_DID);
+
+    let good = enabled_file(vec![stored_agent(OWNER_ID, AGENT_A)]);
+    let owners = home.owner_file();
+    let device_key = home.path().join("identity").join("device.key");
+    set_mode(&device_key, 0o000);
+    assert_eq!(
+        check(home.path(), &good, &owners),
+        Err(DEVICE_KEY_UNREADABLE)
+    );
+    set_mode(&device_key, 0o600);
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn agent_did_stays_immutable_across_rename_and_retire() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-immutable-did");
+    let before = crate::agents::agent_did_for_principal(home.path(), &created.agent_id)
+        .unwrap()
+        .expect("created agent has agent_did");
+    rename_in_any_build(
+        home.path(),
+        &home.caller(),
+        &created.agent_id,
+        "Renamed Helper",
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
+        Some(before.clone())
+    );
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 11).unwrap();
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
+        Some(before.clone())
+    );
+    retire_in_any_build(home.path(), &home.caller(), &created.agent_id, 12).unwrap();
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
+        Some(before)
+    );
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn create_keeps_signing_key_when_record_write_commits() {
+    let home = Home::new();
+    turn_on(&home);
+    crate::api::gateway::seams::arm_persistent_record_fault(home.path(), "audit");
+    let result = create_in_any_build(
+        home.path(),
+        &home.caller(),
+        &request("request-keep-key"),
+        admit,
+        9,
+    );
+    assert!(result.is_err(), "injected audit failure must surface");
+    let file = serde_json::from_slice::<Value>(&home.agent_bytes()).unwrap();
+    let agent_id = file["agents"][0]["record"]["principal_id"]
+        .as_str()
+        .expect("create wrote the agent record before audit failed");
+    let root = crate::auth::principal_kind_localhost_root(agent_id, PrincipalKind::Agent);
+    let key_path = elastos_common::localhost::rooted_localhost_fs_path(
+        home.path(),
+        &crate::agent_signing_key::agent_signing_key_uri(&root),
+    )
+    .unwrap();
+    assert!(
+        key_path.is_file(),
+        "signing-key.json must remain when the agent record is durable"
     );
 }
 
@@ -3817,11 +4032,15 @@ fn an_older_build_refuses_a_spent_file_by_name_and_home_still_loads() {
         parse_strict(&field_less).is_ok(),
         "this build accepts the field-less file"
     );
-    // last_audit is one-way. The frozen parser refuses a file that carries it
-    // before any spend. Stripping that field leaves the older shape.
+    // last_audit and agent_did are one-way. The frozen parser refuses a file
+    // that carries either before any spend. Stripping both leaves the older shape.
     assert_eq!(frozen_older_agent_parser(&field_less), Err(NOT_OUR_FORM));
     let mut older_shape = serde_json::from_slice::<Value>(&field_less).unwrap();
     older_shape.as_object_mut().unwrap().remove("last_audit");
+    older_shape["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_did");
     let older_shape = serde_json::to_vec(&older_shape).unwrap();
     assert_eq!(frozen_older_agent_parser(&older_shape), Ok(()));
     allow_dispatch_spend(home.path());
@@ -3842,6 +4061,10 @@ fn an_older_build_refuses_a_spent_file_by_name_and_home_still_loads() {
         Err(NOT_OUR_FORM)
     );
     without_spend.as_object_mut().unwrap().remove("last_audit");
+    without_spend["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_did");
     let without = serde_json::to_vec(&without_spend).unwrap();
     assert_eq!(frozen_older_agent_parser(&without), Ok(()));
     assert!(

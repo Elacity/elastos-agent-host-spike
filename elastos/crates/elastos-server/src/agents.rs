@@ -133,6 +133,7 @@ const REPEATED_ID: &str = "agent id is repeated";
 const REPEATED_ROOT: &str = "agent root is repeated";
 const REPEATED_AGENT_DID: &str = "agent signing DID is repeated";
 const BAD_AGENT_DID: &str = "agent signing DID is invalid";
+const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
 const HELD_BY_OWNER_FILE: &str =
     "agent id, root or binding is held by a record in the sign-in file";
 const BAD_PROTECTION: &str = "agent storage protection is invalid";
@@ -505,9 +506,11 @@ fn check(
     if let Some(reason) = repeated_id_or_root(&file.agents) {
         return Err(reason);
     }
-    let device_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)
-        .ok()
-        .flatten();
+    let device_did =
+        match crate::collaboration_profile_authority::load_existing_device_did(data_dir) {
+            Ok(did) => did,
+            Err(_) => return Err(DEVICE_KEY_UNREADABLE),
+        };
     if let Some(reason) = repeated_or_invalid_agent_did(&file.agents, device_did.as_deref()) {
         return Err(reason);
     }
@@ -1848,9 +1851,36 @@ fn create_in_any_build(
     let Some((protection, data_key)) = protect_agent_root(data_dir, owner, &id, &root, now)? else {
         return refused(OWNER_UNPROTECTED);
     };
+    let binding = ProofBinding::agent_admission(&id, now);
+    // Id/root and Agent Host checks run before minting so a refused create
+    // never leaves UsersAI/<hash>/.AppData/ElastOS/Agent on disk. The Host
+    // check stays last among those refusals.
+    let mut record = PrincipalRecord {
+        principal_id: id,
+        proof_binding_id: binding.id(),
+        proof_binding: binding,
+        display_name: request.display_name.clone(),
+        initial_profile_display_name: None,
+        passkey_added_from: None,
+        role: RuntimePrincipalRole::Guest,
+        localhost_root: root.clone(),
+        kind: PrincipalKind::Agent,
+        created_at: now,
+        updated_at: now,
+        owner: Some(owner.principal_id.clone()),
+        request_id: Some(request.request_id.clone()),
+        agent_host_package: None,
+        retired_at: None,
+        version: PRINCIPAL_RECORD_VERSION,
+    };
+    if id_or_root_held(&opened, &record) {
+        return refused(ID_HELD);
+    }
+    let host = admit(&request.agent_host)?;
+    record.agent_host_package = Some(host.package().clone());
     let agent_did = match crate::agent_signing_key::mint_and_store_agent_signing_key(
         data_dir,
-        &id,
+        &record.principal_id,
         &root,
         &data_key,
         &protection.data_key_id,
@@ -1862,42 +1892,13 @@ fn create_in_any_build(
             return Err(err);
         }
     };
-    let host = match admit(&request.agent_host) {
-        Ok(host) => host,
-        Err(err) => {
-            crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
-            return Err(err);
-        }
-    };
-    let binding = ProofBinding::agent_admission(&id, now);
     let agent = StoredAgent {
         protection,
-        record: PrincipalRecord {
-            principal_id: id,
-            proof_binding_id: binding.id(),
-            proof_binding: binding,
-            display_name: request.display_name.clone(),
-            initial_profile_display_name: None,
-            passkey_added_from: None,
-            role: RuntimePrincipalRole::Guest,
-            localhost_root: root.clone(),
-            kind: PrincipalKind::Agent,
-            created_at: now,
-            updated_at: now,
-            owner: Some(owner.principal_id.clone()),
-            request_id: Some(request.request_id.clone()),
-            agent_host_package: Some(host.package().clone()),
-            retired_at: None,
-            version: PRINCIPAL_RECORD_VERSION,
-        },
+        record,
         active: false,
         model_tokens_spent: 0,
         agent_did: Some(agent_did),
     };
-    if id_or_root_held(&opened, &agent.record) {
-        crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
-        return refused(ID_HELD);
-    }
     let mut after = opened.file.clone();
     after.sequence += 1;
     after.agents.push(agent.clone());
@@ -1911,14 +1912,41 @@ fn create_in_any_build(
         subject,
         now,
     ) {
-        crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+        // write() may fail after agent-records.json already names this agent
+        // (audit/confirm). Delete the key only when that record is absent.
+        if !agent_record_committed(data_dir, subject) {
+            crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+        }
         return Err(err);
     }
     if agent_did_for_principal(data_dir, subject)?.as_deref() != agent.agent_did.as_deref() {
-        crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+        if !agent_record_committed(data_dir, subject) {
+            crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+        }
         anyhow::bail!("agent signing DID was not recorded on create");
     }
     Ok(view(&agent))
+}
+
+/// True when `agent-records.json` already names this agent. An unreadable
+/// file is treated as committed so create does not delete a key that may
+/// still be required (same keep-on-doubt rule as recovery archive cleanup).
+fn agent_record_committed(data_dir: &Path, agent_id: &str) -> bool {
+    let Ok(path) = agent_file_path(data_dir) else {
+        return true;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    match parse_strict(&bytes) {
+        Ok(file) => file
+            .agents
+            .iter()
+            .any(|agent| agent.record.principal_id == agent_id),
+        Err(_) => true,
+    }
 }
 
 /// The caller's own agents, retired ones included.
