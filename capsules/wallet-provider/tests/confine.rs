@@ -4361,8 +4361,6 @@ fn confined_outside_read_is_denied() {
             ("READ_FIXTURE_WALLET", &outside_wallet),
             ("READ_FIXTURE_PARENT", outside_parent.as_path()),
             ("READ_FIXTURE_STORE", &store_path),
-            // WP24's original parameter grants the same planted store read.
-            ("READ_FIXTURE_KEY", &store_path),
         ],
     );
 
