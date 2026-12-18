@@ -1,5 +1,6 @@
 //! Canonical localhost:// roots for the WCI-aligned local Home model.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub const MY_WEBSITE_URI: &str = "localhost://MyWebSite";
@@ -29,6 +30,44 @@ pub const ALL_ROOTS: &[&str] = &[
     "WebSpaces",
 ];
 
+/// Blockchain and peer namespaces that stay on `elastos://`.
+pub const ELASTOS_NETWORK_NAMES: &[&str] = &[
+    "availability",
+    "carrier",
+    "chain",
+    "collaboration-custody",
+    "collaboration-direct",
+    "collaboration-profile",
+    "content",
+    "peer",
+];
+
+/// First-party local services whose canonical scheme is `localhost://`.
+pub const LOCAL_SERVICE_NAMES: &[&str] = &[
+    "block-graph",
+    "browser",
+    "browser-engine",
+    "capsules",
+    "did",
+    "documents",
+    "exit",
+    "home",
+    "inbox",
+    "inspect",
+    "ipfs",
+    "launch",
+    "library",
+    "model",
+    "namespace",
+    "net",
+    "object",
+    "operator-drive-adapter",
+    "people",
+    "storage",
+    "tunnel",
+    "wallet",
+];
+
 pub fn is_supported_resource_scheme(uri: &str) -> bool {
     uri.starts_with("elastos://") || uri.starts_with("localhost://")
 }
@@ -39,29 +78,106 @@ pub fn is_numbered_exit_scheme(scheme: &str) -> bool {
         .is_some_and(|(name, _)| name.eq_ignore_ascii_case("exit"))
 }
 
-pub fn is_system_only_backend_resource(uri: &str) -> bool {
+pub fn is_localhost_root_name(name: &str) -> bool {
+    ALL_ROOTS.iter().any(|root| root.eq_ignore_ascii_case(name))
+}
+
+pub fn is_elastos_network_name(name: &str) -> bool {
+    is_numbered_exit_scheme(name)
+        || ELASTOS_NETWORK_NAMES
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+fn is_local_service_name_token(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn resource_authority(uri: &str) -> Option<&str> {
+    let rest = uri
+        .strip_prefix("localhost://")
+        .or_else(|| uri.strip_prefix("elastos://"))?;
+    let name = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!name.is_empty()).then_some(name)
+}
+
+fn is_content_address_name(name: &str) -> bool {
+    name.starts_with("sha256:") || crate::cid_form(name).is_some()
+}
+
+/// Parses `localhost://<service>[/<rest>]` for a lowercase local service name
+/// that is neither a file/webspace root nor a blockchain/peer namespace.
+pub fn parse_local_service_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("localhost://")?;
+    let (service, remainder) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, ""),
+    };
+    if !is_local_service_name_token(service)
+        || is_localhost_root_name(service)
+        || is_elastos_network_name(service)
+    {
+        return None;
+    }
+    Some((service, remainder))
+}
+
+/// Rewrites a v2 `elastos://` local-service URI to its `localhost://` form.
+/// Leaves file roots, blockchain/peer namespaces, content addresses, numbered
+/// exits, wildcards, and already-canonical `localhost://` URIs unchanged.
+pub fn canonicalize_resource_uri(uri: &str) -> Cow<'_, str> {
     let Some(rest) = uri.strip_prefix("elastos://") else {
+        return Cow::Borrowed(uri);
+    };
+    let (service, remainder) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if service.is_empty()
+        || service == "*"
+        || is_localhost_root_name(service)
+        || is_elastos_network_name(service)
+        || is_content_address_name(service)
+        || !is_local_service_name_token(service)
+    {
+        return Cow::Borrowed(uri);
+    }
+    Cow::Owned(format!("localhost://{service}{remainder}"))
+}
+
+/// Canonical scheme prefix for a provider name: `elastos` for blockchain/peer
+/// namespaces, `localhost` for local services.
+pub fn canonical_provider_resource_prefix(scheme: &str) -> &'static str {
+    if is_elastos_network_name(scheme) {
+        "elastos"
+    } else {
+        "localhost"
+    }
+}
+
+pub fn is_system_only_backend_resource(uri: &str) -> bool {
+    let Some(name) = resource_authority(uri) else {
         return false;
     };
 
-    let name = rest.split(['/', '?', '#']).next();
-    if name.is_some_and(|scheme| {
-        scheme.eq_ignore_ascii_case("exit") || is_numbered_exit_scheme(scheme)
-    }) {
+    if name.eq_ignore_ascii_case("exit") || is_numbered_exit_scheme(name) {
         return true;
     }
     matches!(
         name,
-        Some(
-            "elacity"
-                | "elacity-sdk"
-                | "net"
-                | "gateway"
-                | "ipfs"
-                | "ipfs-cluster"
-                | "ipfs-provider"
-                | "kubo"
-        )
+        "elacity"
+            | "elacity-sdk"
+            | "net"
+            | "gateway"
+            | "ipfs"
+            | "ipfs-cluster"
+            | "ipfs-provider"
+            | "kubo"
     )
 }
 
@@ -369,6 +485,128 @@ mod tests {
             Some(("MyWebSite", ""))
         );
         assert_eq!(parse_localhost_uri("localhost://UnknownRoot/test"), None);
+    }
+
+    /// NS-1 unit 1 failing-first: system-only backends stay closed on
+    /// `localhost://`, and a local-service URI never becomes a disk path.
+    #[test]
+    fn system_only_backends_cover_localhost_scheme() {
+        assert!(is_system_only_backend_resource("localhost://ipfs/add"));
+        assert!(is_system_only_backend_resource("localhost://net/stream"));
+        assert!(is_system_only_backend_resource(
+            "localhost://exit/open_stream"
+        ));
+        assert!(is_system_only_backend_resource("elastos://ipfs/add"));
+        assert!(is_system_only_backend_resource(
+            "localhost://exit:1/open_stream"
+        ));
+        assert!(!is_system_only_backend_resource("localhost://model/offers"));
+        assert!(
+            rooted_localhost_fs_path(Path::new("/tmp/home"), "localhost://model/offers").is_none()
+        );
+    }
+
+    #[test]
+    fn local_service_uri_rejects_roots_and_network_names() {
+        assert_eq!(
+            parse_local_service_uri("localhost://model/offers"),
+            Some(("model", "offers"))
+        );
+        assert_eq!(
+            parse_local_service_uri("localhost://demo-service"),
+            Some(("demo-service", ""))
+        );
+        assert_eq!(
+            parse_local_service_uri("localhost://Users/self/note.md"),
+            None
+        );
+        assert_eq!(
+            parse_local_service_uri("localhost://users/self/note.md"),
+            None
+        );
+        assert_eq!(
+            parse_local_service_uri("localhost://chain/esc/get_balance"),
+            None
+        );
+        assert_eq!(parse_local_service_uri("localhost://*"), None);
+        assert_eq!(parse_local_service_uri("elastos://model/offers"), None);
+        assert_eq!(parse_local_service_uri("localhost://Model/offers"), None);
+    }
+
+    #[test]
+    fn canonicalize_aliases_local_services_only() {
+        assert_eq!(
+            canonicalize_resource_uri("elastos://model/offers").as_ref(),
+            "localhost://model/offers"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://object/list").as_ref(),
+            "localhost://object/list"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://demo-bundle/ping").as_ref(),
+            "localhost://demo-bundle/ping"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("localhost://model/offers").as_ref(),
+            "localhost://model/offers"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://*").as_ref(),
+            "elastos://*"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://chain/esc/get_balance").as_ref(),
+            "elastos://chain/esc/get_balance"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://peer/model").as_ref(),
+            "elastos://peer/model"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://carrier/dial").as_ref(),
+            "elastos://carrier/dial"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://exit:1/open_stream").as_ref(),
+            "elastos://exit:1/open_stream"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://Users/self/note.md").as_ref(),
+            "elastos://Users/self/note.md"
+        );
+        assert_eq!(
+            canonicalize_resource_uri(
+                "elastos://bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
+            )
+            .as_ref(),
+            "elastos://bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
+        );
+        assert_eq!(
+            canonicalize_resource_uri(&format!("elastos://sha256:{}", "0".repeat(64))).as_ref(),
+            &format!("elastos://sha256:{}", "0".repeat(64))
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://exit/open_stream").as_ref(),
+            "localhost://exit/open_stream"
+        );
+    }
+
+    #[test]
+    fn provider_prefix_follows_taxonomy_tables() {
+        assert_eq!(canonical_provider_resource_prefix("model"), "localhost");
+        assert_eq!(canonical_provider_resource_prefix("wallet"), "localhost");
+        assert_eq!(canonical_provider_resource_prefix("chain"), "elastos");
+        assert_eq!(canonical_provider_resource_prefix("peer"), "elastos");
+        assert_eq!(canonical_provider_resource_prefix("content"), "elastos");
+        assert_eq!(canonical_provider_resource_prefix("exit:2"), "elastos");
+        assert!(is_localhost_root_name("WebSpaces"));
+        assert!(is_localhost_root_name("users"));
+        assert!(!is_localhost_root_name("model"));
+        assert!(is_elastos_network_name("CHAIN"));
+        assert!(!is_elastos_network_name("model"));
+        assert!(LOCAL_SERVICE_NAMES.contains(&"did"));
+        assert!(ELASTOS_NETWORK_NAMES.contains(&"availability"));
     }
 
     #[test]
