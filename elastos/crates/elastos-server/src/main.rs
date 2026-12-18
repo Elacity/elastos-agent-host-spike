@@ -3699,8 +3699,8 @@ mod tests {
         assert!(message.to_ascii_lowercase().contains("denied"), "{message}");
         assert_eq!(
             sessions.session_count().await,
-            attached + 1,
-            "preview inbox keeps one shell session"
+            attached,
+            "preview inbox releases its shell session"
         );
         server.abort();
         let _ = server.await;

@@ -745,7 +745,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime_control.rs",
-            "ensure_managed_runtime",
+            "managed_runtime_command",
             "command",
             "host process",
             managed_runtime_checks(),

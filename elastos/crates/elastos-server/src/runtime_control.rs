@@ -768,12 +768,19 @@ pub fn publish_preview(
 }
 
 pub fn preview_coords(data: &Path) -> Option<RuntimeCoords> {
-    let coords = read_private_runtime_coords(&data.join("preview-coords.json"))?;
+    let path = data.join("preview-coords.json");
+    let judged = read_private_runtime_coord_bytes(&path)?;
+    let coords: RuntimeCoords = serde_json::from_slice(&judged).ok()?;
+    // A dead pid is the same stale file validate_runtime_coords removes. Drop
+    // it only while the bytes just read are still the file on disk.
+    if !pid_is_alive(coords.pid) {
+        if read_private_runtime_coord_bytes(&path).as_deref() == Some(judged.as_slice()) {
+            let _ = std::fs::remove_file(&path);
+        }
+        return None;
+    }
     LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
-    (coords.runtime_kind == "preview"
-        && pid_is_alive(coords.pid)
-        && !coords.attach_secret.is_empty())
-    .then_some(coords)
+    (coords.runtime_kind == "preview" && !coords.attach_secret.is_empty()).then_some(coords)
 }
 
 pub(crate) fn publish_gateway_runtime_coords(
@@ -3389,6 +3396,42 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (url, server)
+    }
+
+    /// A crashed or interrupted preview leaves a dead pid in
+    /// `preview-coords.json`. The next read removes that file. A live preview
+    /// keeps its file.
+    #[cfg(unix)]
+    #[test]
+    fn preview_coords_unlinks_a_dead_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview-coords.json");
+        let mut coords = RuntimeCoords {
+            api_url: "http://127.0.0.1:9".to_string(),
+            attach_secret: "secret".to_string(),
+            pid: u32::MAX,
+            runtime_kind: "preview".to_string(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: String::new(),
+            home_url: String::new(),
+        };
+        write_runtime_coords(&path, &coords).unwrap();
+        assert!(preview_coords(dir.path()).is_none());
+        assert!(
+            !path.exists(),
+            "a dead pid left its preview coordinates file"
+        );
+        coords.pid = std::process::id();
+        write_runtime_coords(&path, &coords).unwrap();
+        let live = preview_coords(dir.path()).expect("a live preview pid stays readable");
+        assert_eq!(live.pid, std::process::id());
+        assert!(
+            path.exists(),
+            "a live preview pid keeps its coordinates file"
+        );
     }
 
     /// A validating read must not delete a live owner's file when health,

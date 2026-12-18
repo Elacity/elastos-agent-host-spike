@@ -893,13 +893,13 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime_control.rs",
-            function: "ensure_managed_runtime",
+            function: "managed_runtime_command",
             call: "command",
             class: "own-binary",
             checks: super::managed_runtime_checks(),
             trust_root: managed_runtime_trust_root(),
             verified_when: managed_runtime_verified_when(),
-            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            evidence: ["std::process::Command::", "new(executable)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -910,7 +910,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: super::managed_runtime_checks(),
             trust_root: managed_runtime_trust_root(),
             verified_when: managed_runtime_verified_when(),
-            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            evidence: ["managed_runtime_command(\n        ", "prepared.exec_path(),"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2017,19 +2017,25 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             // The caller takes its executable from the shared admission door.
             // The door, not the caller, owns the running image lookup.
             let key = (column.file, column.function, column.call);
-            let position = |expression: &str| {
-                code.match_indices(expression)
-                    .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
-                    .map(|(at, _)| at)
-                    .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
-            };
-            let admission = position("::checked_running_runtime(");
-            let preparation = position("prepared = admitted.prepare()?");
-            let command = position(&column.evidence);
-            assert!(
-                admission < preparation && preparation < command,
-                "own binary must admit and prepare the running Runtime before command creation: {key:?}"
-            );
+            if column.function == "managed_runtime_command" {
+                // Command::new moved into the helper. Admission stays in the
+                // caller, and the helper runs the prepared path that caller passes.
+                assert_managed_runtime_command_binding(&code, &column.evidence, key);
+            } else {
+                let position = |expression: &str| {
+                    code.match_indices(expression)
+                        .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
+                        .map(|(at, _)| at)
+                        .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
+                };
+                let admission = position("::checked_running_runtime(");
+                let preparation = position("prepared = admitted.prepare()?");
+                let command = position(&column.evidence);
+                assert!(
+                    admission < preparation && preparation < command,
+                    "own binary must admit and prepare the running Runtime before command creation: {key:?}"
+                );
+            }
         }
     }
 
@@ -2563,6 +2569,47 @@ fn dev_opt_in_start_is_one_honest_row_behind_the_installed_release() {
     );
 }
 
+/// `managed_runtime_command` builds the process. `ensure_managed_runtime` still
+/// admits the running binary and passes `prepared.exec_path()` as that command's
+/// executable. The helper's `Command::new` runs that same parameter.
+fn assert_managed_runtime_command_binding(code: &str, evidence: &str, key: (&str, &str, &str)) {
+    let at = |function: &str, expression: &str| {
+        code.match_indices(expression)
+            .find(|(offset, _)| source::enclosing_fn(code, *offset) == function)
+            .map(|(offset, _)| offset)
+            .unwrap_or_else(|| panic!("own binary lost {expression} in {function}: {key:?}"))
+    };
+    let caller = "ensure_managed_runtime";
+    let helper = "managed_runtime_command";
+    let admission = at(caller, "::checked_running_runtime(");
+    let preparation = at(caller, "prepared = admitted.prepare()?");
+    let handoff = at(caller, "managed_runtime_command(");
+    let passed = at(caller, "prepared.exec_path()");
+    let command = at(helper, evidence);
+    let signature = at(helper, "executable: &Path");
+    assert!(
+        admission < preparation && preparation < handoff && handoff < passed,
+        "own binary must admit and prepare the running Runtime before command creation: {key:?}"
+    );
+    assert!(
+        signature < command,
+        "the executable parameter must be the value Command::new runs: {key:?}"
+    );
+    assert!(
+        evidence.contains("Command::new(executable)"),
+        "managed runtime command evidence must name the executable argument: {key:?}"
+    );
+    let call = code[handoff..].trim_start();
+    let open = call
+        .find('(')
+        .unwrap_or_else(|| panic!("managed runtime command call missing: {key:?}"));
+    let first = call[open + 1..].trim_start();
+    assert!(
+        first.starts_with("prepared.exec_path()"),
+        "managed runtime command must exec the prepared path: {key:?}"
+    );
+}
+
 #[test]
 fn own_runtime_starts_admit_the_running_binary_before_exec() {
     let sources = source::production_sources();
@@ -2592,10 +2639,6 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
         ),
         ("elastos-server/src/home_cmd.rs", "run_action"),
         ("elastos-server/src/home_cmd.rs", "run_capsule_action"),
-        (
-            "elastos-server/src/runtime_control.rs",
-            "ensure_managed_runtime",
-        ),
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
@@ -2620,6 +2663,31 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             "{file}::{function} execs before the release door"
         );
     }
+    let file = "elastos-server/src/runtime_control.rs";
+    let code = source::code_only(&sources[file]);
+    let column = columns()
+        .into_iter()
+        .find(|column| {
+            (column.file, column.function, column.call)
+                == (file, "managed_runtime_command", "command")
+        })
+        .expect("managed runtime command row");
+    assert_managed_runtime_command_binding(
+        &code,
+        &column.evidence,
+        (column.file, column.function, column.call),
+    );
+    let at = |function: &str, needle: &str| {
+        code.match_indices(needle)
+            .find(|(offset, _)| source::enclosing_fn(&code, *offset) == function)
+            .map(|(offset, _)| offset)
+            .unwrap_or_else(|| panic!("{file}::{function} lost {needle}"))
+    };
+    assert!(
+        at("ensure_managed_runtime", "prepared.exec_path()")
+            < at("ensure_managed_runtime", ".spawn()"),
+        "{file}::ensure_managed_runtime chooses the admitted executable before spawn"
+    );
 }
 
 #[test]
