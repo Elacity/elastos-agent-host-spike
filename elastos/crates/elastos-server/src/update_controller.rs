@@ -2817,6 +2817,10 @@ pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>
 /// while those archives are still missing. Browser admission still needs the
 /// anonymous restart copies until deferred repair writes them; otherwise System
 /// reloads into a refused `/apps/system` document and never reconnects.
+///
+/// This gate is Unix-wide (`cfg(unix)`): it decides whether to prepare restart
+/// archives before deferred repair. It is not a Linux-only restart cause; the
+/// post-repair self-exec path stays in `restart_home_host_after_archive_repair`.
 #[cfg(unix)]
 pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
     let path = data.join(DIRECTORY).join(RECEIPT);
@@ -2846,14 +2850,16 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
 
 /// True when an installed capsule folder still has no signed archive file.
 /// RestartArchives::prepare fetches anonymous copies for those rows.
+///
+/// Homes with no capsule folders (fixtures, incomplete installs) return false
+/// without reading launch pins: that read needs the controller's claimed
+/// generation, and skipping RestartArchives here stays fail-closed for start.
 #[cfg(unix)]
 fn cutover_misses_a_signed_capsule_archive(data: &Path) -> Result<bool> {
-    let Some(pins) = crate::setup::installed_launch_release_pins(data)? else {
-        return Ok(false);
-    };
     let Ok(entries) = fs::read_dir(data.join("capsules")) else {
         return Ok(false);
     };
+    let mut installed = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -2862,12 +2868,21 @@ fn cutover_misses_a_signed_capsule_archive(data: &Path) -> Result<bool> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let Ok(row) = pins.resolve(&name, false) else {
-            continue;
-        };
         if !entry.path().join("capsule.json").is_file() {
             continue;
         }
+        installed.push(name);
+    }
+    if installed.is_empty() {
+        return Ok(false);
+    }
+    let Some(pins) = crate::setup::installed_launch_release_pins(data)? else {
+        return Ok(false);
+    };
+    for name in installed {
+        let Ok(row) = pins.resolve(&name, false) else {
+            continue;
+        };
         let path = crate::release_closure::archive_path(data, &row)?;
         if !path.is_file() {
             return Ok(true);

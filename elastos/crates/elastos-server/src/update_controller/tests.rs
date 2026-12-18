@@ -650,8 +650,27 @@ fn restart_archives_cover_controllers_through_2_0_2() {
 /// would refuse System until deferred repair restarts Home. The hop then sees
 /// `#runtime-update` stay hidden. Keep anonymous archives when any installed
 /// capsule folder still lacks its signed archive file.
+///
+/// Launch pin reads need the controller's claimed generation. Set those env
+/// vars only in an isolated child so parallel suite threads never share
+/// process-global `setenv`/`getenv`.
 #[tokio::test]
 async fn a_cutover_onto_3_0_0_still_needs_restart_archives_when_capsule_archives_are_missing() {
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_RESTART_ARCHIVES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
     let (home, _, served) = crate::setup::release_closure_tests::installed_without_archives().await;
     assert!(
         crate::setup::admit_browser_capsule_folder(&home.data, "root")
@@ -722,29 +741,6 @@ async fn a_cutover_onto_3_0_0_still_needs_restart_archives_when_capsule_archives
     let generation = writer.claim_start(false).unwrap().generation;
     drop(writer);
 
-    // Launch pin reads (needs_restart_archives → cutover check, and
-    // RestartArchives::prepare) authorize the controller's claimed generation,
-    // the same way Home does after the host lock admits this start.
-    struct RestoreUpdateEnv {
-        generation: Option<OsString>,
-        restart: Option<OsString>,
-    }
-    impl Drop for RestoreUpdateEnv {
-        fn drop(&mut self) {
-            match self.generation.take() {
-                Some(value) => std::env::set_var("ELASTOS_UPDATE_GENERATION", value),
-                None => std::env::remove_var("ELASTOS_UPDATE_GENERATION"),
-            }
-            match self.restart.take() {
-                Some(value) => std::env::set_var("ELASTOS_UPDATE_RESTART", value),
-                None => std::env::remove_var("ELASTOS_UPDATE_RESTART"),
-            }
-        }
-    }
-    let _restore = RestoreUpdateEnv {
-        generation: std::env::var_os("ELASTOS_UPDATE_GENERATION"),
-        restart: std::env::var_os("ELASTOS_UPDATE_RESTART"),
-    };
     std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
     std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
 
