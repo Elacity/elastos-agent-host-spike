@@ -195,7 +195,7 @@ pub(crate) const OBJECT_HELPER_AUTH_WRITE_REFUSAL: &str =
 pub(crate) const OBJECT_HELPER_CHECKPOINT_REFUSAL: &str =
     "object helper refuses to repair the audit checkpoint";
 
-/// The recovery key is read. Creating it is the unfenced gateway's write.
+/// Runtime alone opens the recovery archive key. The helper never reads or creates it.
 #[cfg(unix)]
 pub(crate) const OBJECT_HELPER_RECOVERY_KEY_REFUSAL: &str =
     "only Runtime can open the recovery archive key";

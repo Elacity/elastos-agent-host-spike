@@ -121,6 +121,7 @@ fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_home_active_shell_update_token_context", (true, "")),
         ("require_home_shell_state_token_context", (true, "")),
         ("require_home_wallet_connector_authority", (true, "")),
+        ("require_paired_wallet_authority", (true, "")),
         ("require_passkey_add_launch", (true, "")),
         ("require_library_object_viewer_context", (true, "")),
         ("require_viewer_library_launch_context", (true, "")),
@@ -616,14 +617,14 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_CONNECTOR,
-            "require_home_wallet_connector_authority",
+            "require_paired_wallet_authority",
             "require_home_runtime_wallet_authority",
             1,
             "delegates:wallet via Home connector authority",
         ),
         row(
             HOME_CONNECTOR,
-            "require_home_wallet_connector_authority",
+            "require_paired_wallet_authority",
             "require_carried_home_launch_token",
             1,
             "delegates:wallet via connector launch binding; list not resolved: counted",
@@ -697,6 +698,8 @@ fn rows() -> Vec<AuthorityRow> {
             "home-own:catalog read"),
         row(CATALOG, "capsule_interfaces", "require_capsule_catalog_token", 1,
             "home-own:interface read"),
+        row(HOME_CONNECTOR, "home_tx_review", "require_paired_wallet_authority", 1, "delegates:wallet review"),
+        row(HOME_CONNECTOR, "require_home_wallet_connector_authority", "require_paired_wallet_authority", 1, "delegates:wallet connector"),
         row(HOME_CONNECTOR, "home_wallet_connector_evm_link_challenge", "require_home_wallet_connector_authority", 1,
             "delegates:wallet via connector authority"),
         row(HOME_CONNECTOR, "home_wallet_connector_evm_link_verify", "require_home_wallet_connector_authority", 1,
@@ -720,11 +723,11 @@ fn rows() -> Vec<AuthorityRow> {
         row(VIEWER, "viewer_storage_target", "require_viewer_bound_launch_token_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
         row(VIEWER, "viewer_library_object_get", "require_library_object_viewer_context", 1,
-            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
+            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(VIEWER, "viewer_library_object_post", "require_library_object_viewer_context", 1,
-            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
+            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(VIEWER, "viewer_library_roots_get", "require_library_object_viewer_context", 1,
-            "app-grant:list not resolved: counted; archive-manager guard"),
+            "app-grant:list not resolved: counted; archive-manager guard; object via viewer_object_provider_request"),
     ]
 }
 

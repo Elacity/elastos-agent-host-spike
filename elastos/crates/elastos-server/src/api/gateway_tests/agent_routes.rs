@@ -70,6 +70,14 @@ mod off {
     /// data folder gains no coordinates file and no attach secret.
     #[tokio::test]
     async fn a_default_build_starts_no_agent_listener_secret_or_coordinates() {
+        // Both snapshots cover the whole process. Run this test alone so other
+        // tests cannot open or close listeners between snapshots.
+        if !crate::binaries::run_isolated(
+            "api::gateway::gateway_tests::agent_routes::off::a_default_build_starts_no_agent_listener_secret_or_coordinates",
+        ) {
+            return;
+        }
+
         let source = include_str!("../agent_plane.rs");
         let start = source.find("pub(crate) async fn start(").expect("start");
         let end = source[start..]

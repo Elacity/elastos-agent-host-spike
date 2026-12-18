@@ -320,4 +320,7 @@
 # python3 scripts/core-size.py --report, 15 Dec 2026.
 # #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
 # #2089 keeps CLI folder admission in elastos-server. python3 scripts/core-size.py measured 18236 Runtime code lines (+0).
-18236
+# +10: SEC-NSU unit 10 keeps unit 9's ObjectLine parent-lifecycle wire and holds
+# admission through the helper reply on oneshot channels. Measured 18236 -> 18246
+# with python3 scripts/core-size.py after merging origin/claude/secnsu-u9-object-dek.
+18246

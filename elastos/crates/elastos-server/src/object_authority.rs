@@ -269,6 +269,15 @@ mod tests {
     }
 
     #[test]
+    fn object_authority_refuses_top_level_caller_keys_before_storage() {
+        for field in ["data_key", "_runtime_object_dek"] {
+            let mut request = unprotected_request();
+            request[field] = json!("ab".repeat(32));
+            assert_refused_before_storage(&request, None);
+        }
+    }
+
+    #[test]
     fn row_a_missing_envelope_refuses_before_storage() {
         let mut request = unprotected_request();
         request.as_object_mut().unwrap().remove(WIRE_FIELD);

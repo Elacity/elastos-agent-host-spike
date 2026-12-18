@@ -370,6 +370,25 @@ impl<'a> PrincipalRootView<'a> {
     }
 }
 
+/// Hold parent activation off until the child has finished the operation.
+/// Only the launch Runtime can create the lifecycle file.
+pub(crate) fn guard_child_root(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> anyhow::Result<Option<FileLock>> {
+    let parent = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+    if parent == data_dir {
+        return Ok(None);
+    }
+    let guard = lock_principal_root_lifecycle_file(&parent, false)
+        .map_err(|_| ProtectedRecordKeptElsewhere)?;
+    if principal_root_protected_elsewhere(&parent, principal_id, localhost_root) {
+        return Err(ProtectedRecordKeptElsewhere.into());
+    }
+    Ok(Some(guard))
+}
+
 pub fn load_principal_root_protection(
     data_dir: &Path,
     principal_id: &str,
@@ -570,7 +589,7 @@ pub(crate) fn configured_principal_roots_ready(
 
 #[cfg(unix)]
 pub(crate) struct ArchiveKeyState {
-    wrapped_path: Option<PathBuf>,
+    pub(crate) wrapped_path: Option<PathBuf>,
     legacy_path: Option<PathBuf>,
     pub(crate) locked: bool,
 }

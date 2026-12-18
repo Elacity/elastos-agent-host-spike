@@ -76,6 +76,11 @@ pub use types::{CapsuleId, CapsuleStatus};
 /// as the gateway, pass their own smaller limit.
 pub const MAX_WHOLE_CONTENT_BYTES: usize = 200 * 1024 * 1024;
 
+/// Largest rootfs, kernel, or initrd in a signed Browser VM image.
+/// The release signer admits this size, the installer installs it, and
+/// launch accepts it. A unit test keeps the signer's decimal equal to it.
+pub const MAX_SIGNED_BROWSER_VM_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
 /// Starts every refusal of content past a whole read's limit. The IPFS
 /// provider writes it; Runtime recognises it to report a typed "too large".
 pub const WHOLE_CONTENT_TOO_LARGE: &str = "content exceeds the whole-content limit";
@@ -122,5 +127,38 @@ mod browser_profile_tests {
         assert_eq!(browser_profile_key_from_value(" \n "), None);
         assert!(is_safe_browser_profile_key("profile-a_1.ext4"));
         assert!(!is_safe_browser_profile_key("../profile"));
+    }
+}
+
+#[cfg(test)]
+mod signed_browser_vm_file_bound_tests {
+    use super::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
+
+    #[test]
+    fn release_signer_uses_the_signed_browser_vm_file_bound() {
+        let signer = include_str!("../../../../scripts/release-signer.py");
+        let assignment =
+            format!("MAX_SIGNED_BROWSER_VM_FILE_BYTES = {MAX_SIGNED_BROWSER_VM_FILE_BYTES}\n");
+        assert!(
+            signer.contains(&assignment),
+            "release-signer.py must assign {assignment}"
+        );
+        assert_eq!(
+            signer
+                .matches("<= MAX_SIGNED_BROWSER_VM_FILE_BYTES")
+                .count(),
+            2
+        );
+        assert_eq!(signer.matches("64 * 1024**3").count(), 0);
+        let package = include_str!("../../../../scripts/package-browser-vm-image.py");
+        assert!(
+            package.contains("MAX_ARCHIVE_SIZE = 64 * 1024 * 1024 * 1024\n"),
+            "package-browser-vm-image.py must keep the signed Browser VM file bound"
+        );
+        let platform = include_str!("../../../../scripts/release-platform-input.py");
+        assert!(
+            platform.contains("member.size > 64 * 1024**3"),
+            "release-platform-input.py must keep the signed Browser VM file bound"
+        );
     }
 }

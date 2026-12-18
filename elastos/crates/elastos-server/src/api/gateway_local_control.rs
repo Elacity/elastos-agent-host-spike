@@ -644,6 +644,40 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("mixed"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlock_failure_before_conversion_skips_false_lock_rollback() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        crate::HomeKeyVault::ensure_first_run(dir)?;
+        let mut lock_calls = 0usize;
+        let error = crate::runtime_control::apply_home_security(
+            dir,
+            &["holder"],
+            "unlock",
+            async |_holder, op| match op {
+                "unlock" => anyhow::bail!("fixture unlock refusal"),
+                "lock" => {
+                    lock_calls += 1;
+                    Ok(false)
+                }
+                _ => Ok(true),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("fixture unlock refusal"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("Could not confirm the lock"),
+            "{error}"
+        );
+        assert_eq!(lock_calls, 0);
+        Ok(())
+    }
+
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[tokio::test]
     async fn failed_second_unlock_locks_converted_first_run_gateway() -> anyhow::Result<()> {

@@ -1228,19 +1228,10 @@ pub(crate) async fn apply_home_security<T>(
     action: &str,
     mut send: impl AsyncFnMut(&T, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
-    // Capture the initial state before the first unlock can change the
-    // shared envelope. First-run holders report open even with a cold vault.
-    let mut rollback = Vec::new();
-    if action == "unlock" {
-        let converting = !crate::auth::reads::archive_requires_passphrase(dir)?;
-        for holder in holders {
-            let was_open = send(holder, "status").await?;
-            if converting || !was_open {
-                rollback.push(holder);
-            }
-        }
-    }
-
+    // Roll back only holders whose unlock already succeeded, and only when the
+    // Home still needs a passphrase. First-run / wrap-keys work that fails
+    // before conversion must not send a false "lock" to an open holder.
+    let mut unlocked = Vec::new();
     let mut report = None;
     for holder in holders {
         let result = send(holder, action).await.and_then(|open| {
@@ -1253,6 +1244,9 @@ pub(crate) async fn apply_home_security<T>(
         });
         match result {
             Ok(open) => {
+                if action == "unlock" && open {
+                    unlocked.push(holder);
+                }
                 if report
                     .replace(open)
                     .is_some_and(|previous| previous != open)
@@ -1262,9 +1256,13 @@ pub(crate) async fn apply_home_security<T>(
             }
             Err(error) => {
                 let mut incomplete = false;
-                for holder in rollback {
-                    if !matches!(send(holder, "lock").await, Ok(false)) {
-                        incomplete = true;
+                let needs_lock = action == "unlock"
+                    && crate::auth::reads::archive_requires_passphrase(dir).unwrap_or(true);
+                if needs_lock {
+                    for holder in unlocked {
+                        if !matches!(send(holder, "lock").await, Ok(false)) {
+                            incomplete = true;
+                        }
                     }
                 }
                 if incomplete {
@@ -1280,7 +1278,25 @@ pub(crate) async fn apply_home_security<T>(
 #[cfg(unix)]
 struct HomeKeyHolder {
     gateway: bool,
+    path: PathBuf,
     coords: RuntimeCoords,
+}
+
+#[cfg(unix)]
+fn holds_home_archive_key(coords: &RuntimeCoords) -> bool {
+    coords.is_operator_runtime()
+        || coords.runtime_kind == RUNTIME_KIND_MANAGED_CHAT
+        || coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME
+}
+
+#[cfg(unix)]
+async fn read_home_security_coords(path: &Path) -> Option<RuntimeCoords> {
+    let data = read_private_runtime_coord_bytes(path)?;
+    let coords: RuntimeCoords = serde_json::from_slice(&data).ok()?;
+    if !holds_home_archive_key(&coords) {
+        return None;
+    }
+    validate_runtime_coords(path, &data, coords).await
 }
 
 #[cfg(unix)]
@@ -1289,12 +1305,14 @@ async fn live_home_key_holders(dir: &Path) -> anyhow::Result<Vec<HomeKeyHolder>>
     if let Some(coords) = live_gateway_holder(dir)? {
         holders.push(HomeKeyHolder {
             gateway: true,
+            path: gateway_runtime_coord_path(dir),
             coords,
         });
     }
-    if let Some(coords) = live_operator_holder(dir).await? {
+    if let Some((path, coords)) = live_operator_holder(dir).await? {
         holders.push(HomeKeyHolder {
             gateway: false,
+            path,
             coords,
         });
     }
@@ -1314,33 +1332,44 @@ fn live_gateway_holder(dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
         || crate::update_controller::child::process_start(coords.pid).as_ref()
             != Some(&coords.process_start)
     {
-        anyhow::bail!("Home restarted. Try again.");
+        // Recycled PID or crash left a stale gateway file. Treat it as absent.
+        return Ok(None);
     }
     Ok(Some(coords))
 }
 
 #[cfg(unix)]
-async fn live_operator_holder(dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
+async fn live_operator_holder(dir: &Path) -> anyhow::Result<Option<(PathBuf, RuntimeCoords)>> {
     let path = runtime_coord_path(dir);
-    if !path.is_file() {
-        return Ok(None);
+    if let Some(coords) = read_home_security_coords(&path).await {
+        return Ok(Some((path, coords)));
     }
-    let peeked = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<RuntimeCoords>(&bytes).ok());
-    let Some(peeked) = peeked else {
-        return Ok(None);
-    };
-    if !peeked.is_operator_runtime() {
-        return Ok(None);
+    if let Some(data) = read_private_runtime_coord_bytes(&path) {
+        if let Ok(peeked) = serde_json::from_slice::<RuntimeCoords>(&data) {
+            if holds_home_archive_key(&peeked) && pid_is_alive(peeked.pid) {
+                anyhow::bail!(
+                    "The managed Runtime is not answering. Restart it with `elastos serve`."
+                );
+            }
+        }
     }
-    if let Some(coords) = read_operator_runtime_coords(&path).await {
-        return Ok(Some(coords));
+    // Standalone managed Home / chat coords when no gateway owns the Home.
+    if live_gateway_holder(dir)?.is_none() {
+        let home_path = home_runtime_coord_path(dir);
+        if let Some(coords) = read_home_security_coords(&home_path).await {
+            return Ok(Some((home_path, coords)));
+        }
+        if let Some(data) = read_private_runtime_coord_bytes(&home_path) {
+            if let Ok(peeked) = serde_json::from_slice::<RuntimeCoords>(&data) {
+                if holds_home_archive_key(&peeked) && pid_is_alive(peeked.pid) {
+                    anyhow::bail!(
+                        "The managed Runtime is not answering. Restart it with `elastos serve`."
+                    );
+                }
+            }
+        }
     }
-    if !path.is_file() || !pid_is_alive(peeked.pid) {
-        return Ok(None);
-    }
-    anyhow::bail!("The managed Runtime is not answering. Restart it with `elastos serve`.")
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -1350,15 +1379,12 @@ async fn post_home_security(
     action: &str,
     passphrase: &zeroize::Zeroizing<String>,
 ) -> anyhow::Result<bool> {
-    let path = if holder.gateway {
-        gateway_runtime_coord_path(dir)
-    } else {
-        runtime_coord_path(dir)
-    };
+    let _ = dir;
+    let path = &holder.path;
     let current = if holder.gateway {
-        read_private_runtime_coords(&path)
+        read_private_runtime_coords(path)
     } else {
-        read_operator_runtime_coords(&path).await
+        read_home_security_coords(path).await
     };
     anyhow::ensure!(
         current.as_ref() == Some(&holder.coords),
@@ -2175,6 +2201,70 @@ fn reserve_managed_chat_addr() -> std::io::Result<String> {
 mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
+
+    #[cfg(unix)]
+    fn sample_coords(kind: &str, pid: u32) -> RuntimeCoords {
+        RuntimeCoords {
+            api_url: "http://127.0.0.1:9".into(),
+            attach_secret: "attach-secret-for-tests".into(),
+            pid,
+            runtime_kind: kind.into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: String::new(),
+            home_url: String::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn holds_home_archive_key_accepts_managed_chat_and_home() {
+        assert!(holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_OPERATOR,
+            1
+        )));
+        assert!(holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_MANAGED_CHAT,
+            1
+        )));
+        assert!(holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_MANAGED_HOME,
+            1
+        )));
+        assert!(!holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_GATEWAY,
+            1
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn security_holder_refuses_symlinked_runtime_coords() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-runtime-coords.json");
+        let link = runtime_coord_path(tmp.path());
+        write_runtime_coords(
+            &real,
+            &sample_coords(RUNTIME_KIND_MANAGED_CHAT, std::process::id()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_home_security_coords(&link).await.is_none());
+        assert!(live_operator_holder(tmp.path()).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_gateway_holder_treats_mismatched_process_start_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut coords = sample_coords(RUNTIME_KIND_GATEWAY, std::process::id());
+        coords.process_start = "not-this-process".into();
+        write_private_runtime_coords_atomically(&gateway_runtime_coord_path(tmp.path()), &coords)
+            .unwrap();
+        assert!(live_gateway_holder(tmp.path()).unwrap().is_none());
+    }
 
     // A Runtime on a Jetson is ready after 49-79 s; every managed start waits
     // RUNTIME_READY_TIMEOUT for it, and stops waiting once that budget is spent.

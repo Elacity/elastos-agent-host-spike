@@ -270,7 +270,7 @@ fn fresh_home_attaches_archive_without_plaintext() -> Result<()> {
 
 #[cfg(test)]
 #[test]
-fn locked_archive_refuses_attach_without_creating_plaintext() -> anyhow::Result<()> {
+fn fresh_locked_home_refuses_archive_attach_without_plaintext() -> anyhow::Result<()> {
     let (mut protection, kit) = crate::api::auth_gateway::unarchived_test_kit()?;
     let home = tempfile::tempdir()?;
     let plain = recovery_archive_key_path(home.path())?;

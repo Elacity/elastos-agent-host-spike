@@ -186,18 +186,8 @@ pub(super) fn write_principal_root_object_locked_unchecked(
     if protection.is_none() && options.kept_elsewhere {
         return Err(ProtectedRecordKeptElsewhere.into());
     }
-    // A child plaintext save and parent activation share one lifecycle lock.
-    // Keep it through every commit path; contention uses the existing refusal.
-    // It runs before the protected-write refusal below, so a child's protected
-    // save during or after parent activation answers `ProtectedRecordKeptElsewhere`.
-    let launch_auth_dir = crate::api::gateway::home_launch_auth_data_dir(data_dir);
-    let _parent_lifecycle = if protection.is_none() && launch_auth_dir != data_dir {
-        let lifecycle = lock_principal_root_lifecycle_file(&launch_auth_dir, false)
-            .map_err(|_| ProtectedRecordKeptElsewhere)?;
-        if principal_root_protected_elsewhere(&launch_auth_dir, principal_id, localhost_root) {
-            return Err(ProtectedRecordKeptElsewhere.into());
-        }
-        Some(lifecycle)
+    let _parent_lifecycle = if protection.is_none() {
+        reads::guard_child_root(data_dir, principal_id, localhost_root)?
     } else {
         None
     };

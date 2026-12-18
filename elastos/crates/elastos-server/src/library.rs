@@ -137,12 +137,13 @@ struct LibraryObject {
     published_cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<Value>,
-    published: bool,
+    /// Locked roots cannot supply publication or sharing records.
+    published: Option<bool>,
     /// The active publication: its own CID, link, time and the file revision
     /// it shares, which can differ from the file's current bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication: Option<Value>,
-    shared: bool,
+    shared: Option<bool>,
     capabilities: Vec<&'static str>,
 }
 
@@ -973,8 +974,8 @@ pub fn bind_object_bridge(
             let result = crate::auth::PrincipalRootObjectMutation::acquire(&dir)
                 .and_then(|guard| Ok((guard, object_line(&dir, &line)?)));
             match result {
-                Ok((_guard, wire)) => {
-                    if send.send(Ok(Box::new(wire))).is_ok() {
+                Ok((_guard, admitted)) => {
+                    if send.send(Ok(admitted)).is_ok() {
                         let _ = done.blocking_recv();
                     }
                 }
@@ -990,7 +991,10 @@ const RUNTIME_COORDINATOR_ONLY: &str =
     "library content operation requires Runtime content coordinator";
 
 #[cfg(any(unix, test))]
-fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+fn object_line(
+    data_dir: &Path,
+    line: &str,
+) -> anyhow::Result<elastos_runtime::provider::bridge::ObjectLine> {
     use crate::auth::{self, ResolvedPrincipalRoot};
     use ObjectProviderRequest as Op;
     let mut request: Value = serde_json::from_str(line)?;
@@ -1002,19 +1006,24 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
     let mut key = None;
-    // List and stat normally compute content hashes and read publication
-    // records. A locked Home supplies only filesystem metadata.
+    let mut parent_lifecycle = None;
+    let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
+    // A wrapped Home always takes its key from the vault. Locking after
+    // this snapshot makes key acquisition return HomeLockedError too.
     #[cfg(unix)]
-    let locked = auth::reads::archive_key_state(data_dir)?.locked;
+    let archive = protection
+        .as_ref()
+        .map(|_| auth::reads::archive_key_state(data_dir))
+        .transpose()?;
+    #[cfg(unix)]
+    let locked = archive.as_ref().is_some_and(|state| state.locked);
     #[cfg(not(unix))]
     let locked = false;
     let access = if matches!(op, Op::Roots { .. })
         || locked && matches!(op, Op::List { .. } | Op::Stat { .. })
     {
         json!({"mode":"metadata"})
-    } else if let Some(protection) =
-        auth::load_principal_root_protection(data_dir, principal, root)?
-    {
+    } else if let Some(protection) = protection {
         #[cfg(unix)]
         if locked {
             return Err(crate::home_key_custody::HomeLockedError.into());
@@ -1024,9 +1033,7 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
         ));
         json!({"mode":"protected","data_key_id":protection.data_key_id})
     } else {
-        if crate::api::gateway::home_launch_auth_data_dir(data_dir) != data_dir {
-            return Err(auth::ProtectedRecordKeptElsewhere.into());
-        }
+        parent_lifecycle = auth::reads::guard_child_root(data_dir, principal, root)?;
         json!({"mode":"stored_unprotected"})
     };
     request["_runtime_object_authority"] = json!({
@@ -1046,12 +1053,106 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<zeroize::Zeroizing
         }
         wire.push_str(r#""}"#);
     }
-    Ok(wire)
+    anyhow::ensure!(
+        wire.len() <= MAX_OBJECT_LINE_BYTES,
+        "object request too large"
+    );
+    Ok(elastos_runtime::provider::bridge::ObjectLine {
+        wire: Box::new(wire),
+        parent_lifecycle: parent_lifecycle.map(|guard| Box::new(guard) as Box<dyn Send>),
+    })
 }
 
-/// Consume the private pipe buffer before dispatch.
-pub fn parse_object_line(line: String) -> serde_json::Result<Value> {
-    serde_json::from_str(&zeroize::Zeroizing::new(line))
+/// Bypass StdinLock's process-wide buffer. The Unix object fence permits
+/// reading the inherited pipe but does not permit duplicating its descriptor.
+pub fn read_object_stdin(
+    dispatch: impl FnMut(serde_json::Result<Value>) -> bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        struct Pipe;
+        impl std::io::Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(nix::unistd::read(std::io::stdin(), buf)?)
+            }
+        }
+        read_object_pipe(Pipe, MAX_OBJECT_LINE_BYTES, dispatch)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let handle = std::io::stdin().as_handle().try_clone_to_owned()?;
+        read_object_pipe(std::fs::File::from(handle), MAX_OBJECT_LINE_BYTES, dispatch)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dispatch;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+// Fits a base64-encoded 100 MiB Library upload plus its authority envelope.
+const MAX_OBJECT_LINE_BYTES: usize = elastos_common::MAX_WHOLE_CONTENT_BYTES;
+
+/// Read the private pipe without leaving consumed bytes in a buffered reader.
+/// The callback returns false on shutdown or when the reply pipe closes.
+#[cfg(any(unix, windows))]
+fn read_object_pipe(
+    mut input: impl std::io::Read,
+    max_line: usize,
+    mut dispatch: impl FnMut(serde_json::Result<Value>) -> bool,
+) -> std::io::Result<()> {
+    use zeroize::{Zeroize, Zeroizing};
+    const INITIAL: usize = 8192;
+    // One extra byte distinguishes a full valid line (newline or EOF) from overflow.
+    let capacity = max_line + 1;
+    let mut buffer = Zeroizing::new(vec![0u8; INITIAL.min(capacity)]);
+    let mut used = 0;
+    loop {
+        if used == capacity {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "object request too large",
+            ));
+        }
+        if used == 0 && buffer.len() > INITIAL {
+            buffer = Zeroizing::new(vec![0; INITIAL]);
+        } else if used == buffer.len() {
+            // Growing in place could abandon a partially received key.
+            let mut larger = Zeroizing::new(vec![0; (used * 2).min(capacity)]);
+            larger[..used].copy_from_slice(&buffer);
+            buffer = larger;
+        }
+        let n = match input.read(&mut buffer[used..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        // As with lines(), deliver a final record without a trailing newline.
+        if n == 0 {
+            buffer[used] = b'\n';
+        }
+        let end = used + n.max(1);
+        let mut start = 0;
+        for i in used..end {
+            if buffer[i] == b'\n' {
+                let line = &mut buffer[start..=i];
+                let request = (!line.trim_ascii().is_empty()).then(|| serde_json::from_slice(line));
+                line.zeroize();
+                if request.is_some_and(|request| !dispatch(request)) {
+                    return Ok(());
+                }
+                start = i + 1;
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        used = end - start;
+        if start != 0 {
+            buffer.copy_within(start..end, 0);
+            buffer[used..end].zeroize();
+        }
+    }
 }
 
 /// In-process fixtures take the same admission step as the object pipe.
@@ -1059,7 +1160,7 @@ pub fn parse_object_line(line: String) -> serde_json::Result<Value> {
 pub(crate) fn test_object_request(data_dir: &Path, request: &Value) -> Value {
     match object_line(data_dir, &request.to_string()) {
         Ok(line) => {
-            handle_object_provider_raw_request(data_dir, serde_json::from_str(&line).unwrap())
+            handle_object_provider_raw_request(data_dir, serde_json::from_str(&line.wire).unwrap())
         }
         Err(e) => provider_error_from("library_error", &e),
     }
@@ -4682,9 +4783,9 @@ fn webspace_stat_to_object(
         content_cid,
         published_cid: None,
         metadata: Some(metadata),
-        published: false,
+        published: Some(false),
         publication: None,
-        shared: false,
+        shared: Some(false),
         capabilities,
     })
 }
@@ -4733,9 +4834,9 @@ fn localhost_space_pointer_object(
             "writable": true,
             "note": "This opens the signed principal's mutable localhost object space. It is not a broad host filesystem grant."
         })),
-        published: false,
+        published: Some(false),
         publication: None,
-        shared: false,
+        shared: Some(false),
         capabilities: vec!["open", "list", "properties"],
     })
 }
@@ -5494,10 +5595,11 @@ fn library_object_in_context(
         }
         None => (0, 0),
     };
-    let mut blocked_reason = None;
+    let metadata_only = context.store.metadata_only(&context.authority);
+    let mut blocked_reason = metadata_only.then(|| "home_locked".to_string());
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
-    } else if context.store.metadata_only(&context.authority) {
+    } else if metadata_only {
         blocked_object_projection(&target.uri, file_len, modified_at)
     } else {
         match read_library_file_bytes_in_context(data_dir, context, &target) {
@@ -5517,7 +5619,11 @@ fn library_object_in_context(
             Err(err) => return Err(err),
         }
     };
-    let record = read_publish_record_in_context(data_dir, context, &target.uri).ok();
+    let record = if metadata_only {
+        None
+    } else {
+        read_publish_record_in_context(data_dir, context, &target.uri).ok()
+    };
     let active_record = record.as_ref().filter(|record| record_is_published(record));
     let published_cid = active_record.map(|record| record.cid.clone());
     let is_trash_root = is_trash_root_uri(&target.localhost_root, &target.uri);
@@ -5528,8 +5634,15 @@ fn library_object_in_context(
         is_dir,
         blocked_reason.as_deref(),
         active_record,
+        !metadata_only,
     );
-    let mut capabilities = if is_dir {
+    let capabilities = if blocked_reason.is_some() {
+        vec!["properties"]
+    } else if is_trash_root {
+        vec!["open", "list", "empty_trash", "properties"]
+    } else if in_trash {
+        vec!["restore", "delete_permanently", "properties"]
+    } else if is_dir {
         let mut capabilities = vec![
             "open",
             "list",
@@ -5576,14 +5689,6 @@ fn library_object_in_context(
         }
         capabilities
     };
-    if is_trash_root {
-        capabilities = vec!["open", "list", "empty_trash", "properties"];
-    } else if in_trash {
-        capabilities = vec!["restore", "delete_permanently", "properties"];
-    }
-    if blocked_reason.is_some() {
-        capabilities = vec!["properties"];
-    }
     let mut local_metadata = if is_dir {
         json!({
             "schema": "elastos.library.object-metadata/v1",
@@ -5606,21 +5711,25 @@ fn library_object_in_context(
         }
         metadata
     };
-    if let Some(protected_content) = active_record
-        .and_then(runtime_custody_library_identity_metadata)
-        .or_else(|| runtime_custody_capsule_identity_metadata(data_dir, context, &target, &name))
-    {
-        local_metadata["protected_content"] = protected_content;
-    }
-    if in_trash && !is_trash_root {
-        if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
-            local_metadata["trash"] = json!({
-                "schema": LIBRARY_TRASH_RECORD_SCHEMA,
-                "trash_uri": record.trash_uri,
-                "original_uri": record.original_uri,
-                "original_name": record.original_name,
-                "trashed_at": record.trashed_at,
-            });
+    if !metadata_only {
+        if let Some(protected_content) = active_record
+            .and_then(runtime_custody_library_identity_metadata)
+            .or_else(|| {
+                runtime_custody_capsule_identity_metadata(data_dir, context, &target, &name)
+            })
+        {
+            local_metadata["protected_content"] = protected_content;
+        }
+        if in_trash && !is_trash_root {
+            if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
+                local_metadata["trash"] = json!({
+                    "schema": LIBRARY_TRASH_RECORD_SCHEMA,
+                    "trash_uri": record.trash_uri,
+                    "original_uri": record.original_uri,
+                    "original_name": record.original_name,
+                    "trashed_at": record.trashed_at,
+                });
+            }
         }
     }
     let local_metadata = Some(local_metadata);
@@ -5653,9 +5762,10 @@ fn library_object_in_context(
         content_cid,
         published_cid,
         metadata: local_metadata,
-        published: active_record.is_some(),
+        published: (!metadata_only).then_some(active_record.is_some()),
         publication: active_record.map(publication_projection),
-        shared: active_record.is_some_and(|record| record.shared_at.is_some()),
+        shared: (!metadata_only)
+            .then(|| active_record.is_some_and(|record| record.shared_at.is_some())),
         capabilities,
     })
 }
@@ -5666,6 +5776,7 @@ fn library_visibility_metadata(
     is_dir: bool,
     blocked_reason: Option<&str>,
     active_record: Option<&LibraryPublishRecord>,
+    publication_known: bool,
 ) -> Value {
     let placement = if is_trash_uri(localhost_root, uri) {
         "trash"
@@ -5703,13 +5814,13 @@ fn library_visibility_metadata(
             _ => "Private folder",
         },
         "effective_access": effective_access,
-        "published": active_record.is_some(),
+        "published": publication_known.then_some(active_record.is_some()),
         "published_cid": published_cid.clone(),
         "published_link": published_cid.map(|cid| format!("elastos://{cid}")),
-        "shared": active_record.is_some_and(|record| record.shared_at.is_some()),
-        "share_policy": share_policy,
+        "shared": publication_known.then(|| active_record.is_some_and(|record| record.shared_at.is_some())),
+        "share_policy": publication_known.then_some(share_policy),
         "public_folder_policy": "placement_only",
-        "publish_required_for_public_link": !is_dir && active_record.is_none(),
+        "publish_required_for_public_link": publication_known.then_some(!is_dir && active_record.is_none()),
         "note": "Public folder placement is a user-facing Library projection. Public network access requires an explicit content-provider publish receipt."
     })
 }
