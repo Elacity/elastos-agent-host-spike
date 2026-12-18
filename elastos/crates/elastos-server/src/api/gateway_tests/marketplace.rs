@@ -1,6 +1,169 @@
 use super::*;
 
 #[cfg(unix)]
+mod component_bridge {
+    use super::*;
+    use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
+    use elastos_common::{AskAction, AuthorityBound};
+    use elastos_protected_content_contracts::test_fixtures::{key_envelope_for, pool_bundle};
+    use elastos_protected_content_contracts::{
+        CanonicalContract, Digest32, EncryptedContentIdentityV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    };
+    use elastos_runtime::capability::{
+        pending::PendingRequestStore, Action, CapabilityManager, CapabilityStore, ResourceId,
+        TokenConstraints,
+    };
+    use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
+    use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry, ResourceRequest};
+    use x_wing::kem::Decapsulator as _;
+    use x_wing::KeyExport as _;
+
+    const CATALOG_LIST: &str = "elastos://catalog/list";
+    const MARKET_BUY: &str = "elastos://marketplace/buy";
+
+    #[derive(Default)]
+    struct CapturingWallet {
+        requests: tokio::sync::Mutex<Vec<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CapturingWallet {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<elastos_runtime::provider::ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "fixture does not implement ResourceRequest".into(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["wallet"]
+        }
+
+        fn name(&self) -> &'static str {
+            "capturing-wallet"
+        }
+
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            self.requests.lock().await.push(request.clone());
+            Ok(json!({"status": "ok"}))
+        }
+    }
+
+    fn bridge(dir: &std::path::Path, principal: &str) -> BridgeContext {
+        let audit = Arc::new(AuditLog::new());
+        BridgeContext {
+            provider_registry: Arc::new(ProviderRegistry::new()),
+            capability_manager: Arc::new(CapabilityManager::new(
+                Arc::new(CapabilityStore::new()),
+                audit.clone(),
+                Arc::new(MetricsManager::new()),
+            )),
+            pending_store: Arc::new(PendingRequestStore::new(audit)),
+            capsule_id: "marketplace".into(),
+            session_id: "marketplace-session".into(),
+            principal_id: Some(principal.into()),
+            manifest_capabilities: vec![
+                AuthorityBound {
+                    resource: "elastos://catalog/*".into(),
+                    actions: Some(vec![AskAction::Read]),
+                },
+                AuthorityBound {
+                    resource: "elastos://marketplace/*".into(),
+                    actions: Some(vec![AskAction::Read, AskAction::Write]),
+                },
+            ],
+            data_dir: Some(dir.into()),
+            launch: None,
+            model_token_ceiling: None,
+            model_budget: None,
+            stop: None,
+            host_state: None,
+            plan_book: None,
+        }
+    }
+
+    async fn invoke(
+        ctx: &BridgeContext,
+        uri: &str,
+        op: &str,
+        body: Value,
+        action: Action,
+    ) -> Value {
+        let token = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new(uri),
+            action,
+            TokenConstraints::default(),
+            None,
+        );
+        let line = json!({"id": 1, "request": {
+            "type": "resource_invoke", "uri": uri, "operation": op,
+            "token": token.to_base64().unwrap(), "body": body,
+        }});
+        handle_component_resource_request(&line.to_string(), ctx.clone())
+            .await
+            .unwrap()["response"]
+            .take()
+    }
+
+    fn xwing(seed: u8) -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        let secret = x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE]);
+        secret.encapsulation_key().to_bytes().into()
+    }
+
+    fn unresolved_key_envelope_bytes() -> Vec<u8> {
+        let bundle = pool_bundle(xwing, 2_000_000_000);
+        let key_envelope = key_envelope_for(
+            &bundle,
+            &EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 4096).unwrap(),
+        );
+        key_envelope.canonical_bytes().unwrap()
+    }
+
+    #[tokio::test]
+    async fn component_bridge_serves_catalog_and_refuses_unresolved_buy_custody() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        let mut ctx = bridge(&data_dir, "person:marketplace-buyer");
+        let wallet = Arc::new(CapturingWallet::default());
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", wallet.clone())
+            .await
+            .expect("wallet fixture");
+
+        let catalog = invoke(&ctx, CATALOG_LIST, "list", json!({}), Action::Read).await;
+        assert_eq!(catalog["type"], "resource_result", "{catalog}");
+        assert_eq!(
+            catalog["result"]["data"]["schema"],
+            "elastos.capsules.catalog/v1"
+        );
+
+        let envelope = unresolved_key_envelope_bytes();
+        let buy = invoke(
+            &ctx,
+            MARKET_BUY,
+            "buy",
+            json!({"key_envelope": envelope}),
+            Action::Write,
+        )
+        .await;
+        assert_eq!(buy["code"], "custody_elsewhere", "{buy}");
+        assert!(
+            wallet.requests.lock().await.is_empty(),
+            "unresolved custody must refuse before any Wallet provider call"
+        );
+
+        // Manifest ceiling still binds catalog reads.
+        ctx.manifest_capabilities
+            .retain(|bound| bound.resource != "elastos://catalog/*");
+        let denied = invoke(&ctx, CATALOG_LIST, "list", json!({}), Action::Read).await;
+        assert_eq!(denied["code"], "manifest_capability_denied");
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_marketplace_uses_canonical_catalog_and_alias_is_gone() {
     let dir = tempfile::tempdir().unwrap();

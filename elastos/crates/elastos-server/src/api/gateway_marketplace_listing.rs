@@ -580,6 +580,28 @@ pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> Mar
     }
 }
 
+/// Bus buy path: decode key-envelope bytes and resolve custody before Wallet.
+pub(crate) fn market_buy_custody_from_key_envelope_bytes(
+    data_dir: &std::path::Path,
+    registry: &std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
+    bytes: &[u8],
+) -> MarketItemCustody {
+    use elastos_protected_content_contracts::CanonicalContract;
+    let Ok(envelope) =
+        elastos_protected_content_contracts::KeyEnvelopeIdentityV1::from_canonical_bytes(bytes)
+    else {
+        return MarketItemCustody::Unknown;
+    };
+    market_item_custody_from_route(
+        crate::protected_content_runtime::runtime_custody_pool_route_for_key_envelope(
+            data_dir,
+            registry,
+            &envelope,
+            crate::auth::now_ts(),
+        ),
+    )
+}
+
 /// Where the keys of an item a buy names are held, read before anything is
 /// asked of the Wallet. The item is already verified from the chain alone
 /// (operative, and the folder its own `tokenURI` names); this reads only

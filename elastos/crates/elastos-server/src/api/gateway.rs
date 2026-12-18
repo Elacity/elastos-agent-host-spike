@@ -303,10 +303,14 @@ use gateway_inbox::*;
 use gateway_inspect_actions::*;
 use gateway_marketplace_buy::*;
 pub(crate) use gateway_marketplace_buy::{
-    runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
+    runtime_custody_buy_offer_via_gateway, runtime_market_buy_custody_verdict,
+    RuntimeMarketBuyRefusal,
 };
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
+pub(crate) use gateway_marketplace_listing::{
+    market_buy_custody_from_key_envelope_bytes, MarketItemCustody,
+};
 use gateway_origin::*;
 use gateway_passkey_step_up::*;
 #[cfg(test)]
