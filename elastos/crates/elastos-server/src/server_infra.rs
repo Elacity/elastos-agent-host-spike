@@ -794,6 +794,8 @@ async fn lc_check(
     device_key: &[u8; 32],
     helper: Option<provider::CheckedExecutable>,
 ) {
+    #[cfg(all(test, unix))]
+    managed_tests::observe_check_argument(device_key);
     refuse_localhost(
         registry,
         data_dir,
@@ -834,6 +836,8 @@ async fn refuse_localhost(
     }
     let (registry, data_dir) = (registry.clone(), data_dir.to_path_buf());
     let device_key = zeroize::Zeroizing::new(*device_key);
+    #[cfg(all(test, unix))]
+    managed_tests::observe_check_copy(&device_key, &registry, helper.as_ref()).await;
     #[cfg(all(test, unix))]
     let (waiting_tx, waiting) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
