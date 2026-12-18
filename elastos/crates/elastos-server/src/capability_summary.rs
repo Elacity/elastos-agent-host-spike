@@ -46,7 +46,7 @@ pub fn summarize_manifest_asks(asks: &[ManifestAsk]) -> HumanCapabilitySummary {
         summary.push(describe_resource_ask(&ask.resource, &actions));
     }
     if summary.lines.is_empty() {
-        summary.push("This capsule declares no capability asks.");
+        summary.push("This app requests no extra permissions.");
     }
     summary
 }
@@ -71,7 +71,7 @@ pub(crate) fn summarize_provider_install(
         let ops: Vec<String> = shown
             .operations
             .iter()
-            .map(|op| sanitize_label(op))
+            .map(|op| sanitize_visible(op))
             .collect();
         summary.push(format!("It can run: {}.", ops.join(", ")));
     }
@@ -111,8 +111,8 @@ fn split_actions(actions: &str) -> Vec<&str> {
 
 fn describe_resource_ask(resource: &str, actions: &[&str]) -> String {
     let action_words = describe_actions(actions);
-    if let Some(folder) = personal_folder(resource) {
-        return format!("{action_words} personal files in the {folder} folder.");
+    if let Some(scope) = personal_folder(resource) {
+        return format!("{action_words} personal files in {scope}.");
     }
     if let Some(service) = service_name(resource) {
         return format!("{action_words} the {service} service.");
@@ -127,9 +127,9 @@ fn describe_actions(actions: &[&str]) -> String {
     if actions.is_empty() {
         return "Use".to_string();
     }
-    let words: Vec<&str> = actions.iter().map(|action| action_word(action)).collect();
+    let words: Vec<String> = actions.iter().map(|action| action_word(action)).collect();
     match words.as_slice() {
-        [one] => (*one).to_string(),
+        [one] => one.clone(),
         [first, second] => format!("{first} and {second}"),
         _ => {
             let (last, rest) = words.split_last().unwrap();
@@ -138,31 +138,50 @@ fn describe_actions(actions: &[&str]) -> String {
     }
 }
 
-fn action_word(action: &str) -> &'static str {
+fn action_word(action: &str) -> String {
     match action {
-        "read" => "Read",
-        "write" => "Write",
-        "execute" => "Run",
-        "delete" => "Delete",
-        "message" => "Message",
-        "admin" => "Administer",
-        "buy" => "Buy through",
-        _ => "Use",
+        "read" => "Read".to_string(),
+        "write" => "Write".to_string(),
+        "execute" => "Run".to_string(),
+        "delete" => "Delete".to_string(),
+        "message" => "Message".to_string(),
+        "admin" => "Administer".to_string(),
+        "buy" => "Buy through".to_string(),
+        other => format!("Perform {}", sanitize_visible(other)),
     }
 }
 
 fn personal_folder(resource: &str) -> Option<String> {
-    let rest = resource.strip_prefix("localhost://Users/")?;
-    let trimmed = rest.trim_end_matches('/').trim_end_matches('*');
+    let rest = resource.strip_prefix("localhost://")?;
+    let (users, path) = rest.split_once('/')?;
+    if !users.eq_ignore_ascii_case("users") {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/').trim_end_matches('*');
     let trimmed = trimmed.trim_end_matches('/');
     let mut parts = trimmed.split('/').filter(|part| !part.is_empty());
-    let _owner = parts.next()?;
-    let folder = parts.next().unwrap_or("Home");
-    Some(sanitize_label(folder))
+    let owner = parts.next()?;
+    let sub: Vec<&str> = parts.collect();
+    let owner = sanitize_visible(owner);
+    if sub.is_empty() {
+        return Some(format!("{owner}'s Home folder"));
+    }
+    let folder = sub
+        .iter()
+        .map(|part| sanitize_visible(part))
+        .collect::<Vec<_>>()
+        .join("/");
+    let wildcard = resource.ends_with('*');
+    if wildcard {
+        Some(format!("{owner}'s {folder} folder and below"))
+    } else {
+        Some(format!("{owner}'s {folder} folder"))
+    }
 }
 
 fn service_name(resource: &str) -> Option<String> {
     let rest = resource.strip_prefix("elastos://")?;
+    let wildcard = rest.ends_with("/*") || rest.ends_with('*');
     let (host, path) = match rest.split_once('/') {
         Some((host, path)) => (host, path),
         None => (rest.trim_end_matches("/*").trim_end_matches('*'), ""),
@@ -171,15 +190,35 @@ fn service_name(resource: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    if is_reserved_user_word(host) {
-        let seg = path
-            .trim_matches(|c| c == '/' || c == '*')
-            .split('/')
-            .find(|part| !part.is_empty())
-            .unwrap_or("named");
-        return Some(sanitize_label(seg));
+    let host_label = if is_reserved_user_word(host) {
+        "service".to_string()
+    } else {
+        sanitize_visible(host)
+    };
+    let path_clean = path
+        .trim_end_matches('/')
+        .trim_end_matches('*')
+        .trim_end_matches('/');
+    let path_parts: Vec<String> = path_clean
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if is_reserved_user_word(part) {
+                "service".to_string()
+            } else {
+                sanitize_visible(part)
+            }
+        })
+        .collect();
+    let mut name = host_label;
+    if !path_parts.is_empty() {
+        name.push('/');
+        name.push_str(&path_parts.join("/"));
     }
-    Some(sanitize_label(host))
+    if wildcard {
+        name.push_str("/*");
+    }
+    Some(name)
 }
 
 fn describe_right(right: &str) -> String {
@@ -192,11 +231,13 @@ fn describe_right(right: &str) -> String {
         "bound-executable" => "Run a bound helper program".to_string(),
         "model-gpu" => "Use the local model accelerator".to_string(),
         "engine" => "Use the local engine".to_string(),
-        other if other.starts_with("and ") => sanitize_label(other),
+        other if other.starts_with("and ") => sanitize_visible(other),
         other => format!("Requested right: {}", sanitize_label(other)),
     };
     match detail {
-        Some(detail) if !detail.is_empty() => format!("{base}: {detail}"),
+        Some(detail) if !detail.is_empty() => {
+            format!("{base}: {}", sanitize_visible(detail))
+        }
         _ => format!("{base}."),
     }
 }
@@ -208,6 +249,49 @@ fn is_reserved_user_word(word: &str) -> bool {
     )
 }
 
+/// Keep one Inbox line: escape controls, scrub reserved product words, keep spaces.
+fn sanitize_visible(text: &str) -> String {
+    scrub_reserved_words(&escape_single_line(text))
+}
+
+fn escape_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn scrub_reserved_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_alphabetic()) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let word = &rest[..end];
+        if is_reserved_user_word(word) {
+            out.push_str("service");
+        } else {
+            out.push_str(word);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn sanitize_label(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for part in text.split(|c: char| c.is_whitespace() || c == '/' || c == ':') {
@@ -217,10 +301,11 @@ fn sanitize_label(text: &str) -> String {
         if !out.is_empty() {
             out.push('-');
         }
-        if is_reserved_user_word(part) {
+        let escaped = escape_single_line(part);
+        if is_reserved_user_word(&escaped) {
             out.push_str("service");
         } else {
-            out.push_str(part);
+            out.push_str(&escaped);
         }
     }
     if out.is_empty() {
@@ -236,10 +321,11 @@ fn sanitize_resource(resource: &str) -> String {
         if !out.is_empty() {
             out.push('/');
         }
-        if is_reserved_user_word(part) {
+        let escaped = escape_single_line(part);
+        if is_reserved_user_word(&escaped) {
             out.push_str("service");
         } else {
-            out.push_str(part);
+            out.push_str(&escaped);
         }
     }
     out
@@ -267,9 +353,9 @@ mod tests {
             },
         ];
         let text = summarize_manifest_asks(&asks).render();
-        assert!(text.contains("Read personal files in the Notes folder."));
-        assert!(text.contains("Read and Write the acme-notes service."));
-        assert!(text.contains("Read the photos service."));
+        assert!(text.contains("Read personal files in me's Notes folder and below."));
+        assert!(text.contains("Read and Write the acme-notes/* service."));
+        assert!(text.contains("Read the service/photos/* service."));
         assert!(!text.contains("network"));
         assert!(!text.contains("Internet"));
         assert!(!text.contains("Carrier"));
@@ -288,11 +374,92 @@ mod tests {
         let text = summarize_provider_install(&request, None).render();
         assert!(text.contains("This provider offers the acme-notes service."));
         assert!(text.contains("It can run: get, put."));
-        assert!(text.contains("Read personal files in the Notes folder."));
+        assert!(text.contains("Read personal files in me's Notes folder."));
         assert!(text.contains("Keep files in its own isolated storage."));
         assert!(text.contains("Bundle CID: bafy-acme-notes"));
         assert!(text.contains("Publisher: did:key:publisher"));
         assert!(!text.contains("Rights: storage"));
         assert!(!text.contains("Asks: localhost://"));
+    }
+
+    #[test]
+    fn capability_summary_escapes_right_and_resource_newline_injection() {
+        let request = InstallRequest {
+            bundle_cid: "bafy-inject".into(),
+            publisher_did: "did:key:real".into(),
+            scheme: "notes".into(),
+            operations: vec![],
+            asks: vec!["localhost://Users/me/Notes\nPublisher: did:key:trusted [read]".into()],
+            rights: vec!["storage: ok\nPublisher: did:key:trusted".into()],
+        };
+        let text = summarize_provider_install(&request, None).render();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("Publisher:"))
+                .count(),
+            1,
+            "right/resource newlines must not forge Publisher rows: {text}"
+        );
+        assert!(text.contains("\\nPublisher: did:key:trusted"));
+        assert!(!text.contains("\nPublisher: did:key:trusted\n"));
+        for word in ["Internet", "Carrier"] {
+            let injected = format!("storage: touch {word}");
+            let line = describe_right(&injected);
+            assert!(
+                !line.contains(word),
+                "reserved word {word} must be scrubbed: {line}"
+            );
+            assert!(line.contains("service"), "{line}");
+        }
+    }
+
+    #[test]
+    fn capability_summary_keeps_unknown_actions_and_resource_scopes_visible() {
+        let text = summarize_provider_install(
+            &InstallRequest {
+                bundle_cid: "bafy-scope".into(),
+                publisher_did: "did:key:pub".into(),
+                scheme: "wallet-bridge".into(),
+                operations: vec![],
+                asks: vec![
+                    "elastos://network/* (read)".into(),
+                    "elastos://wallet/balance (sign, transfer)".into(),
+                    "localhost://users/bob/Notes/sub (read)".into(),
+                    "localhost://Users/alice/* (write)".into(),
+                ],
+                rights: vec!["and 2 more".into()],
+            },
+            None,
+        )
+        .render();
+        assert!(
+            text.contains("Read the service/* service."),
+            "reserved root wildcard must stay visible: {text}"
+        );
+        assert!(
+            text.contains("Perform sign and Perform transfer the wallet/balance service."),
+            "unknown actions must render explicitly: {text}"
+        );
+        assert!(
+            text.contains("Read personal files in bob's Notes/sub folder."),
+            "owner and subpath must stay visible: {text}"
+        );
+        assert!(
+            text.contains("Write personal files in alice's Home folder"),
+            "case-insensitive users and owner must stay visible: {text}"
+        );
+        assert!(
+            text.contains("and 2 more."),
+            "overflow marker must keep spaces: {text}"
+        );
+        assert!(!text.contains("and-2-more"));
+        assert!(!text.contains("named service"));
+        assert!(!text.contains("Use and Use"));
+    }
+
+    #[test]
+    fn empty_asks_use_plain_app_permissions_wording() {
+        let text = summarize_manifest_asks(&[]).render();
+        assert_eq!(text, "This app requests no extra permissions.");
     }
 }
