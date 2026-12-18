@@ -198,7 +198,7 @@ impl TokenConstraints {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityToken {
     // === VERSIONING (future-proofing) ===
-    /// Token format version (start at 1)
+    /// Token format version. 2 signs `principal_did`. Version 1 is refused.
     pub(crate) version: u8,
 
     // === CORE IDENTITY ===
@@ -207,6 +207,10 @@ pub struct CapabilityToken {
 
     /// Who can use this token (capsule ID)
     pub(crate) capsule: String,
+
+    /// Principal this grant binds. Written on every token so later fields stay aligned.
+    #[serde(default)]
+    pub(crate) principal_did: Option<String>,
 
     /// Ed25519 pubkey of issuer (for multi-key future)
     pub(crate) issuer: [u8; 32],
@@ -257,9 +261,21 @@ mod signature_serde {
     }
 }
 
+/// Fields of [`CapabilityToken::new_for_principal`]. One value keeps the argument list short.
+pub struct CapabilityTokenParts {
+    pub capsule: String,
+    pub principal_did: Option<String>,
+    pub issuer: [u8; 32],
+    pub resource: ResourceId,
+    pub action: Action,
+    pub constraints: TokenConstraints,
+    pub issued_at: SecureTimestamp,
+    pub expiry: Option<SecureTimestamp>,
+}
+
 impl CapabilityToken {
-    /// Current token format version
-    pub const CURRENT_VERSION: u8 = 1;
+    /// Current token format version. 2 covers `principal_did` in the signature.
+    pub const CURRENT_VERSION: u8 = 2;
 
     /// Create a new unsigned token (signature will be zeroed)
     pub fn new(
@@ -271,16 +287,30 @@ impl CapabilityToken {
         issued_at: SecureTimestamp,
         expiry: Option<SecureTimestamp>,
     ) -> Self {
-        Self {
-            version: Self::CURRENT_VERSION,
-            id: TokenId::new(),
+        Self::new_for_principal(CapabilityTokenParts {
             capsule,
+            principal_did: None,
             issuer,
             resource,
             action,
             constraints,
             issued_at,
             expiry,
+        })
+    }
+
+    pub fn new_for_principal(parts: CapabilityTokenParts) -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            id: TokenId::new(),
+            capsule: parts.capsule,
+            principal_did: parts.principal_did,
+            issuer: parts.issuer,
+            resource: parts.resource,
+            action: parts.action,
+            constraints: parts.constraints,
+            issued_at: parts.issued_at,
+            expiry: parts.expiry,
             signature: [0u8; 64],
         }
     }
@@ -295,6 +325,9 @@ impl CapabilityToken {
     }
     pub fn capsule(&self) -> &str {
         &self.capsule
+    }
+    pub fn principal_did(&self) -> Option<&str> {
+        self.principal_did.as_deref()
     }
     pub fn issuer(&self) -> &[u8; 32] {
         &self.issuer
@@ -335,6 +368,16 @@ impl CapabilityToken {
         // Capsule (variable-length: length-prefix)
         hasher.update((self.capsule.len() as u64).to_le_bytes());
         hasher.update(self.capsule.as_bytes());
+
+        // None is [0]. Some is [1], an 8-byte little-endian length, then the bytes.
+        match &self.principal_did {
+            None => hasher.update([0u8]),
+            Some(did) => {
+                hasher.update([1u8]);
+                hasher.update((did.len() as u64).to_le_bytes());
+                hasher.update(did.as_bytes());
+            }
+        }
 
         // Issuer (fixed-length, no prefix needed)
         hasher.update(self.issuer);
