@@ -39,10 +39,10 @@ impl std::fmt::Display for AccessDenial {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotConfigured => formatter.write_str(
-                "this Runtime has no rights check configured, so a paid capsule does not start",
+                "this Home has no rights check configured, so a paid app does not start",
             ),
             Self::PrincipalRequired => {
-                formatter.write_str("a paid capsule starts only for a signed-in person")
+                formatter.write_str("a paid app starts only for a signed-in person")
             }
             Self::NoVerifiedWallet => formatter
                 .write_str("no verified wallet on this Home can be checked for this paid item"),
@@ -112,6 +112,14 @@ mod tests {
 
     #[test]
     fn denial_text_stays_plain() {
+        assert_eq!(
+            AccessDenial::NotConfigured.to_string(),
+            "this Home has no rights check configured, so a paid app does not start"
+        );
+        assert_eq!(
+            AccessDenial::PrincipalRequired.to_string(),
+            "a paid app starts only for a signed-in person"
+        );
         let samples = [
             AccessDenial::NotConfigured,
             AccessDenial::PrincipalRequired,

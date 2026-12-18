@@ -2557,13 +2557,19 @@ fn vm_host_tools_refuse_debugfs_validator_fixed_path_plant() {
     assert!(std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err());
 }
 
-/// Production text of one crate file, with test items, comments and strings
-/// removed. A file this unit has not added yet is empty, so the parent fails
-/// on the gateway imports rather than on a missing path.
-fn mit_core_production(file: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+/// Path of one crate file, relative to the `elastos/crates` directory.
+fn mit_core_path(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join(file);
+        .join(file)
+}
+
+/// Production text of one crate file, with test items, comments and strings
+/// removed. A missing file is empty so the token check can run first. The
+/// parent has no access gate file and fails on the gateway imports. The test
+/// asserts every listed path exists only after that token check.
+fn mit_core_production(file: &str) -> String {
+    let path = mit_core_path(file);
     if !path.is_file() {
         return String::new();
     }
@@ -2604,11 +2610,10 @@ fn mit_core_names_no_product_rights_adapter() {
         hits.is_empty(),
         "MIT core production code names a product rights adapter: {hits:?}"
     );
-    let gate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("elastos-server/src/access_gate.rs");
-    assert!(
-        gate.is_file(),
-        "the neutral access gate file is part of the MIT core seam"
-    );
+    for file in files {
+        assert!(
+            mit_core_path(file).is_file(),
+            "{file} is part of the MIT core list"
+        );
+    }
 }
