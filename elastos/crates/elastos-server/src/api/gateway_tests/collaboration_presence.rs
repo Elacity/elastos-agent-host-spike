@@ -279,6 +279,8 @@ async fn configured_room_poll_renders_signed_profile_names_only() {
     install_signed_profile(dir.path(), &authority, "Owner Signed");
     let now = crate::auth::now_ts();
     let app = gateway_router(state);
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(dir.path(), &["chat-room"]);
 
     let launch = app
         .clone()
@@ -441,6 +443,11 @@ async fn home_summary_ignores_legacy_people_contacts_without_profile_store() {
         }),
     );
     let app = gateway_router(state);
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        local_dir.path(),
+        &["inbox"],
+    );
     let summary_request = || {
         test_browser_request("localhost:61180", "http://localhost:61180")
             .uri("/api/apps/home/summary")

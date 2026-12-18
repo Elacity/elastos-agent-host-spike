@@ -32,17 +32,23 @@ for binary in "$localhost" "$object" "$chain"; do
 done
 
 log="$(mktemp)"
-set +e
+trap 'rm -f "$log"' EXIT
+limit=180s
 (
   cd "$root/elastos"
   export ELASTOS_MUSL_HELPER_FENCE=1 ELASTOS_MUSL_LOCALHOST="$localhost"
   export ELASTOS_MUSL_OBJECT="$object" ELASTOS_MUSL_CHAIN="$chain"
+  # Cargo builds the host test here. Time only its execution, including
+  # synchronous launch and reap calls that a Tokio timer cannot interrupt.
+  host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
+  export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
+  echo "musl helper fence: building host test ($limit execution limit)"
   cargo test --locked -p elastos-server --lib -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
-) >"$log" 2>&1
-status=$?
-set -e
-cat "$log"
-if [ "$status" -ne 0 ]; then
+) 2>&1 | tee "$log" || {
+  status=$?
+  if [ "$status" -eq 124 ]; then
+    echo "musl helper fence: $target test timed out after $limit" >&2
+  fi
   exit "$status"
-fi
+}
 grep -q "musl helper fence: started" "$log"
