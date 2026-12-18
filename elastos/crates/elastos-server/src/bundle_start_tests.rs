@@ -11273,7 +11273,16 @@ async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_instal
     let token = crate::api::gateway::test_app_token(&data, "home", grant)?;
     let install = |body| post_notes_install(&router, &token, body);
     let (status, body) = install(serde_json::json!({"cid": &wide})).await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let refused: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        refused,
+        serde_json::json!({
+            "code": "app_update_pending",
+            "error": "Review the new app permissions in Inbox."
+        }),
+        "{body}"
+    );
     assert_eq!(notes_summary(&data)["active_cid"], current);
     assert_eq!(notes_summary(&data)["version"], "0.1.0");
     assert_eq!(notes_summary(&data)["update_pending"], true);
@@ -11307,7 +11316,9 @@ async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_instal
     assert_eq!(notes_summary(&data)["version"], "0.2.0");
     let wider = stage_notes(&home, &publisher, "0.3.0", &["read", "write", "execute"]).await;
     let (status, body) = install(serde_json::json!({"cid": &wider})).await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let refused: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(refused["code"], "app_update_pending", "{body}");
     assert_eq!(notes_summary(&data)["active_cid"], wide);
     assert_eq!(notes_summary(&data)["update_pending"], true);
     let (status, body) =
@@ -12111,8 +12122,16 @@ async fn notes_request(
     let request = Request::builder()
         .method(if body.is_null() { "GET" } else { "POST" })
         .uri(uri)
-        .header("host", "localhost")
-        .header("origin", "null")
+        .header("host", "localhost");
+    let request = if actor == "home" {
+        request
+            .header("origin", "http://localhost")
+            .header("sec-fetch-site", "same-origin")
+            .header("referer", "http://localhost/home/")
+    } else {
+        request.header("origin", "null")
+    };
+    let request = request
         .header("x-elastos-home-token", token)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))?;
@@ -12247,5 +12266,279 @@ async fn home_launches_only_the_active_installed_app() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "bundle_revoked");
     assert_eq!(body["message"], "Revoked by publisher: Withdrawn");
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) async fn stage_wallet_app_update(data: &Path) -> anyhow::Result<(String, String)> {
+    let publisher = key(153);
+    let home = Home::trusting(&[&publisher]).await;
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let wide = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
+    fs::rename(home.data().join("capsules"), data.join("capsules"))?;
+    write_approved_publishers_config(data, &[&publisher]);
+    Ok((old, wide))
+}
+
+#[cfg(unix)]
+async fn launch_notes(
+    router: &axum::Router,
+    data: &Path,
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+    notes_request(
+        router,
+        data,
+        "home",
+        "/api/apps/home/launch",
+        serde_json::json!({"target":"notes-app"}),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_reports_revocation() -> anyhow::Result<()> {
+    let publisher = key(154);
+    let server = ServerHome::trusting(&publisher).await;
+    let home = Home {
+        runtime: server.bridge.runtime,
+        dir: Arc::new(server.bridge.dir),
+        calls: Default::default(),
+    };
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &cid).await?;
+    let (status, body) = APP_RUNTIME
+        .scope(
+            (server.app, server.shell_token),
+            launch_notes(&router, &data),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["launch_status"], "launched", "{body}");
+    let id = body["capsule_id"].as_str().unwrap();
+    wait_capsule_running(&home.runtime, id).await;
+    assert_eq!(
+        home.runtime
+            .get_capsule(id)
+            .await
+            .unwrap()
+            .bundle_cid
+            .as_ref(),
+        Some(&cid)
+    );
+    home.runtime.stop_capsule_by_id(id).await?;
+    record_revocations(&data, &[withdrawal(&publisher, &cid)])?;
+    let (status, body) = launch_notes(&router, &data).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "bundle_revoked", "{body}");
+    assert_eq!(body["error"], "Revoked by publisher: Withdrawn");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_ambiguous_app_name() -> anyhow::Result<()> {
+    let (one, two) = (key(155), key(156));
+    let home = Home::trusting(&[&one, &two]).await;
+    let data = home.data();
+    let first = stage_notes(&home, &one, "0.1.0", &["read"]).await;
+    let other = stage_notes(&home, &two, "0.2.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&one, &two]);
+    let router = notes_gateway(&data, &first).await?;
+    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &other).await?;
+    let (status, body) = launch_notes(&router, &data).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"code":"app_name_conflict","error":"More than one app has this name."})
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launches_installed_app_over_managed_runtime_http() -> anyhow::Result<()> {
+    use crate::api::gateway::{
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
+    };
+    use crate::runtime_control::{
+        home_runtime_coord_path, write_runtime_coords, RuntimeCoords, RUNTIME_KIND_MANAGED_HOME,
+    };
+    use std::time::Duration;
+    const CHILD: &str = "ELASTOS_TEST_NOTES_RUNTIME";
+    let publisher = key(157);
+    if std::env::var_os(CHILD).is_some() {
+        let parent =
+            PathBuf::from(std::env::var_os(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bridge = RealBridge::trusting(&[&publisher]).await;
+        let coords = RuntimeCoords {
+            api_url: format!("http://{}", listener.local_addr()?),
+            attach_secret: crate::auth::random_secret_hex(),
+            pid: std::process::id(),
+            runtime_kind: RUNTIME_KIND_MANAGED_HOME.into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: String::new(),
+            home_url: String::new(),
+        };
+        let app = crate::api::server::tests::test_server(
+            bridge.runtime.clone(),
+            Arc::new(SessionRegistry::new(
+                bridge.capabilities.audit_log().clone(),
+            )),
+            bridge.capabilities.clone(),
+            bridge.store.clone(),
+            bridge.pending.clone(),
+            Some(bridge.data()),
+            Some(coords.attach_secret.clone()),
+        );
+        // Own startup while Home waits for the child's health and attach checks.
+        let marker = parent.join("managed-runtime-start.lock");
+        fs::File::create_new(&marker)?;
+        write_runtime_coords(&home_runtime_coord_path(&parent), &coords)?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+        return Ok(());
+    }
+
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &cid).await?;
+    let config = data.join("config.toml");
+    fs::write(
+        &config,
+        format!("dev_mode = true\n{}", fs::read_to_string(&config)?),
+    )?;
+    let (_, did) = elastos_identity::load_or_create_did(&data)?;
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "bundle_start_tests::home_launches_installed_app_over_managed_runtime_http",
+        ])
+        .env(CHILD, "1")
+        .env(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, &data)
+        .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, did)
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !home_runtime_coord_path(&data).exists() {
+            anyhow::ensure!(child.try_wait()?.is_none(), "Runtime exited before startup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (status, body) = launch_notes(&router, &data).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["launch_status"], "launched", "{body}");
+        let id = body["capsule_id"].as_str().unwrap();
+        let stopped =
+            crate::api::gateway::record_home_revocations(&data, &[withdrawal(&publisher, &cid)])
+                .await?;
+        assert_eq!(stopped, [id]);
+        fs::remove_file(data.join("managed-runtime-start.lock"))?;
+        anyhow::ensure!(
+            child.wait().await?.success(),
+            "Runtime did not exit cleanly"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let (status, body) = launch_notes(&router, &data).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "bundle_revoked", "{body}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_refresh_refuses_a_base_key_home_has_not_approved() -> anyhow::Result<()> {
+    use crate::app_catalog::{publish_catalog_app, verify_catalog_envelope};
+    use crate::app_catalog_sync::refresh_publisher_catalog;
+    let remote = tempfile::tempdir()?;
+    let publisher = crate::publisher_key::open_publisher_key(remote.path())?;
+    let signing = publisher.signing_key();
+    let home = Home::trusting(&[signing]).await;
+    let data = home.data();
+    {
+        let verifier = home.runtime.signature_verifier().await;
+        let approved = verifier
+            .approved_publishers()
+            .iter()
+            .any(|row| row.did == publisher.did() && row.approved_at != 0);
+        assert!(
+            verifier.trusts(&signing.verifying_key()),
+            "a base key is trusted by the verifier"
+        );
+        assert!(!approved, "the base key is not a Home-approved publisher");
+    }
+    let cid = stage_notes(&home, signing, "0.1.0", &["read"]).await;
+    let catalog = publish_catalog_app(remote.path(), &home.dir.path().join("source/0.1.0"))?;
+    assert_eq!(catalog.publisher_did, publisher.did());
+    assert_eq!(catalog.entries[0].bundle_cid, cid);
+    let bytes = fs::read(
+        elastos_common::localhost::publisher_root_path(remote.path()).join("app-catalog.json"),
+    )?;
+    assert_eq!(
+        verify_catalog_envelope(&bytes)?.publisher_did,
+        publisher.did()
+    );
+    let source = catalog_source(&data, publisher.did())?;
+    let refused = CATALOG_LOOPBACK
+        .scope(
+            remote.path().to_owned(),
+            refresh_publisher_catalog(&home.runtime, &data, publisher.did(), &source),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "Unapproved publisher");
+    assert!(!data
+        .join("ElastOS/System/Auth/publisher-catalog-cursors.json")
+        .exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_refresh_cannot_approve_wider_app_permissions() -> anyhow::Result<()> {
+    use serde_json::json;
+    let remote = tempfile::tempdir()?;
+    let publisher = crate::publisher_key::open_publisher_key(remote.path())?;
+    let key = publisher.signing_key();
+    let home = Home::trusting(&[key]).await;
+    let data = home.data();
+    let old = stage_notes(&home, key, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[key]);
+    let router = notes_gateway(&data, &old).await?;
+    catalog_source(&data, publisher.did())?;
+    let wide = stage_notes(&home, key, "0.2.0", &["read", "write"]).await;
+    crate::app_catalog::publish_catalog_app(remote.path(), &home.dir.path().join("source/0.2.0"))?;
+    let refresh = |body| {
+        CATALOG_LOOPBACK.scope(
+            remote.path().to_owned(),
+            notes_request(&router, &data, "home", "/api/home/catalog/refresh", body),
+        )
+    };
+    let mut body = json!({"publisher_did":publisher.did(), "source":"publisher"});
+    let (status, result) = refresh(body.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    body["approve_pending"] = true.into();
+    assert_eq!(refresh(body).await?.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let install = json!({"cid":wide, "approve_pending":true});
+    let (status, _) =
+        notes_request(&router, &data, "home", "/api/home/apps/install", install).await?;
+    let app = crate::app_install::list_installed_apps(&data)?.remove(0);
+    assert_eq!(app.active_cid, old);
+    assert_eq!(app.pending_update.unwrap().cid, wide);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }

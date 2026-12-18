@@ -138,13 +138,17 @@ pub(super) async fn home_launch(
         let mut apps = catalog
             .capsules
             .iter()
-            .filter(|row| row.active_cid.is_some());
-        if let Some(row) = apps.find(|row| row.name == target) {
+            .filter(|row| row.active_cid.is_some() && row.name == target);
+        if let Some(row) = apps.next() {
             if !row.launchable {
-                let mut body = serde_json::json!({"error":row.description});
-                if row.revoked == Some(true) {
-                    body["code"] = serde_json::json!("bundle_revoked");
-                }
+                let body = if row.revoked == Some(true) && apps.next().is_none() {
+                    serde_json::json!({"code":"bundle_revoked", "error":row.description})
+                } else {
+                    serde_json::json!({
+                        "code": "app_name_conflict",
+                        "error": "More than one app has this name."
+                    })
+                };
                 return Err((StatusCode::FORBIDDEN, Json(body)));
             }
             active_cid = row.active_cid.clone();
@@ -659,10 +663,13 @@ pub(super) async fn launch_runtime_backed_home_target(
             send_runtime_capsule_launch(data_dir, request).await
         }
         .await;
-        return Some(result.unwrap_or_else(|_| GatewayRuntimeLaunchOutcome {
-            status: "failed".into(),
-            capsule_id: None,
-            detail: Some("Runtime could not start this app.".into()),
+        return Some(result.unwrap_or_else(|error| {
+            tracing::warn!(app = target, %error, "Runtime could not start the installed app");
+            GatewayRuntimeLaunchOutcome {
+                status: "failed".into(),
+                capsule_id: None,
+                detail: Some("Runtime could not start this app.".into()),
+            }
         }));
     }
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
@@ -832,14 +839,15 @@ fn runtime_launch_response(
     text: &str,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     if status == StatusCode::FORBIDDEN {
-        if let Ok(error) = serde_json::from_str::<serde_json::Value>(text) {
-            if error["code"] == "bundle_revoked" {
-                return Ok(GatewayRuntimeLaunchOutcome {
-                    status: "bundle_revoked".into(),
-                    capsule_id: None,
-                    detail: error["error"].as_str().map(str::to_owned),
-                });
-            }
+        if let Some(error) = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .filter(|error| error["code"] == "bundle_revoked")
+        {
+            return Ok(GatewayRuntimeLaunchOutcome {
+                status: "bundle_revoked".into(),
+                capsule_id: None,
+                detail: error["error"].as_str().map(str::to_owned),
+            });
         }
     }
     if !status.is_success() {
@@ -2725,6 +2733,50 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_runtime_refusal_keeps_http_cause() {
+        let error = runtime_launch_response(StatusCode::FORBIDDEN, "Home is unavailable.")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "runtime launch failed (403 Forbidden): Home is unavailable."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_app_launch_logs_runtime_refusal() {
+        use super::super::gateway_tests::r8d_passkey_rows::passkey_person;
+        let person = passkey_person(HOME_CAPSULE_ID);
+        let runtime = axum::Router::new().route(
+            "/api/capsules",
+            axum::routing::post(|| async {
+                (StatusCode::FORBIDDEN, "Select an active app in Home.")
+            }),
+        );
+        let (warnings, _guard) = capture_launch_warnings();
+        let result = crate::bundle_start_tests::APP_RUNTIME
+            .scope(
+                (runtime, "test".into()),
+                launch_runtime_backed_home_target(
+                    person.parent.path(),
+                    "notes-app",
+                    &person.ctx,
+                    None,
+                    Some("test-cid"),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status, "failed");
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("403 Forbidden") && log.contains("Select an active app in Home."),
+            "{log}"
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

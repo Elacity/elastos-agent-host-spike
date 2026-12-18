@@ -907,6 +907,15 @@ async fn install_home_app(
     }
     .await;
     match result {
+        // The ledger kept the active version. Only Inbox can approve the new asks.
+        Ok(record) if record.active_cid != request.cid => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "app_update_pending",
+                "error": "Review the new app permissions in Inbox."
+            })),
+        )
+            .into_response(),
         Ok(record) => Json(record).into_response(),
         Err(error) => {
             let reason = error

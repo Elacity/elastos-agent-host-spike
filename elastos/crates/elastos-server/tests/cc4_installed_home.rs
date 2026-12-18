@@ -476,7 +476,22 @@ fn owner_token(dir: &Path, app: &str) -> Result<String> {
         .context("owner session did not mint a Home token")
 }
 
+fn owner_only_directories(root: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(root)? {
+        owner_only_directories(&entry?.path())?;
+    }
+    Ok(())
+}
+
 async fn save_protected_draft(origin: &str, dir: &Path) -> Result<impl Fn(&Path) -> Result<()>> {
+    // Profile protection refuses a data root other accounts can read.
+    // create_dir_all follows umask, so the fixture makes the tree owner-only.
+    owner_only_directories(dir)?;
     // The owner's first Profile save activates root protection in the gateway.
     let response = elastos_server::tls_provider::reqwest_client_builder()
         .no_proxy()
