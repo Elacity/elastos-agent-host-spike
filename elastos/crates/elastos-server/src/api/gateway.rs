@@ -2134,11 +2134,40 @@ pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> a
     anyhow::anyhow!("Nothing ran. {next}")
 }
 
+fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
+    use crate::bundle_admission::BundleRefusal;
+    let mut chain = err.chain();
+    let refusal = chain.find_map(|cause| cause.downcast_ref::<BundleRefusal>())?;
+    let mut cause = refusal;
+    while let BundleRefusal::Requirement { refusal, .. } = cause {
+        cause = refusal;
+    }
+    let code = refusal.code();
+    let (status, message) = match cause {
+        BundleRefusal::Revoked { reason, .. } => (
+            StatusCode::FORBIDDEN,
+            format!("Revoked by publisher: {reason}"),
+        ),
+        BundleRefusal::Store(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "App update could not be verified; the Runtime log has the cause.".into(),
+        ),
+        _ => (
+            StatusCode::FORBIDDEN,
+            format!("This app update cannot be approved by this Home ({code})."),
+        ),
+    };
+    Some((status, message).into_response())
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
     if let Some(response) = protected_record_kept_elsewhere_response(&err) {
+        return response;
+    }
+    if let Some(response) = bundle_refusal_inbox_response(&err) {
         return response;
     }
     let profile_required = gateway_home_system::profile_required_message(&err);

@@ -12127,3 +12127,122 @@ async fn catalog_refresh_cannot_approve_wider_app_permissions() -> anyhow::Resul
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyhow::Result<()> {
+    let publisher = key(158);
+    let server = ServerHome::trusting(&publisher).await;
+    let home = Home {
+        runtime: server.bridge.runtime,
+        dir: Arc::new(server.bridge.dir),
+        calls: Default::default(),
+    };
+    let data = home.data();
+    let notes = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let shadow = home
+        .staged(
+            "shadow-home-gui",
+            &v2_manifest("home-gui", serde_json::json!([])),
+            &bytes,
+            &publisher,
+        )
+        .await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &notes).await?;
+    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &shadow).await?;
+    let catalog = crate::api::gateway::capsule_catalog_snapshot(&data);
+    let rows: Vec<_> = catalog["capsules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["name"] == "home-gui")
+        .collect();
+    assert_eq!(rows.len(), 2, "{catalog}");
+    assert_eq!(rows[0]["active_cid"], shadow);
+    assert_eq!(rows[0]["launchable"], false);
+    assert!(rows[1].get("active_cid").is_none());
+    let (status, body) = APP_RUNTIME
+        .scope((server.app, server.shell_token), open_notes(&router, &data))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["output"]["capsule_id"].as_str().unwrap();
+    wait_capsule_running(&home.runtime, id).await;
+    let running = home.runtime.get_capsule(id).await.unwrap();
+    assert_eq!(running.bundle_cid.as_ref(), Some(&notes));
+    home.runtime.stop_capsule_by_id(id).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inbox_app_update_reports_revocation_and_admission_causes() -> anyhow::Result<()> {
+    let (publisher, other) = (key(159), key(160));
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let wide = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &old).await?;
+    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &wide).await?;
+    let approve = || {
+        notes_request(
+            &router,
+            &data,
+            "inbox",
+            "/api/apps/inbox/actions",
+            serde_json::json!({ "action_id": format!("app-update-approve:{wide}") }),
+        )
+    };
+
+    record_revocations(&data, &[withdrawal(&publisher, &wide)])?;
+    let (status, body) = approve().await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "Revoked by publisher: Withdrawn");
+    assert_eq!(notes_summary(&data)["active_cid"], old);
+
+    let revocations = data.join("ElastOS/System/Auth/bundle-revocations.json");
+    fs::write(&revocations, b"{")?;
+    let (status, body) = approve().await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body,
+        "App update could not be verified; the Runtime log has the cause."
+    );
+    assert_eq!(
+        crate::app_install::list_installed_apps(&data)?[0].active_cid,
+        old
+    );
+
+    fs::remove_file(&revocations)?;
+    write_approved_publishers_config(&data, &[&other]);
+    let (status, body) = approve().await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body,
+        "This app update cannot be approved by this Home (bundle_signature_not_accepted)."
+    );
+    assert_eq!(notes_summary(&data)["active_cid"], old);
+
+    write_approved_publishers_config(&data, &[&publisher]);
+    let (status, body) = notes_request(
+        &router,
+        &data,
+        "inbox",
+        "/api/apps/inbox/actions",
+        serde_json::json!({ "action_id": format!("app-update-deny:{wide}") }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = approve().await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body,
+        "Review the current app update. The request changed before Inbox approval."
+    );
+    assert_eq!(notes_summary(&data)["active_cid"], old);
+    Ok(())
+}

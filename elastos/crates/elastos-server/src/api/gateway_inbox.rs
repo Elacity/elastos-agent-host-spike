@@ -810,6 +810,29 @@ fn deny_app_update(dir: &FsPath, cid: &str) -> anyhow::Result<()> {
     )
 }
 
+fn app_update_approval_error(cid: &str, error: anyhow::Error) -> anyhow::Error {
+    const CHANGED: &str =
+        "Review the current app update. The request changed before Inbox approval.";
+    if error
+        .downcast_ref::<crate::bundle_admission::BundleRefusal>()
+        .is_some()
+    {
+        tracing::warn!(%error, cid, "App update approval refused");
+        return error;
+    }
+    if matches!(
+        error.to_string().as_str(),
+        "Cannot downgrade an installed app"
+            | "This version already has an active bundle"
+            | "Pending app update changed"
+            | "This app has no pending update"
+    ) {
+        return error.context(CHANGED);
+    }
+    tracing::warn!(%error, cid, "App update approval failed");
+    error
+}
+
 async fn dispatch_inbox_action(
     state: &GatewayState,
     launch: &RequiredHomeLaunchToken,
@@ -877,7 +900,7 @@ async fn dispatch_inbox_action(
         provider_install_owner(&state.data_dir, launch)?;
         crate::app_install::approve_pending_app_update(&runtime, &dir, cid)
             .await
-            .context("Review the current app update. The request changed before Inbox approval.")?;
+            .map_err(|error| app_update_approval_error(cid, error))?;
         return Ok("App updated.".into());
     }
     #[cfg(unix)]

@@ -520,7 +520,8 @@ fn resolve_capsule_affordance(
     let capsule = catalog
         .capsules
         .iter()
-        .find(|candidate| candidate.name == capsule_name)
+        .filter(|candidate| candidate.name == capsule_name)
+        .min_by_key(|candidate| candidate.active_cid.is_some())
         .ok_or_else(|| anyhow::anyhow!("capsule not found: {}", capsule_name))?;
     let interface = capsule
         .interfaces
