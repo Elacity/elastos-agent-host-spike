@@ -18,18 +18,6 @@ MAX_BINARY_BYTES = 2 * 1024 * 1024 * 1024
 BINARY_CHUNK = 1024 * 1024
 ROLE = re.compile(r"[a-z0-9_]{1,32}")
 PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-# Cargo's dev profile keeps overflow checks and debug assertions when
-# profile.dev sets debug = false, so the binary has no DWARF to consult.
-# Those compiler strings are in a dev build and absent from a release build.
-DEBUG_MARKERS = (
-    b"ELASTOS_HOME_LOW_SPACE_FAULT",
-    b"ELASTOS_MODEL_PROVIDER_TEST_FREE_MEMORY",
-    b"attempt to add with overflow",
-    b"attempt to subtract with overflow",
-    b"attempt to multiply with overflow",
-    b"attempt to negate with overflow",
-    b"unsafe precondition(s) violated",
-)
 _LIB = None
 
 
@@ -291,17 +279,6 @@ def _read_bounded(descriptor, size, chunk_size):
         yield chunk
 
 
-def _contains_debug_marker(descriptor, size, chunk_size):
-    overlap = max(len(marker) for marker in DEBUG_MARKERS) - 1
-    previous = b""
-    for chunk in _read_bounded(descriptor, size, chunk_size):
-        window = previous + chunk
-        if any(marker in window for marker in DEBUG_MARKERS):
-            return True
-        previous = window[-overlap:] if overlap else b""
-    return False
-
-
 def runtime_sha256(runtime_path, receipt, limit=MAX_BINARY_BYTES):
     runtime = receipt.get("runtime") if isinstance(receipt, dict) else None
     expected = runtime.get("installed_sha256") if isinstance(runtime, dict) else None
@@ -320,38 +297,47 @@ def runtime_sha256(runtime_path, receipt, limit=MAX_BINARY_BYTES):
     return actual
 
 
-def file_has_debug_marker(path, limit=MAX_BINARY_BYTES, chunk_size=BINARY_CHUNK):
-    descriptor, size = _open_installed_binary(path, limit)
+def _release_binary_name(name):
+    """elastos, shell, and the native provider binaries the release gate checks."""
+    return name in ("elastos", "shell") or name.endswith(("-provider", "-adapter", "-exit"))
+
+
+def _recorded_cargo_profile(data):
+    """The profile the installer recorded. Panic strings are not that record."""
+    path = Path(data) / "receipts" / "source-home-installation.json"
     try:
-        return _contains_debug_marker(descriptor, size, chunk_size)
-    finally:
-        os.close(descriptor)
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise MeasurementError("installation receipt names no release profile") from error
+    runtime = parsed.get("runtime") if isinstance(parsed, dict) else None
+    profile = runtime.get("cargo_profile") if isinstance(runtime, dict) else None
+    if profile not in ("dev", "release"):
+        raise MeasurementError("installation receipt names no release profile")
+    return profile
 
 
 def assert_release_binaries(data):
-    """Refuse a debug build or a link presented to the release gate."""
+    """Refuse a dev profile, or a link in place of elastos or a native provider."""
+    root = Path(data)
     try:
-        entries = sorted((Path(data) / "bin").iterdir(), key=lambda item: item.name)
+        entries = sorted((root / "bin").iterdir(), key=lambda item: item.name)
     except OSError as error:
         raise MeasurementError("installed binary is unreadable") from error
     saw_runtime = False
     checked = 0
     for path in entries:
+        if not _release_binary_name(path.name):
+            continue
         try:
             info = path.lstat()
         except OSError as error:
             raise MeasurementError("installed binary is unreadable") from error
-        is_runtime = path.name == "elastos"
-        provider_name = path.name.endswith(("-provider", "-adapter", "-exit"))
-        executable = bool(info.st_mode & 0o111)
-        if not is_runtime and not executable and not provider_name:
-            continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise MeasurementError("installed binary is not a regular file")
-        if is_runtime:
+        if path.name == "elastos":
             saw_runtime = True
-        if file_has_debug_marker(path):
-            raise MeasurementError("installed binary is a debug build")
         checked += 1
     if not saw_runtime or checked == 0:
         raise MeasurementError("installation receipt names no binary")
+    if _recorded_cargo_profile(root) != "release":
+        raise MeasurementError("installed binary is a debug build")

@@ -1723,7 +1723,8 @@ built_runtime="$(source_home_runtime_bin)"
         --source-root "${ROOT}" \
         --data-dir "${DATA_DIR}" \
         --built-runtime "${runtime_stage_dir}/elastos" \
-        --platform "${PLATFORM}"
+        --platform "${PLATFORM}" \
+        --cargo-profile release
 )
 
 cat <<EOF

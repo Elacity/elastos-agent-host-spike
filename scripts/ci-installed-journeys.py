@@ -2726,23 +2726,57 @@ def require_idle_installation(installation, candidate, tree, components_sha256):
 
 
 IDLE_BINARY_LIMIT = 2 * 1024 * 1024 * 1024
+_PROVIDER_COPY_SUFFIX = re.compile(r"/provider-copies/elastos-provider-[A-Za-z0-9]{6}/provider")
 
 
-def _private_exec_copy(token):
-    """macOS launches a signed provider from elastos-exec-??????/executable."""
-    if not isinstance(token, str) or not token.startswith("/") or "\x00" in token:
+def _bounded_path(command, path):
+    """True when path is one whole argument, even if the path contains spaces."""
+    if not path or not isinstance(command, str):
         return False
-    path = Path(token)
-    if path.name != "executable":
-        return False
-    parent = path.parent.name
-    prefix = "elastos-exec-"
-    if not parent.startswith(prefix):
-        return False
-    suffix = parent[len(prefix):]
-    if len(suffix) != 6:
-        return False
-    return all(character.isascii() and character.isalnum() for character in suffix)
+    start = 0
+    while True:
+        index = command.find(path, start)
+        if index < 0:
+            return False
+        end = index + len(path)
+        before = index == 0 or command[index - 1].isspace()
+        after = end == len(command) or command[end].isspace()
+        if before and after:
+            return True
+        start = index + 1
+
+
+def _path_forms(path):
+    forms = []
+    text = os.fspath(path)
+    if text:
+        forms.append(text)
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = ""
+    if real and real not in forms:
+        forms.append(real)
+    return forms
+
+
+def _command_has_path(command, installed):
+    return any(_bounded_path(command, form) for form in _path_forms(installed))
+
+
+def _provider_copy_paths(command, data):
+    """Provider copies this Home launched, without splitting a spaced path."""
+    if not isinstance(command, str):
+        return
+    seen = set()
+    for root in _path_forms(data):
+        pattern = re.compile(re.escape(root) + _PROVIDER_COPY_SUFFIX.pattern)
+        for match in pattern.finditer(command):
+            token = match.group(0)
+            if token in seen or not _bounded_path(command, token):
+                continue
+            seen.add(token)
+            yield token
 
 
 def _regular_sha256(path):
@@ -2788,18 +2822,8 @@ def _proc_executable(pid):
     return executable
 
 
-def _command_has_path(command, installed):
-    tokens = set(command.split())
-    if str(installed) in tokens:
-        return True
-    try:
-        return os.path.realpath(installed) in tokens
-    except OSError:
-        return False
-
-
 def _process_runs_provider(pid, command, installed):
-    """A provider may show its path, its /proc exe, or a private exec copy."""
+    """A provider may show its bin path, its /proc exe, or a Home provider copy."""
     if _command_has_path(command, installed):
         return True
     executable = _proc_executable(pid)
@@ -2811,9 +2835,7 @@ def _process_runs_provider(pid, command, installed):
             if error.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM):
                 raise
     expected = None
-    for token in command.split():
-        if not _private_exec_copy(token):
-            continue
+    for token in _provider_copy_paths(command, Path(installed).parent.parent):
         if expected is None:
             expected = _regular_sha256(installed)
             if expected is None:
@@ -2848,6 +2870,7 @@ def require_idle_providers(owned, data, platform):
             if not isinstance(command, str):
                 continue
             if _process_runs_provider(pid, command, binary):
+                row["role"] = safe_process_role(name)
                 claimed.add(pid)
                 running = True
                 break
@@ -3049,7 +3072,8 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         prepare_assets(root, data, target / "release/localhost-provider")
         runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
         subprocess.run(["python3", "scripts/install-source-home-runtime.py", "--source-root", str(root), "--data-dir", str(data),
-                        "--built-runtime", str(runtime_input), "--platform", "linux-amd64"], check=True, timeout=60)
+                        "--built-runtime", str(runtime_input), "--platform", "linux-amd64", "--cargo-profile", "release"],
+                       check=True, timeout=60)
         fixture_environment = dict(os.environ, ELASTOS_RELAY_FIXTURE_RELEASE="1", ELASTOS_RELAY_FIXTURE_URL=origin,
                                    ELASTOS_RELAY_FIXTURE_CERT=str(certificate), ELASTOS_RELAY_FIXTURE_KEY=str(key))
         setup = 'set -eu; mount --make-rprivate /; mount -t tmpfs tmpfs /run; mkdir /run/netns; ip link set lo up; exec "$@"'

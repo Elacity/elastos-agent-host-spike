@@ -100,7 +100,7 @@ def initialize_data(root):
     )
 
 
-def installer_command(source, data, built):
+def installer_command(source, data, built, profile="release"):
     return [
         "python3",
         str(INSTALLER),
@@ -112,6 +112,8 @@ def installer_command(source, data, built):
         str(built),
         "--platform",
         "linux-amd64",
+        "--cargo-profile",
+        profile,
     ]
 
 
@@ -145,7 +147,7 @@ def snapshot(root):
     return values
 
 
-def assert_receipt(source, data, built, clean):
+def assert_receipt(source, data, built, clean, profile="release"):
     receipt_path = data / RECEIPT
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     if set(receipt) != {
@@ -172,6 +174,7 @@ def assert_receipt(source, data, built, clean):
         "built_sha256": built_hash,
         "installed_sha256": installed_hash,
         "parity": True,
+        "cargo_profile": profile,
     }:
         raise AssertionError("Runtime hash parity mismatch")
     if built_hash != installed_hash:
@@ -276,6 +279,7 @@ def test_installed_mismatch(temp_root):
         data_dir=data,
         built_runtime=built,
         platform="linux-amd64",
+        cargo_profile="release",
     )
     try:
         installer.install(args, runtime_stager=corrupt_stage)
@@ -329,7 +333,8 @@ def test_source_capsule_archive_metadata(temp_root):
         payload = value if isinstance(value, bytes) else json.dumps(value).encode()
         write(components, payload)
         before = snapshot(data)
-        args = SimpleNamespace(source_root=source, data_dir=data, built_runtime=built, platform=platform)
+        args = SimpleNamespace(
+            source_root=source, data_dir=data, built_runtime=built, platform=platform, cargo_profile="release")
         staged = []
 
         def track_stage(runtime, parent):
@@ -385,7 +390,8 @@ def test_source_capsule_archive_metadata(temp_root):
         write(components, json.dumps(manifest({"*": archive})).encode())
         return staged
 
-    args = SimpleNamespace(source_root=source, data_dir=data, built_runtime=built, platform="linux-amd64")
+    args = SimpleNamespace(
+        source_root=source, data_dir=data, built_runtime=built, platform="linux-amd64", cargo_profile="release")
     try:
         installer.install(args, runtime_stager=change_metadata)
     except installer.InstallError as error:
@@ -421,6 +427,7 @@ def test_post_runtime_receipt_failure(temp_root):
         data_dir=data,
         built_runtime=built,
         platform="linux-amd64",
+        cargo_profile="release",
     )
     try:
         installer.install(args, post_runtime_hook=fail_after_runtime)
@@ -461,6 +468,7 @@ def test_runtime_publication_restores_pair(temp_root):
         data_dir=data,
         built_runtime=built,
         platform="linux-amd64",
+        cargo_profile="release",
     )
     try:
         installer.install(args, runtime_publisher=fail_runtime_publication)
@@ -758,6 +766,7 @@ def assert_setup_orchestration():
         '--data-dir "${DATA_DIR}"',
         'source_home_runtime_bin',
         '--platform "${PLATFORM}"',
+        '--cargo-profile release',
     ):
         if binding not in main:
             raise AssertionError(f"setup stable Runtime binding missing: {binding}")
@@ -772,12 +781,33 @@ def assert_setup_orchestration():
         raise AssertionError("setup stage cleanup trap is not positioned before staging copy")
 
 
+def test_cargo_profile_is_recorded(temp_root):
+    source = temp_root / "profile-source"
+    data = temp_root / "profile-installed"
+    built = temp_root / "profile-build/elastos"
+    initialize_source(source)
+    initialize_data(data)
+    write(built, b"runtime-v1\n", 0o700)
+    omitted = installer_command(source, data, built)
+    index = omitted.index("--cargo-profile")
+    del omitted[index:index + 2]
+    refused = run(omitted, check=False)
+    if refused.returncode == 0:
+        raise AssertionError("installer accepted a receipt with no Cargo profile")
+    unknown = run(installer_command(source, data, built, "debug"), check=False)
+    if unknown.returncode == 0:
+        raise AssertionError("installer accepted a Cargo profile it does not record")
+    run(installer_command(source, data, built, "dev"))
+    assert_receipt(source, data, built, clean=True, profile="dev")
+
+
 def main():
     assert_setup_orchestration()
     outer = Path(tempfile.mkdtemp(prefix="source-home-runtime-smoke."))
     try:
         fixture = outer / "fixture"
         fixture.mkdir(mode=0o700)
+        test_cargo_profile_is_recorded(fixture)
         test_good_dirty_and_rerun(fixture)
         test_installed_mismatch(fixture)
         test_source_capsule_archive_metadata(fixture)

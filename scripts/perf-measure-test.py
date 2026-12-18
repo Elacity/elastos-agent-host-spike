@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sampler tests for proc memory, physical footprint, the 250 MiB line, and ownership."""
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -172,37 +173,27 @@ class MeasureTest(unittest.TestCase):
                 candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
         self.assertIn("unexpected", str(caught.exception))
 
-    def test_release_gate_refuses_a_debug_marker(self):
+    def test_release_gate_refuses_a_link_and_a_changed_hash(self):
         bindir = self.root / "bin"
         bindir.mkdir()
         runtime = bindir / "elastos"
         runtime.write_bytes(b"release-bytes")
         runtime.chmod(0o700)
         provider = bindir / "model-provider"
-        provider.write_bytes(b"xx" + measure.DEBUG_MARKERS[1] + b"yy")
-        provider.chmod(0o700)
-        with self.assertRaises(measure.MeasurementError) as caught:
-            measure.assert_release_binaries(self.root)
-        self.assertIn("debug build", str(caught.exception))
-        provider.write_bytes(b"prefix attempt to add with overflow suffix")
-        provider.chmod(0o700)
-        with self.assertRaises(measure.MeasurementError) as caught:
-            measure.assert_release_binaries(self.root)
-        self.assertIn("debug build", str(caught.exception))
-        self.assertTrue(measure.file_has_debug_marker(provider, chunk_size=8))
         provider.write_bytes(b"release-provider")
         provider.chmod(0o700)
         note = bindir / "README"
         note.write_bytes(b"attempt to add with overflow")
         quiet = bindir / "chain-provider"
-        quiet.write_bytes(b"attempt to add with overflow")
+        quiet.write_bytes(b"chain-bytes")
         quiet.chmod(0o644)
+        self._profile_receipt("release")
+        measure.assert_release_binaries(self.root)
+        self._profile_receipt("dev")
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("debug build", str(caught.exception))
-        quiet.write_bytes(b"chain-bytes")
-        quiet.chmod(0o644)
-        measure.assert_release_binaries(self.root)
+        self._profile_receipt("release")
         linked = bindir / "did-provider"
         linked.symlink_to(provider)
         with self.assertRaises(measure.MeasurementError) as caught:
@@ -238,6 +229,85 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("no binary", str(caught.exception))
+
+    def _release_file(self, name, body):
+        path = self.root / "bin" / name
+        path.write_bytes(body)
+        path.chmod(0o700)
+        return path
+
+    def _profile_receipt(self, profile):
+        receipts = self.root / "receipts"
+        receipts.mkdir(exist_ok=True)
+        payload = {"runtime": {"cargo_profile": profile}}
+        (receipts / "source-home-installation.json").write_text(
+            json.dumps(payload) + "\n", encoding="utf-8")
+
+    def test_release_gate_requires_recorded_cargo_profile(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = self._release_file("elastos", b"release-bytes")
+        self._release_file("model-provider", b"release-provider")
+        self._release_file("shell", b"release-shell")
+        chain = self._release_file("chain-provider", b"chain-bytes")
+        chain.chmod(0o644)
+        self._profile_receipt("dev")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("debug build", str(caught.exception))
+        self._profile_receipt("release")
+        measure.assert_release_binaries(self.root)
+        (self.root / "receipts" / "source-home-installation.json").write_text("{", encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("release profile", str(caught.exception))
+        self._profile_receipt("debug")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("release profile", str(caught.exception))
+        (self.root / "receipts" / "source-home-installation.json").unlink()
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("release profile", str(caught.exception))
+        self._profile_receipt("release")
+        chain.unlink()
+        chain.symlink_to(runtime)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
+
+    def test_release_gate_skips_unrelated_helper_symlinks(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = self._release_file("elastos", b"release-bytes")
+        self._release_file("model-provider", b"release-provider")
+        self._release_file("browser-engine-adapter", b"adapter-bytes")
+        self._release_file("browser-local-exit", b"exit-bytes")
+        shell = self._release_file("shell", b"shell-bytes")
+        helper = self.root / "outside-helper"
+        helper.write_bytes(b"attempt to add with overflow")
+        for name in ("node", "python3", "debugfs", "turnserver", "crosvm", "vmlinux", "initrd"):
+            (bindir / name).symlink_to(helper)
+        engine = bindir / "llama-server"
+        engine.symlink_to(helper)
+        marked = bindir / "home-cli"
+        marked.write_bytes(b"unsafe precondition(s) violated")
+        marked.chmod(0o755)
+        self._profile_receipt("release")
+        measure.assert_release_binaries(self.root)
+        shell.unlink()
+        shell.symlink_to(helper)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
+        shell.unlink()
+        shell.write_bytes(b"shell-bytes")
+        shell.chmod(0o700)
+        runtime.unlink()
+        runtime.symlink_to(helper)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
 
 
 if __name__ == "__main__":

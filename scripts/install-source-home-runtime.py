@@ -21,6 +21,7 @@ MAX_CAPSULE_RECEIPT_BYTES = 4 * 1024 * 1024
 MAX_RECEIPT_BYTES = 16 * 1024
 GIT_ID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+CARGO_PROFILES = ("release", "dev")
 # Keep selection aligned with Runtime setup.rs and the source capsule stamper.
 PLATFORM_ALIASES = {
     "x86_64-linux": "linux-amd64",
@@ -48,6 +49,7 @@ def parse_args(argv):
     parser.add_argument("--data-dir", required=True, type=Path)
     parser.add_argument("--built-runtime", required=True, type=Path)
     parser.add_argument("--platform", required=True)
+    parser.add_argument("--cargo-profile", required=True, choices=CARGO_PROFILES)
     return parser.parse_args(argv)
 
 
@@ -385,6 +387,9 @@ def install(
 ):
     if not PLATFORM_RE.fullmatch(args.platform):
         fail("platform")
+    profile = getattr(args, "cargo_profile", None)
+    if profile not in CARGO_PROFILES:
+        fail("cargo_profile")
     try:
         source_root = args.source_root.resolve(strict=True)
         data_dir = args.data_dir.absolute()
@@ -427,6 +432,7 @@ def install(
                 "built_sha256": built_hash,
                 "installed_sha256": staged_hash,
                 "parity": True,
+                "cargo_profile": profile,
             },
             "components_sha256": components_hash,
             "source_home_capsule_metadata_receipt_sha256": capsules_hash,

@@ -376,6 +376,7 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertLess(source.index("sign_fixture_install"), source.index('"gateway"'))
         self.assertIn("require_idle_installation", source)
         self.assertIn("require_idle_providers", source)
+        self.assertLess(source.index("require_idle_providers"), source.index("collect_sample"))
         commit, tree = "a" * 40, "b" * 40
         digest = "sha256:" + "c" * 64
         components = "sha256:" + "d" * 64
@@ -460,9 +461,9 @@ class IdleRamJourneyTest(unittest.TestCase):
 
     def test_idle_provider_accepts_a_private_exec_copy(self):
         bindir = self._install_idle_providers("linux-amd64")
-        copy_dir = self.root / "elastos-exec-abc123"
-        copy_dir.mkdir()
-        copy = copy_dir / "executable"
+        copy_dir = self.root / "provider-copies" / "elastos-provider-abc123"
+        copy_dir.mkdir(parents=True)
+        copy = copy_dir / "provider"
         copy.write_bytes((bindir / "did-provider").read_bytes())
         owned = {}
         for name in self.journey.idle_provider_names("linux-amd64"):
@@ -471,16 +472,24 @@ class IdleRamJourneyTest(unittest.TestCase):
                 command = "sandbox-exec -p (allow default) " + str(copy)
             owned[len(owned) + 1] = {"role": "other", "command": command}
         self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
         copy.write_bytes(b"different-bytes")
         with self.assertRaises(RuntimeError) as caught:
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
         self.assertIn("did not start", str(caught.exception))
-        short = self.root / "elastos-exec-abcd" / "executable"
-        short.parent.mkdir()
+        short = self.root / "provider-copies" / "elastos-provider-abcd" / "provider"
+        short.parent.mkdir(parents=True)
         short.write_bytes((bindir / "did-provider").read_bytes())
         owned[1] = {"role": "other", "command": "sandbox-exec " + str(short)}
         with self.assertRaises(RuntimeError):
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        legacy = self.root / "elastos-exec-abc123" / "executable"
+        legacy.parent.mkdir()
+        legacy.write_bytes((bindir / "did-provider").read_bytes())
+        owned[1] = {"role": "other", "command": "sandbox-exec " + str(legacy)}
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
 
     def test_idle_provider_accepts_a_proc_executable(self):
         bindir = self._install_idle_providers("linux-amd64")
@@ -499,10 +508,93 @@ class IdleRamJourneyTest(unittest.TestCase):
 
         with mock.patch.object(os, "readlink", side_effect=readlink):
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
         with mock.patch.object(os, "readlink", side_effect=OSError(errno.ENOENT, "gone")):
             with self.assertRaises(RuntimeError) as caught:
                 self.journey.require_idle_providers(owned, self.root, "linux-amd64")
         self.assertIn("did not start", str(caught.exception))
+
+    def test_idle_provider_records_the_matched_role(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        names = self.journey.idle_provider_names("linux-amd64")
+        owned = {}
+        for name in names:
+            owned[len(owned) + 1] = {"role": "other", "command": str(bindir / name)}
+        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertEqual(
+            [owned[index]["role"] for index in range(1, len(names) + 1)],
+            [name.replace("-", "_") for name in names])
+        self.assertNotIn("other", [row["role"] for row in owned.values()])
+
+    def test_idle_provider_accepts_a_spaced_home_provider_copy(self):
+        data = self.root / "Library/Application Support/elastos"
+        data.mkdir(parents=True)
+        saved = self.root
+        self.root = data
+        try:
+            bindir = self._install_idle_providers("linux-amd64")
+        finally:
+            self.root = saved
+        names = self.journey.idle_provider_names("linux-amd64")
+        owned = {}
+        for name in names:
+            owned[len(owned) + 1] = {
+                "role": "other",
+                "command": os.path.realpath(bindir / name),
+            }
+        self.journey.require_idle_providers(owned, data, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
+        self.assertIn("Application Support", owned[1]["command"])
+        copy = data / "provider-copies" / "elastos-provider-Ab12Cd" / "provider"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes((bindir / "did-provider").read_bytes())
+        owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
+        self.journey.require_idle_providers(owned, data, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
+        linked = self.root / "link-elastos"
+        linked.symlink_to(data)
+        owned[1] = {"role": "other", "command": "sandbox-exec " + os.path.realpath(copy)}
+        self.journey.require_idle_providers(owned, linked, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
+        copy.write_bytes(b"different-bytes")
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(owned, data, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+
+    def test_perf_idle_ram_one_argument_is_bound_under_nounset(self):
+        text = (REPO / "scripts/ci-installed-journeys.sh").read_text(encoding="utf-8")
+        marker = "    perf-idle-ram)\n"
+        arm = text.split(marker, 1)[1].split("\n        ;;", 1)[0]
+        self.assertNotIn("${@:", arm)
+        self.assertTrue(arm.lstrip().startswith("shift\n"))
+        self.assertIn('"$@"', arm)
+
+        def run_arm(arguments):
+            body = "\n".join((
+                "set -euo pipefail",
+                "python3() { printf '%s\\n' \"$@\"; }",
+                "CI_HOME=/home",
+                "DATA='/home/Library/Application Support/elastos'",
+                "EVIDENCE=/evidence",
+                "set -- " + arguments,
+                arm,
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                capture_output=True, text=True, check=False)
+
+        one = run_arm("perf-idle-ram")
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertEqual(one.stdout.splitlines(), [
+            "scripts/ci-installed-journeys.py",
+            "/home",
+            "/home/Library/Application Support/elastos",
+            "/evidence/perf-idle-ram",
+            "--perf-idle-ram",
+        ])
+        gated = run_arm("perf-idle-ram --release-gate")
+        self.assertEqual(gated.returncode, 0, gated.stderr)
+        self.assertEqual(gated.stdout.splitlines()[-2:], ["--perf-idle-ram", "--release-gate"])
 
     def test_owned_processes_name_provider_basenames(self):
         bindir = self.root / "bin"

@@ -114,7 +114,8 @@ PYDOCS
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE" --repeat 3
         ;;
     perf-idle-ram)
-        python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/perf-idle-ram" --perf-idle-ram "${@:2}"
+        shift
+        python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/perf-idle-ram" --perf-idle-ram "$@"
         ;;
     summary)
         python3 - "$EVIDENCE" "$DATA" <<'PY'
