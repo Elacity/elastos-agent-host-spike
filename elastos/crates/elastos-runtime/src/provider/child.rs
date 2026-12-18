@@ -781,6 +781,7 @@ int main(int argc, char **argv) {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
             return;
         }
         let work = tempfile::tempdir().unwrap();
@@ -794,6 +795,7 @@ int main(int argc, char **argv) {
             unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut previous_core) },
             0
         );
+        // Hosts with ulimit -Hc 0 only falsify cwd.
         if previous_core.rlim_max > 0 {
             let raised = libc::rlimit {
                 rlim_cur: (1 << 20).min(previous_core.rlim_max),

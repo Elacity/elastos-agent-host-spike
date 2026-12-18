@@ -639,6 +639,7 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         return;
     }
     let work = tempfile::tempdir().unwrap();
@@ -654,6 +655,7 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
     );
     // Raise only the soft limit within the existing hard limit; never raise hard
     // (EPERM when ulimit -Hc is low) and never permanently lower RLIM_INFINITY.
+    // Hosts with ulimit -Hc 0 only falsify cwd.
     if previous_core.rlim_max > 0 {
         let raised = libc::rlimit {
             rlim_cur: (1 << 20).min(previous_core.rlim_max),
