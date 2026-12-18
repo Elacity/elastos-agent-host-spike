@@ -629,6 +629,18 @@ pub(super) enum HomeLaunchInput<'a> {
     Selector(LaunchSelector),
 }
 
+/// The one query key a component app may carry besides `home_origin`.
+fn component_selector_key(target: &str) -> Option<&'static str> {
+    match target {
+        "people" => Some("did"),
+        "chat-room" => Some("conversation_id"),
+        "inbox" => Some("notification_id"),
+        _ => None,
+    }
+}
+
+/// A component launch accepts `home_origin` and that app's one selector key.
+/// Any other query key is refused.
 fn component_input(
     target: &str,
     query: &mut BTreeMap<String, String>,
@@ -636,6 +648,10 @@ fn component_input(
     query.remove("home_origin");
     if query.is_empty() {
         return Some(HomeLaunchInput::Document(None));
+    }
+    let allowed = component_selector_key(target)?;
+    if query.len() != 1 || !query.contains_key(allowed) {
+        return None;
     }
     serde_json::from_value::<LaunchSelector>(serde_json::json!(query))
         .ok()
@@ -3199,6 +3215,59 @@ mod tests {
         assert_eq!(reply["error"], "dependency record missing");
     }
 
+    #[test]
+    fn component_launch_query_accepts_only_the_app_selector() {
+        assert_eq!(component_selector_key("people"), Some("did"));
+        assert_eq!(component_selector_key("chat-room"), Some("conversation_id"));
+        assert_eq!(component_selector_key("inbox"), Some("notification_id"));
+        assert_eq!(component_selector_key("typed-docs"), None);
+        assert_eq!(component_selector_key("documents"), None);
+
+        let origin = ("home_origin".into(), "http://localhost:61180".into());
+        let mut plain = BTreeMap::from([origin.clone()]);
+        assert!(matches!(
+            component_input("people", &mut plain),
+            Some(HomeLaunchInput::Document(None))
+        ));
+        assert!(plain.is_empty());
+
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[7; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let mut people = BTreeMap::from([origin.clone(), ("did".into(), did.clone())]);
+        assert!(matches!(
+            component_input("people", &mut people),
+            Some(HomeLaunchInput::Selector(LaunchSelector::Did(value))) if value == did
+        ));
+
+        let mut extra = BTreeMap::from([
+            origin.clone(),
+            ("did".into(), did),
+            ("zoom".into(), "1".into()),
+        ]);
+        assert!(component_input("people", &mut extra).is_none());
+
+        let mut chat = BTreeMap::from([("conversation_id".into(), "direct:42".into())]);
+        assert!(matches!(
+            component_input("chat-room", &mut chat),
+            Some(HomeLaunchInput::Selector(LaunchSelector::ConversationId(id))) if id == "direct:42"
+        ));
+        let mut chat_extra = BTreeMap::from([
+            ("conversation_id".into(), "direct:42".into()),
+            ("room".into(), "other".into()),
+        ]);
+        assert!(component_input("chat-room", &mut chat_extra).is_none());
+
+        let mut inbox = BTreeMap::from([("notification_id".into(), "contact:42".into())]);
+        assert!(matches!(
+            component_input("inbox", &mut inbox),
+            Some(HomeLaunchInput::Selector(LaunchSelector::NotificationId(id))) if id == "contact:42"
+        ));
+        let mut wrong_app = BTreeMap::from([("notification_id".into(), "contact:42".into())]);
+        assert!(component_input("people", &mut wrong_app).is_none());
+        let mut unknown = BTreeMap::from([("zoom".into(), "1".into())]);
+        assert!(component_input("typed-docs", &mut unknown).is_none());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn people_launch_selectors_reach_one_guest_in_order() {
@@ -3210,10 +3279,20 @@ mod tests {
         let data = dir.path();
         let folder = data.join("people");
         // Return the concatenated Message bodies on the second delivery.
-        let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
-            .replace(
-                "    ;; A blocked async read",
-                r#"
+        let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let rewrite = |wat: &str, from: &str, to: &str| -> String {
+            assert!(
+                wat.contains(from),
+                "fixture edit removed the selector instrumentation anchor: {from}"
+            );
+            let next = wat.replacen(from, to, 1);
+            assert_ne!(next, wat, "selector instrumentation missed: {from}");
+            next
+        };
+        let wat = rewrite(
+            source,
+            "    ;; A blocked async read",
+            r#"
     (global $out (mut i32) (i32.const 4096))
     (func $observe (result i32)
       i32.const 128 i32.load8_u i32.const 2 i32.ne if unreachable end
@@ -3227,10 +3306,13 @@ mod tests {
       end
       i32.const 0)
     ;; A blocked async read"#,
-            )
-            .replace("br_if $again)", "if OBSERVE br $again end)")
-            .replace("call $next return", "OBSERVE call $next return")
-            .replace("OBSERVE", "call $observe if i32.const 0 return end");
+        );
+        let wat = rewrite(&wat, "br_if $again)", "if OBSERVE br $again end)");
+        let wat = rewrite(&wat, "call $next return", "OBSERVE call $next return");
+        assert_eq!(wat.matches("OBSERVE").count(), 2);
+        let wat = wat.replace("OBSERVE", "call $observe if i32.const 0 return end");
+        assert!(!wat.contains("OBSERVE"));
+        assert_eq!(wat.matches("call $observe").count(), 2);
         let wasm = wat::parse_str(wat).unwrap();
         std::fs::write(folder.join("app.component.wasm"), wasm).unwrap();
         let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID, "people"]).unwrap();

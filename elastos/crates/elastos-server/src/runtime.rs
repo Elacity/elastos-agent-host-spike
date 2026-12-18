@@ -234,6 +234,14 @@ impl RetentionSweeper {
     }
 }
 
+fn selector_delivery_can_reopen(err: &ElastosError) -> bool {
+    match err {
+        ElastosError::CapsuleNotFound(_) => true,
+        ElastosError::Compute(reason) if reason == "launch selector unavailable" => true,
+        _ => false,
+    }
+}
+
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
     manifest.is_component_capsule()
         && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
@@ -5077,16 +5085,32 @@ impl Runtime {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
             if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
-                if let Some(handle) = info.handle {
-                    if let Some(message) = selector {
+                if let Some(handle) = info.handle.clone() {
+                    let open_fresh = if let Some(message) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
                             ElastosError::Compute("missing component provider".into())
                         })?;
-                        component
-                            .deliver_launch_selector(&handle.id, message)
-                            .await?;
+                        match component
+                            .deliver_launch_selector(
+                                &handle.id,
+                                launcher.principal_str(),
+                                message.clone(),
+                            )
+                            .await
+                        {
+                            Ok(()) => false,
+                            Err(err) if selector_delivery_can_reopen(&err) => {
+                                self.stop_capsule_with_reason(&info.id, "replaced").await?;
+                                true
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        false
+                    };
+                    if !open_fresh {
+                        return Ok((handle, Signer::Reused(info.status)));
                     }
-                    return Ok((handle, Signer::Reused(info.status)));
                 }
             }
         }
@@ -5123,8 +5147,13 @@ impl Runtime {
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
             } else if let (Some(message), Some(component)) = (selector, &self.component_provider) {
+                let Some(principal) = principal_id.as_ref() else {
+                    return Err(ElastosError::InvalidManifest(
+                        "invalid launch selector".into(),
+                    ));
+                };
                 component
-                    .deliver_launch_selector(&handle.id, message)
+                    .deliver_launch_selector(&handle.id, principal.principal_str(), message)
                     .await?;
             }
         }
@@ -12556,6 +12585,60 @@ pub(crate) mod tests {
         refuse(person(), did()).await;
         std::fs::write(path, component_manifest_json("people")).unwrap();
         refuse(person(), did()).await;
+    }
+
+    #[tokio::test]
+    async fn a_reopen_starts_fresh_when_the_resident_cannot_take_a_selector() {
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let person = BridgePrincipal::for_test("guest");
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[1; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let selector = || LaunchSelector::Did(did.clone());
+        let (first, _) = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person.clone()),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await
+            .expect("first open");
+        let running = wait_v2_status(&runtime, first.id.as_str(), true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        assert!(running.ended_at.is_none());
+        let component = runtime.component_guests().expect("component provider");
+        component.testing_close_selector_grants(&first.id).await;
+        let still = runtime
+            .get_capsule(first.id.as_str())
+            .await
+            .expect("the resident stays listed");
+        assert_eq!(still.status, CAPSULE_RUNNING);
+        assert!(
+            still.ended_at.is_none(),
+            "the refusal must happen while the resident is live"
+        );
+        let second = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await;
+        assert!(
+            second.is_ok(),
+            "a resident that cannot take a selector must open a new activation: {second:?}"
+        );
+        let (handle, _) = second.unwrap();
+        assert_ne!(handle.id, first.id);
+        runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap();
+        let _ = runtime.stop_capsule_by_id(first.id.as_str()).await;
     }
 
     #[tokio::test]

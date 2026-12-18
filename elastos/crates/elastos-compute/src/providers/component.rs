@@ -197,6 +197,8 @@ struct ComponentActivation {
     v1_cleanup_hold: Option<tokio::sync::oneshot::Receiver<()>>,
     events: Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>,
     pending_selectors: Vec<Vec<u8>>,
+    /// The person the first selector on this activation named.
+    selector_principal: Option<String>,
     queued_selectors: Arc<AtomicUsize>,
     cancel_requested: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
@@ -1115,37 +1117,78 @@ impl ComponentProvider {
     }
 
     /// Navigation does not enter the launch document or its read grant.
-    pub async fn deliver_launch_selector(&self, id: &CapsuleId, message: Vec<u8>) -> Result<()> {
+    /// `principal_id` is the person Runtime admitted for this activation.
+    pub async fn deliver_launch_selector(
+        &self,
+        id: &CapsuleId,
+        principal_id: &str,
+        message: Vec<u8>,
+    ) -> Result<()> {
+        let unavailable = || ElastosError::Compute("launch selector unavailable".into());
+        if principal_id.is_empty() {
+            return Err(unavailable());
+        }
+        let bound = self
+            .bridge_principals
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .flatten();
+        if bound
+            .as_deref()
+            .is_some_and(|person| person != principal_id)
+        {
+            return Err(unavailable());
+        }
         let mut entries = self.instances.write().await;
         let instance = entries
             .get_mut(id)
             .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
-        let closed = || ElastosError::Compute("launch selector unavailable".into());
+        if instance
+            .selector_principal
+            .as_deref()
+            .is_some_and(|person| person != principal_id)
+        {
+            return Err(unavailable());
+        }
         if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT)
             || instance.stop_requested.load(Ordering::Acquire)
             || instance.cancel_requested.load(Ordering::Acquire)
             || instance.grants.lock().expect("grant book").closed
         {
-            return Err(closed());
+            return Err(unavailable());
+        }
+        if instance.selector_principal.is_none() {
+            instance.selector_principal = Some(principal_id.to_string());
         }
         // The instances lock serializes producers. Keep the slot until the guest reads it.
         let queued = &instance.queued_selectors;
         if queued.load(Ordering::Relaxed) >= 8 {
-            return Err(closed());
+            return Err(ElastosError::Compute("launch selector queue full".into()));
         }
         if instance.status == CapsuleStatus::Loading {
             queued.fetch_add(1, Ordering::Relaxed);
             instance.pending_selectors.push(message);
             return Ok(());
         }
-        let sender = instance.events.as_ref().ok_or_else(closed)?;
+        let sender = instance.events.as_ref().ok_or_else(unavailable)?;
         queued.fetch_add(1, Ordering::Relaxed);
-        sender
-            .send(v2::elastos::bus::types::Event::Message(message))
-            .map_err(|_| {
-                queued.fetch_sub(1, Ordering::Relaxed);
-                closed()
-            })
+        sender.send(selector_event(message)).map_err(|_| {
+            queued.fetch_sub(1, Ordering::Relaxed);
+            unavailable()
+        })
+    }
+
+    /// A test closes the grant book so delivery refuses while the resident is still listed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub async fn testing_close_selector_grants(&self, id: &CapsuleId) {
+        let instances = self.instances.read().await;
+        let Some(instance) = instances.get(id) else {
+            return;
+        };
+        instance.grants.lock().expect("grant book").closed = true;
     }
 
     /// Runtime supplies only the document selected by its verified launch grant.
@@ -1501,6 +1544,7 @@ impl ComponentProvider {
                 v1_cleanup_hold: None,
                 events: None,
                 pending_selectors: Vec::new(),
+                selector_principal: None,
                 queued_selectors: Arc::default(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 task: None,
@@ -1592,7 +1636,7 @@ impl ComponentProvider {
         }
         for message in instance.pending_selectors.drain(..) {
             sender
-                .send(v2::elastos::bus::types::Event::Message(message))
+                .send(selector_event(message))
                 .expect("resident event receiver");
         }
         let reads = self.read_budget.clone();
@@ -1824,7 +1868,7 @@ impl ComponentProvider {
             instance.status = CapsuleStatus::Running;
             // An open can reuse the activation while its worker starts.
             for message in instance.pending_selectors.drain(..) {
-                let event = v2::elastos::bus::types::Event::Message(message);
+                let event = selector_event(message);
                 if sender.send(event).is_err() {
                     instance.queued_selectors.fetch_sub(1, Ordering::Relaxed);
                     tracing::warn!(capsule_id = %handle.id, "guest closed before selector delivery");
@@ -2195,7 +2239,8 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                 close_wait_loan(&self.4, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
-                if matches!(event, Self::Item::Message(_)) {
+                let (event, selector) = guest_selector(event);
+                if selector {
                     let queued = &store.data().queued_selectors;
                     if queued.load(Ordering::Relaxed) > 0 {
                         queued.fetch_sub(1, Ordering::Relaxed);
@@ -4336,6 +4381,28 @@ pub(crate) fn v2_read_stopped(
             .blocks_presented_image(grant)
 }
 
+/// Host-only prefix. The guest stream carries the bytes after it.
+/// A launch document and every other bus message omit it, so reading
+/// them does not free a selector slot.
+const SELECTOR_TAG: &[u8] = b"\x1eela-selector\x1e";
+
+fn selector_event(body: Vec<u8>) -> v2::elastos::bus::types::Event {
+    let mut tagged = Vec::with_capacity(SELECTOR_TAG.len() + body.len());
+    tagged.extend_from_slice(SELECTOR_TAG);
+    tagged.extend(body);
+    v2::elastos::bus::types::Event::Message(tagged)
+}
+
+fn guest_selector(event: v2::elastos::bus::types::Event) -> (v2::elastos::bus::types::Event, bool) {
+    match event {
+        v2::elastos::bus::types::Event::Message(bytes) => match bytes.strip_prefix(SELECTOR_TAG) {
+            Some(body) => (v2::elastos::bus::types::Event::Message(body.to_vec()), true),
+            None => (v2::elastos::bus::types::Event::Message(bytes), false),
+        },
+        other => (other, false),
+    }
+}
+
 /// A delivered `grant-revoked` marks that grant. The picture in the stored
 /// frame becomes a named empty place. The other blocks stay.
 fn note_delivered_event(
@@ -5033,17 +5100,158 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_launch_selectors_are_bounded_for_a_stalled_guest() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .publish_gate = Some(gate.clone());
+        let provider = Arc::new(provider);
+        let starting = {
+            let provider = provider.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { provider.start(&handle).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("the guest is held before it can read");
+        for i in 0..9u8 {
+            let result = provider
+                .deliver_launch_selector(&handle.id, "person:stalled", vec![i])
+                .await;
+            assert_eq!(result.is_ok(), i < 8, "selector {i}");
+        }
+        gate.open();
+        starting.await.expect("start task").expect("start");
+        provider.stop(&handle).await.expect("stop");
+    }
+
+    /// A launch document is also a Message. Reading it must not free a selector slot.
+    #[tokio::test]
+    async fn v2_selector_bound_counts_only_selector_messages() {
+        let provider = ComponentProvider::new();
+        let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let rewrite = |wat: &str, from: &str, to: &str| -> String {
+            assert!(
+                wat.contains(from),
+                "fixture edit removed the selector instrumentation anchor: {from}"
+            );
+            let next = wat.replacen(from, to, 1);
+            assert_ne!(next, wat, "selector instrumentation missed: {from}");
+            next
+        };
+        let source = rewrite(
+            source,
+            "    ;; A blocked async read",
+            r#"
+    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+        );
+        let source = rewrite(
+            &source,
+            "local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+            "local.get $code i32.const 15 i32.and i32.eqz\n        if\n          call $observe if i32.const 0 return end\n          br $again\n        end)",
+        );
+        let source = rewrite(
+            &source,
+            "call $next return",
+            "call $observe if i32.const 0 return end call $next return",
+        );
+        assert_eq!(source.matches("call $observe").count(), 2);
+        let uri = "localhost://home/Documents/note.md";
+        let handle = load_v2_fixture(&provider, wat::parse_str(&source).unwrap()).await;
+        provider
+            .set_launch_document(&handle.id, uri.into())
+            .await
+            .unwrap();
+        for byte in 0..8u8 {
+            provider
+                .deliver_launch_selector(&handle.id, "person:bound", vec![byte])
+                .await
+                .expect("eight selectors fit");
+        }
+        let queued = provider.instances.read().await[&handle.id]
+            .queued_selectors
+            .clone();
+        assert_eq!(queued.load(Ordering::Relaxed), 8);
+        let ninth = provider
+            .deliver_launch_selector(&handle.id, "person:bound", vec![9])
+            .await;
+        assert!(ninth.is_err(), "nine unread selectors were accepted");
+        provider.start_resident(&handle).await.unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        let expected = format!("M{uri}|");
+        assert!(
+            ending.contains(&format!("Denied({expected:?})")),
+            "the guest did not report the launch document: {ending}"
+        );
+        assert_eq!(
+            queued.load(Ordering::Relaxed),
+            8,
+            "a launch document must not free a selector slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_launch_selector_refuses_a_different_principal() {
         let (provider, state, _rx) = press_fixture().await;
         let id = CapsuleId::new(&state.capsule_id);
-        let mut entries = provider.instances.write().await;
-        entries.get_mut(&id).unwrap().status = CapsuleStatus::Running;
-        drop(entries);
-        for i in 0..9 {
-            let result = provider.deliver_launch_selector(&id, vec![i]).await;
-            assert_eq!(result.is_ok(), i < 8);
-        }
+        provider
+            .set_bridge_principal(&id, Some("person:a".into()))
+            .await;
+        let wrong = provider
+            .deliver_launch_selector(&id, "person:b", b"{}".to_vec())
+            .await;
+        assert!(
+            wrong.is_err(),
+            "a selector for another person was delivered"
+        );
+        provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await
+            .expect("the bound person");
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await
+            .expect("the first caller names the person");
+        let second = provider
+            .deliver_launch_selector(&id, "person:b", b"{}".to_vec())
+            .await;
+        assert!(second.is_err(), "a second person reused the activation");
+        provider.testing_close_selector_grants(&id).await;
+        let closed = provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await;
+        assert!(closed.is_err(), "a closed grant book accepted a selector");
     }
 
     /// The Wasm guest reports every Message in stream order, then ends on a
@@ -11388,7 +11596,9 @@ mod tests {
         let id = &handle.id;
         let mut accepted = [false; 9];
         for (slot, byte) in accepted.iter_mut().zip(b'0'..=b'8') {
-            let result = provider.deliver_launch_selector(id, vec![byte]).await;
+            let result = provider
+                .deliver_launch_selector(id, "person:startup", vec![byte])
+                .await;
             *slot = result.is_ok();
         }
         gate.open();
