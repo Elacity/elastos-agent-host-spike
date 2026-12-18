@@ -606,3 +606,47 @@ fn bounded_protected_read_caps_before_decrypt_and_after_growth() {
         .contains("protected object exceeds size limit"));
     fixture.assert_auth_blocked();
 }
+
+#[test]
+fn confined_read_encrypts_only_bounded_legacy_plaintext_without_auth() {
+    let f = Fixture::new();
+    let p = &f.protection;
+    let mut context = LibraryContext::from_envelope(&serde_json::json!({
+    "principal_id":p.principal_id, "_runtime_object_authority":{
+        "schema":"elastos.object-authority/v1", "version":1, "principal_id":p.principal_id,
+        "root":p.localhost_root, "access":{"mode":"protected","data_key_id":p.data_key_id}
+    }}))
+    .unwrap();
+    context
+        .authority
+        .bind(Some(zeroize::Zeroizing::new(f.key)))
+        .unwrap();
+    let read = || {
+        context
+            .store
+            .read_file(f.home.path(), &context.authority, &f.uri, &f.path)
+    };
+    fs::write(&f.path, b"legacy").unwrap();
+    assert_eq!(read().unwrap(), b"legacy");
+    let sealed = fs::read(&f.path).unwrap();
+    assert_eq!(
+        f.store().open_protected().unwrap().read(&f.key).unwrap(),
+        b"legacy"
+    );
+    assert_eq!(read().unwrap(), b"legacy");
+    assert_eq!(fs::read(&f.path).unwrap(), sealed);
+    let mut damaged: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+    damaged["ciphertext"] = serde_json::json!("damaged");
+    let damaged = serde_json::to_vec(&damaged).unwrap();
+    fs::write(&f.path, &damaged).unwrap();
+    assert!(read().is_err());
+    assert_eq!(fs::read(&f.path).unwrap(), damaged);
+    let file = File::create(&f.path).unwrap();
+    file.set_len(auth::MAX_MIGRATION_OBJECT_BYTES + 1).unwrap();
+    assert!(read().is_err());
+    assert_eq!(
+        fs::metadata(&f.path).unwrap().len(),
+        auth::MAX_MIGRATION_OBJECT_BYTES + 1
+    );
+    f.assert_auth_blocked();
+}

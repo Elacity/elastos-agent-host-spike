@@ -594,18 +594,49 @@ pub(crate) fn configured_principal_roots_ready(
 #[cfg(unix)]
 pub(crate) struct ArchiveKeyState {
     pub(crate) wrapped_path: Option<PathBuf>,
+    legacy_path: Option<PathBuf>,
     pub(crate) locked: bool,
 }
 
 #[cfg(unix)]
 pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeyState> {
-    let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
+    let plain = recovery_archive_key_path(data_dir)?;
+    let wrapped = plain.with_extension("key.enc");
     let wrapped_path =
-        observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path);
+        observe_optional_regular_file_identity(&wrapped, "wrapped recovery key")?.map(|_| wrapped);
+    // A restored plaintext key stays visible beside a first-run envelope.
+    // It is a legacy key: locked, and a passphrase is required to migrate it.
+    let legacy_path =
+        observe_optional_regular_file_identity(&plain, "recovery archive key")?.map(|_| plain);
+    let first_run = match &wrapped_path {
+        Some(path) => {
+            crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(path, "recovery-archive")?
+                .is_first_run()
+        }
+        None => false,
+    };
+    let passphrase_wrapped = wrapped_path.is_some() && !first_run;
     Ok(ArchiveKeyState {
-        locked: wrapped_path.is_some() && !crate::HomeKeyVault::is_unlocked(data_dir),
+        locked: legacy_path.is_some()
+            || (passphrase_wrapped && !crate::HomeKeyVault::is_unlocked(data_dir)),
         wrapped_path,
+        legacy_path,
     })
+}
+
+#[cfg(unix)]
+pub(crate) fn archive_requires_passphrase(data_dir: &Path) -> anyhow::Result<bool> {
+    let state = archive_key_state(data_dir)?;
+    if state.legacy_path.is_some() {
+        return Ok(true);
+    }
+    let Some(path) = state.wrapped_path else {
+        return Ok(false);
+    };
+    Ok(
+        !crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive")?
+            .is_first_run(),
+    )
 }
 
 /// Validate the Home key once per snapshot, including Homes with no objects.
@@ -614,25 +645,56 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
     #[cfg(not(unix))]
     let _ = data_dir;
     #[cfg(unix)]
-    let key = archive_key_state(data_dir)?;
-    #[cfg(unix)]
-    if let Some(path) = key.wrapped_path {
-        use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
+    {
+        let key = archive_key_state(data_dir)?;
+        if key.wrapped_path.is_some() || key.legacy_path.is_some() {
+            if key.locked {
+                anyhow::ensure!(
+                    cfg!(feature = "passphrase-unlock"),
+                    crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
+                );
+            }
+            if let Some(path) = &key.wrapped_path {
+                use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
 
-        anyhow::ensure!(
-            cfg!(feature = "passphrase-unlock"),
-            crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
-        );
-        ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
-        let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").context(
-            "Home cannot read the wrapped recovery key. Check its format and permissions.",
-        )?;
-        envelope.validate_structure()?;
-        if key.locked {
-            return Ok(PrincipalRootScanMode::LockedReadiness);
+                ensure_regular_auth_parent(
+                    data_dir,
+                    path.parent().context("missing Auth directory")?,
+                )?;
+                let envelope = WrappedHomeKeyEnvelopeV1::read(path, "recovery-archive").context(
+                    "Home cannot read the wrapped recovery key. Check its format and permissions.",
+                )?;
+                envelope.validate_structure()?;
+            }
+            if let Some(path) = &key.legacy_path {
+                ensure_regular_auth_parent(
+                    data_dir,
+                    path.parent().context("missing Auth directory")?,
+                )?;
+                validate_legacy_archive_metadata(path)?;
+            }
+            if key.locked {
+                return Ok(PrincipalRootScanMode::LockedReadiness);
+            }
         }
     }
     Ok(PrincipalRootScanMode::Readiness)
+}
+
+/// A legacy plaintext key stays on disk. Startup checks its metadata and does
+/// not read, repair, or delete it.
+#[cfg(unix)]
+fn validate_legacy_archive_metadata(path: &Path) -> anyhow::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let mode = crate::auth_state_files::check_secret_key_metadata(&metadata, uid)?;
+    anyhow::ensure!(
+        matches!(mode, 0o600 | 0o644),
+        "Check ownership of {} and set permissions to 0600",
+        path.display()
+    );
+    anyhow::ensure!(metadata.len() == 32, "invalid recovery archive key");
+    Ok(())
 }
 
 fn readiness_from_snapshot(
@@ -826,6 +888,79 @@ fn device_object_binding_uses_one_verified_auth_snapshot() {
     assert!(result.is_ok(), "{result:?}");
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn legacy_locked_home_rejects_a_symlink_archive_key() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir).unwrap();
+    crate::gateway_cmd::verify_ready_after_prepare(dir).unwrap();
+    let plain = recovery_archive_key_path(dir).unwrap();
+    std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    let other = dir.join("other-key");
+    std::fs::write(&other, [1u8; 32]).unwrap();
+    std::os::unix::fs::symlink(&other, &plain).unwrap();
+    let error = crate::gateway_cmd::verify_ready_after_prepare(dir).unwrap_err();
+    assert!(error.to_string().contains("regular non-symlink"), "{error}");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn first_run_envelope_beside_plaintext_archive_key_stays_locked() -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    crate::home_key_custody::HomeKeyVault::ensure_first_run(dir)?;
+    crate::home_key_custody::HomeKeyVault::lock(dir);
+    let plain = recovery_archive_key_path(dir)?;
+    crate::auth_state_files::open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+    let state = archive_key_state(dir)?;
+    assert!(state.wrapped_path.is_some());
+    assert!(
+        state.legacy_path.is_some(),
+        "plaintext archive key was ignored beside the first-run envelope"
+    );
+    assert!(
+        state.locked,
+        "status would report unlocked while the plaintext key remains"
+    );
+    assert!(archive_requires_passphrase(dir)?);
+    let startup = crate::gateway_cmd::verify_ready_after_prepare(dir);
+    #[cfg(feature = "passphrase-unlock")]
+    {
+        assert!(startup.is_ok(), "{startup:?}");
+    }
+    #[cfg(not(feature = "passphrase-unlock"))]
+    {
+        use crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED;
+        assert_eq!(startup.unwrap_err().to_string(), PASSPHRASE_UNLOCK_DISABLED);
+    }
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(dir));
+    assert!(plain.is_file());
+    Ok(())
+}
+
+#[cfg(all(test, unix, not(feature = "passphrase-unlock")))]
+#[test]
+fn legacy_archive_key_requires_passphrase_support() -> anyhow::Result<()> {
+    use crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED;
+    use std::io::Write;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    std::fs::create_dir_all(plain.parent().unwrap())?;
+    crate::auth_state_files::open_new_secret_file(&plain)?.write_all(&[7; 32])?;
+    let error = crate::gateway_cmd::verify_ready_after_prepare(dir)
+        .expect_err("a legacy archive key requires passphrase unlock");
+    assert_eq!(error.to_string(), PASSPHRASE_UNLOCK_DISABLED);
+    Ok(())
+}
+
 #[cfg(all(test, unix, not(feature = "passphrase-unlock")))]
 #[test]
 fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
@@ -834,7 +969,8 @@ fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     let did = elastos_identity::load_or_create_did(dir)?.1;
-    let key = load_or_create_recovery_archive_key(dir)?;
+    let key = Key::new([7; 32]);
+    std::fs::create_dir_all(recovery_archive_key_path(dir)?.parent().unwrap())?;
     crate::gateway_cmd::verify_ready_after_prepare(dir)?;
     let envelope = WrappedHomeKeyEnvelopeV1::wrap(
         ("recovery-archive", &did),
@@ -876,6 +1012,129 @@ mod locked_startup {
         Ok((declaration, path))
     }
 
+    fn legacy_protected_home() -> anyhow::Result<(tempfile::TempDir, String, String)> {
+        use std::io::Write;
+
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let id = "person:local:legacy-locked";
+        let root = store_test_principal_root_protection(dir, id).localhost_root;
+        let uri = format!("{root}/Documents/secret.md");
+        let path = rooted_localhost_fs_path(dir, &uri).unwrap();
+        write_principal_root_object(dir, id, &root, &uri, &path, b"protected")?;
+        HomeKeyVault::lock(dir);
+        let plain = recovery_archive_key_path(dir)?;
+        std::fs::remove_file(plain.with_extension("key.enc"))?;
+        crate::auth_state_files::open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+        Ok((home, id.to_string(), root))
+    }
+
+    #[test]
+    fn first_run_envelope_beside_plaintext_archive_key_starts_locked() -> anyhow::Result<()> {
+        use std::io::Write;
+
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (declaration, _) = locked_root(dir)?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        let archive = HomeKeyVault::archive_key(dir)?;
+        let device = elastos_identity::load_existing_device_key(dir)?;
+        let (_, did) = elastos_identity::derive_did(&device);
+        let kek = crate::home_key_custody::first_run_archive_kek(&device);
+        let plain = recovery_archive_key_path(dir)?;
+        let envelope = crate::home_key_custody::WrappedHomeKeyEnvelopeV1::wrap_first_run(
+            ("recovery-archive", &did),
+            rand::random(),
+            &kek,
+            &archive,
+        )?;
+        crate::auth_state_files::write_secret_json_atomic(
+            &plain.with_extension("key.enc"),
+            &envelope,
+        )?;
+        HomeKeyVault::lock(dir);
+        crate::auth_state_files::open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+
+        let state = archive_key_state(dir)?;
+        assert!(state.wrapped_path.is_some() && state.legacy_path.is_some());
+        assert!(state.locked);
+        assert!(archive_requires_passphrase(dir)?);
+        let startup = verify_ready_after_prepare(dir);
+        assert!(startup.is_ok(), "{startup:?}");
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        let ready = configured_principal_roots_ready(dir, |_| Ok(vec![declaration]))?;
+        assert!(ready.is_empty());
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(plain.with_extension("key.enc"))?)?;
+        assert_eq!(saved["kek_backend"], "first-run");
+        assert!(plain.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_locked_home_starts_without_opening_the_archive_key() -> anyhow::Result<()> {
+        let (home, id, root) = legacy_protected_home()?;
+        let dir = home.path();
+        let plain = recovery_archive_key_path(dir)?;
+        let startup = verify_ready_after_prepare(dir);
+        assert!(startup.is_ok(), "{startup:?}");
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        assert!(plain.is_file());
+        assert!(!plain.with_extension("key.enc").exists());
+        assert!(load_or_create_recovery_archive_key(dir)
+            .unwrap_err()
+            .is::<crate::home_key_custody::HomeLockedError>());
+        let listed = crate::library::test_object_request(
+            dir,
+            &serde_json::json!({"op": "list", "principal_id": id, "uri": root}),
+        );
+        assert_ne!(listed["code"], "home_locked", "{listed}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_startup_rejects_a_linked_auth_directory() -> anyhow::Result<()> {
+        let (home, _, _) = legacy_protected_home()?;
+        let key = recovery_archive_key_path(home.path())?;
+        let auth = key.parent().unwrap();
+        let moved = home.path().join("other");
+        std::fs::rename(auth, &moved)?;
+        std::os::unix::fs::symlink(&moved, auth)?;
+        assert!(readiness_scan_mode(home.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_startup_defers_mode_repair_until_unlock() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, _, _) = legacy_protected_home()?;
+        let dir = home.path();
+        let key = recovery_archive_key_path(dir)?;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        verify_ready_after_prepare(dir)?;
+        assert_eq!(key.metadata()?.permissions().mode() & 0o777, 0o644);
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        HomeKeyVault::unlock_for_test(dir)?;
+        assert!(!key.exists() && key.with_extension("key.enc").is_file());
+        HomeKeyVault::lock(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_locked_home_rejects_a_loose_archive_key() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (home, _, _) = legacy_protected_home()?;
+        let dir = home.path();
+        let plain = recovery_archive_key_path(dir)?;
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o666))?;
+        let error = verify_ready_after_prepare(dir).expect_err("loose legacy key");
+        assert!(error.to_string().contains("0600"), "{error}");
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        assert!(plain.is_file());
+        Ok(())
+    }
+
     #[test]
     fn locked_home_passes_configured_and_gateway_readiness() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
@@ -905,7 +1164,7 @@ mod locked_startup {
         assert!(output.status.success(), "{stderr}");
         assert_eq!(
             stderr.trim(),
-            "[gateway] Home is locked. Unlock Home to open protected files."
+            "[gateway] Home is locked. Run `elastos security unlock` to open protected files."
         );
         Ok(())
     }
@@ -1006,6 +1265,32 @@ mod locked_startup {
     }
 
     #[test]
+    fn corrupt_or_world_readable_wrapped_key_is_not_treated_as_locked() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        HomeKeyVault::ensure_first_run(dir)?;
+        HomeKeyVault::lock(dir);
+        let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+        let good = std::fs::read(&enc)?;
+        assert!(!archive_key_state(dir)?.locked);
+        assert!(!archive_requires_passphrase(dir)?);
+
+        std::fs::write(&enc, b"{")?;
+        assert!(archive_key_state(dir).is_err());
+        assert!(archive_requires_passphrase(dir).is_err());
+        std::fs::write(&enc, &good)?;
+
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o644))?;
+        assert!(archive_key_state(dir).is_err());
+        assert!(archive_requires_passphrase(dir).is_err());
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        assert!(!archive_key_state(dir)?.locked);
+        Ok(())
+    }
+
+    #[test]
     fn startup_rejects_invalid_wrapped_key_even_without_objects() -> anyhow::Result<()> {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let home = tempfile::tempdir()?;
@@ -1072,4 +1357,45 @@ mod locked_startup {
         assert!(ready.is_err());
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn object_write_keeps_activation_out_until_pipe_reply() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let id = super::r4_fixture::ID;
+    super::r4_fixture::store(dir, PrincipalKind::Human);
+    let root = ResolvedPrincipalRoot::resolve(dir, dir, id).unwrap();
+    let request = serde_json::json!({"op":"write", "principal_id":id,
+        "uri":format!("{}/Documents/new.txt", root.localhost_root()), "data":"bmV3"});
+    let (client, helper) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(client);
+    let bridge = elastos_runtime::provider::ProviderBridge::from_io(BufReader::new(reader), writer);
+    crate::library::bind_object_bridge(&bridge, dir).unwrap();
+    let caller = tokio::spawn(async move { bridge.send_raw(&request).await });
+    let mut helper = BufReader::new(helper);
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        helper.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(line.contains("stored_unprotected"), "{line}");
+    caller.abort();
+    let _ = caller.await;
+    let lock = super::principal_root_object_mutation_lock(dir);
+    let held = matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    helper.write_all(b"{}\n").await.unwrap();
+    assert!(held, "the helper has a plaintext write in flight");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while lock.try_lock().is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

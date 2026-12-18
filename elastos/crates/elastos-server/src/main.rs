@@ -36,7 +36,7 @@ mod trust_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use security_cmd::{EmergencyCommand, TlsCommand};
+use security_cmd::{EmergencyCommand, SecurityCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -396,6 +396,10 @@ enum Commands {
     /// Emergency operations (key compromise response)
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
+
+    /// Open, close, or wrap this Home's archive key
+    #[command(subcommand)]
+    Security(SecurityCommand),
 
     /// Initialize a new capsule project
     Init {
@@ -1604,6 +1608,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Emergency(cmd) => {
             security_cmd::run_emergency(cmd)?;
+        }
+
+        Commands::Security(cmd) => {
+            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Config(cmd) => {

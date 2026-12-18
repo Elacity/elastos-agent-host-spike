@@ -8550,7 +8550,7 @@ async fn test_home_summary_does_not_turn_conversation_members_into_people_contac
 #[tokio::test]
 async fn test_root_only_recovery_export_preserves_later_profile_consent() {
     let dir = tempfile::tempdir().unwrap();
-    let _ = elastos_identity::load_or_create_did(dir.path()).unwrap();
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("owner"));
     let principal =
@@ -8697,7 +8697,7 @@ async fn existing_profile_setup_protects_root_without_claiming_recovery() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let _ = elastos_identity::load_or_create_did(dir.path()).unwrap();
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let authority = passkey_authority_with_name(dir.path(), Some("Private account label"));
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)

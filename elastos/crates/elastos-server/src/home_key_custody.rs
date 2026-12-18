@@ -16,6 +16,9 @@ use zeroize::Zeroizing;
 pub(crate) type Key = Zeroizing<[u8; 32]>;
 const SCHEMA: &str = "elastos.home.wrapped-key/v1";
 const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
+const FIRST_RUN_BACKEND: &str = "first-run";
+const FIRST_RUN_KDF: &str = "device-hkdf-sha256/v1";
+const FIRST_RUN_KEK_DOMAIN: &[u8] = b"elastos.home.first-run-archive-kek/v1";
 pub enum PlatformKekAvailability {
     Unavailable,
 }
@@ -25,6 +28,14 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
 
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
     "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
+
+pub(crate) fn first_run_archive_kek(device: &Key) -> Key {
+    let mut key = Key::default();
+    hkdf::Hkdf::<Sha256>::new(None, &device[..])
+        .expand(FIRST_RUN_KEK_DOMAIN, &mut *key)
+        .expect("32 bytes fit HKDF-SHA256");
+    key
+}
 
 pub trait HomeKekBackend {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
@@ -79,11 +90,18 @@ impl WrappedHomeKeyEnvelopeV1 {
             e.schema == SCHEMA && e.key_purpose == purpose,
             "wrong wrapped key format or purpose"
         );
+        let passphrase = e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF);
+        let first_run =
+            e.kek_backend == FIRST_RUN_BACKEND && e.kdf_params.as_deref() == Some(FIRST_RUN_KDF);
         ensure!(
-            e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF),
+            passphrase || first_run,
             "unsupported Home passphrase settings"
         );
         Ok(e)
+    }
+
+    pub(crate) fn is_first_run(&self) -> bool {
+        self.kek_backend == FIRST_RUN_BACKEND && self.kdf_params.as_deref() == Some(FIRST_RUN_KDF)
     }
 
     fn aad(&self, did: &str) -> Result<Vec<u8>> {
@@ -104,6 +122,18 @@ impl WrappedHomeKeyEnvelopeV1 {
         };
         e.ciphertext = encrypt(&kek[..], &e.nonce, &key[..], &e.aad(did)?)?;
         Ok(e)
+    }
+
+    pub(crate) fn wrap_first_run(
+        id: (&str, &str),
+        salt: [u8; 16],
+        kek: &Key,
+        key: &Key,
+    ) -> Result<Self> {
+        let mut envelope = Self::wrap(id, salt, kek, key)?;
+        envelope.kek_backend = FIRST_RUN_BACKEND.into();
+        envelope.kdf_params = Some(FIRST_RUN_KDF.into());
+        Ok(envelope)
     }
 
     /// Return the decoded ciphertext so opening the key uses exactly the
@@ -161,6 +191,9 @@ pub struct HomeKeyVault {
     pub(crate) _kek: Key,
     pub(crate) archive: Key,
 }
+// Scans can lazily open the first-run key. Explicit lock and unlock take
+// the scan guard first, then the vault guard, in that order.
+static SCANS: HomeMutexes = OnceLock::new();
 static LOCKS: HomeMutexes = OnceLock::new();
 static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
 
@@ -179,6 +212,17 @@ impl HomeKeyVault {
         Self::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".into()))
     }
 
+    /// Test builds without passphrase unlock still need a vault so protected-root
+    /// fixtures can open a wrapped key. This does not derive a passphrase.
+    #[cfg(all(test, not(feature = "passphrase-unlock")))]
+    pub(crate) fn install_for_test(dir: &Path, kek: Key, archive: Key) -> Result<()> {
+        VAULTS
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?
+            .insert(home_key(dir), Box::new(HomeKeyVault { _kek: kek, archive }));
+        Ok(())
+    }
+
     /// Serialize the scan and its commit with lock and unlock. A locked
     /// scan leaves one retry per task, even if startup is repeated.
     pub(crate) fn run_startup(
@@ -186,7 +230,7 @@ impl HomeKeyVault {
         task: StartupTask,
         action: impl Fn(&Path) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let _guard = home_mutex(&LOCKS, dir)
+        let _scan = home_mutex(&SCANS, dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
         match action(dir) {
@@ -203,35 +247,52 @@ impl HomeKeyVault {
         }
     }
 
+    /// The installed Home opens its archive key with the owner's passphrase.
+    /// A new Home gets a wrapped key. A legacy plaintext key is migrated.
+    /// Nothing here writes `recovery-archive.key`.
+    pub fn unlock_home(dir: &Path, passphrase: Zeroizing<String>) -> Result<()> {
+        let trimmed = Zeroizing::new(passphrase.trim().to_owned());
+        anyhow::ensure!(trimmed.chars().count() >= 12, "use at least 12 characters");
+        Self::unlock_with_kek(dir, trimmed)
+    }
+
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
         let dir = dir.canonicalize()?;
+        let _scan = home_mutex(&SCANS, &dir)
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
         let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
-        VAULTS
-            .lock()
-            .map_err(|_| HomeVaultPoisonedError)?
-            .insert(dir.clone(), Box::new(vault));
         // Protected reads take the Auth directory lock themselves. Keep
         // only this Home's lifecycle guard while finishing startup.
         drop(directory);
-        let pending = DEFERRED
+        commit_vault(dir, vault)
+    }
+
+    /// A Home with no passphrase yet opens its archive from the Home identity.
+    /// The same key is written back when the owner later chooses a passphrase.
+    pub(crate) fn ensure_first_run(dir: &Path) -> Result<Key> {
+        let dir = dir.canonicalize()?;
+        let _guard = home_mutex(&LOCKS, &dir)
             .lock()
-            .map_err(|_| HomeVaultPoisonedError)?
-            .remove(&dir);
-        if let Some(actions) = pending {
-            for (task, action) in actions {
-                if let Err(error) = action(&dir) {
-                    tracing::warn!(?task, %error, "Home could not finish deferred startup work");
-                }
-            }
+            .map_err(|_| HomeVaultPoisonedError)?;
+        if let Ok(key) = Self::archive_key(&dir) {
+            return Ok(key);
         }
-        Ok(())
+        let (vault, directory) = crate::auth::recovery_archive_custody::open_first_run(&dir)?;
+        let key = vault.archive.clone();
+        drop(directory);
+        commit_vault(dir, vault)?;
+        Ok(key)
     }
 
     pub fn lock(dir: &Path) {
         let dir = home_key(dir);
+        let _scan = home_mutex(&SCANS, &dir)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -239,6 +300,8 @@ impl HomeKeyVault {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&dir);
+        drop(_guard);
+        crate::library::notify_library_events();
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {
@@ -253,6 +316,26 @@ impl HomeKeyVault {
         let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
         Ok(vault.archive.clone())
     }
+}
+
+fn commit_vault(dir: PathBuf, vault: HomeKeyVault) -> Result<()> {
+    VAULTS
+        .lock()
+        .map_err(|_| HomeVaultPoisonedError)?
+        .insert(dir.clone(), Box::new(vault));
+    let pending = DEFERRED
+        .lock()
+        .map_err(|_| HomeVaultPoisonedError)?
+        .remove(&dir);
+    if let Some(actions) = pending {
+        for (task, action) in actions {
+            if let Err(error) = action(&dir) {
+                tracing::warn!(?task, %error, "Home could not finish deferred startup work");
+            }
+        }
+    }
+    crate::library::notify_library_events();
+    Ok(())
 }
 
 #[cfg(test)]

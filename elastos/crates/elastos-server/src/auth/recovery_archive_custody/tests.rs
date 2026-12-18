@@ -5,6 +5,41 @@ use zeroize::Zeroizing;
 
 const PHRASE: &str = "test Home passphrase";
 
+#[test]
+fn first_run_archive_uses_device_hkdf_not_provider_seed() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let archive = load_or_create_recovery_archive_key(dir)?;
+    let device = elastos_identity::load_existing_device_key(dir)?;
+    let (signing, did) = elastos_identity::load_existing_did(dir)?;
+    let seed = Zeroizing::new(signing.to_bytes());
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let envelope = Envelope::read(&enc, PURPOSE)?;
+    let domain = b"elastos.home.first-run-archive-kek/v1";
+    let old = Key::new(
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update(&seed[..])
+            .finalize()
+            .into(),
+    );
+    assert!(envelope.open(&did, &old).is_err());
+    let derive = |input: &[u8]| {
+        let mut key = Key::default();
+        hkdf::Hkdf::<Sha256>::new(None, input)
+            .expand(domain, &mut *key)
+            .unwrap();
+        key
+    };
+    let kek = derive(&device[..]);
+    assert!(kek != derive(&seed[..]) && kek != seed);
+    assert!(envelope.open(&did, &derive(&seed[..])).is_err());
+    assert!(envelope.open(&did, &kek)? == archive);
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
 fn unlock_home(dir: &Path) -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
 }
@@ -23,7 +58,7 @@ fn passphrase_unlock_refuses_before_derivation_without_zeroize() -> Result<()> {
     let dir = home.path();
     let did = elastos_identity::load_or_create_did(dir)?.1;
     let plain = recovery_archive_key_path(dir)?;
-    let original = load_or_create_recovery_archive_key(dir)?;
+    let original = plant_legacy_key(dir)?;
     let error = unlock_home(dir).unwrap_err().to_string();
     assert!(error.contains("passphrase-unlock") && error.contains("zeroize"));
     let enc = plain.with_extension("key.enc");
@@ -42,7 +77,7 @@ fn passphrase_unlock_refuses_before_derivation_without_zeroize() -> Result<()> {
     );
     assert!(!HomeKeyVault::is_unlocked(dir));
     assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
-    verify_retained_archive_key(&plain, &original)?;
+    assert_eq!(fs::read(&plain)?, &original[..]);
     Ok(())
 }
 
@@ -66,7 +101,7 @@ fn check_missing_envelope(migrated: bool) -> Result<()> {
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     if migrated {
-        load_or_create_recovery_archive_key(dir)?;
+        plant_legacy_key(dir)?;
     }
     unlock_home(dir)?;
     let original = HomeKeyVault::archive_key(dir)?;
@@ -76,10 +111,7 @@ fn check_missing_envelope(migrated: bool) -> Result<()> {
     assert!(result.is_err(), "accepted repeated unlock");
     assert!(!enc.try_exists()?);
     assert!(HomeKeyVault::archive_key(dir)? == original);
-    assert_eq!(plain.try_exists()?, migrated);
-    if migrated {
-        verify_retained_archive_key(&plain, &original)?;
-    }
+    assert!(!plain.try_exists()?);
     HomeKeyVault::lock(dir);
     Ok(())
 }
@@ -90,7 +122,7 @@ fn secret_key_owner_must_match_for_both_files() -> Result<()> {
     let uid = nix::unistd::Uid::effective().as_raw();
     for name in ["recovery-archive.key", "recovery-archive.key.enc"] {
         let path = home.path().join(name);
-        write_secret_bytes_atomic(&path, &[7; 32])?;
+        open_new_secret_file(&path)?.write_all(&[7; 32])?;
         let metadata = open_secret_key(&path)?.metadata()?;
         check_secret_key_metadata(&metadata, uid)?;
         // Exercise a foreign owner without changing the process credentials.
@@ -111,9 +143,9 @@ fn key_directory_must_be_a_real_directory() -> Result<()> {
     symlink(&path, &alias)?;
     assert!(open_auth_directory(&alias).is_err());
     let key = path.join("recovery-archive.key");
-    write_secret_bytes_atomic(&key, &[7; 32])?;
+    open_new_secret_file(&key)?.write_all(&[7; 32])?;
     assert!(open_auth_directory(&key).is_err());
-    assert!(verify_retained_archive_key(&alias.join("recovery-archive.key"), &[7; 32]).is_err());
+    assert!(remove_verified_archive_key(&alias.join("recovery-archive.key"), &[7; 32]).is_err());
     Ok(())
 }
 
@@ -121,7 +153,7 @@ fn key_directory_must_be_a_real_directory() -> Result<()> {
 fn secret_key_requires_exact_private_mode() -> Result<()> {
     let home = tempfile::tempdir()?;
     let path = home.path().join("recovery-archive.key");
-    write_secret_bytes_atomic(&path, &[7; 32])?;
+    open_new_secret_file(&path)?.write_all(&[7; 32])?;
     open_secret_key(&path)?;
     for mode in [0o640, 0o400, 0o700, 0o1600] {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
@@ -139,16 +171,14 @@ fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     elastos_identity::load_or_create_did(dir)?;
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
-    let original = load_or_create_recovery_archive_key(dir)?;
+    let original = plant_legacy_key(dir)?;
     let held = fs::File::open(&plain)?;
     let loosen = || held.set_permissions(fs::Permissions::from_mode(0o644));
     let mode = || held.metadata().unwrap().permissions().mode() & 0o7777;
     loosen()?;
     crate::library::object_helper_init_extra(dir, "test")?;
-    assert_eq!(mode(), 0o600);
-    loosen()?;
-    assert!(load_or_create_recovery_archive_key(dir)? == original);
-    assert_eq!(mode(), 0o600);
+    assert!(load_or_create_recovery_archive_key(dir).is_err());
+    assert_eq!(mode(), 0o644);
     fs::set_permissions(&plain, fs::Permissions::from_mode(0o640))?;
     assert!(unlock_home(dir).is_err());
     assert!(!enc.exists() && !HomeKeyVault::is_unlocked(dir));
@@ -156,14 +186,9 @@ fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     loosen()?;
     unlock_home(dir)?;
     assert_eq!(mode(), 0o600);
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    assert!(enc.exists() && !plain.exists());
     HomeKeyVault::lock(dir);
-    loosen()?;
-    verify_retained_archive_key(&plain, &original)?;
-    assert_eq!(mode(), 0o600);
-    fs::set_permissions(&plain, fs::Permissions::from_mode(0o640))?;
-    assert!(verify_retained_archive_key(&plain, &original).is_err());
-    assert!(unlock_home(dir).is_err());
-    assert!(enc.exists() && !HomeKeyVault::is_unlocked(dir));
     Ok(())
 }
 
@@ -172,7 +197,7 @@ fn refuse_linked_secret_keys() -> Result<()> {
     let home = tempfile::tempdir()?;
     let path = home.path().join("recovery-archive.key");
     let alias = home.path().join("alias");
-    write_secret_bytes_atomic(&path, &[7; 32])?;
+    open_new_secret_file(&path)?.write_all(&[7; 32])?;
     fs::hard_link(&path, &alias)?;
     assert!(open_secret_key(&path).is_err());
     fs::remove_file(&alias)?;
@@ -227,6 +252,38 @@ fn envelope_rejects_each_changed_header_and_fingerprint() -> Result<()> {
 
 #[cfg(feature = "passphrase-unlock")]
 #[test]
+fn mismatched_plaintext_beside_first_run_leaves_enc_unchanged() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let archive = load_or_create_recovery_archive_key(dir)?;
+    HomeKeyVault::lock(dir);
+    let plain = recovery_archive_key_path(dir)?;
+    let enc = plain.with_extension("key.enc");
+    let before = fs::read(&enc)?;
+    let json_before: Value = serde_json::from_slice(&before)?;
+    assert_eq!(json_before["kek_backend"], "first-run");
+    open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+    let error = unlock_home(dir).unwrap_err().to_string();
+    assert!(
+        error.contains("archive keys differ"),
+        "expected mismatch refusal, got {error}"
+    );
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    let after = fs::read(&enc)?;
+    assert_eq!(
+        after, before,
+        "wrap-keys must not rewrite enc before the plaintext matches"
+    );
+    let json_after: Value = serde_json::from_slice(&after)?;
+    assert_eq!(json_after["kek_backend"], "first-run");
+    assert_eq!(fs::read(&plain)?, [9; 32]);
+    assert_ne!(&archive[..], &[9; 32]);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
 fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
@@ -234,7 +291,7 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let plain = recovery_archive_key_path(dir)?;
     fs::create_dir_all(plain.parent().unwrap())?;
     let key = b"0123456789abcdef0123456789abcdef";
-    write_secret_bytes_atomic(&plain, key)?;
+    open_new_secret_file(&plain)?.write_all(key)?;
     unlock_home(dir)?;
     HomeKeyVault::lock(dir);
     let bytes = fs::read(plain.with_extension("key.enc"))?;
@@ -270,7 +327,7 @@ fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
     let plain = recovery_archive_key_path(dir)?;
     unlock_home(dir)?;
     assert!(!plain.exists());
-    assert!(!attach_recovery_archive(dir, &mut protection, &kit)?);
+    attach_recovery_archive(dir, &mut protection, &kit)?;
     let attached = protection.protectors[0].archive.as_ref().unwrap();
     recovery_kit_from_archive(dir, attached)?;
     assert!(!plain.exists());
@@ -299,17 +356,18 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
             .unwrap_err()
             .to_string();
         let key = recovery_archive_key_path(dir)?;
-        assert!(error.contains(&key.display().to_string()) && error.contains("0600"));
+        assert_eq!(error, OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
         assert_eq!(key.metadata()?.permissions().mode() & 0o7777, 0o644);
         return Ok(());
     }
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
-    load_or_create_recovery_archive_key(dir)?;
+    plant_legacy_key(dir)?;
     unlock_home(dir)?;
     HomeKeyVault::lock(dir);
     let plain = recovery_archive_key_path(dir)?;
+    fs::write(&plain, [7; 32])?;
     fs::set_permissions(plain, fs::Permissions::from_mode(0o644))?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg0("object-provider")

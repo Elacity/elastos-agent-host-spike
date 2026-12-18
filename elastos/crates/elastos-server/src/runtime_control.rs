@@ -447,7 +447,7 @@ struct SavedTermios(libc::termios);
 struct SavedTermios;
 
 #[cfg(unix)]
-fn enable_host_raw_mode() -> Option<SavedTermios> {
+fn set_stdin_mode(configure: impl FnOnce(&mut libc::termios)) -> Option<SavedTermios> {
     unsafe {
         let mut original: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
@@ -457,6 +457,24 @@ fn enable_host_raw_mode() -> Option<SavedTermios> {
         let saved = SavedTermios(original);
         let mut raw = original;
 
+        configure(&mut raw);
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+            return None;
+        }
+
+        Some(saved)
+    }
+}
+
+#[cfg(unix)]
+pub fn hide_stdin_echo() -> Option<TermiosGuard> {
+    set_stdin_mode(|mode| mode.c_lflag &= !(libc::ECHO | libc::ECHONL))
+        .map(|saved| TermiosGuard(Some(saved)))
+}
+
+#[cfg(unix)]
+fn enable_host_raw_mode() -> Option<SavedTermios> {
+    set_stdin_mode(|raw| {
         raw.c_iflag &= !(libc::ICRNL
             | libc::IXON
             | libc::BRKINT
@@ -473,13 +491,7 @@ fn enable_host_raw_mode() -> Option<SavedTermios> {
         raw.c_cflag |= libc::CS8;
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
-
-        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-            return None;
-        }
-
-        Some(saved)
-    }
+    })
 }
 
 #[cfg(windows)]
@@ -511,6 +523,11 @@ impl Drop for TermiosGuard {
             restore_host_terminal(saved);
         }
     }
+}
+
+/// Kernel birth of this process. Empty when the kernel does not report one.
+pub fn current_process_start() -> String {
+    crate::update_controller::child::process_start(std::process::id()).unwrap_or_default()
 }
 
 pub fn runtime_coord_path(data_dir: &Path) -> PathBuf {
@@ -1188,6 +1205,243 @@ pub async fn operator_runtime_staleness_reason(
     }
 
     Ok(None)
+}
+
+/// Reach every live process that holds this Home's key: the gateway and the
+/// operator runtime started by `elastos serve`. Each process opens its own vault.
+#[cfg(unix)]
+pub async fn gateway_security(
+    dir: &Path,
+    action: &str,
+    passphrase: zeroize::Zeroizing<String>,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        matches!(action, "unlock" | "lock" | "status"),
+        "Unknown security command"
+    );
+    let holders = live_home_key_holders(dir).await?;
+    apply_home_security(dir, &holders, action, async |holder, op| {
+        post_home_security(dir, holder, op, &passphrase).await
+    })
+    .await
+}
+
+#[cfg(unix)]
+pub(crate) async fn apply_home_security<T>(
+    dir: &Path,
+    holders: &[T],
+    action: &str,
+    mut send: impl AsyncFnMut(&T, &str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    // Lock every holder only after one holder in this call opened the vault.
+    // A wrong passphrase on an already-open Home must leave that vault open.
+    // First-run work that fails before conversion must not send a false lock.
+    let mut report = None;
+    for holder in holders {
+        let result = send(holder, action).await.and_then(|open| {
+            anyhow::ensure!(action != "unlock" || open, "Home stayed locked.");
+            anyhow::ensure!(
+                action != "lock" || !open,
+                "Home stayed unlocked. Run `elastos security wrap-keys` first."
+            );
+            Ok(open)
+        });
+        match result {
+            Ok(open) => {
+                if report
+                    .replace(open)
+                    .is_some_and(|previous| previous != open)
+                {
+                    anyhow::bail!("Home archive key state is mixed. One process is locked and another is unlocked. Run `elastos security lock` or `elastos security unlock`.");
+                }
+            }
+            Err(error) => {
+                let mut incomplete = false;
+                let needs_lock = action == "unlock"
+                    && report.is_some()
+                    && crate::auth::reads::archive_requires_passphrase(dir).unwrap_or(true);
+                if needs_lock {
+                    for holder in holders {
+                        if !matches!(send(holder, "lock").await, Ok(false)) {
+                            incomplete = true;
+                        }
+                    }
+                }
+                if incomplete {
+                    anyhow::bail!("{error} Could not confirm the lock after this error. Check `elastos security status`.");
+                }
+                return Err(error);
+            }
+        }
+    }
+    report.ok_or_else(|| anyhow::anyhow!("Start Home before using elastos security."))
+}
+
+#[cfg(unix)]
+struct HomeKeyHolder {
+    gateway: bool,
+    path: PathBuf,
+    coords: RuntimeCoords,
+}
+
+#[cfg(unix)]
+fn holds_home_archive_key(coords: &RuntimeCoords) -> bool {
+    coords.is_operator_runtime()
+        || coords.runtime_kind == RUNTIME_KIND_MANAGED_CHAT
+        || coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME
+}
+
+#[cfg(unix)]
+async fn read_home_security_coords(path: &Path) -> Option<RuntimeCoords> {
+    let data = read_private_runtime_coord_bytes(path)?;
+    let coords: RuntimeCoords = serde_json::from_slice(&data).ok()?;
+    if !holds_home_archive_key(&coords) {
+        return None;
+    }
+    validate_runtime_coords(path, &data, coords).await
+}
+
+#[cfg(unix)]
+async fn live_home_key_holders(dir: &Path) -> anyhow::Result<Vec<HomeKeyHolder>> {
+    let mut holders = Vec::new();
+    if let Some(coords) = live_gateway_holder(dir)? {
+        holders.push(HomeKeyHolder {
+            gateway: true,
+            path: gateway_runtime_coord_path(dir),
+            coords,
+        });
+    }
+    if let Some((path, coords)) = live_operator_holder(dir).await? {
+        holders.push(HomeKeyHolder {
+            gateway: false,
+            path,
+            coords,
+        });
+    }
+    Ok(holders)
+}
+
+#[cfg(unix)]
+fn live_gateway_holder(dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
+    let Some(coords) = read_private_runtime_coords(&gateway_runtime_coord_path(dir)) else {
+        return Ok(None);
+    };
+    if !coords.is_gateway_runtime() || coords.attach_secret.is_empty() || !pid_is_alive(coords.pid)
+    {
+        return Ok(None);
+    }
+    if coords.process_start.is_empty()
+        || crate::update_controller::child::process_start(coords.pid).as_ref()
+            != Some(&coords.process_start)
+    {
+        // Recycled PID or crash left a stale gateway file. Treat it as absent.
+        return Ok(None);
+    }
+    Ok(Some(coords))
+}
+
+#[cfg(unix)]
+fn operator_process_birth_matches(coords: &RuntimeCoords) -> bool {
+    !coords.process_start.is_empty()
+        && crate::update_controller::child::process_start(coords.pid).as_ref()
+            == Some(&coords.process_start)
+}
+
+#[cfg(unix)]
+fn bail_if_unanswered_operator(peeked: &RuntimeCoords) -> anyhow::Result<()> {
+    if holds_home_archive_key(peeked)
+        && pid_is_alive(peeked.pid)
+        && operator_process_birth_matches(peeked)
+    {
+        anyhow::bail!("The managed Runtime is not answering. Restart it with `elastos serve`.");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn live_operator_holder(dir: &Path) -> anyhow::Result<Option<(PathBuf, RuntimeCoords)>> {
+    let path = runtime_coord_path(dir);
+    if let Some(coords) = read_home_security_coords(&path).await {
+        return Ok(Some((path, coords)));
+    }
+    if let Some(data) = read_private_runtime_coord_bytes(&path) {
+        if let Ok(peeked) = serde_json::from_slice::<RuntimeCoords>(&data) {
+            bail_if_unanswered_operator(&peeked)?;
+        }
+    }
+    // Standalone managed Home / chat coords when no gateway owns the Home.
+    if live_gateway_holder(dir)?.is_none() {
+        let home_path = home_runtime_coord_path(dir);
+        if let Some(coords) = read_home_security_coords(&home_path).await {
+            return Ok(Some((home_path, coords)));
+        }
+        if let Some(data) = read_private_runtime_coord_bytes(&home_path) {
+            if let Ok(peeked) = serde_json::from_slice::<RuntimeCoords>(&data) {
+                bail_if_unanswered_operator(&peeked)?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+async fn post_home_security(
+    dir: &Path,
+    holder: &HomeKeyHolder,
+    action: &str,
+    passphrase: &zeroize::Zeroizing<String>,
+) -> anyhow::Result<bool> {
+    let _ = dir;
+    let path = &holder.path;
+    let current = if holder.gateway {
+        read_private_runtime_coords(path)
+    } else {
+        read_home_security_coords(path).await
+    };
+    anyhow::ensure!(
+        current.as_ref() == Some(&holder.coords),
+        "Home restarted. Try again."
+    );
+    let coords = current.expect("checked above");
+    let base = LoopbackHttpBaseUrl::parse(&coords.api_url)?;
+    let client = crate::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let token = call_attach(&client, &base, &coords.attach_secret, "shell")
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not attach to Home."))?;
+    let body = if action == "unlock" {
+        passphrase.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let response = client
+        .post(base.join(&format!("/api/security/{action}"))?)
+        .bearer_auth(token)
+        .body(body)
+        .send()
+        .await?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response.json().await?);
+    }
+    let text = response.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::NOT_IMPLEMENTED
+        || text.contains(crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED)
+    {
+        anyhow::bail!(text);
+    }
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        if text.is_empty() {
+            anyhow::bail!(
+                "Home could not open the archive key. Check the passphrase and key file."
+            );
+        }
+        anyhow::bail!(text);
+    }
+    anyhow::bail!("Home security command failed ({status}). {text}")
 }
 
 async fn call_attach(
@@ -1959,6 +2213,133 @@ fn reserve_managed_chat_addr() -> std::io::Result<String> {
 mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
+
+    #[cfg(unix)]
+    fn sample_coords(kind: &str, pid: u32) -> RuntimeCoords {
+        RuntimeCoords {
+            api_url: "http://127.0.0.1:9".into(),
+            attach_secret: "attach-secret-for-tests".into(),
+            pid,
+            runtime_kind: kind.into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: String::new(),
+            home_url: String::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn holds_home_archive_key_accepts_managed_chat_and_home() {
+        assert!(holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_OPERATOR,
+            1
+        )));
+        assert!(holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_MANAGED_CHAT,
+            1
+        )));
+        assert!(holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_MANAGED_HOME,
+            1
+        )));
+        assert!(!holds_home_archive_key(&sample_coords(
+            RUNTIME_KIND_GATEWAY,
+            1
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn security_holder_refuses_symlinked_runtime_coords() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-runtime-coords.json");
+        let link = runtime_coord_path(tmp.path());
+        write_runtime_coords(
+            &real,
+            &sample_coords(RUNTIME_KIND_MANAGED_CHAT, std::process::id()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_home_security_coords(&link).await.is_none());
+        assert!(live_operator_holder(tmp.path()).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_process_start_records_this_process_birth() {
+        let birth = crate::update_controller::child::process_start(std::process::id())
+            .expect("this process has a kernel birth");
+        assert_eq!(current_process_start(), birth);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_operator_coords_with_reused_pid_leave_the_live_gateway() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sleeper = KillChild(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let pid = sleeper.0.id();
+        let birth = crate::update_controller::child::process_start(pid)
+            .expect("the stand-in process has a kernel birth");
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            format!("http://127.0.0.1:{port}")
+        };
+
+        let mut gateway = sample_coords(RUNTIME_KIND_GATEWAY, std::process::id());
+        gateway.process_start = crate::update_controller::child::process_start(std::process::id())
+            .expect("this process has a kernel birth");
+        write_private_runtime_coords_atomically(&gateway_runtime_coord_path(tmp.path()), &gateway)
+            .unwrap();
+
+        let mut stale = sample_coords(RUNTIME_KIND_OPERATOR, pid);
+        stale.process_start.clear();
+        stale.api_url = closed.clone();
+        write_runtime_coords(&runtime_coord_path(tmp.path()), &stale).unwrap();
+        let holders = live_home_key_holders(tmp.path()).await.unwrap();
+        assert_eq!(holders.len(), 1);
+        assert!(holders[0].gateway);
+
+        let home_only = tempfile::tempdir().unwrap();
+        let mut home = sample_coords(RUNTIME_KIND_MANAGED_HOME, pid);
+        home.process_start.clear();
+        home.api_url = closed.clone();
+        write_runtime_coords(&home_runtime_coord_path(home_only.path()), &home).unwrap();
+        assert!(live_operator_holder(home_only.path())
+            .await
+            .unwrap()
+            .is_none());
+
+        stale.process_start = birth;
+        write_runtime_coords(&runtime_coord_path(tmp.path()), &stale).unwrap();
+        let error = live_operator_holder(tmp.path()).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Restart it with `elastos serve`."),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_gateway_holder_treats_mismatched_process_start_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut coords = sample_coords(RUNTIME_KIND_GATEWAY, std::process::id());
+        coords.process_start = "not-this-process".into();
+        write_private_runtime_coords_atomically(&gateway_runtime_coord_path(tmp.path()), &coords)
+            .unwrap();
+        assert!(live_gateway_holder(tmp.path()).unwrap().is_none());
+    }
 
     // A Runtime on a Jetson is ready after 49-79 s; every managed start waits
     // RUNTIME_READY_TIMEOUT for it, and stops waiting once that budget is spent.

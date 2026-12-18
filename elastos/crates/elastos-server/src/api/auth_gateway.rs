@@ -4151,6 +4151,16 @@ fn create_recovery_kit_for_principal(
     })
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn unarchived_test_kit() -> anyhow::Result<(PrincipalRootProtectionV1, RecoveryKitV1)> {
+    let owner = "person:local:owner";
+    let kit =
+        create_recovery_kit_for_principal(owner, &crate::auth::principal_localhost_root(owner), 1)?;
+    let delivery = RecoveryKitDelivery::HandedToPerson;
+    let protection = protection_from_recovery_kit(&kit, None, delivery, 1, None)?;
+    Ok((protection, kit))
+}
+
 fn protection_from_recovery_kit(
     kit: &RecoveryKitV1,
     label: Option<&str>,
@@ -4285,13 +4295,6 @@ pub(crate) fn agent_key_open(
     let root = crate::auth::principal_stored_localhost_root(Some(data_dir), owner_id).ok()?;
     let owner = crate::auth::load_principal_root_protection(data_dir, owner_id, &root).ok()??;
     let archive = recovery_archive_from_protection(&owner)?;
-    let path =
-        elastos_common::localhost::rooted_localhost_fs_path(data_dir, "ElastOS/System/Auth")?
-            .join("recovery-archive.key");
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() != 32 {
-        return None;
-    }
     let kit = crate::auth::recovery_kit_from_archive(data_dir, archive).ok()?;
     crate::auth::verify_recovery_kit_material(&kit).ok()?;
     if kit.principal_id != owner.principal_id
@@ -5961,6 +5964,8 @@ mod tests {
 
     #[cfg(unix)]
     fn test_gateway_state(data_dir: &std::path::Path) -> GatewayState {
+        #[cfg(unix)]
+        crate::auth::recovery_archive_custody::unlock_fixture(data_dir);
         GatewayState {
             provider_registry: None,
             collaboration_chat_product_port: None,
@@ -9538,7 +9543,7 @@ mod tests {
         let archive_key_path =
             elastos_common::localhost::rooted_localhost_fs_path(temp.path(), "ElastOS/System/Auth")
                 .unwrap()
-                .join("recovery-archive.key");
+                .join("recovery-archive.key.enc");
         let archive_key_before = std::fs::read(&archive_key_path).unwrap();
         let object_before = std::fs::read(&object_path).unwrap();
 
@@ -9820,6 +9825,8 @@ mod tests {
     #[tokio::test]
     async fn recovery_kit_import_consumes_matching_did_recovery_proof() {
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        crate::auth::recovery_archive_custody::unlock_fixture(temp.path());
         let state = did_recovery_test_gateway_state(temp.path(), true).await;
         seed_test_passkey_principal(
             &state,

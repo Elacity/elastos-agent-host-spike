@@ -38,6 +38,8 @@ async fn export_full_recovery_bundle_response(
     authority: &TestPasskeyAuthority,
     principal: &crate::auth::PrincipalRecord,
 ) -> Response {
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::unlock_fixture(data_dir);
     let intent = json!({
         "principal_id": authority.principal_id,
         "localhost_root": principal.localhost_root,
@@ -782,6 +784,8 @@ async fn test_full_recovery_bundle_prevents_admin_exporting_guest_root() {
 #[tokio::test]
 async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
@@ -994,6 +998,8 @@ async fn test_full_recovery_activation_migrates_existing_plaintext_gba_save() {
     // succeeds, and the object and retained backup become bound encrypted
     // envelopes that can recover the original bytes.
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
     let principal =
@@ -1353,6 +1359,8 @@ async fn export_with_protection_returns_kit_despite_damaged_file() {
 #[tokio::test]
 async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::unlock_fixture(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
@@ -1614,6 +1622,8 @@ async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value
 
 async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     let original_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::unlock_fixture(original_dir.path());
     let (original_state, _original_provider) =
         wallet_chain_test_state_with_observer(original_dir.path()).await;
     let original_app = gateway_router(original_state);
@@ -1688,6 +1698,8 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     // The fresh machine: a different data root whose device key cannot be the
     // original's.
     let fresh_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::unlock_fixture(fresh_dir.path());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3200,4 +3212,180 @@ async fn kit_import_drops_the_persons_frame_shell_when_its_audit_fails() {
         keys.contains(&bystander_shell),
         "another person's shell stays"
     );
+}
+
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn only_local_shell_can_unlock_for_recovery_and_library() -> anyhow::Result<()> {
+    use std::io::Write;
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let key = dir.join("ElastOS/System/Auth/recovery-archive.key");
+    std::fs::create_dir_all(key.parent().unwrap())?;
+    crate::auth_state_files::open_new_secret_file(&key)?.write_all(&[7; 32])?;
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    let app = gateway_router(wallet_test_state(dir).await);
+    let authority = passkey_authority_with_name(dir, Some("alex"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &authority.proof_binding_id)?;
+    let (control, client, shell) =
+        crate::api::gateway_local_control::test_security_router(dir).await;
+    let command = |op: &str, token: &str, input: &'static str| {
+        control.clone().oneshot(
+            Request::post(format!("/api/security/{op}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(input))
+                .unwrap(),
+        )
+    };
+    let phrase = "fixture passphrase";
+    assert_eq!(
+        command("unlock", "invalid", phrase).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        command("unlock", &client, phrase).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(key.exists() && !crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(
+        command("unlock", &shell, phrase).await?.status(),
+        StatusCode::OK
+    );
+    assert!(!key.exists() && *crate::auth::load_or_create_recovery_archive_key(dir)? == [7; 32]);
+    let intent = json!({"principal_id":authority.principal_id, "localhost_root":principal.localhost_root,
+        "label":"Recovery test", "download_password":null});
+    let step = step_up_token_for_app_context(
+        dir,
+        SYSTEM_CAPSULE_ID,
+        &authority.system_token,
+        "auth.full-recovery-bundle.export",
+        &intent,
+    );
+    let export = post_full_recovery_export(&app, &authority, &intent, &step).await;
+    assert_eq!(export.status(), StatusCode::OK);
+    let uri = format!("{}/Documents/test.txt", principal.localhost_root);
+    let call = |op: &str| {
+        let mut request = json!({"principal_id":authority.principal_id, "op":op, "uri":uri});
+        if op == "write" {
+            request["data"] = json!("dGVzdA==");
+        }
+        crate::library::test_object_request(dir, &request)
+    };
+    assert_eq!(call("write")["status"], "ok");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).unwrap();
+    assert_ne!(std::fs::read(path)?, b"test");
+    assert_eq!(call("read")["data"]["data"], "dGVzdA==");
+    assert_eq!(command("lock", &shell, "").await?.status(), StatusCode::OK);
+    assert_eq!(call("read")["code"], "home_locked");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_installed_home_sets_up_profile_and_exports_recovery_kit_unlocked(
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let authority = passkey_authority_with_name(dir.path(), Some("Ada"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)?;
+    assert!(!crate::auth::reads::archive_key_state(dir.path())?.locked);
+    crate::gateway_cmd::verify_ready_after_prepare(dir.path())?;
+    let app = gateway_router(wallet_test_state(dir.path()).await);
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/people/profile")
+                .header("x-elastos-home-token", authority.people_token.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"display_name": "Ada"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let profile_body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&profile_body)
+    );
+    assert!(
+        !file_named(dir.path(), "recovery-archive.key"),
+        "fresh Home wrote a plaintext archive key"
+    );
+    let wrapped = find_named(dir.path(), "recovery-archive.key.enc")
+        .expect("fresh Home stores a wrapped archive key");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&wrapped)?)?;
+    assert_eq!(saved.as_object().unwrap().len(), 8);
+    assert_eq!(saved["kek_backend"], "first-run");
+    assert_eq!(saved["kdf_params"], "device-hkdf-sha256/v1");
+    let intent = json!({
+        "principal_id": authority.principal_id,
+        "localhost_root": principal.localhost_root,
+        "label": "Recovery test",
+        "download_password": null,
+    });
+    let step = step_up_token_for_app_context(
+        dir.path(),
+        SYSTEM_CAPSULE_ID,
+        &authority.system_token,
+        "auth.full-recovery-bundle.export",
+        &intent,
+    );
+    let export = post_full_recovery_export(&app, &authority, &intent, &step).await;
+    let export_status = export.status();
+    let export_body = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&export_body)
+    );
+    let first = crate::auth::load_or_create_recovery_archive_key(dir.path())?;
+    crate::HomeKeyVault::lock(dir.path());
+    assert!(!crate::auth::reads::archive_key_state(dir.path())?.locked);
+    assert_eq!(
+        crate::auth::load_or_create_recovery_archive_key(dir.path())?,
+        first
+    );
+    assert!(!file_named(dir.path(), "recovery-archive.key"));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_named(dir: &std::path::Path, name: &str) -> bool {
+    find_named(dir, name).is_some()
+}
+
+#[cfg(unix)]
+fn find_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.file_name().and_then(|item| item.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }

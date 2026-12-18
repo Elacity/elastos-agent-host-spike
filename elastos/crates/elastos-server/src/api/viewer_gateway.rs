@@ -450,7 +450,7 @@ async fn viewer_object_provider_request(
     .await;
     let completed = response.get("status").and_then(Value::as_str) == Some("ok");
     if completed && op == "write" {
-        crate::library::library_event_notifier().notify_waiters();
+        crate::library::notify_library_events();
     }
     append_viewer_library_audit(
         &state.data_dir,
@@ -534,7 +534,7 @@ async fn viewer_library_archive_extract_entries(
     )
     .await?;
     if response.get("status").and_then(Value::as_str) == Some("ok") {
-        crate::library::library_event_notifier().notify_waiters();
+        crate::library::notify_library_events();
     }
     Ok(response)
 }

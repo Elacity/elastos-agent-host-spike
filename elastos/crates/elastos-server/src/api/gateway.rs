@@ -289,9 +289,10 @@ use gateway_home_cli_mint::{
     home_cli_mint_request, home_cli_mint_waiting,
 };
 #[cfg(test)]
+pub(crate) use gateway_home_token::issue_home_launch_token;
+#[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
-    decode_home_launch_token_payload_for_test, issue_home_launch_token,
-    local_home_launch_token_context, uuid_like_token,
+    decode_home_launch_token_payload_for_test, local_home_launch_token_context, uuid_like_token,
 };
 #[cfg(unix)]
 #[cfg(test)]

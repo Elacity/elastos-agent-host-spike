@@ -1079,7 +1079,7 @@ async fn a_missing_archive_does_not_turn_the_import_into_a_server_error() {
 fn archive_key_path(dir: &std::path::Path) -> std::path::PathBuf {
     elastos_common::localhost::rooted_localhost_fs_path(dir, "ElastOS/System/Auth")
         .unwrap()
-        .join("recovery-archive.key")
+        .join("recovery-archive.key.enc")
 }
 
 fn home_whose_agent_opens(

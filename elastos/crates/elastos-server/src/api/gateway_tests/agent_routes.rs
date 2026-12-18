@@ -559,7 +559,7 @@ mod off {
         let key_file = home
             .dir
             .path()
-            .join("ElastOS/System/Auth/recovery-archive.key");
+            .join("ElastOS/System/Auth/recovery-archive.key.enc");
         assert!(
             key_file.is_file(),
             "building the kit writes the archive key, so the import can be checked for creating one"

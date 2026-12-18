@@ -1129,6 +1129,12 @@ fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
             | "open_viewer"
             | "read_viewer"
             | "close_viewer"
+            | "rename"
+            | "move"
+            | "trash"
+            | "restore"
+            | "delete_permanently"
+            | "empty_trash"
     )
 }
 
