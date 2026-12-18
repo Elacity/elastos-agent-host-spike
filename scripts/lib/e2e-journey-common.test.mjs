@@ -182,6 +182,40 @@ function journeyPage(start) {
   };
 }
 
+// Phone size is the literal installed-journey viewport, not the helper export.
+const PHONE_WIDTH = 390;
+const PHONE_HEIGHT = 844;
+
+function insideControl() {
+  return { x: 2, y: 3, width: 40, height: 24 };
+}
+
+function fitSurface(page, boxForSize) {
+  return {
+    async evaluate() {
+      const size = page.viewportSize();
+      return { scrollWidth: size.width, innerWidth: size.width };
+    },
+    locator() {
+      return {
+        async boundingBox() {
+          return boxForSize(page.viewportSize());
+        },
+      };
+    },
+  };
+}
+
+async function until(ready, label) {
+  const deadline = Date.now() + 2000;
+  while (!ready()) {
+    if (Date.now() >= deadline) throw new Error(label);
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+  }
+}
+
 test("captureDesktopAndPhone captures desktop and phone, measures the inner surface, and restores the prior viewport", async () => {
   const root = mkdtempSync(join(tmpdir(), "e2e-capture-"));
   try {
@@ -213,8 +247,8 @@ test("captureDesktopAndPhone captures desktop and phone, measures the inner surf
     assert.ok(page.events.includes("set:390x844"));
     assert.equal(page.events.at(-1), "set:1440x900");
     assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
-    assert.ok(page.events.some((event) => event.endsWith("/e2e1-welcome-desktop.png") && event.includes("shot:true:")));
-    assert.ok(page.events.some((event) => event.endsWith("/e2e1-welcome-phone.png") && event.includes("shot:true:")));
+    assert.ok(page.events.includes(`shot:true:${join(root, "e2e1-welcome-desktop.png")}`));
+    assert.ok(page.events.includes(`shot:true:${join(root, "e2e1-welcome-phone.png")}`));
     const plain = journeyPage({ width: 800, height: 600 });
     plain.locator = () => ({
       async waitFor() {},
@@ -297,6 +331,8 @@ test("captureDesktopAndPhone awaits onResize before measuring each surface", asy
       "resize-start:phone:390x844",
       "resize-end:phone",
       "root::root",
+      "resize-start:restore:1280x800",
+      "resize-end:restore",
     ]);
     assert.equal(page.events.includes("outer-measure"), false);
     assert.deepEqual(page.viewportSize(), { width: 1280, height: 800 });
@@ -328,6 +364,206 @@ test("captureDesktopAndPhone rejects a required control with no area", async () 
       }),
       /area|control/,
     );
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone awaits onResize when restoring across the phone boundary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-restore-"));
+  try {
+    const page = journeyPage({ width: 1440, height: 900 });
+    const events = [];
+    let releaseRestore;
+    const restoreHold = new Promise((resolve) => {
+      releaseRestore = resolve;
+    });
+    let settled = false;
+    const run = captureDesktopAndPhone(page, root, "e2e1-restore", {
+      surface: fitSurface(page, () => insideControl()),
+      async onResize(viewport, name) {
+        events.push(`${name}:${viewport.width}x${viewport.height}`);
+        if (name !== "restore") return;
+        assert.deepEqual(
+          page.events.filter((event) => event.startsWith("set:")),
+          ["set:1440x900", "set:390x844", "set:1440x900"],
+        );
+        await restoreHold;
+      },
+    }).then(() => {
+      settled = true;
+    });
+    // 390 and 1440 sit on opposite sides of the phone width (640).
+    await until(() => events.includes("restore:1440x900"), "restore hook did not start");
+    assert.equal(settled, false);
+    releaseRestore();
+    await run;
+    assert.equal(settled, true);
+    assert.deepEqual(events, ["desktop:1440x900", "phone:390x844", "restore:1440x900"]);
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone keeps the journey error when viewport restore fails", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-mask-"));
+  try {
+    const page = journeyPage({ width: 1440, height: 900 });
+    const setViewportSize = page.setViewportSize.bind(page);
+    page.setViewportSize = async (next) => {
+      const current = page.viewportSize();
+      if (current && current.width === PHONE_WIDTH && next.width === 1440 && next.height === 900) {
+        throw new Error("page closed during restore");
+      }
+      await setViewportSize(next);
+    };
+    const surface = fitSurface(page, () => insideControl());
+    const originalEvaluate = surface.evaluate.bind(surface);
+    surface.evaluate = async () => {
+      const size = page.viewportSize();
+      if (size.width === PHONE_WIDTH) throw new Error("phone surface overflow");
+      return originalEvaluate();
+    };
+    await assert.rejects(
+      () => captureDesktopAndPhone(page, root, "e2e1-mask", { surface }),
+      (error) => {
+        assert.equal(error.message, "phone surface overflow");
+        return true;
+      },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone awaits onResize restore before returning a journey error", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-restore-error-"));
+  try {
+    const page = journeyPage({ width: 1440, height: 900 });
+    let releaseRestore;
+    const restoreHold = new Promise((resolve) => {
+      releaseRestore = resolve;
+    });
+    let restoreStarted = false;
+    let settled = false;
+    const surface = fitSurface(page, () => insideControl());
+    const originalEvaluate = surface.evaluate.bind(surface);
+    surface.evaluate = async () => {
+      const size = page.viewportSize();
+      if (size.width === PHONE_WIDTH) throw new Error("phone surface overflow");
+      return originalEvaluate();
+    };
+    const run = captureDesktopAndPhone(page, root, "e2e1-restore-error", {
+      surface,
+      async onResize(viewport, name) {
+        if (name !== "restore") return;
+        restoreStarted = true;
+        assert.deepEqual(viewport, { width: 1440, height: 900 });
+        await restoreHold;
+        throw new Error("page closed during restore");
+      },
+    }).then(
+      () => {
+        settled = true;
+        return null;
+      },
+      (error) => {
+        settled = true;
+        return error;
+      },
+    );
+    await until(() => restoreStarted, "restore hook did not start");
+    assert.equal(settled, false);
+    releaseRestore();
+    const error = await run;
+    assert.equal(error.message, "phone surface overflow");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone reports a restore failure when the capture succeeded", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-restore-only-"));
+  const page = journeyPage({ width: 1440, height: 900 });
+  try {
+    await assert.rejects(
+      () => captureDesktopAndPhone(page, root, "e2e1-restore-only", {
+        surface: fitSurface(page, () => insideControl()),
+        async onResize(viewport, name) {
+          if (name !== "restore") return;
+          assert.deepEqual(viewport, { width: 1440, height: 900 });
+          throw new Error("page closed during restore");
+        },
+      }),
+      /page closed during restore/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone rejects a required control whose bounding box is null", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-null-"));
+  const page = journeyPage({ width: 1440, height: 900 });
+  try {
+    await assert.rejects(
+      () => captureDesktopAndPhone(page, root, "e2e1-null", {
+        surface: fitSurface(page, () => null),
+        requiredControls: ["#go"],
+      }),
+      /required control missing/,
+    );
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function expectPhoneControlRejected(phoneBox) {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-box-"));
+  const page = journeyPage({ width: 1440, height: 900 });
+  try {
+    await assert.rejects(
+      () => captureDesktopAndPhone(page, root, "e2e1-fit", {
+        surface: fitSurface(page, (size) => (
+          size.width === PHONE_WIDTH && size.height === PHONE_HEIGHT ? phoneBox : insideControl()
+        )),
+        requiredControls: ["#go"],
+      }),
+      /outside viewport/,
+    );
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("captureDesktopAndPhone rejects a required control left of the phone viewport", async () => {
+  await expectPhoneControlRejected({ x: -2, y: 0, width: 10, height: 10 });
+});
+
+test("captureDesktopAndPhone rejects a required control above the phone viewport", async () => {
+  await expectPhoneControlRejected({ x: 0, y: -2, width: 10, height: 10 });
+});
+
+test("captureDesktopAndPhone rejects a required control past the phone viewport width", async () => {
+  await expectPhoneControlRejected({ x: 0, y: 0, width: 392, height: 10 });
+});
+
+test("captureDesktopAndPhone rejects a required control past the phone viewport height", async () => {
+  await expectPhoneControlRejected({ x: 0, y: 0, width: 10, height: 846 });
+});
+
+test("captureDesktopAndPhone accepts a required control on the phone viewport slack", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-slack-"));
+  const page = journeyPage({ width: 1440, height: 900 });
+  try {
+    await captureDesktopAndPhone(page, root, "e2e1-slack", {
+      surface: fitSurface(page, () => ({ x: -1, y: -1, width: 392, height: 846 })),
+      requiredControls: ["#go"],
+    });
     assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -458,6 +694,72 @@ test("writeRedactedE2eReceipt keeps candidate digests, cids, and screenshot base
   }
 });
 
+test("writeRedactedE2eReceipt redacts object keys that hold paths, DIDs, URL userinfo, or secrets", () => {
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      files: { "/Users/Jane Doe/Home/doc.md": "ok" },
+      peers: { "did:key:z6MkSecret": "ok" },
+      links: { "https://urluser:urlpass@files.example/x": "ok" },
+      "password=maya-password": "ok",
+      "Bearer fixture-token-value": "ok",
+    });
+    const body = readFileSync(receipt.path, "utf8");
+    const leaks = [
+      "Jane",
+      "doc.md",
+      "z6MkSecret",
+      "urluser",
+      "urlpass",
+      "maya-password",
+      "fixture-token-value",
+    ];
+    for (const leak of leaks) {
+      assert.equal(body.includes(leak), false, leak);
+    }
+    const saved = JSON.parse(body);
+    assert.equal(saved.files["<path>"], "ok");
+    assert.equal(saved.peers["did:key:<redacted>"], "ok");
+    assert.equal(saved.links["https://<redacted>@files.example/x"], "ok");
+    assert.equal(saved["password=<redacted>"], "ok");
+    assert.equal(saved["Bearer <redacted>"], "ok");
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt keeps cid values listed under cids", () => {
+  const cid = "bafyreiabc234567abcdefghijklmnopqrstuvwxyz234567abcdefghij";
+  const token = "Abcd1234efgh5678ijkl9012";
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      cids: [cid, token],
+      cid: [cid],
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.deepEqual(saved.cids, [cid, "<redacted>"]);
+    assert.deepEqual(saved.cid, [cid]);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt stores a Date as its JSON time string", () => {
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      recorded_at: new Date("2026-12-19T04:50:00.000Z"),
+      stage: "sign_in",
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.recorded_at, "2026-12-19T04:50:00.000Z");
+    assert.equal(saved.stage, "sign_in");
+  } finally {
+    receipt.cleanup();
+  }
+});
+
 test("writeRedactedE2eReceipt writes a scrubbed receipt under 1 MiB", () => {
   const receipt = tempReceipt();
   try {
@@ -495,7 +797,9 @@ test("writeRedactedE2eReceipt rejects an undefined payload and replaces the file
     assert.equal(existsSync(receipt.path), false);
     writeRedactedE2eReceipt(receipt.path, { stage: "sign_in", status: "passed" });
     const first = readFileSync(receipt.path);
-    assert.equal(statSync(receipt.path).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(receipt.path).mode & 0o777, 0o600);
+    }
     assert.throws(() => writeRedactedE2eReceipt(receipt.path, undefined), /payload/);
     assert.equal(readFileSync(receipt.path).equals(first), true);
     assert.throws(

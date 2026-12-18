@@ -139,11 +139,18 @@ function redactValue(value, key) {
         typeof entry === "string" && SCREENSHOT_NAME.test(entry) ? entry : redactValue(entry)
       ));
     }
+    if (typeof key === "string" && CID_KEY.test(key)) {
+      return value.map((entry) => (
+        typeof entry === "string" && CID_VALUE.test(entry) ? entry : redactValue(entry)
+      ));
+    }
     return value.map((entry) => redactValue(entry));
   }
   if (value && typeof value === "object") {
     const out = {};
-    for (const [child, entry] of Object.entries(value)) out[child] = redactValue(entry, child);
+    for (const [child, entry] of Object.entries(value)) {
+      out[redactText(child)] = redactValue(entry, child);
+    }
     return out;
   }
   return value;
@@ -313,9 +320,13 @@ export async function captureDesktopAndPhone(page, evidenceDir, prefix, options 
   // neither, the outer page is measured. onResize runs after the viewport
   // change and before the fit check, so the caller can wait for the phone
   // stage reset (resizeInstalledHome) without this helper importing Home.
+  // Restoring the previous size uses that hook too: 390 back to 1440 crosses
+  // the phone boundary. A failure during restore does not replace an error
+  // the capture already raised.
   const view = settings.surface ?? settings.targetFrame ?? page;
   const previous = copyViewport(typeof page.viewportSize === "function" ? page.viewportSize() : null);
   mkdirSync(evidenceDir, { recursive: true });
+  let primaryError = null;
   try {
     for (const [name, viewport] of [
       ["desktop", DESKTOP_VIEWPORT],
@@ -336,9 +347,18 @@ export async function captureDesktopAndPhone(page, evidenceDir, prefix, options 
         fullPage: true,
       });
     }
-  } finally {
-    if (previous) await page.setViewportSize(previous);
+  } catch (error) {
+    primaryError = error;
   }
+  if (previous) {
+    try {
+      await page.setViewportSize(previous);
+      await settings.onResize?.(previous, "restore");
+    } catch (restoreError) {
+      if (primaryError === null) primaryError = restoreError;
+    }
+  }
+  if (primaryError !== null) throw primaryError;
 }
 
 export function writeRedactedE2eReceipt(path, payload) {
@@ -347,7 +367,12 @@ export function writeRedactedE2eReceipt(path, payload) {
   const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
   if (typeof raw !== "string") throw new Error("receipt payload required");
   if (hasUnredactedHomeToken(raw)) throw new Error("unredacted home_token value refused");
-  const redacted = typeof payload === "string" ? redactText(payload) : redactValue(payload);
+  // Redact the JSON the home_token scan already saw. A Date then stays its
+  // time string instead of an empty object.
+  const normalized = typeof payload === "string" ? payload : JSON.parse(raw);
+  const redacted = typeof normalized === "string"
+    ? redactText(normalized)
+    : redactValue(normalized);
   const body = typeof redacted === "string"
     ? redacted
     : `${JSON.stringify(redacted, null, 2)}\n`;
