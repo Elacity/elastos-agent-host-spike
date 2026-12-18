@@ -684,10 +684,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
-        "local_device_root",
+        "local_home_launch_token_context",
         "load_or_create_did",
         1,
-        mark("home-own", "device DID root", "Home", "The device DID is Home's own principal, and local_device_root resolves it for the home and home-cli launch context"),
+        mark("home-own", "device DID root", "Home", "The device DID is Home's own principal, and this context is only for home and home-cli"),
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
@@ -701,7 +701,7 @@ fn rows() -> Vec<HeldRow> {
         "verify_frame_principal",
         "require_carried_home_launch_token",
         1,
-        mark("home-own", "carried Home token", "Home frame", "The frame check verifies the carried Home token names this principal"),
+        mark("home-own", "carried Home token", "Home frame", "Runtime derives the frame principal from the verified Home token"),
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",

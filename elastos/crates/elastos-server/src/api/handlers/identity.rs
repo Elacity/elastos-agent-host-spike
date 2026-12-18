@@ -296,7 +296,7 @@ pub async fn register_complete(
             response.as_ref(),
         );
         drop(manager);
-        crate::api::gateway::retire_device_launch_grant(&state.data_dir);
+        crate::api::gateway::remove_device_launch_grant(&state.data_dir);
         state
             .session_registry
             .get_session_mut(&session.token, |session| session.set_owner(user_id.clone()))

@@ -53,8 +53,7 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
-    let app =
-        gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
+    let app = gateway_local_control_router(registry, session_registry, attach_secret.clone());
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connections = axum_server::Handle::new();
@@ -131,7 +130,6 @@ impl Drop for GatewayLocalControl {
 }
 
 fn gateway_local_control_router(
-    data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: String,
@@ -139,7 +137,7 @@ fn gateway_local_control_router(
     let attach = Router::new()
         .route("/api/auth/attach", post(handlers::attach::attach))
         .with_state(handlers::attach::AttachState {
-            data_dir: Some(data_dir.into()),
+            data_dir: None,
             session_registry: session_registry.clone(),
             secret: attach_secret,
             shells: handlers::attach::AttachShells::default(),
