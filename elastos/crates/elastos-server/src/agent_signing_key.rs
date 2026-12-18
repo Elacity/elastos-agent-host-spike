@@ -2,8 +2,8 @@ use crate::agents::{Refused, StoredAgent};
 #[cfg(unix)]
 use crate::auth::{
     decrypt_principal_root_object_envelope_bytes, encrypt_principal_root_object_bytes,
-    ensure_no_symlink_components, ensure_protected_principal_root_object_parent,
-    open_principal_root_object_file, PrincipalRootObjectExpectation, PRINCIPAL_ROOT_OBJECT_SCHEMA,
+    ensure_no_symlink_components, open_principal_root_object_file, PrincipalRootObjectExpectation,
+    PRINCIPAL_ROOT_OBJECT_SCHEMA,
 };
 use ed25519_dalek::SigningKey;
 use elastos_common::localhost::rooted_localhost_fs_path;
@@ -116,16 +116,87 @@ pub(crate) fn mint_and_store_agent_signing_key(
             agent_data_key,
             plaintext.as_slice(),
         )?;
-        ensure_protected_principal_root_object_parent(data_dir, &path)?;
+        ensure_agent_signing_key_parent(data_dir, &path)?;
         crate::auth::atomic_write(&path, &encrypted)?;
         Ok(agent_did)
     }
 }
 
-pub(crate) fn remove_agent_signing_key_file(data_dir: &Path, localhost_root: &str) {
-    if let Ok(path) = agent_signing_key_path(data_dir, localhost_root) {
-        let _ = std::fs::remove_file(path);
+/// The Home data directory may stay group- or world-readable. A normal Home
+/// creates it with the process umask. The signing key lives strictly below
+/// that directory, and only those components are created and narrowed to
+/// owner-only.
+#[cfg(unix)]
+fn ensure_agent_signing_key_parent(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let data_meta = std::fs::symlink_metadata(data_dir)
+        .map_err(|_| anyhow::anyhow!("agent signing key data directory cannot be inspected"))?;
+    if data_meta.file_type().is_symlink() || !data_meta.is_dir() {
+        anyhow::bail!("agent signing key data directory must be a real directory");
     }
+    if data_meta.uid() != unsafe { libc::geteuid() } {
+        anyhow::bail!("agent signing key data directory must be owned by this Runtime");
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("agent signing key path has no parent"))?;
+    let relative = parent
+        .strip_prefix(data_dir)
+        .map_err(|_| anyhow::anyhow!("agent signing key path escapes the data directory"))?;
+    if relative.as_os_str().is_empty() {
+        anyhow::bail!("agent signing key path must sit below the data directory");
+    }
+    // Refuse a symlink before creating anything. The owner-only creator
+    // follows a directory symlink, and a refused create must not leave the
+    // key outside this Home.
+    let mut current = data_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!("agent signing key directory must be a real directory");
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => anyhow::bail!("agent signing key directory cannot be inspected"),
+        }
+    }
+    crate::auth::create_owner_only_dir_all(data_dir, parent)?;
+    current = data_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        let metadata = std::fs::symlink_metadata(&current)
+            .map_err(|_| anyhow::anyhow!("agent signing key directory cannot be inspected"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            anyhow::bail!("agent signing key directory must be a real directory");
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let directory = options
+            .open(&current)
+            .map_err(|_| anyhow::anyhow!("agent signing key directory must be a real directory"))?;
+        let opened = directory
+            .metadata()
+            .map_err(|_| anyhow::anyhow!("agent signing key directory cannot be inspected"))?;
+        if opened.uid() != unsafe { libc::geteuid() } || opened.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("agent signing key directory must be owner-only");
+        }
+    }
+    ensure_no_symlink_components(data_dir, path)?;
+    Ok(())
+}
+
+pub(crate) fn remove_agent_signing_key_file(data_dir: &Path, localhost_root: &str) {
+    let Ok(path) = agent_signing_key_path(data_dir, localhost_root) else {
+        return;
+    };
+    if crate::auth::ensure_no_symlink_components(data_dir, &path).is_err() {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn open_verified_signing_key(
@@ -154,8 +225,10 @@ fn open_verified_signing_key(
         let metadata = file
             .metadata()
             .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
+        // Owner read and write only. Owner-exec and setuid/setgid/sticky are
+        // refused; group and world bits are refused with them.
         if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.permissions().mode() & 0o077 != 0
+            || (metadata.permissions().mode() & 0o7777 & !0o600u32) != 0
         {
             return Err(Refused(MISSING_BUNDLE.to_string()).into());
         }
@@ -228,6 +301,16 @@ pub(crate) fn verify_agent_signing_key(
     open_verified_signing_key(data_dir, stored, agent_data_key, recorded_did).map(|(did, _)| did)
 }
 
+/// Signs one domain-separated envelope with the agent's own signing key.
+///
+/// No production caller wires this yet. The acceptance test that signs for a
+/// launched agent belongs to a later unit, and this crate's callers today are
+/// the unit tests. The function stays behind the same `cfg(test)` as those
+/// callers. A non-test copy would be unused, and a public copy would be a
+/// signing oracle for every crate that links this one. Admission already
+/// checks the same bundle through `verify_agent_signing_key`. `stored_agent`
+/// refuses a Home with agents off, an inactive agent, a retired agent, and an
+/// owner who is not an admin, before the key is opened.
 #[cfg(all(test, unix))]
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,

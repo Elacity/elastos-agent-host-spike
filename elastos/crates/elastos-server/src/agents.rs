@@ -1587,9 +1587,10 @@ fn wrap_data_key(
 }
 
 /// A new data key for an agent's root, wrapped under its owner's root. The
-/// key itself is erased when this returns; only the wrap is kept. This
-/// module never sees the owner's protection: `auth` loads it and hands back
-/// only the derived wrap key. `None`: the owner has no storage protection.
+/// caller receives that key in a `Zeroizing` wrapper, and the wrapper erases
+/// it when dropped. The record keeps only the wrap. This module never sees
+/// the owner's protection: `auth` loads it and hands back only the derived
+/// wrap key. `None`: the owner has no storage protection.
 fn protect_agent_root(
     data_dir: &Path,
     owner: &PrincipalRecord,
