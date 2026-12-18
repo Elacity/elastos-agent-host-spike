@@ -2307,7 +2307,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(folder.matches("admit_capsule(").count(), 2);
     assert_eq!(
         folder
-            .matches("bundle_admission::BUNDLE_WALK_BUDGET,")
+            .matches("bundle_admission::BUNDLE_WALK_BUDGET")
             .count(),
         3
     );

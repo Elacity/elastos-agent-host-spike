@@ -589,6 +589,16 @@ pub(crate) fn installed_archive_component(
     let data = data.context("archive_launch_not_release_member: no Home data directory")?;
     let pins = crate::setup::installed_launch_release_pins(data)?
         .context("archive_launch_not_release_member: no installed release pins")?;
+    installed_archive_component_with_pins(data, folder, pins)
+}
+
+#[cfg(unix)]
+pub(crate) fn installed_archive_component_with_pins(
+    data: &Path,
+    folder: &Path,
+    pins: std::sync::Arc<crate::capsule_record::ReleasePins>,
+) -> anyhow::Result<VerifiedArchiveComponent> {
+    use anyhow::Context;
     let row = pins
         .resolve_installed_path(data, folder)
         .context("archive_launch_not_release_member: folder is outside the signed destinations")?;

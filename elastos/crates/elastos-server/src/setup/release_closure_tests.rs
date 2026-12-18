@@ -5599,6 +5599,7 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             )
             .await
             .unwrap();
+        use crate::bundle_admission::tests::DECISIONS;
         if exhaust_budget {
             // The same dependency passed installation and fits the fresh budget.
             let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
@@ -5609,7 +5610,34 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
                 "{detail}"
             );
             assert!(runtime.list_capsules().await.is_empty());
+
+            // Serve admits the folder before dispatch. It must charge the same
+            // archive once and refuse the dependency before loading the WASM.
+            DECISIONS.set(0);
+            let pause = runtime.arm_live_run_await("load");
+            let serve = async {
+                let admission = runtime.admit_folder_with_signer(&dest, None).await?;
+                runtime.run_admitted_wasm_folder(&dest, &admission).await
+            };
+            let refusal = tokio::select! {
+                _ = pause.entered.notified() => panic!("serve reached load with an exhausted budget"),
+                result = serve => result.unwrap_err().to_string(),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("serve timeout"),
+            };
+            assert_eq!(refusal, detail);
+            assert_eq!(DECISIONS.get(), 1);
+            assert!(runtime.list_capsules().await.is_empty());
             continue;
+        }
+        if unixfs {
+            // The leaf limit alone leaves enough bytes for the dependency.
+            DECISIONS.set(0);
+            let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
+            runtime
+                .run_admitted_wasm_folder(&dest, &admission)
+                .await
+                .unwrap();
+            assert_eq!(DECISIONS.get(), 1);
         }
         runtime
             .run_local(&dest, Vec::new())

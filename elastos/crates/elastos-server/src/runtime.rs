@@ -403,6 +403,7 @@ struct FolderStart {
 enum FolderIdentity {
     Walk {
         cid: LabCid,
+        #[cfg(unix)]
         walked: Box<bundle_admission::WalkedBundle>,
     },
     #[cfg(unix)]
@@ -410,10 +411,15 @@ enum FolderIdentity {
 }
 
 /// The Home accepts this walked CID through its install ledger or its signed slot.
+#[cfg(unix)]
 pub(crate) enum FolderProof {
     Recorded(LabCid),
     SignedSlot(LabCid),
 }
+
+// Only Unix passes the proof to the shared admission policy.
+#[cfg(not(unix))]
+type FolderProof = ();
 
 impl FolderIdentity {
     fn archive_verified(&self) -> bool {
@@ -3123,10 +3129,10 @@ impl Runtime {
             let row = pins
                 .resolve(&name, false)
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+            let record = pins
+                .record(&row)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
             if let Some(asked) = expected_cid {
-                let record = pins
-                    .record(&row)
-                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
                 if record.bundle_cid != asked.to_string() {
                     return Err(map_error(BundleRefusal::CidMismatch {
                         asked: asked.to_string(),
@@ -3134,19 +3140,54 @@ impl Runtime {
                     }));
                 }
             }
+            // Only an archive-named component needs the launch verifier. The
+            // disk manifest selects a path, never the bytes we admit below.
+            let archive_named = record.bundle_cid == record.cid;
+            let budget = bundle_admission::BUNDLE_WALK_BUDGET;
+            let archive;
+            let source = if archive_named
+                && bundle_admission::ordinary_manifest(
+                    &elastos_common::capsule_manifest_file::read(&path.join("capsule.json"))?,
+                )
+                .is_ok_and(|m| m.is_component_capsule())
+            {
+                match bundle_admission::walk_folder(path, budget) {
+                    Ok(walked) => CapsuleSource::HeldWalk(path, Box::new(walked)),
+                    Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
+                        let data = bundle_store.clone();
+                        let folder = path.to_owned();
+                        let pins = pins.clone();
+                        archive = tokio::task::spawn_blocking(move || {
+                            crate::release_closure::installed_archive_component_with_pins(
+                                &data, &folder, pins,
+                            )
+                        })
+                        .await
+                        .map_err(|error| ElastosError::Io(std::io::Error::other(error)))?
+                        .map_err(|error| {
+                            ElastosError::InvalidManifest(format!("{refusal}: {error:#}"))
+                        })?;
+                        CapsuleSource::HeldArchive(&archive)
+                    }
+                    Err(refusal) => return Err(map_error(refusal)),
+                }
+            } else {
+                CapsuleSource::ReleaseFolder(path)
+            };
+            let artifact_only = archive_named && matches!(source, CapsuleSource::ReleaseFolder(_));
             let admitted = admit_capsule(
-                CapsuleSource::ReleaseFolder(path),
+                source,
                 AdmissionPolicy::Release {
                     pins: &pins,
                     row: &row,
                 },
-                bundle_admission::BUNDLE_WALK_BUDGET,
+                budget,
                 &bundle_store,
             )
             .await
             .map_err(map_error)?;
             if bundle_admission::ordinary_manifest(&admitted.manifest)
-                .is_ok_and(|m| m.is_component_capsule() && m.name != row.name())
+                .is_ok_and(|m| m.is_component_capsule() && (artifact_only || m.name != row.name()))
             {
                 return Err(outside());
             }
@@ -5226,6 +5267,7 @@ impl Runtime {
             entrypoint: entrypoint.to_vec(),
             cid: FolderIdentity::Walk {
                 cid,
+                #[cfg(unix)]
                 walked: Box::new(walked),
             },
             data_dir,
@@ -5246,18 +5288,23 @@ impl Runtime {
         let recorded = data_dir
             .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
             .is_some_and(|recorded| recorded == cid.to_string());
-        if !recorded {
-            match data_dir {
-                Some(data_dir) if self.by_cid_slot_accepts(data_dir, cid).await => return Ok(FolderProof::SignedSlot(*cid)),
-                _ => {
-                    return Err(ElastosError::InvalidManifest(format!(
-                        "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
-                        manifest.name, cid
-                    )))
-                }
-            }
+        if !recorded && !matches!(data_dir, Some(data) if self.by_cid_slot_accepts(data, cid).await)
+        {
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
+                manifest.name, cid
+            )));
         }
-        Ok(FolderProof::Recorded(*cid))
+        #[cfg(unix)]
+        {
+            Ok(if recorded {
+                FolderProof::Recorded(*cid)
+            } else {
+                FolderProof::SignedSlot(*cid)
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(())
     }
 
     /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
