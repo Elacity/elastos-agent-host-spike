@@ -218,7 +218,7 @@ const JSON_DEPTH: usize = 8;
 /// serde_json keeps the last copy of a repeated key. This walk refuses that
 /// before the value is built. Keys are compared after string escapes.
 /// Guest JSON, bounded before any recursive walk. `read` params use this.
-fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
     reject_duplicate_keys(bytes)
 }
 

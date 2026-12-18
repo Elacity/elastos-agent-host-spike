@@ -15,7 +15,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use wasmtime::component::{
-    bindgen, Component, Destination, HasSelf, Linker, StreamProducer, StreamReader, StreamResult,
+    bindgen, Component, Destination, HasSelf, Linker, Source, StreamConsumer, StreamProducer,
+    StreamReader, StreamResult,
 };
 use wasmtime::{
     Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline,
@@ -95,6 +96,8 @@ pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 /// A person's approval. The bridge polls the shell for 30 s; this is that
 /// same limit, so an answer inside it still reaches the guest.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
+/// A provider body above this cap never reaches the bridge.
+const V2_INVOKE_BODY_MAX: usize = 256 * 1024;
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
 #[cfg(test)]
@@ -2694,14 +2697,46 @@ async fn await_bridges(bridges: &[OpenBridge], deadline: std::time::Instant, spe
     raws
 }
 
+async fn await_bridge_stop(bridge: &OpenBridge) {
+    let (Some(stop_requested), Some(cancel_requested), Some(wake)) = (
+        bridge.stop_requested.as_ref(),
+        bridge.cancel_requested.as_ref(),
+        bridge.wake.as_ref(),
+    ) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        wake.notified().await;
+        if stop_requested.load(Ordering::Acquire) || cancel_requested.load(Ordering::Acquire) {
+            return;
+        }
+    }
+}
+
 async fn await_v2_bridge(bridge: &OpenBridge, deadline: Duration) -> HostAnswer {
+    let stopped = |flag: &Option<Arc<AtomicBool>>| {
+        flag.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
+    if stopped(&bridge.stop_requested) || stopped(&bridge.cancel_requested) {
+        return Err("stopped".into());
+    }
     let line = bridge.line.as_str();
     let capsule_id = bridge.capsule_id.as_str();
     let principal = bridge.principal.as_deref();
     if let Some(call) = &bridge.async_host {
-        return match tokio::time::timeout(deadline, call(line, capsule_id, principal)).await {
-            Ok(result) => result,
-            Err(_) => Err("timeout".into()),
+        let call = call(line, capsule_id, principal);
+        tokio::pin!(call);
+        let halt = await_bridge_stop(bridge);
+        tokio::pin!(halt);
+        return tokio::select! {
+            biased;
+            _ = &mut halt => Err("stopped".into()),
+            result = tokio::time::timeout(deadline, &mut call) => match result {
+                Ok(answer) => answer,
+                Err(_) => Err("timeout".into()),
+            },
         };
     }
     let Some(call) = &bridge.sync_host else {
@@ -2728,6 +2763,9 @@ async fn test_bridge(
             sync_host,
             capsule_id: "capsule".into(),
             principal: None,
+            stop_requested: None,
+            cancel_requested: None,
+            wake: None,
         },
         deadline,
     )
@@ -3243,6 +3281,9 @@ struct OpenBridge {
     sync_host: Option<BridgeHostcall>,
     capsule_id: String,
     principal: Option<String>,
+    stop_requested: Option<Arc<AtomicBool>>,
+    cancel_requested: Option<Arc<AtomicBool>>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct PendingRead {
@@ -3250,6 +3291,18 @@ struct PendingRead {
     bridge: OpenBridge,
     cap: usize,
     grant: String,
+    hold: super::bus2_stream::ReadHold,
+}
+
+struct PendingInvoke {
+    bridge: OpenBridge,
+    grant: String,
+}
+
+struct PreparedInvoke {
+    bytes: Vec<u8>,
+    audit: Option<String>,
+    status: String,
     hold: super::bus2_stream::ReadHold,
 }
 
@@ -3636,7 +3689,110 @@ impl ComponentState {
             sync_host: self.hostcall.clone(),
             capsule_id: self.capsule_id.clone(),
             principal: self.principal_id.clone(),
+            stop_requested: Some(self.stop_requested.clone()),
+            cancel_requested: Some(self.cancel_requested.clone()),
+            wake: Some(self.wake.clone()),
         }
+    }
+
+    fn provider_invoke_grant(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+    ) -> V2Result<String> {
+        if self.sealed {
+            return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
+        }
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
+            return Err(V2BusError::Denied("Runtime owns this backend".into()));
+        }
+        if elastos_backend(&request.resource) == Some("peer") {
+            return Err(V2BusError::Unavailable(
+                "peer calls are not available".into(),
+            ));
+        }
+        let Some(grant) = request.grant.clone().filter(|grant| !grant.is_empty()) else {
+            return Err(V2BusError::Denied(
+                "resource invoke requires a capability grant".into(),
+            ));
+        };
+        let book = self.grants.lock().expect("grant book");
+        if book.blocks_read(&grant) {
+            let why = if book.blocks_presented_image(&grant) {
+                "closed"
+            } else {
+                "spent"
+            };
+            return Err(V2BusError::Denied(format!("the grant is {why}")));
+        }
+        Ok(grant)
+    }
+
+    fn begin_provider_invoke(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+        body: serde_json::Value,
+    ) -> V2Result<PendingInvoke> {
+        let grant = self.provider_invoke_grant(request)?;
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::invoke_request(guest_bus::InvokeRequest {
+                resource: request.resource.clone(),
+                operation: request.operation.clone(),
+                body,
+                grant: Some(grant.clone()),
+            }),
+        )
+        .map_err(|_| V2BusError::Internal("provider invoke was not encoded".into()))?;
+        Ok(PendingInvoke {
+            bridge: self.open_bridge(line),
+            grant,
+        })
+    }
+
+    fn finish_provider_invoke(
+        &mut self,
+        pending: PendingInvoke,
+        raw: HostAnswer,
+    ) -> V2Result<PreparedInvoke> {
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        let grant = pending.grant.clone();
+        let finished = (|| {
+            if self.book_closed() {
+                return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+            }
+            let response = decode_bridge(raw).map_err(v2_error)?;
+            let (result, audit) = match response {
+                RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                other => return Err(v2_error(response_error(&other))),
+            };
+            if self.grants.lock().expect("grant book").blocks_read(&grant) {
+                return Err(V2BusError::Denied("the grant is closed".into()));
+            }
+            let bytes = serde_json::to_vec(&result)
+                .map_err(|_| V2BusError::Internal("provider result is not JSON".into()))?;
+            let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, bytes.len())
+                .ok_or_else(|| {
+                    V2BusError::Unavailable("the host read cap is already in use".into())
+                })?;
+            let found = result
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let status = if found.is_empty() { "ok" } else { found }.to_string();
+            Ok(PreparedInvoke {
+                bytes,
+                audit,
+                status,
+                hold,
+            })
+        })();
+        if spent {
+            self.grants.lock().expect("grant book").spend(&grant);
+        }
+        finished
     }
 }
 
@@ -4135,20 +4291,217 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
     }
 }
 
+fn elastos_backend(resource: &str) -> Option<&str> {
+    let rest = resource.strip_prefix("elastos://")?;
+    let name = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!name.is_empty()).then_some(name)
+}
+
+fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
+    request.operation != "read"
+        || matches!(
+            elastos_backend(&request.resource),
+            Some("object" | "model" | "inspect")
+        )
+}
+
+fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
+    if resource == "elastos://inspect/submit_agent_plan" {
+        return V2_APPROVAL_DEADLINE;
+    }
+    if operation == "runs_get" {
+        if let Some(rest) = resource.strip_prefix("elastos://model/runs/sha256/") {
+            if !rest.is_empty() && !rest.contains(['/', '?', '#']) {
+                return V2_APPROVAL_DEADLINE;
+            }
+        }
+    }
+    V2_HOST_DEADLINE
+}
+
+fn invoke_body_object(bytes: &[u8]) -> V2Result<serde_json::Value> {
+    if bytes.len() > V2_INVOKE_BODY_MAX {
+        return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+    }
+    if bytes.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    super::bus2_stream::reject_guest_json(bytes)
+        .map_err(|_| V2BusError::Invalid("provider invoke body must be JSON".into()))?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| V2BusError::Invalid("provider invoke body must be JSON".into()))?;
+    if !value.is_object() {
+        return Err(V2BusError::Invalid(
+            "invoke body must be a JSON object".into(),
+        ));
+    }
+    Ok(value)
+}
+
+#[derive(Default)]
+struct InvokeBodySlot {
+    buf: Vec<u8>,
+    done: bool,
+}
+
+struct InvokeBodySink {
+    shared: Arc<Mutex<InvokeBodySlot>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl InvokeBodySink {
+    fn complete(&self) {
+        let mut slot = self.shared.lock().expect("invoke body");
+        slot.done = true;
+        drop(slot);
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for InvokeBodySink {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
+impl StreamConsumer<ComponentState> for InvokeBodySink {
+    type Item = u8;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: wasmtime::StoreContextMut<ComponentState>,
+        source: Source<u8>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let sink = self.get_mut();
+        let mut direct = source.as_direct(store);
+        let available = direct.remaining().len();
+        if available == 0 {
+            return Poll::Pending;
+        }
+        let mut slot = sink.shared.lock().expect("invoke body");
+        if slot.done {
+            return Poll::Ready(Ok(StreamResult::Dropped));
+        }
+        let room = V2_INVOKE_BODY_MAX.saturating_sub(slot.buf.len());
+        let take = available.min(room);
+        if take > 0 {
+            slot.buf.extend_from_slice(&direct.remaining()[..take]);
+            direct.mark_read(take);
+        }
+        if available <= room {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        slot.buf.push(0);
+        drop(slot);
+        sink.complete();
+        Poll::Ready(Ok(StreamResult::Dropped))
+    }
+}
+
+async fn drain_invoke_body(
+    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    body: StreamReader<u8>,
+) -> V2Result<serde_json::Value> {
+    let shared = Arc::new(Mutex::new(InvokeBodySlot::default()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let opened = accessor.with(|mut access| {
+        body.pipe(
+            &mut access,
+            InvokeBodySink {
+                shared: shared.clone(),
+                notify: notify.clone(),
+            },
+        )
+    });
+    if opened.is_err() {
+        return Err(V2BusError::Internal("invoke body was not opened".into()));
+    }
+    if !shared.lock().expect("invoke body").done {
+        tokio::time::timeout(V2_HOST_DEADLINE, notify.notified())
+            .await
+            .map_err(|_| V2BusError::Invalid("invoke body was not finished".into()))?;
+    }
+    let slot = shared.lock().expect("invoke body");
+    invoke_body_object(&slot.buf)
+}
+
+type ProviderInvokeOut = (
+    v2::elastos::bus::types::InvokeStatus,
+    StreamReader<u8>,
+    wasmtime::component::FutureReader<std::result::Result<(), V2BusError>>,
+);
+
+async fn invoke_provider(
+    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    request: v2::elastos::bus::types::InvokeRequest,
+    body: Option<StreamReader<u8>>,
+) -> V2Result<ProviderInvokeOut> {
+    let (opened, bucket, grant) = accessor.with(|mut access| {
+        let opened = charge_access(&mut access);
+        let bucket = access.get().fuel_bucket.clone();
+        let grant = access.get().provider_invoke_grant(&request);
+        (opened, bucket, grant)
+    });
+    let _guard = arm_host_wait(opened, &bucket);
+    if let Err(err) = grant {
+        if let Some(mut body) = body {
+            let _ = accessor.with(|mut access| body.close(&mut access));
+        }
+        return Err(err);
+    }
+    let value = match body {
+        Some(body) => drain_invoke_body(accessor, body).await?,
+        None => invoke_body_object(&request.params)?,
+    };
+    let pending =
+        accessor.with(|mut access| access.get().begin_provider_invoke(&request, value))?;
+    let grant_id = pending.grant.clone();
+    let deadline = provider_host_deadline(&request.resource, &request.operation);
+    let raw = await_v2_bridge(&pending.bridge, deadline).await;
+    let (prepared, stop_requested, cancel_requested, grants) = accessor.with(|mut access| {
+        release_access(&mut access);
+        let stop_requested = access.get().stop_requested.clone();
+        let cancel_requested = access.get().cancel_requested.clone();
+        let grants = access.get().grants.clone();
+        let prepared = access.get().finish_provider_invoke(pending, raw);
+        (prepared, stop_requested, cancel_requested, grants)
+    });
+    let prepared = prepared?;
+    let status = v2::elastos::bus::types::InvokeStatus {
+        status: prepared.status,
+        audit: prepared.audit,
+    };
+    accessor
+        .with(|mut access| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let stop = Arc::new(move || {
+                v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
+            });
+            let stream = StreamReader::new(
+                &mut access,
+                super::bus2_stream::WindowRead::new(prepared.bytes, tx, prepared.hold)
+                    .stop_when(stop),
+            )?;
+            let trailer = wasmtime::component::FutureReader::new(&mut access, async move {
+                Ok::<_, wasmtime::Error>(await_read_trailer(rx).await.map_err(V2BusError::Invalid))
+            })?;
+            Ok((status, stream, trailer))
+        })
+        .map_err(|_err: wasmtime::Error| V2BusError::Internal("could not open the result".into()))
+}
+
 impl v2::elastos::bus::providers::Host for ComponentState {}
 impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn invoke(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         request: v2::elastos::bus::types::InvokeRequest,
         body: Option<StreamReader<u8>>,
-    ) -> std::result::Result<
-        (
-            v2::elastos::bus::types::InvokeStatus,
-            StreamReader<u8>,
-            wasmtime::component::FutureReader<std::result::Result<(), V2BusError>>,
-        ),
-        V2BusError,
-    > {
+    ) -> std::result::Result<ProviderInvokeOut, V2BusError> {
+        if uses_provider_invoke(&request) {
+            return invoke_provider(accessor, request, body).await;
+        }
         let had_body = body.is_some();
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
@@ -7644,6 +7997,75 @@ mod tests {
         .await
         .expect("the refused body writer must finish after the host closes its reader");
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    fn provider_invoke_ok() -> String {
+        concat!(
+            r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"},"#,
+            r#""audit":"w1","use_spent":true}}"#
+        )
+        .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_provider_invoke_delivers_json_body_and_honors_stop_during_parked_wait() {
+        let object: &[u8] =
+            include_bytes!("../../../../tests/fixtures/components/v2-provider-invoke.wasm");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let handle = load_v2_fixture(&provider, object.to_vec()).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+        let line = calls.lock().expect("calls").pop().expect("bridge line");
+        assert!(line.contains("\"operation\":\"write\""), "{line}");
+        assert!(line.contains("\"n\":1"), "{line}");
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |line, _capsule, _principal| {
+            let seen = seen.clone();
+            let entered = entered.clone();
+            let line = line.to_string();
+            Box::pin(async move {
+                seen.lock().expect("calls").push(line);
+                entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(provider_invoke_ok())
+            })
+        }));
+        let plan: &[u8] =
+            include_bytes!("../../../../tests/fixtures/components/v2-provider-invoke-plan.wasm");
+        let resource = "elastos://inspect/submit_agent_plan";
+        let handle = load_v2_fixture(&provider, plan.to_vec()).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", resource, "write")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let started = Instant::now();
+        let reached = tokio::time::timeout(Duration::from_secs(2), parked.notified()).await;
+        assert!(reached.is_ok(), "the parked call must reach the bridge");
+        tokio::time::timeout(Duration::from_secs(2), provider.stop(&handle))
+            .await
+            .expect("stop during a parked wait")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ending = v2_ending(&provider, &handle).await;
+        assert!(ending.contains("closed"), "{ending}");
+        let line = calls.lock().expect("calls").pop().expect("bridge line");
+        assert!(line.contains("submit_agent_plan"), "{line}");
+        assert!(line.contains("\"n\":1"), "{line}");
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {

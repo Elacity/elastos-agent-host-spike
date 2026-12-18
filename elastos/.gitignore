@@ -33,6 +33,7 @@ Thumbs.db
 !tests/fixtures/components/asks-nothing/bundle/asks-nothing.component.wasm
 !tests/fixtures/components/a5-launch-probe/a5-launch-probe.component.wasm
 !tests/fixtures/components/bus-v2/bus-v2-core.wasm
+!tests/fixtures/components/v2-provider-invoke*.wasm
 .last-published-cid
 /target-unsupported/
 
