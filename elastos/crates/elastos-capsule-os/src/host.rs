@@ -56,7 +56,11 @@ fn segment_ok(segment: &str) -> bool {
         && segment != "."
         && segment != ".."
         && !segment.chars().any(|ch| {
-            ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#' | '%' | ':')
+            // Ordinary ElastOS paths use space and ':' (DID segments). Reject
+            // control and every other whitespace (tab, newline, …).
+            (ch.is_whitespace() && ch != ' ')
+                || ch.is_control()
+                || matches!(ch, '\\' | '?' | '#' | '%')
         })
 }
 

@@ -108,8 +108,18 @@ impl FakeHost {
     }
 
     fn read(&self, grant: &str, max_bytes: usize) -> Result<Vec<u8>, HostError> {
-        if !self.grants.iter().any(|held| held.id == grant) {
+        let Some(held) = self.grants.iter().find(|held| held.id == grant) else {
             return Err(HostError::Denied("the grant is not held".to_string()));
+        };
+        if !held.actions.iter().any(|act| act == "read") {
+            return Err(HostError::Denied(
+                "the grant does not allow read".to_string(),
+            ));
+        }
+        if max_bytes == 0 {
+            return Err(HostError::Invalid(
+                "a read names a positive byte cap".to_string(),
+            ));
         }
         if self.bytes.len() > max_bytes {
             return Err(HostError::Invalid(
@@ -188,5 +198,53 @@ mod tests {
         host.random = vec![1, 2];
         assert_eq!(host.now_ms(), 9);
         assert_eq!(host.random_fill(3), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn rooted_uri_allows_space_and_colon_segments() {
+        for uri in [
+            "localhost://Users/alice/Documents/My Report.md",
+            "localhost://WebSpaces/Cloud Drive/Project X/file.pdf",
+            "localhost://ElastOS/Documents/did:key:z6Mkexample",
+            "elastos://did/did:key:z6Mkexample",
+        ] {
+            assert!(check_rooted_uri(uri).is_ok(), "{uri}");
+        }
+        for uri in [
+            "localhost://Users/alice/Documents/My\tReport.md",
+            "localhost://Users/alice/Documents/My\nReport.md",
+            "localhost://Users/alice/a%20b",
+            "localhost://Users/alice/a?b",
+            "localhost://Users/alice/a#b",
+            "localhost://Users/alice/a\\b",
+        ] {
+            assert!(check_rooted_uri(uri).is_err(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn fake_host_read_requires_read_action_and_positive_cap() {
+        let mut host = FakeHost::new();
+        let note = "localhost://Users/note";
+        let write_only = drive(host.request_grant(note, &["write"], "save")).unwrap();
+        host.bytes = b"abcd".to_vec();
+        assert!(matches!(
+            drive(host.read_bytes(&write_only.id, 4)),
+            Err(HostError::Denied(_))
+        ));
+        let read_grant = drive(host.request_grant(note, &["read"], "show")).unwrap();
+        assert!(matches!(
+            drive(host.read_bytes(&read_grant.id, 0)),
+            Err(HostError::Invalid(_))
+        ));
+        assert_eq!(drive(host.read_bytes(&read_grant.id, 4)).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn check_utf8_text_refuses_over_max_text_bytes() {
+        let over = vec![b'a'; elastos_frame_rules::MAX_TEXT_BYTES + 1];
+        let err = check_utf8_text(&over).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+        assert!(err.contains("bytes"), "{err}");
     }
 }

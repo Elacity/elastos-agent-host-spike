@@ -86,13 +86,13 @@ struct Counts {
     actions: HashSet<String>,
 }
 
-fn add(slot: &mut usize, n: usize, max: usize) -> Result<(), String> {
+fn add(slot: &mut usize, n: usize, max: usize, unit: &str) -> Result<(), String> {
     match slot.checked_add(n) {
         Some(sum) if sum <= max => {
             *slot = sum;
             Ok(())
         }
-        _ => Err(format!("a document has at most {max}")),
+        _ => Err(format!("a document has at most {max} {unit}")),
     }
 }
 
@@ -103,7 +103,7 @@ fn text(value: &str, counts: &mut Counts) -> Result<(), String> {
     if value.len() > MAX_TEXT_BYTES {
         return Err(format!("a text has at most {MAX_TEXT_BYTES} bytes"));
     }
-    add(&mut counts.text, value.len(), MAX_DOCUMENT_BYTES)
+    add(&mut counts.text, value.len(), MAX_DOCUMENT_BYTES, "bytes")
 }
 
 fn words(span: &Span) -> &str {
@@ -114,7 +114,7 @@ fn words(span: &Span) -> &str {
 
 fn spans(list: &[Span], counts: &mut Counts) -> Result<(), String> {
     for span in list {
-        add(&mut counts.spans, 1, MAX_SPANS)?;
+        add(&mut counts.spans, 1, MAX_SPANS, "spans")?;
         text(words(span), counts)?;
     }
     Ok(())
@@ -181,7 +181,20 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
     if depth > MAX_DEPTH {
         return Err(format!("depth cap {MAX_DEPTH}"));
     }
-    add(&mut counts.blocks, 1, MAX_BLOCKS)?;
+    // Bus v2 `variant nested` omits these; keep depth-2 in that set.
+    if depth > 1 {
+        match node {
+            Block::Tabs { .. }
+            | Block::ModalConfirm(_)
+            | Block::Table(_)
+            | Block::Card(_)
+            | Block::StatusBadge(_) => {
+                return Err("a nested block stays in the nested set".to_string());
+            }
+            _ => {}
+        }
+    }
+    add(&mut counts.blocks, 1, MAX_BLOCKS, "blocks")?;
     match node {
         Block::Heading {
             level,
@@ -196,14 +209,19 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
         Block::Code { text: body } => text(body, counts),
         Block::Quote { paragraphs } => {
             for paragraph in paragraphs {
-                add(&mut counts.paragraphs, 1, MAX_QUOTE_PARAGRAPHS)?;
+                add(
+                    &mut counts.paragraphs,
+                    1,
+                    MAX_QUOTE_PARAGRAPHS,
+                    "quote paragraphs",
+                )?;
                 spans(paragraph, counts)?;
             }
             Ok(())
         }
         Block::List { items, .. } => {
             for item in items {
-                add(&mut counts.items, 1, MAX_ITEMS)?;
+                add(&mut counts.items, 1, MAX_ITEMS, "items")?;
                 match item {
                     Item::Spans(label) => spans(label, counts)?,
                     Item::Blocks(blocks) => {
@@ -241,7 +259,7 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
             if tabs.is_empty() {
                 return Err("tab count is outside the document item budget".to_string());
             }
-            add(&mut counts.items, tabs.len(), MAX_ITEMS)?;
+            add(&mut counts.items, tabs.len(), MAX_ITEMS, "items")?;
             for tab in tabs {
                 spans(&tab.0, counts)?;
                 spans(&tab.1, counts)?;
@@ -431,5 +449,81 @@ mod tests {
             doc.push(press(name)).unwrap();
         }
         assert!(doc.push(press("i")).is_err());
+    }
+
+    #[test]
+    fn select_refuses_undeclared_selected() {
+        fail(Block::Choice {
+            control: Control("pick".into(), vec![], None),
+            state: Choice::Select {
+                options: vec!["one".into(), "two".into()],
+                selected: "missing".into(),
+            },
+        });
+    }
+
+    #[test]
+    fn table_refuses_zero_columns_and_checks_cell_text() {
+        fail(Block::Table(Table(vec![], vec![])));
+        fail(Block::Table(Table(
+            vec!["c".into()],
+            vec![vec!["\u{1}".into()]],
+        )));
+    }
+
+    #[test]
+    fn image_refuses_empty_grant() {
+        fail(Block::Image {
+            grant: String::new(),
+            alt: "photo".into(),
+        });
+    }
+
+    #[test]
+    fn tabs_refuse_item_cap_and_grant_without_action() {
+        fail(Block::Tabs {
+            tabs: vec![Tab(vec![], vec![], None, Some("g1".into()))],
+        });
+        let tabs = (0..MAX_ITEMS + 1)
+            .map(|n| Tab(vec![Span::Plain(format!("t{n}"))], vec![], None, None))
+            .collect();
+        fail(Block::Tabs { tabs });
+    }
+
+    #[test]
+    fn modal_confirm_checks_opener_action() {
+        fail(Block::ModalConfirm(Confirmation(
+            Control(String::new(), vec![], None),
+            vec![Span::Plain("sure?".into())],
+        )));
+    }
+
+    #[test]
+    fn nested_blocks_stay_in_nested_set() {
+        for child in [
+            Block::Tabs {
+                tabs: vec![Tab(vec![], vec![], None, None)],
+            },
+            Block::ModalConfirm(Confirmation(Control("ask".into(), vec![], None), vec![])),
+            Block::Table(Table(vec!["c".into()], vec![])),
+            Block::Card(Card("t".into(), "b".into())),
+            Block::StatusBadge(StatusBadge("Run".into(), "ready".into())),
+        ] {
+            fail(Block::List {
+                ordered: false,
+                items: vec![Item::Blocks(vec![child])],
+            });
+        }
+    }
+
+    #[test]
+    fn add_refusal_names_the_unit() {
+        let mut doc = Document::new();
+        for _ in 0..MAX_BLOCKS {
+            doc.push(Block::Rule).unwrap();
+        }
+        let err = doc.push(Block::Rule).unwrap_err();
+        assert!(err.contains("blocks"), "{err}");
+        assert!(err.contains(&MAX_BLOCKS.to_string()), "{err}");
     }
 }
