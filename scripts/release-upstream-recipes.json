@@ -189,7 +189,7 @@
       "platform": "linux-arm64",
       "version": "0.0.10516",
       "source": {
-        "checksum": "sha256:a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8",
+        "checksum": "sha256:183eeb4fbf939043a7a802a7971f8d73796074b8a981b3c792121a1fd5beac9f",
         "max_bytes": 536870912,
         "path": "@llama-arm64-bundle"
       },

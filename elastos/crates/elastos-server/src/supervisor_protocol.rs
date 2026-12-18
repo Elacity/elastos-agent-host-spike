@@ -14,6 +14,9 @@ pub enum SupervisorRequest {
     #[serde(rename = "launch_capsule")]
     LaunchCapsule {
         name: String,
+        /// Bundle identity from CLI admission. Name-only callers use the installed release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admitted_cid: Option<String>,
         /// The guest payload, moved whole to the guest. The host reads none of
         /// it; the wire name stays `config`.
         #[serde(default, rename = "config")]

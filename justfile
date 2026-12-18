@@ -71,6 +71,9 @@ test:
     failed=0
     just test-elastos || failed=1
     just test-capsules || failed=1
+    if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
+        bash scripts/browser-vm-image-launch-gate.sh || failed=1
+    fi
     exit "$failed"
 
 # Capsule units and script behavior fixtures, as CI and the pre-push gate run
