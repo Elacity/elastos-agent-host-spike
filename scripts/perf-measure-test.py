@@ -45,6 +45,23 @@ class MeasureTest(unittest.TestCase):
         self.assertNotIn("0", str(caught.exception))
         with self.assertRaises(measure.MeasurementError):
             measure.read_linux_pid(7, self.root)
+        self.proc(8)
+        (self.root / "8" / "smaps_rollup").write_bytes(b"\xff")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.read_linux_pid(8, self.root)
+        self.assertIn("unreadable", str(caught.exception))
+        self.proc(9)
+        (self.root / "9" / "status").write_bytes(b"\xff")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.read_linux_pid(9, self.root)
+        self.assertIn("unreadable", str(caught.exception))
+        linux = measure.sample_process(4, self.root, platform="linux")
+        self.assertEqual(linux["checked_bytes"], 15 * 1024)
+        fallback_sample = measure.sample_process(5, self.root, platform="linux")
+        self.assertEqual(fallback_sample["checked_bytes"], 12 * 1024)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.sample_process(4, self.root, platform="haiku")
+        self.assertIn("unavailable", str(caught.exception))
 
     def test_rusage_budget_boundary_and_child_ownership(self):
         blob = bytearray(measure.RUSAGE_V4_BYTES)
@@ -52,6 +69,14 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(measure.phys_footprint_from_rusage_v4(bytes(blob)), 123456789)
         with self.assertRaises(measure.MeasurementError):
             measure.phys_footprint_from_rusage_v4(b"short")
+        measure.cross_check_footprint(10, 10)
+        measure.cross_check_footprint(0, 0)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.cross_check_footprint(0, 10)
+        self.assertIn("footprint", str(caught.exception))
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.cross_check_footprint(10, 0)
+        self.assertIn("resident", str(caught.exception))
         if sys.platform == "darwin":
             live = measure.read_macos_footprint(os.getpid())
             self.assertGreater(live["footprint_bytes"], 0)
@@ -71,6 +96,82 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(measure.MeasurementError):
             measure.sum_owned_memory(owned, {10: 10})
 
+    def _sample(self, checked, cgroup=None):
+        return {"checked_bytes": checked, "cgroup_bytes": cgroup, "processes": [{"role": "runtime", "bytes": checked}], "rss_bytes": checked}
+
+    def test_collect_sample_cgroup_and_judge_samples(self):
+        owned = {1: {"role": "runtime"}, 2: {"role": "did_provider"}}
+
+        def read_pid(pid):
+            return {"checked_bytes": 10 if pid == 1 else 15, "rss_bytes": 20}
+
+        counted = measure.collect_sample(owned, read_pid, None)
+        self.assertEqual((counted["checked_bytes"], counted["process_bytes"], counted["rss_bytes"]), (25, 25, 40))
+        capped = measure.collect_sample(owned, read_pid, 100)
+        self.assertEqual(capped["checked_bytes"], 100)
+        self.assertEqual(capped["cgroup_bytes"], 100)
+        with self.assertRaises(measure.MeasurementError):
+            measure.collect_sample(owned, read_pid, -1)
+
+        def missing_rss(_pid):
+            return {"checked_bytes": 1}
+
+        def unreadable(_pid):
+            raise measure.MeasurementError("owned process memory sample is missing")
+
+        with self.assertRaises(measure.MeasurementError):
+            measure.collect_sample(owned, missing_rss, None)
+        with self.assertRaises(measure.MeasurementError):
+            measure.collect_sample(owned, unreadable, None)
+
+        group = self.root / "cgroup"
+        group.mkdir()
+        self.assertIsNone(measure.read_cgroup_memory(group))
+        (group / "memory.current").write_text("10\n", encoding="utf-8")
+        (group / "memory.peak").write_text("12\n", encoding="utf-8")
+        self.assertEqual(measure.read_cgroup_memory(group), {"current_bytes": 10, "peak_bytes": 12})
+        (group / "memory.current").write_text("-1\n", encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.read_cgroup_memory(group)
+        self.assertIn("unreadable", str(caught.exception))
+        (group / "memory.current").write_bytes(b"\xff")
+        with self.assertRaises(measure.MeasurementError):
+            measure.read_cgroup_memory(group)
+        (group / "memory.peak").unlink()
+        (group / "memory.current").write_text("10\n", encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError):
+            measure.read_cgroup_memory(group)
+
+        digest = "sha256:" + "ab" * 32
+        candidate = "c" * 40
+        under = [self._sample(10), self._sample(11), self._sample(12)]
+        accepted = measure.judge_samples(
+            under, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
+        self.assertTrue(accepted["pass"])
+        self.assertEqual(accepted["platform"], "linux-amd64")
+        self.assertEqual(accepted["peak_bytes"], 12)
+        over = [self._sample(10), self._sample(250 * MIB + 1), self._sample(12)]
+        refused = measure.judge_samples(
+            over, candidate=candidate, platform="darwin-arm64", binary_sha256=digest, require_cgroup=False)
+        self.assertFalse(refused["pass"])
+        self.assertIn("250", refused["cause"])
+        for platform in (None, "", "Linux"):
+            with self.assertRaises(measure.MeasurementError) as caught:
+                measure.judge_samples(
+                    under, candidate=candidate, platform=platform, binary_sha256=digest, require_cgroup=False)
+            self.assertIn("platform", str(caught.exception))
+        with self.assertRaises(measure.MeasurementError):
+            measure.judge_samples(under[:2], candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.judge_samples(
+                under, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)
+        self.assertIn("cgroup", str(caught.exception))
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.judge_samples(
+                [self._sample(10, 1), self._sample(10, 1), self._sample(10, 1)],
+                candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
+        self.assertIn("unexpected", str(caught.exception))
+
     def test_release_gate_refuses_a_debug_marker(self):
         bindir = self.root / "bin"
         bindir.mkdir()
@@ -80,15 +181,63 @@ class MeasureTest(unittest.TestCase):
         provider = bindir / "model-provider"
         provider.write_bytes(b"xx" + measure.DEBUG_MARKERS[1] + b"yy")
         provider.chmod(0o700)
-        (bindir / "linked").symlink_to(provider)
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("debug build", str(caught.exception))
+        provider.write_bytes(b"prefix attempt to add with overflow suffix")
+        provider.chmod(0o700)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("debug build", str(caught.exception))
+        self.assertTrue(measure.file_has_debug_marker(provider, chunk_size=8))
         provider.write_bytes(b"release-provider")
         provider.chmod(0o700)
+        note = bindir / "README"
+        note.write_bytes(b"attempt to add with overflow")
+        quiet = bindir / "chain-provider"
+        quiet.write_bytes(b"attempt to add with overflow")
+        quiet.chmod(0o644)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("debug build", str(caught.exception))
+        quiet.write_bytes(b"chain-bytes")
+        quiet.chmod(0o644)
+        measure.assert_release_binaries(self.root)
+        linked = bindir / "did-provider"
+        linked.symlink_to(provider)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
+        linked.unlink()
+        runtime.unlink()
+        runtime.symlink_to(provider)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": "sha256:" + "ab" * 32}})
+        self.assertIn("regular file", str(caught.exception))
+        runtime.unlink()
+        runtime.write_bytes(b"release-bytes")
+        runtime.chmod(0o700)
+        (bindir / "did-provider").write_bytes(b"did-bytes")
+        (bindir / "did-provider").chmod(0o700)
         measure.assert_release_binaries(self.root)
         digest = "sha256:" + hashlib.sha256(b"release-bytes").hexdigest()
         self.assertEqual(measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": digest}}), digest)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": "sha256:" + "d" * 64}})
+        self.assertIn("does not match", str(caught.exception))
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.runtime_sha256(runtime, {"runtime": {}}, limit=4)
+        self.assertIn("no binary", str(caught.exception))
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": digest}}, limit=4)
+        self.assertIn("unreadable", str(caught.exception))
+        runtime.unlink()
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("no binary", str(caught.exception))
 
 
 if __name__ == "__main__":

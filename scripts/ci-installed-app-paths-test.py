@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """scripts/ci-installed-app-paths.py: its rule on plain path lists, its reading of a
 pull request in throwaway git repositories, and the rule against this repository."""
+import errno
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -340,18 +343,194 @@ class RepositoryTest(unittest.TestCase):
 class IdleRamJourneyTest(unittest.TestCase):
     """The idle-memory journey is registered and refuses one byte over the budget file."""
 
+    def setUp(self):
+        self.journey = load("ci_installed_journeys", REPO / "scripts/ci-installed-journeys.py")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
     def test_perf_idle_ram_refuses_one_byte_over_the_budget(self):
-        journey = load("ci_installed_journeys", REPO / "scripts/ci-installed-journeys.py")
-        self.assertIn("perf-idle-ram", getattr(journey, "JOURNEY_HANDLERS", {}))
+        self.assertIn("perf-idle-ram", getattr(self.journey, "JOURNEY_HANDLERS", {}))
         budgets = json.loads((REPO / "elastos/perf-budgets.json").read_text())
         budget = budgets["home_idle_ram_mib"] * 1024 * 1024
         self.assertEqual(budgets["home_idle_ram_mib"], 250)
-        handler = journey.JOURNEY_HANDLERS["perf-idle-ram"]
+        handler = self.journey.JOURNEY_HANDLERS["perf-idle-ram"]
         over = handler(sample_bytes=budget + 1)
         self.assertFalse(over["pass"])
         self.assertEqual(over["budget_mib"], 250)
         self.assertIn("250", over["cause"])
         self.assertTrue(handler(sample_bytes=budget)["pass"])
+
+    def test_passkey_registration_uses_a_persistent_browser_context(self):
+        script = self.journey.PASSKEY_REGISTRATION
+        self.assertIn("launchPersistentContext(process.argv[3]", script)
+        self.assertNotIn("--user-data-dir", script)
+        self.assertNotIn("chromium.launch(", script)
+        path = self.root / "idle-passkey.mjs"
+        path.write_text(script)
+        checked = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_idle_journey_signs_and_binds_the_installed_candidate(self):
+        source = inspect.getsource(self.journey.run_perf_idle_ram)
+        self.assertLess(source.index("sign_fixture_install"), source.index('"gateway"'))
+        self.assertIn("require_idle_installation", source)
+        self.assertIn("require_idle_providers", source)
+        commit, tree = "a" * 40, "b" * 40
+        digest = "sha256:" + "c" * 64
+        components = "sha256:" + "d" * 64
+        receipt = {
+            "source": {"commit": commit, "tree": tree, "clean": True},
+            "runtime": {"parity": True, "built_sha256": digest, "installed_sha256": digest},
+            "components_sha256": components,
+            "platform": "linux-amd64",
+        }
+        self.assertEqual(
+            self.journey.require_idle_installation(receipt, commit, tree, components), "linux-amd64")
+        stale = json.loads(json.dumps(receipt))
+        stale["source"]["commit"] = "e" * 40
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_installation(stale, commit, tree, components)
+        self.assertIn("candidate", str(caught.exception))
+        dirty = json.loads(json.dumps(receipt))
+        dirty["source"]["clean"] = False
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(dirty, commit, tree, components)
+        drifted = json.loads(json.dumps(receipt))
+        drifted["source"]["tree"] = "f" * 40
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(drifted, commit, tree, components)
+        unsigned = json.loads(json.dumps(receipt))
+        unsigned["runtime"]["parity"] = False
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(unsigned, commit, tree, components)
+        replaced = json.loads(json.dumps(receipt))
+        replaced["runtime"]["built_sha256"] = "sha256:" + "a" * 64
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(replaced, commit, tree, components)
+        swapped = json.loads(json.dumps(receipt))
+        swapped["components_sha256"] = "sha256:" + "b" * 64
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(swapped, commit, tree, components)
+        for platform in (None, "", "Linux"):
+            blank = json.loads(json.dumps(receipt))
+            blank["platform"] = platform
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_installation(blank, commit, tree, components)
+            self.assertIn("platform", str(caught.exception))
+
+    def _install_idle_providers(self, platform):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        for name in self.journey.idle_provider_names(platform):
+            path = bindir / name
+            path.write_bytes(b"provider")
+            path.chmod(0o700)
+        return bindir
+
+    def test_idle_providers_must_be_running_before_a_sample(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        owned = {}
+        for name in self.journey.idle_provider_names("linux-amd64"):
+            owned[len(owned) + 1] = {"role": name.replace("-", "_"), "command": str(bindir / name)}
+        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        stopped = dict(owned)
+        stopped.pop(1)
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(stopped, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+        extra = bindir / "did-provider-extra"
+        extra.write_bytes(b"not-did-provider")
+        decoy = {pid: dict(row) for pid, row in owned.items()}
+        decoy[1] = {"role": "did_provider", "command": str(extra)}
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(decoy, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+        (bindir / "did-provider").unlink()
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertIn("missing", str(caught.exception))
+        arm = self.root / "arm"
+        arm.mkdir()
+        self.root = arm
+        self._install_idle_providers("linux-amd64")
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(owned, arm, "darwin-arm64")
+        self.assertIn("browser-engine-adapter", str(caught.exception))
+
+    def test_idle_provider_accepts_a_private_exec_copy(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        copy_dir = self.root / "elastos-exec-abc123"
+        copy_dir.mkdir()
+        copy = copy_dir / "executable"
+        copy.write_bytes((bindir / "did-provider").read_bytes())
+        owned = {}
+        for name in self.journey.idle_provider_names("linux-amd64"):
+            command = str(bindir / name)
+            if name == "did-provider":
+                command = "sandbox-exec -p (allow default) " + str(copy)
+            owned[len(owned) + 1] = {"role": "other", "command": command}
+        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        copy.write_bytes(b"different-bytes")
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+        short = self.root / "elastos-exec-abcd" / "executable"
+        short.parent.mkdir()
+        short.write_bytes((bindir / "did-provider").read_bytes())
+        owned[1] = {"role": "other", "command": "sandbox-exec " + str(short)}
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+
+    def test_idle_provider_accepts_a_proc_executable(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        owned = {}
+        for name in self.journey.idle_provider_names("linux-amd64"):
+            command = str(bindir / name)
+            if name == "did-provider":
+                command = "/proc/self/fd/9"
+            owned[len(owned) + 1] = {"role": "other", "command": command}
+        real_readlink = os.readlink
+
+        def readlink(path, *args, **kwargs):
+            if str(path).endswith("/1/exe"):
+                return str(bindir / "did-provider")
+            return real_readlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", side_effect=readlink):
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        with mock.patch.object(os, "readlink", side_effect=OSError(errno.ENOENT, "gone")):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+
+    def test_owned_processes_name_provider_basenames(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = bindir / "elastos"
+        runtime.write_bytes(b"runtime")
+        (bindir / "did-provider").write_bytes(b"did")
+        (bindir / "wallet-provider").write_bytes(b"wallet")
+        (bindir / "did-provider-extra").write_bytes(b"extra")
+        rows = {
+            4: {"ppid": 1, "start": "boot", "command": str(runtime) + " gateway"},
+            5: {"ppid": 4, "start": "boot", "command": str(bindir / "did-provider")},
+            6: {"ppid": 4, "start": "boot", "command": "sandbox-exec " + str(bindir / "wallet-provider")},
+            7: {"ppid": 4, "start": "boot", "command": str(bindir / "did-provider-extra")},
+            8: {"ppid": 4, "start": "boot", "command": "/proc/self/fd/9"},
+        }
+        owned = self.journey.owned_processes(rows, 4, self.root)
+        self.assertEqual(owned[4]["role"], "runtime")
+        self.assertEqual(owned[5]["role"], "did_provider")
+        self.assertEqual(owned[6]["role"], "wallet_provider")
+        self.assertEqual(owned[7]["role"], "did_provider_extra")
+        self.assertEqual(owned[8]["role"], "other")
+        counts = self.journey.process_counts(owned)
+        self.assertEqual(counts["runtime"], 1)
+        self.assertEqual(counts["other"], 4)
+        self.assertEqual(set(counts), set(self.journey.CENSUS_ROLES))
+        info = (bindir / "did-provider").lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
 
 
 if __name__ == "__main__":

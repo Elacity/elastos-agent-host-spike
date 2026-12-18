@@ -3,6 +3,7 @@
 import ctypes
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -13,8 +14,22 @@ MIB = 1024 * 1024
 RUSAGE_INFO_V4 = 4
 RUSAGE_V4_BYTES = 296
 PHYS_FOOTPRINT_OFFSET = 72
+MAX_BINARY_BYTES = 2 * 1024 * 1024 * 1024
+BINARY_CHUNK = 1024 * 1024
 ROLE = re.compile(r"[a-z0-9_]{1,32}")
-DEBUG_MARKERS = (b"ELASTOS_HOME_LOW_SPACE_FAULT", b"ELASTOS_MODEL_PROVIDER_TEST_FREE_MEMORY")
+PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+# Cargo's dev profile keeps overflow checks and debug assertions when
+# profile.dev sets debug = false, so the binary has no DWARF to consult.
+# Those compiler strings are in a dev build and absent from a release build.
+DEBUG_MARKERS = (
+    b"ELASTOS_HOME_LOW_SPACE_FAULT",
+    b"ELASTOS_MODEL_PROVIDER_TEST_FREE_MEMORY",
+    b"attempt to add with overflow",
+    b"attempt to subtract with overflow",
+    b"attempt to multiply with overflow",
+    b"attempt to negate with overflow",
+    b"unsafe precondition(s) violated",
+)
 _LIB = None
 
 
@@ -77,14 +92,14 @@ def read_linux_pid(pid, proc_root):
         text = (base / "smaps_rollup").read_text(encoding="utf-8")
     except FileNotFoundError:
         text = None
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise MeasurementError("process memory map is unreadable") from error
     if text is None:
         try:
             text = (base / "status").read_text(encoding="utf-8")
         except FileNotFoundError as error:
             raise MeasurementError("process memory sample is missing") from error
-        except OSError as error:
+        except (OSError, UnicodeError) as error:
             raise MeasurementError("process memory status is unreadable") from error
         rss = _kilobytes(text, "VmRSS", "process memory sample has no resident total")
         return {"rss_bytes": rss, "pss_bytes": None, "source": "status"}
@@ -122,6 +137,16 @@ def read_ps_rss(pid):
     return int(text) * 1024
 
 
+def cross_check_footprint(footprint, rss):
+    """A zero footprint beside a live RSS is not a sample."""
+    if type(footprint) is not int or type(rss) is not int or footprint < 0 or rss < 0:
+        raise MeasurementError("physical footprint sample failed")
+    if footprint == 0 and rss > 0:
+        raise MeasurementError("physical footprint sample is empty")
+    if footprint > 0 and rss == 0:
+        raise MeasurementError("resident memory sample is empty")
+
+
 def read_macos_footprint(pid):
     if sys.platform != "darwin":
         raise MeasurementError("physical footprint sample is unavailable")
@@ -133,17 +158,17 @@ def read_macos_footprint(pid):
     if code != 0:
         raise MeasurementError("physical footprint sample failed")
     footprint, rss = phys_footprint_from_rusage_v4(buffer.raw), read_ps_rss(pid)
-    if footprint > 0 and rss == 0:
-        raise MeasurementError("resident memory sample is empty")
+    cross_check_footprint(footprint, rss)
     return {"footprint_bytes": footprint, "rss_bytes": rss}
 
 
-def sample_process(pid, proc_root=None):
-    if sys.platform == "linux":
+def sample_process(pid, proc_root=None, platform=None):
+    host = sys.platform if platform is None else platform
+    if host == "linux":
         row = read_linux_pid(pid, Path(proc_root) if proc_root else Path("/proc"))
         checked = row["pss_bytes"] if row["source"] == "smaps_rollup" else row["rss_bytes"]
         return {"checked_bytes": checked, "rss_bytes": row["rss_bytes"]}
-    if sys.platform == "darwin":
+    if host == "darwin":
         row = read_macos_footprint(pid)
         return {"checked_bytes": row["footprint_bytes"], "rss_bytes": row["rss_bytes"]}
     raise MeasurementError("process memory sample is unavailable")
@@ -170,8 +195,13 @@ def collect_sample(owned, read_pid, cgroup_bytes=None):
     readings, rss_total = {}, 0
     for pid in owned:
         sample = read_pid(pid)
-        readings[pid] = sample["checked_bytes"]
-        rss_total += sample["rss_bytes"]
+        if not isinstance(sample, dict):
+            raise MeasurementError("owned process memory sample is missing")
+        checked, rss = sample.get("checked_bytes"), sample.get("rss_bytes")
+        if type(checked) is not int or checked < 0 or type(rss) is not int or rss < 0:
+            raise MeasurementError("owned process memory sample is missing")
+        readings[pid] = checked
+        rss_total += rss
     total, processes = sum_owned_memory(owned, readings)
     checked = total if cgroup_bytes is None else max(total, cgroup_bytes)
     return {"checked_bytes": checked, "process_bytes": total, "processes": processes, "cgroup_bytes": cgroup_bytes, "rss_bytes": rss_total}
@@ -192,6 +222,8 @@ def read_cgroup_memory(directory):
 
 
 def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup, budgets_path=None):
+    if not isinstance(platform, str) or not PLATFORM.fullmatch(platform):
+        raise MeasurementError("idle memory sample names no platform")
     if not isinstance(samples, list) or len(samples) != 3:
         raise MeasurementError("idle memory sample is incomplete")
     budget, peaks, cgroups = home_idle_budget_bytes(budgets_path), [], []
@@ -218,45 +250,108 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
     }, exceeded, budget)
 
 
-def runtime_sha256(runtime_path, receipt):
+def _require_regular_binary(path):
+    try:
+        info = Path(path).lstat()
+    except OSError as error:
+        raise MeasurementError("installed binary is unreadable") from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise MeasurementError("installed binary is not a regular file")
+    return info
+
+
+def _open_installed_binary(path, limit):
+    """Read a regular file. A symlink is refused before it is followed."""
+    _require_regular_binary(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise MeasurementError("installed binary is unreadable") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > limit:
+            raise MeasurementError("installed binary is unreadable")
+        return descriptor, info.st_size
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _read_bounded(descriptor, size, chunk_size):
+    """Yield the file in chunks. A short read is not a trusted binary."""
+    remaining = size
+    while remaining:
+        chunk = os.read(descriptor, min(chunk_size, remaining))
+        if not chunk:
+            raise MeasurementError("installed binary is unreadable")
+        remaining -= len(chunk)
+        yield chunk
+
+
+def _contains_debug_marker(descriptor, size, chunk_size):
+    overlap = max(len(marker) for marker in DEBUG_MARKERS) - 1
+    previous = b""
+    for chunk in _read_bounded(descriptor, size, chunk_size):
+        window = previous + chunk
+        if any(marker in window for marker in DEBUG_MARKERS):
+            return True
+        previous = window[-overlap:] if overlap else b""
+    return False
+
+
+def runtime_sha256(runtime_path, receipt, limit=MAX_BINARY_BYTES):
     runtime = receipt.get("runtime") if isinstance(receipt, dict) else None
     expected = runtime.get("installed_sha256") if isinstance(runtime, dict) else None
     if not isinstance(expected, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
         raise MeasurementError("installation receipt names no binary")
+    descriptor, size = _open_installed_binary(runtime_path, limit)
     try:
-        actual = "sha256:" + hashlib.sha256(Path(runtime_path).read_bytes()).hexdigest()
-    except OSError as error:
-        raise MeasurementError("installed binary is unreadable") from error
+        digest = hashlib.sha256()
+        for chunk in _read_bounded(descriptor, size, BINARY_CHUNK):
+            digest.update(chunk)
+    finally:
+        os.close(descriptor)
+    actual = "sha256:" + digest.hexdigest()
     if actual != expected:
         raise MeasurementError("installed binary does not match its receipt")
     return actual
 
 
-def file_has_debug_marker(path):
+def file_has_debug_marker(path, limit=MAX_BINARY_BYTES, chunk_size=BINARY_CHUNK):
+    descriptor, size = _open_installed_binary(path, limit)
     try:
-        blob = Path(path).read_bytes()
-    except OSError as error:
-        raise MeasurementError("installed binary is unreadable") from error
-    return any(marker in blob for marker in DEBUG_MARKERS)
+        return _contains_debug_marker(descriptor, size, chunk_size)
+    finally:
+        os.close(descriptor)
 
 
 def assert_release_binaries(data):
-    """Refuse a debug build presented to the release gate. Never follow a link."""
+    """Refuse a debug build or a link presented to the release gate."""
     try:
         entries = sorted((Path(data) / "bin").iterdir(), key=lambda item: item.name)
     except OSError as error:
         raise MeasurementError("installed binary is unreadable") from error
+    saw_runtime = False
     checked = 0
     for path in entries:
         try:
             info = path.lstat()
         except OSError as error:
             raise MeasurementError("installed binary is unreadable") from error
-        linked = stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-        if linked or (path.name != "elastos" and not info.st_mode & 0o111):
+        is_runtime = path.name == "elastos"
+        provider_name = path.name.endswith(("-provider", "-adapter", "-exit"))
+        executable = bool(info.st_mode & 0o111)
+        if not is_runtime and not executable and not provider_name:
             continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise MeasurementError("installed binary is not a regular file")
+        if is_runtime:
+            saw_runtime = True
         if file_has_debug_marker(path):
             raise MeasurementError("installed binary is a debug build")
         checked += 1
-    if checked == 0:
+    if not saw_runtime or checked == 0:
         raise MeasurementError("installation receipt names no binary")

@@ -1188,6 +1188,49 @@ def runs_installed_provider(pid, command, installed):
     return os.path.realpath(executable) == os.path.realpath(installed)
 
 
+def safe_process_role(name):
+    """A provider basename is a receipt role. Anything else stays other."""
+    role = str(name).replace("-", "_")
+    if re.fullmatch(r"[a-z0-9_]{1,32}", role):
+        return role
+    return "other"
+
+
+def path_segment(command, name):
+    """True when /name is a whole path token, not a prefix of a longer name."""
+    needle = "/" + name
+    start = 0
+    while True:
+        index = command.find(needle, start)
+        if index < 0:
+            return False
+        after = index + len(needle)
+        if after == len(command) or command[after].isspace():
+            return True
+        start = after
+
+
+def installed_binary_name(command, data):
+    """The installed basename a command names. /proc exe stays with the model check."""
+    token = command.split(" ", 1)[0]
+    for folder in ("bin", "libexec"):
+        prefix = str(data / folder) + "/"
+        if token.startswith(prefix):
+            name = token[len(prefix):]
+            if name and "/" not in name:
+                return name
+    if path_segment(command, "llama-server"):
+        return "llama-server"
+    try:
+        names = [path.name for path in (data / "bin").iterdir()]
+    except OSError:
+        names = []
+    for name in sorted(names, key=len, reverse=True):
+        if path_segment(command, name):
+            return name
+    return None
+
+
 def owned_processes(rows, runtime_pid, data):
     owned = {}
     provider = str(data / "bin/model-provider")
@@ -1204,18 +1247,27 @@ def owned_processes(rows, runtime_pid, data):
             parent = rows[parent]["ppid"]
         if not path_owned and (not root_owned or parent != runtime_pid):
             continue
+        named = installed_binary_name(command, data)
         # The guard re-execs model-provider, so the flag stays ahead of the executable.
         role = ("runtime" if pid == runtime_pid else
                 "guard" if " --internal-local-llama-guard" in command else
                 "model_provider" if provider_process else
-                "llama_server" if "/llama-server" in command else "other")
+                "llama_server" if "/llama-server" in command else
+                safe_process_role(named) if named else "other")
         owned[pid] = dict(row, role=role)
     return owned
 
 
+CENSUS_ROLES = ("runtime", "model_provider", "guard", "llama_server", "other")
+
+
 def process_counts(rows):
-    return {role: sum(row["role"] == role for row in rows.values())
-            for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
+    """Named providers still count in other, so earlier receipts keep their totals."""
+    counts = {role: 0 for role in CENSUS_ROLES}
+    for row in rows.values():
+        role = row.get("role")
+        counts[role if role in counts else "other"] += 1
+    return counts
 
 
 def cleanup_runtime(child, data, allow_group=True):
@@ -2589,13 +2641,15 @@ def prepare_assets(root, data, binary):
 
 
 _PERF = None
+# Playwright rejects --user-data-dir on chromium.launch. The persistent context
+# owns that directory itself, and the profile path still shows in the process list.
 PASSKEY_REGISTRATION = """
 import { createRequire } from "node:module";
 const { chromium } = createRequire(process.env.PERF_PLAYWRIGHT_PACKAGE)("playwright");
-const browser = await chromium.launch({ headless: true, args: ["--user-data-dir=" + process.argv[3]] });
+const context = await chromium.launchPersistentContext(process.argv[3], { headless: true });
 try {
-  const page = await (await browser.newContext()).newPage();
-  const cdp = await page.context().newCDPSession(page);
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
     protocol: "ctap2", transport: "internal", hasResidentKey: true,
@@ -2609,9 +2663,200 @@ try {
   if (!(await completed).ok()) throw new Error("passkey registration failed");
   await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
 } finally {
-  await browser.close();
+  await context.close();
 }
 """
+
+# The providers a signed Home starts and then leaves running at idle.
+# browser-engine-adapter starts only where the Runtime has a browser engine.
+IDLE_PROVIDERS = (
+    "did-provider",
+    "object-provider",
+    "webspace-provider",
+    "ipfs-provider",
+    "model-provider",
+    "chain-provider",
+    "net-provider",
+    "exit-provider",
+    "wallet-provider",
+)
+IDLE_BROWSER_PROVIDER = "browser-engine-adapter"
+IDLE_BROWSER_PLATFORMS = ("darwin-arm64", "linux-arm64")
+INSTALL_PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def idle_provider_names(platform):
+    names = list(IDLE_PROVIDERS)
+    if platform in IDLE_BROWSER_PLATFORMS:
+        names.append(IDLE_BROWSER_PROVIDER)
+    return names
+
+
+def git_rev(revision):
+    try:
+        value = subprocess.check_output(
+            ["git", "rev-parse", revision], text=True, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("idle memory journey candidate is unreadable") from error
+    if not re.fullmatch(r"[0-9a-f]{40,64}", value):
+        raise RuntimeError("idle memory journey candidate is unreadable")
+    return value
+
+
+def require_idle_installation(installation, candidate, tree, components_sha256):
+    """The receipt must name this checkout, a clean tree, and a real platform."""
+    source = installation.get("source") if isinstance(installation, dict) else None
+    runtime = installation.get("runtime") if isinstance(installation, dict) else None
+    platform = installation.get("platform") if isinstance(installation, dict) else None
+    components = installation.get("components_sha256") if isinstance(installation, dict) else None
+    commit_matches = isinstance(source, dict) and source.get("commit") == candidate
+    tree_matches = isinstance(source, dict) and source.get("tree") == tree
+    clean = isinstance(source, dict) and source.get("clean") is True
+    parity = isinstance(runtime, dict) and runtime.get("parity") is True
+    same_binary = isinstance(runtime, dict) and runtime.get("built_sha256") == runtime.get("installed_sha256")
+    same_components = (
+        isinstance(components, str) and isinstance(components_sha256, str)
+        and components == components_sha256
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", components_sha256) is not None)
+    if not (commit_matches and tree_matches and clean and parity and same_binary and same_components):
+        raise RuntimeError("installation receipt does not match this candidate")
+    if not isinstance(platform, str) or not INSTALL_PLATFORM.fullmatch(platform):
+        raise RuntimeError("installation receipt names no platform")
+    return platform
+
+
+IDLE_BINARY_LIMIT = 2 * 1024 * 1024 * 1024
+
+
+def _private_exec_copy(token):
+    """macOS launches a signed provider from elastos-exec-??????/executable."""
+    if not isinstance(token, str) or not token.startswith("/") or "\x00" in token:
+        return False
+    path = Path(token)
+    if path.name != "executable":
+        return False
+    parent = path.parent.name
+    prefix = "elastos-exec-"
+    if not parent.startswith(prefix):
+        return False
+    suffix = parent[len(prefix):]
+    if len(suffix) != 6:
+        return False
+    return all(character.isascii() and character.isalnum() for character in suffix)
+
+
+def _regular_sha256(path):
+    """Hash a regular file. A symlink or an unreadable file has no digest."""
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_size <= 0 or info.st_size > IDLE_BINARY_LIMIT:
+        return None
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                return None
+            digest.update(chunk)
+            remaining -= len(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def _proc_executable(pid):
+    try:
+        executable = os.readlink(Path("/proc") / str(pid) / "exe")
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM):
+            return ""
+        raise
+    return executable
+
+
+def _command_has_path(command, installed):
+    tokens = set(command.split())
+    if str(installed) in tokens:
+        return True
+    try:
+        return os.path.realpath(installed) in tokens
+    except OSError:
+        return False
+
+
+def _process_runs_provider(pid, command, installed):
+    """A provider may show its path, its /proc exe, or a private exec copy."""
+    if _command_has_path(command, installed):
+        return True
+    executable = _proc_executable(pid)
+    if executable:
+        try:
+            if os.path.realpath(executable) == os.path.realpath(installed):
+                return True
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM):
+                raise
+    expected = None
+    for token in command.split():
+        if not _private_exec_copy(token):
+            continue
+        if expected is None:
+            expected = _regular_sha256(installed)
+            if expected is None:
+                return False
+        if _regular_sha256(token) == expected:
+            return True
+    return False
+
+
+def require_idle_providers(owned, data, platform):
+    """A sample that is missing an installed provider is not this Home's idle memory."""
+    if not isinstance(owned, dict) or not owned:
+        raise RuntimeError("owned process list is empty")
+    missing = []
+    stopped = []
+    claimed = set()
+    for name in idle_provider_names(platform):
+        binary = Path(data) / "bin" / name
+        try:
+            info = binary.lstat()
+        except OSError:
+            missing.append(name)
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            missing.append(name)
+            continue
+        running = False
+        for pid, row in owned.items():
+            if pid in claimed or not isinstance(row, dict):
+                continue
+            command = row.get("command", "")
+            if not isinstance(command, str):
+                continue
+            if _process_runs_provider(pid, command, binary):
+                claimed.add(pid)
+                running = True
+                break
+        if not running:
+            stopped.append(name)
+    if missing:
+        raise RuntimeError("installed provider is missing: " + ", ".join(missing))
+    if stopped:
+        raise RuntimeError("installed provider did not start: " + ", ".join(stopped))
 
 
 def perf_module():
@@ -2674,9 +2919,18 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         installation = json.loads((data / "receipts/source-home-installation.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise RuntimeError("installation receipt is unreadable") from error
+    candidate = git_rev("HEAD")
+    tree = git_rev("HEAD^{tree}")
+    try:
+        components_sha256 = "sha256:" + digest(data / "components.json")
+    except OSError as error:
+        raise RuntimeError("installation receipt does not match this candidate") from error
+    platform = require_idle_installation(installation, candidate, tree, components_sha256)
     binary = measure["runtime_sha256"](data / "bin/elastos", installation)
     if release_gate:
         measure["assert_release_binaries"](data)
+    # Native providers start only from a signed release digest, also in dev_mode.
+    sign_fixture_install(home, data)
     number = free_port()
     address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
     environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
@@ -2704,6 +2958,7 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                 raise RuntimeError("the browser process is still running")
             owned = {pid: row for pid, row in owned_processes(process_rows(), runtime_pid, data).items()
                      if pid != os.getpid() and str(profile) not in row.get("command", "")}
+            require_idle_providers(owned, data, platform)
             if runtime_pid not in owned:
                 raise RuntimeError("owned process list is missing the runtime")
             cgroup_bytes = None
@@ -2713,11 +2968,9 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                     raise RuntimeError("cgroup memory sample is unreadable")
                 cgroup_bytes = cgroup["current_bytes"]
             samples.append(measure["collect_sample"](owned, measure["sample_process"], cgroup_bytes))
-        candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        if not re.fullmatch(r"[0-9a-f]{40,64}", candidate):
-            raise RuntimeError("idle memory journey candidate is unreadable")
-        receipt = measure["judge_samples"](samples, candidate=candidate, platform=installation.get("platform"),
-                                           binary_sha256=binary, require_cgroup=finite is not None)
+        receipt = measure["judge_samples"](
+            samples, candidate=candidate, platform=platform, binary_sha256=binary,
+            require_cgroup=finite is not None)
         (evidence / "perf-idle-ram.json").write_text(json.dumps(receipt, indent=2) + "\n")
         if not receipt["pass"]:
             raise RuntimeError(receipt["cause"])
