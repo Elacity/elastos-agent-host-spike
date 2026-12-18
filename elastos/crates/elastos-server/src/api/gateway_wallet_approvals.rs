@@ -66,6 +66,7 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
     .await
     {
         Ok(rejected) => {
+            clear_tx_consent(&state.data_dir, authority, request_id);
             let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
             let _ = append_wallet_approval_audit(
                 &state.data_dir,
@@ -261,6 +262,8 @@ pub(in crate::api::gateway) async fn approve_pending_managed_wallet_request(
     })
 }
 
+pub(in crate::api::gateway) const CONFIRM_IN_HOME_FIRST: &str = "Confirm in Home first";
+
 pub(in crate::api::gateway) async fn approve_external_wallet_request(
     state: &GatewayState,
     data_dir: &FsPath,
@@ -270,6 +273,7 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
     reason: &str,
     capsule_id: &str,
 ) -> anyhow::Result<WalletApprovalReviewOutcome> {
+    let metamask = capsule_id == WALLET_METAMASK_CAPSULE_ID;
     let request = pending_wallet_approval_request(state, authority, request_id).await?;
     if capsule_id == WALLET_WALLETCONNECT_CAPSULE_ID {
         anyhow::ensure!(
@@ -283,6 +287,14 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
     if request.connector_id.as_deref() != Some(capsule_id) {
         anyhow::bail!("wallet approval belongs to a different connector");
     }
+    let review = if metamask && request.intent == "transaction_intent" {
+        let review = checked_tx_review(state, authority, request_id).await?;
+        let key = consent_key(data_dir, authority, request_id);
+        anyhow::ensure!(take_tx_consent(key, &review.binding), CONFIRM_IN_HOME_FIRST);
+        Some(review)
+    } else {
+        None
+    };
     let data = runtime_wallet_data(
         state,
         authority,
@@ -292,6 +304,11 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
         },
     )
     .await?;
+    if let Some(review) = review {
+        review.verify_handoff(state, authority, &data).await?;
+    } else if metamask && data["handoff"]["intent"] == "transaction_intent" {
+        anyhow::bail!("Unreviewed transaction");
+    }
     let handoff = data.get("handoff").cloned();
     append_wallet_approval_audit(
         data_dir,
@@ -367,6 +384,7 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
             },
         )
         .await?;
+        clear_tx_consent(&state.data_dir, authority, request_id);
         append_wallet_approval_audit(
             &state.data_dir,
             WalletApprovalAuditInput {

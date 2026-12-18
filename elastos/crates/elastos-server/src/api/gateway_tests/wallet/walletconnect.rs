@@ -2036,8 +2036,7 @@ async fn walletconnect_revision_recheck_under_storage_lock_returns_conflict() {
     assert_eq!(f.route(&f.connector, STORAGE, None).await.1, json!({}));
 }
 
-#[tokio::test]
-async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
+async fn begin_walletconnect_signin() -> (Fixture, Value) {
     let wallet = crate::auth::wallet_signin::tests::fixture();
     crate::auth::wallet_signin::tests::enabled_relay(&wallet);
     let f = Fixture::with_data(wallet.data).await;
@@ -2066,6 +2065,58 @@ async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
         .await
         .unwrap();
     let attempt: Value = serde_json::from_slice(&bytes).unwrap();
+    (f, attempt)
+}
+
+#[tokio::test]
+async fn walletconnect_attempt_config_returns_only_chain_metadata() {
+    let (f, attempt) = begin_walletconnect_signin().await;
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/apps/wallet-walletconnect/wallet/config")
+                .header(HOST, f.addr.as_str())
+                .header("origin", "null")
+                .header(
+                    "x-elastos-wallet-attempt",
+                    attempt["attempt_token"].as_str().unwrap(),
+                )
+                .header(
+                    "x-elastos-wallet-instance",
+                    attempt["instance_id"].as_str().unwrap(),
+                )
+                .header("if-match", "\"0\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let config: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        config,
+        json!({
+            "schema": "elastos.wallet.connector.config/v1",
+            "connector_id": WALLET_WALLETCONNECT_CAPSULE_ID,
+            "label": "WalletConnect",
+            "evm_chains": super::connectors::expected_chain_metadata(),
+            "instance_id": attempt["instance_id"],
+            "expires_at": attempt["expires_at"].as_u64().unwrap(),
+            "walletconnect": super::connectors::expected_walletconnect_sdk()
+        })
+    );
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
+    let (f, attempt) = begin_walletconnect_signin().await;
     let response = f
         .app
         .clone()

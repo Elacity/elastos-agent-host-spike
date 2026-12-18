@@ -124,6 +124,8 @@ fn anonymous_private_stdin_pipe_reaches_preflight_without_any_effect() {
     let socket_root = root.path().join("sockets");
     let runtime_socket = root.path().join("runtime.sock");
     let _runtime_listener = UnixListener::bind(&runtime_socket).unwrap();
+    let initrd = root.path().join("initrd");
+    std::fs::write(&initrd, b"initrd").unwrap();
     let kernel = root.path().join("vmlinux");
     let rootfs = root.path().join("rootfs.ext4");
     std::fs::write(&kernel, b"preflight-only kernel fixture").unwrap();
@@ -210,10 +212,13 @@ fn anonymous_private_stdin_pipe_reaches_preflight_without_any_effect() {
             },
             "transport_authority": authority,
             "transport_secret": secret,
+            "kernel_sha256": format!("{:x}", Sha256::digest(std::fs::read(&kernel).unwrap())),
+            "initrd_sha256": format!("{:x}", Sha256::digest(b"initrd")),
             "verified_rootfs": elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&rootfs).unwrap(),
         },
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_browser-vz-engine-supervisor"))
+        .env("ELASTOS_BROWSER_VM_INITRAMFS", &initrd)
         .env("ELASTOS_BROWSER_VM_TRACE", "1")
         .env("ELASTOS_BROWSER_VM_ROOT", &session_root)
         .env("ELASTOS_BROWSER_VM_SOCKET_ROOT", &socket_root)
