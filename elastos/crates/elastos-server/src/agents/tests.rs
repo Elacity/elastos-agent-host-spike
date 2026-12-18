@@ -311,6 +311,7 @@ pub(crate) struct Home {
 impl Home {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o700);
         crate::auth::store_test_principal_root_protection(dir.path(), OWNER_ID);
         make_admin(dir.path(), OWNER_ID);
         let owner = crate::auth::stored_principal_record(dir.path(), OWNER_ID)
@@ -473,6 +474,7 @@ fn stored_agent(owner: &str, id: &str) -> StoredAgent {
         },
         active: true,
         model_tokens_spent: 0,
+        agent_did: None,
     }
 }
 
@@ -1207,7 +1209,7 @@ fn the_wrap_key_binds_the_owner_id() {
     );
 
     let root = crate::auth::principal_kind_localhost_root(AGENT_A, PrincipalKind::Agent);
-    let wrapped = protect_agent_root(home.path(), &home.owner, AGENT_A, &root, 9)
+    let (wrapped, _data_key) = protect_agent_root(home.path(), &home.owner, AGENT_A, &root, 9)
         .unwrap()
         .unwrap();
     let envelope = wrapped.protectors[0].envelope.as_ref().unwrap();
@@ -1290,7 +1292,7 @@ fn two_wraps_of_one_key_differ() {
 fn a_new_agent_protection_opens_under_its_own_derived_key_only() {
     let home = Home::new();
     let root = crate::auth::principal_kind_localhost_root(AGENT_A, PrincipalKind::Agent);
-    let protection = protect_agent_root(home.path(), &home.owner, AGENT_A, &root, 9)
+    let (protection, _minted_key) = protect_agent_root(home.path(), &home.owner, AGENT_A, &root, 9)
         .unwrap()
         .unwrap();
     let mut agent = stored_agent(OWNER_ID, AGENT_A);
@@ -2108,6 +2110,105 @@ fn two_racing_creates_with_one_request_id_leave_one_agent() {
     assert_eq!(ids[0], ids[1]);
     let file = loaded(&home);
     assert_eq!((file.agents.len(), file.sequence), (1, 2));
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let (_, device_did) = elastos_identity::load_or_create_did(home.path()).unwrap();
+    let profile_did = crate::collaboration_profile_authority::test_plant_profile_authority(
+        home.path(),
+        OWNER_ID,
+        &home.owner.localhost_root,
+        "Owner",
+        None,
+        9,
+    )
+    .unwrap()
+    .document()
+    .profile_did
+    .clone();
+    let (host, host_cid) = host_capsule(
+        crate::agent_admission::tests::AGENT_HOST,
+        b"agent host entrypoint",
+    );
+    turn_on(&home);
+    let admit_host = |name: &str| {
+        Ok(
+            crate::agent_admission::VerifiedAgentHost::unchecked_for_test(
+                name,
+                crate::agent_admission::tests::AGENT_HOST_CID,
+                &host_cid,
+            ),
+        )
+    };
+    let mut body = request("request-signing-key");
+    body.agent_host = crate::agent_admission::tests::AGENT_HOST.to_string();
+    let created = create(home.path(), &home.caller(), &body, admit_host, 9).unwrap();
+    let agent_did = serde_json::to_value(&created).unwrap()["agent_did"]
+        .as_str()
+        .expect("created agent carries agent_did")
+        .to_string();
+    assert!(agent_did.starts_with("did:key:z6Mk"), "{agent_did}");
+    assert_ne!(agent_did, device_did);
+    assert_ne!(agent_did, profile_did);
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
+        Some(agent_did.clone())
+    );
+    let root = crate::auth::principal_kind_localhost_root(&created.agent_id, PrincipalKind::Agent);
+    let key_path = elastos_common::localhost::rooted_localhost_fs_path(
+        home.path(),
+        &crate::agent_signing_key::agent_signing_key_uri(&root),
+    )
+    .unwrap();
+    let meta = std::fs::metadata(&key_path).expect("signing-key.json exists");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let on_disk = std::fs::read(&key_path).unwrap();
+    let text = String::from_utf8_lossy(&on_disk);
+    assert!(text.contains("elastos.principal-root.object/v1"));
+    assert!(!text.contains("signing_seed_hex"));
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    let admitted = admit_walked(
+        home.path(),
+        home.path(),
+        host.path(),
+        Some(OWNER_ID),
+        Some(created.agent_id.as_str()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(admitted.actor_did(), agent_did);
+    assert!(!crate::agent_signing_key::sign_agent_envelope(
+        home.path(),
+        OWNER_ID,
+        &created.agent_id,
+        "elastos.agent.signing-key.test/v1",
+        b"unit-1",
+    )
+    .unwrap()
+    .is_empty());
+    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    records["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_did");
+    home.plant(&records);
+    let _ = std::fs::remove_file(&key_path);
+    assert_eq!(
+        admit_walked(
+            home.path(),
+            home.path(),
+            host.path(),
+            Some(OWNER_ID),
+            Some(created.agent_id.as_str()),
+        )
+        .unwrap_err()
+        .to_string(),
+        crate::agent_admission::NO_SIGNING_KEY
+    );
 }
 
 #[test]

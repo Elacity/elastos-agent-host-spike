@@ -131,6 +131,8 @@ const NOT_AN_AGENT: &str = "agent file holds a record that is not an agent";
 const AGENT_IS_ADMIN: &str = "agent record carries a role an agent never has";
 const REPEATED_ID: &str = "agent id is repeated";
 const REPEATED_ROOT: &str = "agent root is repeated";
+const REPEATED_AGENT_DID: &str = "agent signing DID is repeated";
+const BAD_AGENT_DID: &str = "agent signing DID is invalid";
 const HELD_BY_OWNER_FILE: &str =
     "agent id, root or binding is held by a record in the sign-in file";
 const BAD_PROTECTION: &str = "agent storage protection is invalid";
@@ -329,6 +331,9 @@ pub(crate) struct StoredAgent {
     /// build that knows the field returns.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) model_tokens_spent: u64,
+    /// Public Ed25519 `did:key`. Absent on pre-U2 records; create always sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_did: Option<String>,
 }
 
 fn active_when_absent() -> bool {
@@ -377,7 +382,9 @@ fn load(data_dir: &Path, owner_file: &[PrincipalRecord]) -> anyhow::Result<Agent
         Err(reason) => return Ok(AgentFile::Unavailable(reason)),
     };
     Ok(
-        match parse_strict(&bytes).and_then(|file| check(&file, owner_file).map(|()| file)) {
+        match parse_strict(&bytes)
+            .and_then(|file| check(data_dir, &file, owner_file).map(|()| file))
+        {
             Ok(file) => AgentFile::Loaded(Box::new(file)),
             Err(reason) => AgentFile::Unavailable(reason),
         },
@@ -484,7 +491,11 @@ fn is_person(record: &PrincipalRecord) -> bool {
 
 /// The rules a whole file keeps. A load refuses a file that fails one, and a
 /// write refuses to produce one.
-fn check(file: &AgentRecordsFile, owner_file: &[PrincipalRecord]) -> Result<(), &'static str> {
+fn check(
+    data_dir: &Path,
+    file: &AgentRecordsFile,
+    owner_file: &[PrincipalRecord],
+) -> Result<(), &'static str> {
     if file.schema != AGENT_RECORDS_SCHEMA {
         return Err(UNKNOWN_SCHEMA);
     }
@@ -492,6 +503,12 @@ fn check(file: &AgentRecordsFile, owner_file: &[PrincipalRecord]) -> Result<(), 
         return Err(BAD_SEQUENCE);
     }
     if let Some(reason) = repeated_id_or_root(&file.agents) {
+        return Err(reason);
+    }
+    let device_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)
+        .ok()
+        .flatten();
+    if let Some(reason) = repeated_or_invalid_agent_did(&file.agents, device_did.as_deref()) {
         return Err(reason);
     }
     for agent in &file.agents {
@@ -542,6 +559,30 @@ fn repeated_id_or_root(agents: &[StoredAgent]) -> Option<&'static str> {
             .any(|other| other.record.localhost_root == record.localhost_root)
         {
             return Some(REPEATED_ROOT);
+        }
+    }
+    None
+}
+
+fn repeated_or_invalid_agent_did(
+    agents: &[StoredAgent],
+    device_did: Option<&str>,
+) -> Option<&'static str> {
+    for (index, agent) in agents.iter().enumerate() {
+        let Some(did) = agent.agent_did.as_deref() else {
+            continue;
+        };
+        if crate::crypto::decode_did_key(did).is_err() {
+            return Some(BAD_AGENT_DID);
+        }
+        if device_did == Some(did) {
+            return Some(BAD_AGENT_DID);
+        }
+        if agents[..index]
+            .iter()
+            .any(|other| other.agent_did.as_deref() == Some(did))
+        {
+            return Some(REPEATED_AGENT_DID);
         }
     }
     None
@@ -907,7 +948,9 @@ fn permits(operation: Operation, before: &AgentRecordsFile, after: &AgentRecords
         Operation::Create => {
             same_enabled
                 && after.agents.split_last().is_some_and(|(added, kept)| {
-                    kept == before.agents.as_slice() && added.record.retired_at.is_none()
+                    kept == before.agents.as_slice()
+                        && added.record.retired_at.is_none()
+                        && added.agent_did.is_some()
                 })
         }
         Operation::Rename => one_agent(before, after, same_enabled, renames),
@@ -1372,7 +1415,7 @@ fn write(
     if !permits(operation, &opened.file, after) {
         anyhow::bail!("agent file change is not one {operation:?} permits");
     }
-    if let Err(reason) = check(after, &opened.owner_file) {
+    if let Err(reason) = check(data_dir, after, &opened.owner_file) {
         anyhow::bail!("agent file change refused: {reason}");
     }
     if operation == Operation::Heal {
@@ -1550,7 +1593,7 @@ fn protect_agent_root(
     agent_id: &str,
     localhost_root: &str,
     now: u64,
-) -> anyhow::Result<Option<PrincipalRootProtectionV1>> {
+) -> anyhow::Result<Option<(PrincipalRootProtectionV1, zeroize::Zeroizing<[u8; 32]>)>> {
     let mut data_key = zeroize::Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(data_key.as_mut_slice());
     let mut protection = PrincipalRootProtectionV1 {
@@ -1589,7 +1632,7 @@ fn protect_agent_root(
         archive: None,
         profile_coverage: None,
     });
-    Ok(Some(protection))
+    Ok(Some((protection, data_key)))
 }
 
 /// The refusal for create, list, rename and retire while agents are off for a Home.
@@ -1696,6 +1739,8 @@ pub(crate) struct AgentView {
     pub(crate) retired_at: Option<u64>,
     // Read-only. The activate route is what changes it.
     pub(crate) active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_did: Option<String>,
 }
 
 fn view(agent: &StoredAgent) -> AgentView {
@@ -1706,6 +1751,7 @@ fn view(agent: &StoredAgent) -> AgentView {
         created_at: agent.record.created_at,
         retired_at: agent.record.retired_at,
         active: agent.active,
+        agent_did: agent.agent_did.clone(),
     }
 }
 
@@ -1799,10 +1845,30 @@ fn create_in_any_build(
     pause_agent_writer(data_dir, PAUSE_BEFORE_WRAP);
     let id = crate::auth::fresh_agent_id();
     let root = crate::auth::principal_kind_localhost_root(&id, PrincipalKind::Agent);
-    let Some(protection) = protect_agent_root(data_dir, owner, &id, &root, now)? else {
+    let Some((protection, data_key)) = protect_agent_root(data_dir, owner, &id, &root, now)? else {
         return refused(OWNER_UNPROTECTED);
     };
-    let host = admit(&request.agent_host)?;
+    let agent_did = match crate::agent_signing_key::mint_and_store_agent_signing_key(
+        data_dir,
+        &id,
+        &root,
+        &data_key,
+        &protection.data_key_id,
+        now,
+    ) {
+        Ok(did) => did,
+        Err(err) => {
+            crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+            return Err(err);
+        }
+    };
+    let host = match admit(&request.agent_host) {
+        Ok(host) => host,
+        Err(err) => {
+            crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+            return Err(err);
+        }
+    };
     let binding = ProofBinding::agent_admission(&id, now);
     let agent = StoredAgent {
         protection,
@@ -1814,7 +1880,7 @@ fn create_in_any_build(
             initial_profile_display_name: None,
             passkey_added_from: None,
             role: RuntimePrincipalRole::Guest,
-            localhost_root: root,
+            localhost_root: root.clone(),
             kind: PrincipalKind::Agent,
             created_at: now,
             updated_at: now,
@@ -1826,15 +1892,17 @@ fn create_in_any_build(
         },
         active: false,
         model_tokens_spent: 0,
+        agent_did: Some(agent_did),
     };
     if id_or_root_held(&opened, &agent.record) {
+        crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
         return refused(ID_HELD);
     }
     let mut after = opened.file.clone();
     after.sequence += 1;
     after.agents.push(agent.clone());
     let subject = agent.record.principal_id.as_str();
-    write(
+    if let Err(err) = write(
         data_dir,
         &opened,
         Operation::Create,
@@ -1842,7 +1910,14 @@ fn create_in_any_build(
         caller,
         subject,
         now,
-    )?;
+    ) {
+        crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+        return Err(err);
+    }
+    if agent_did_for_principal(data_dir, subject)?.as_deref() != agent.agent_did.as_deref() {
+        crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+        anyhow::bail!("agent signing DID was not recorded on create");
+    }
     Ok(view(&agent))
 }
 
@@ -2330,6 +2405,19 @@ pub(crate) fn set_active(
         now,
     )?;
     Ok(shown)
+}
+
+pub(crate) fn agent_did_for_principal(
+    data_dir: &Path,
+    agent_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let opened = open(data_dir, false)?;
+    Ok(opened
+        .file
+        .agents
+        .iter()
+        .find(|agent| agent.record.principal_id == agent_id)
+        .and_then(|agent| agent.agent_did.clone()))
 }
 
 /// One stored agent of `owner_id`, for a launch. Every gate applies before a
