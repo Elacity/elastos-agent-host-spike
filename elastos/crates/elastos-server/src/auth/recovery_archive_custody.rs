@@ -135,6 +135,7 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
             rewrap_first_run(
                 &did,
                 &enc,
+                &path,
                 envelope,
                 &first_run_archive_kek(&device),
                 backend,
@@ -162,14 +163,28 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     Ok((HomeKeyVault { _kek: kek, archive }, guard))
 }
 
+fn ensure_plaintext_matches_archive(path: &Path, archive: &Key) -> Result<()> {
+    if observe_optional_regular_file_identity(path, PURPOSE)?.is_none() {
+        return Ok(());
+    }
+    let mut file = open_secret_key(path)?;
+    ensure!(file.metadata()?.len() == 32, "invalid recovery archive key");
+    let mut bytes = Key::default();
+    file.read_exact(&mut *bytes)?;
+    ensure!(bool::from(archive.ct_eq(&*bytes)), "archive keys differ");
+    Ok(())
+}
+
 fn rewrap_first_run(
     did: &str,
     enc: &Path,
+    plain: &Path,
     envelope: Envelope,
     first_run_kek: &Key,
     backend: impl HomeKekBackend,
 ) -> Result<(Key, Key)> {
     let archive = envelope.open(did, first_run_kek)?;
+    ensure_plaintext_matches_archive(plain, &archive)?;
     let salt = rand::random();
     let kek = backend.derive_passphrase_kek(&salt)?;
     let wrapped = Envelope::wrap((PURPOSE, did), salt, &kek, &archive)?;
@@ -184,6 +199,9 @@ fn rewrap_first_run(
         bool::from(archive.ct_eq(&*verified)),
         "the saved key differs from the recovery archive key"
     );
+    if observe_optional_regular_file_identity(plain, PURPOSE)?.is_some() {
+        remove_verified_archive_key(plain, &archive)?;
+    }
     Ok((kek, archive))
 }
 

@@ -252,6 +252,38 @@ fn envelope_rejects_each_changed_header_and_fingerprint() -> Result<()> {
 
 #[cfg(feature = "passphrase-unlock")]
 #[test]
+fn mismatched_plaintext_beside_first_run_leaves_enc_unchanged() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let archive = load_or_create_recovery_archive_key(dir)?;
+    HomeKeyVault::lock(dir);
+    let plain = recovery_archive_key_path(dir)?;
+    let enc = plain.with_extension("key.enc");
+    let before = fs::read(&enc)?;
+    let json_before: Value = serde_json::from_slice(&before)?;
+    assert_eq!(json_before["kek_backend"], "first-run");
+    open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+    let error = unlock_home(dir).unwrap_err().to_string();
+    assert!(
+        error.contains("archive keys differ"),
+        "expected mismatch refusal, got {error}"
+    );
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    let after = fs::read(&enc)?;
+    assert_eq!(
+        after, before,
+        "wrap-keys must not rewrite enc before the plaintext matches"
+    );
+    let json_after: Value = serde_json::from_slice(&after)?;
+    assert_eq!(json_after["kek_backend"], "first-run");
+    assert_eq!(fs::read(&plain)?, [9; 32]);
+    assert_ne!(&archive[..], &[9; 32]);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
 fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();

@@ -1228,10 +1228,9 @@ pub(crate) async fn apply_home_security<T>(
     action: &str,
     mut send: impl AsyncFnMut(&T, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
-    // Roll back only holders whose unlock already succeeded, and only when the
-    // Home still needs a passphrase. First-run / wrap-keys work that fails
-    // before conversion must not send a false "lock" to an open holder.
-    let mut unlocked = Vec::new();
+    // When unlock fails after the Home needs a passphrase, lock every live
+    // holder. First-run / wrap-keys work that fails before conversion must not
+    // send a false "lock" to an open holder.
     let mut report = None;
     for holder in holders {
         let result = send(holder, action).await.and_then(|open| {
@@ -1244,9 +1243,6 @@ pub(crate) async fn apply_home_security<T>(
         });
         match result {
             Ok(open) => {
-                if action == "unlock" && open {
-                    unlocked.push(holder);
-                }
                 if report
                     .replace(open)
                     .is_some_and(|previous| previous != open)
@@ -1259,7 +1255,7 @@ pub(crate) async fn apply_home_security<T>(
                 let needs_lock = action == "unlock"
                     && crate::auth::reads::archive_requires_passphrase(dir).unwrap_or(true);
                 if needs_lock {
-                    for holder in unlocked {
+                    for holder in holders {
                         if !matches!(send(holder, "lock").await, Ok(false)) {
                             incomplete = true;
                         }

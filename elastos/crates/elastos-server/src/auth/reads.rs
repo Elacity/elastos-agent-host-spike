@@ -606,11 +606,13 @@ pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeySta
         None
     };
     let present = wrapped_path.is_some() || legacy_path.is_some();
-    let first_run = wrapped_path.as_ref().is_some_and(|path| {
-        crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(path, "recovery-archive")
-            .ok()
-            .is_some_and(|envelope| envelope.is_first_run())
-    });
+    let first_run = match &wrapped_path {
+        Some(path) => {
+            crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(path, "recovery-archive")?
+                .is_first_run()
+        }
+        None => false,
+    };
     Ok(ArchiveKeyState {
         locked: present && !first_run && !crate::HomeKeyVault::is_unlocked(data_dir),
         wrapped_path,
@@ -627,10 +629,10 @@ pub(crate) fn archive_requires_passphrase(data_dir: &Path) -> anyhow::Result<boo
     let Some(path) = state.wrapped_path else {
         return Ok(false);
     };
-    match crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive") {
-        Ok(envelope) => Ok(!envelope.is_first_run()),
-        Err(_) => Ok(true),
-    }
+    Ok(
+        !crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive")?
+            .is_first_run(),
+    )
 }
 
 /// Validate the Home key once per snapshot, including Homes with no objects.
@@ -1174,6 +1176,32 @@ mod locked_startup {
             error.root_cause().to_string(),
             "invalid wrapped key encoding"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_or_world_readable_wrapped_key_is_not_treated_as_locked() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        HomeKeyVault::ensure_first_run(dir)?;
+        HomeKeyVault::lock(dir);
+        let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+        let good = std::fs::read(&enc)?;
+        assert!(!archive_key_state(dir)?.locked);
+        assert!(!archive_requires_passphrase(dir)?);
+
+        std::fs::write(&enc, b"{")?;
+        assert!(archive_key_state(dir).is_err());
+        assert!(archive_requires_passphrase(dir).is_err());
+        std::fs::write(&enc, &good)?;
+
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o644))?;
+        assert!(archive_key_state(dir).is_err());
+        assert!(archive_requires_passphrase(dir).is_err());
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        assert!(!archive_key_state(dir)?.locked);
         Ok(())
     }
 

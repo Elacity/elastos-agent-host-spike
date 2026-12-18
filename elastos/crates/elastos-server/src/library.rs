@@ -1092,6 +1092,7 @@ pub fn read_object_stdin(
 }
 
 // Fits a base64-encoded 100 MiB Library upload plus its authority envelope.
+#[cfg(any(unix, windows, test))]
 const MAX_OBJECT_LINE_BYTES: usize = elastos_common::MAX_WHOLE_CONTENT_BYTES;
 
 /// Read the private pipe without leaving consumed bytes in a buffered reader.

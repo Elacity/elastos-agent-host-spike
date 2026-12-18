@@ -680,6 +680,58 @@ mod tests {
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[tokio::test]
+    async fn failed_second_unlock_locks_every_holder_not_only_converted() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        crate::HomeKeyVault::ensure_first_run(dir)?;
+        // Both holders already hold an open first-run vault before wrap-keys.
+        assert!(crate::HomeKeyVault::is_unlocked(dir));
+        let mut lock_targets = Vec::new();
+        let error = crate::runtime_control::apply_home_security(
+            dir,
+            &["gateway", "runtime"],
+            "unlock",
+            async |holder, op| {
+                if *holder == "runtime" {
+                    return match op {
+                        "lock" => {
+                            lock_targets.push(*holder);
+                            Ok(false)
+                        }
+                        _ => anyhow::bail!("fixture refusal"),
+                    };
+                }
+                match op {
+                    "unlock" => home_security_command(
+                        dir.to_owned(),
+                        op.into(),
+                        zeroize::Zeroizing::new("test Home passphrase".into()),
+                    )
+                    .map_err(|(_, text)| anyhow::anyhow!(text)),
+                    "lock" => {
+                        lock_targets.push(*holder);
+                        home_security_command(dir.to_owned(), op.into(), Default::default())
+                            .map_err(|(_, text)| anyhow::anyhow!(text))
+                    }
+                    _ => Ok(true),
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("fixture refusal"), "{error}");
+        assert_eq!(
+            lock_targets,
+            ["gateway", "runtime"],
+            "rollback must lock every holder, including ones already open"
+        );
+        assert!(crate::auth::reads::archive_requires_passphrase(dir)?);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
     async fn failed_second_unlock_locks_converted_first_run_gateway() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path();
