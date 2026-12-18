@@ -248,31 +248,54 @@ mod platform {
         open_login_keychain(writing, &refuse_keychain_prompts()?)
     }
 
-    trait LoginFacts {
-        fn session_attributes(&self) -> Result<u32>;
-        fn account_home(&self, uid: Uid) -> Result<PathBuf>;
+    // Tests supply only the OS outputs. Keep all decisions about those
+    // outputs on the same path for disposable and account Keychains.
+    #[derive(Default)]
+    struct MacOs {
+        #[cfg(test)]
+        fixture: Option<TestLogin>,
     }
 
-    struct MacOs;
-
-    impl LoginFacts for MacOs {
-        fn session_attributes(&self) -> Result<u32> {
+    impl MacOs {
+        fn session_attributes(&self) -> (i32, u32) {
+            #[cfg(test)]
+            if let Some(login) = &self.fixture {
+                return login.session;
+            }
             let mut attributes = 0;
             // SAFETY: callerSecuritySession is -1. Only the attributes output is requested.
             let result = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut attributes) };
-            if result != errSecSuccess {
-                return Err(Error::from_code(result).into());
-            }
-            Ok(attributes)
+            (result, attributes)
         }
 
         fn account_home(&self, uid: Uid) -> Result<PathBuf> {
+            #[cfg(test)]
+            if let Some(login) = &self.fixture {
+                assert_eq!(uid, Uid::effective());
+                return login.home.clone().context("missing login account");
+            }
             Ok(User::from_uid(uid)?.context("missing login account")?.dir)
+        }
+
+        fn keychain_status(&self, keychain: &SecKeychain) -> (i32, u32) {
+            #[cfg(test)]
+            if let Some(status) = self.fixture.as_ref().and_then(|login| login.status) {
+                return status;
+            }
+            let mut status = 0;
+            // SAFETY: the owned Keychain and status output live through the call.
+            let result =
+                unsafe { SecKeychainGetStatus(keychain.as_concrete_TypeRef(), &mut status) };
+            (result, status)
         }
     }
 
-    fn keychain_path(login: &impl LoginFacts) -> Result<PathBuf> {
-        check_session(login.session_attributes()?)?;
+    fn keychain_path(login: &MacOs) -> Result<PathBuf> {
+        let (result, attributes) = login.session_attributes();
+        if result != errSecSuccess {
+            return Err(status_error(result, "session query failed"));
+        }
+        check_session(attributes)?;
         // Runtime can redirect HOME. Pin reads and inserts to the effective
         // account's login Keychain even if the default Keychain changes.
         let home = login.account_home(Uid::effective())?;
@@ -280,23 +303,23 @@ mod platform {
     }
 
     fn open_login_keychain(writing: bool, _quiet: &KeychainPromptGuard) -> Result<SecKeychain> {
-        #[cfg(not(test))]
-        let login = MacOs;
-        #[cfg(test)]
-        let login = TEST_LOGIN
-            .with_borrow(Clone::clone)
-            .context("missing test Keychain")?;
+        let login = MacOs {
+            #[cfg(test)]
+            fixture: Some(
+                TEST_LOGIN
+                    .with_borrow(Clone::clone)
+                    .context("missing test Keychain")?,
+            ),
+        };
         let path = keychain_path(&login)?;
         #[cfg(test)]
         note_keychain_attempt();
         let keychain = SecKeychain::open(path)?;
-        let mut status = 0;
         #[cfg(test)]
         note_keychain_attempt();
-        // SAFETY: the owned Keychain and status output live through the call.
-        let result = unsafe { SecKeychainGetStatus(keychain.as_concrete_TypeRef(), &mut status) };
-        if result != 0 {
-            return Err(Error::from_code(result)).context("cannot check login Keychain status");
+        let (result, status) = login.keychain_status(&keychain);
+        if result != errSecSuccess {
+            return Err(status_error(result, "cannot check login Keychain status"));
         }
         check_status(status, writing)?;
         Ok(keychain)
@@ -675,11 +698,11 @@ mod platform {
     }
 
     const HOME_KEK_SERVICE: &str = "org.elastos.runtime.home-kek";
-    #[cfg(test)]
-    const HOME: MacOsKeychainKekBackend<'static> =
-        MacOsKeychainKekBackend("org.elastos.runtime.home-kek.test");
-    #[cfg(not(test))]
-    const HOME: MacOsKeychainKekBackend<'static> = MacOsKeychainKekBackend(HOME_KEK_SERVICE);
+    const HOME: MacOsKeychainKekBackend<'static> = MacOsKeychainKekBackend(if cfg!(test) {
+        "org.elastos.runtime.home-kek.test"
+    } else {
+        HOME_KEK_SERVICE
+    });
 
     struct MacOsKeychainKekBackend<'a>(&'a str);
 
@@ -766,29 +789,25 @@ mod platform {
     #[cfg(test)]
     #[derive(Clone)]
     struct TestLogin {
-        attributes: Option<u32>,
+        session: (i32, u32),
         home: Option<PathBuf>,
+        status: Option<(i32, u32)>,
     }
 
     #[cfg(test)]
     impl TestLogin {
         fn graphical(home: &std::path::Path) -> Self {
             Self {
-                attributes: Some(SESSION_HAS_GRAPHIC_ACCESS),
+                session: (errSecSuccess, SESSION_HAS_GRAPHIC_ACCESS),
                 home: Some(home.to_owned()),
+                status: None,
             }
         }
-    }
 
-    #[cfg(test)]
-    impl LoginFacts for TestLogin {
-        fn session_attributes(&self) -> Result<u32> {
-            self.attributes.context("session query failed")
-        }
-
-        fn account_home(&self, uid: Uid) -> Result<PathBuf> {
-            assert_eq!(uid, Uid::effective());
-            self.home.clone().context("missing login account")
+        fn path(&self) -> Result<PathBuf> {
+            keychain_path(&MacOs {
+                fixture: Some(self.clone()),
+            })
         }
     }
 
@@ -815,7 +834,7 @@ mod platform {
             let _quiet = refuse_keychain_prompts()?;
             let dir = tempfile::tempdir()?;
             let login = TestLogin::graphical(dir.path());
-            let path = keychain_path(&login)?;
+            let path = login.path()?;
             ensure!(path.starts_with(dir.path()), "Keychain outside test home");
             std::fs::create_dir_all(path.parent().context("missing Keychain directory")?)?;
             let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
@@ -1045,6 +1064,129 @@ mod platform {
             assert!(result.is_err_and(|e| e.to_string() == "wrong key for Home"));
         }
 
+        struct ResetLogin;
+
+        impl Drop for ResetLogin {
+            fn drop(&mut self) {
+                TEST_LOGIN.set(None);
+            }
+        }
+
+        fn injected_login(home: &std::path::Path, code: i32, bits: u32) -> Result<TestLogin> {
+            let mut login = TestLogin::graphical(home);
+            let path = login.path()?;
+            ensure!(path.starts_with(home), "Keychain outside test home");
+            std::fs::create_dir_all(path.parent().context("missing test directory")?)?;
+            login.status = Some((code, bits));
+            Ok(login)
+        }
+
+        #[test]
+        fn login_keychain_refuses_locked_status_before_home_key_access() -> Result<()> {
+            use crate::{HomeKeyVault, MacosKeychainKek};
+            let _serial = hold_keychain_tests();
+            let _reset = ResetLogin;
+            let _restore = RestorePromptFlag(prompts_allowed()?);
+            set_prompts_allowed(true)?;
+            let home = tempfile::tempdir()?;
+            let dir = home.path();
+            let did = elastos_identity::load_or_create_did(dir)?.1;
+            let plain = dir.join("ElastOS/System/Auth/recovery-archive.key");
+            let full = UNLOCKED | READABLE | WRITABLE;
+            // SecBase.h. Even plausible output bits are invalid after an OS error.
+            for (code, bits) in [
+                (errSecSuccess, READABLE | WRITABLE),
+                (errSecSuccess, 0),
+                (-25308, full), // errSecInteractionNotAllowed
+                (-67869, full), // errSecDatabaseLocked
+                (-25315, full), // errSecInteractionRequired
+                (-25293, full), // errSecAuthFailed
+                (-25291, full), // errSecNotAvailable
+            ] {
+                TEST_LOGIN.set(Some(injected_login(dir, code, bits)?));
+                let attempts = keychain_attempts();
+                assert_eq!(probe_platform_kek(), PlatformKekAvailability::Unavailable);
+                assert!(prompts_allowed()?);
+                for new in [None, Some(&random_key())] {
+                    let error = seal_or_unseal_platform_kek(&did, new).unwrap_err();
+                    if code == errSecSuccess {
+                        assert_eq!(
+                            error.to_string(),
+                            "login Keychain is locked or inaccessible"
+                        );
+                    } else {
+                        assert_eq!(error.downcast_ref::<Error>().map(|e| e.code()), Some(code));
+                    }
+                    assert!(prompts_allowed()?);
+                }
+                assert!(HomeKeyVault::unlock_with_kek(dir, MacosKeychainKek).is_err());
+                assert!(!HomeKeyVault::is_unlocked(dir));
+                assert!(!plain.try_exists()?);
+                assert!(!plain.with_extension("key.enc").try_exists()?);
+                assert!(!plain
+                    .with_file_name(".recovery-archive.key.enc.pending")
+                    .try_exists()?);
+                assert!(prompts_allowed()?);
+                assert_eq!(
+                    keychain_attempts() - attempts,
+                    8,
+                    "only open and status per call"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn login_keychain_checks_session_result_before_open() -> Result<()> {
+            let _serial = hold_keychain_tests();
+            let _reset = ResetLogin;
+            let home = tempfile::tempdir()?;
+            let attempts = keychain_attempts();
+            for (code, bits) in [
+                (-60500, SESSION_HAS_GRAPHIC_ACCESS),
+                (0, 0),
+                (0, SESSION_IS_ROOT | SESSION_HAS_GRAPHIC_ACCESS),
+            ] {
+                let mut login = injected_login(home.path(), 0, UNLOCKED | READABLE | WRITABLE)?;
+                login.session = (code, bits);
+                TEST_LOGIN.set(Some(login));
+                assert_eq!(probe_platform_kek(), PlatformKekAvailability::Unavailable);
+                assert_eq!(keychain_attempts(), attempts);
+                let error = login_keychain(false)
+                    .err()
+                    .context("accepted invalid session")?;
+                if code == errSecSuccess {
+                    assert_eq!(error.to_string(), "Home keys require a macOS login session");
+                } else {
+                    assert_eq!(error.downcast_ref::<Error>().map(|e| e.code()), Some(code));
+                }
+                assert_eq!(keychain_attempts(), attempts);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn login_keychain_checks_status_for_each_access_mode() -> Result<()> {
+            let _serial = hold_keychain_tests();
+            let _reset = ResetLogin;
+            let home = tempfile::tempdir()?;
+            for (bits, read, write) in [
+                (UNLOCKED | READABLE | WRITABLE, true, true),
+                (UNLOCKED | READABLE, true, false),
+                (UNLOCKED | WRITABLE, false, false),
+                (READABLE | WRITABLE, false, false),
+            ] {
+                TEST_LOGIN.set(Some(injected_login(home.path(), errSecSuccess, bits)?));
+                assert_eq!(login_keychain(false).is_ok(), read);
+                assert_eq!(login_keychain(true).is_ok(), write);
+                assert_eq!(
+                    probe_platform_kek() == PlatformKekAvailability::Available,
+                    write
+                );
+            }
+            Ok(())
+        }
+
         #[test]
         fn login_keychain_path_uses_the_account_home() -> Result<()> {
             use std::path::Path;
@@ -1059,7 +1201,7 @@ mod platform {
                 ),
             ] {
                 let login = TestLogin::graphical(Path::new(home));
-                assert_eq!(keychain_path(&login)?, Path::new(expected));
+                assert_eq!(login.path()?, Path::new(expected));
             }
 
             // Exercise the real account lookup with HOME redirected, without
@@ -1070,7 +1212,19 @@ mod platform {
                 let expected = User::from_uid(uid)?.context("missing test account")?.dir;
                 let redirected = std::env::var_os("HOME").context("missing test HOME")?;
                 assert!(expected != Path::new(&redirected));
-                assert!(MacOs.account_home(uid)? == expected);
+                let os = MacOs::default();
+                assert!(os.account_home(uid)? == expected);
+                // Compare the adapter with the caller's actual session, including
+                // on a headless test host. This query opens no login Keychain.
+                let mut attributes = 0;
+                // SAFETY: request only the attributes of the calling session.
+                let code =
+                    unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut attributes) };
+                assert_eq!(os.session_attributes(), (code, attributes));
+                assert_eq!(
+                    keychain_path(&os).is_ok(),
+                    code == errSecSuccess && check_session(attributes).is_ok()
+                );
                 return Ok(());
             }
             let home = tempfile::tempdir()?;
@@ -1106,23 +1260,28 @@ mod platform {
             assert_eq!(HOME.0, "org.elastos.runtime.home-kek.test");
             assert_ne!(HOME.0, HOME_KEK_SERVICE);
             let refused = "Home keys require a macOS login session";
-            for (attributes, expected) in [
-                (None, "session query failed"),
-                (Some(0), refused),
-                (Some(SESSION_IS_ROOT | SESSION_HAS_GRAPHIC_ACCESS), refused),
+            for (session, expected) in [
+                ((-60500, 0), "session query failed"),
+                ((errSecSuccess, 0), refused),
+                (
+                    (errSecSuccess, SESSION_IS_ROOT | SESSION_HAS_GRAPHIC_ACCESS),
+                    refused,
+                ),
             ] {
                 let login = TestLogin {
-                    attributes,
+                    session,
                     home: Some("/Users/alice".into()),
+                    status: None,
                 };
-                let error = keychain_path(&login).expect_err("accepted an invalid session");
+                let error = login.path().expect_err("accepted an invalid session");
                 assert_eq!(error.to_string(), expected);
             }
             let missing = TestLogin {
-                attributes: Some(SESSION_HAS_GRAPHIC_ACCESS),
+                session: (errSecSuccess, SESSION_HAS_GRAPHIC_ACCESS),
                 home: None,
+                status: None,
             };
-            assert!(keychain_path(&missing).is_err());
+            assert!(missing.path().is_err());
             assert!(check_status(READABLE | WRITABLE, false).is_err());
             assert!(check_status(UNLOCKED | WRITABLE, false).is_err());
             assert!(check_status(UNLOCKED | READABLE, true).is_err());
