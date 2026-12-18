@@ -133,9 +133,19 @@ pub async fn viewer_content(
     else {
         return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
     };
-    let asset_path = capsule_dir.join(&capsule.entrypoint);
-    let Ok(bytes) = tokio::fs::read(&asset_path).await else {
-        return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
+    // The same gate as a browser page. A refusal is an empty 404, with no
+    // bytes of the content capsule.
+    let Ok(admission) =
+        crate::setup::admit_browser_capsule_folder(&state.data_dir, &capsule.name).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let asset_path = match tokio::fs::canonicalize(capsule_dir.join(&capsule.entrypoint)).await {
+        Ok(path) => path,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Ok(bytes) = admission.read_asset(asset_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     (
         StatusCode::OK,
@@ -947,6 +957,69 @@ pub(super) async fn kept_launch_from_runtime(
 #[serde(deny_unknown_fields)]
 pub struct HomeLaunchContentRequest {
     cid: String,
+}
+
+/// Start one staged resident for the human Home owner.
+pub async fn home_launch_resident(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<HomeLaunchContentRequest>,
+) -> Response {
+    let context = match super::gateway::home_resident_owner_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    };
+    if request
+        .cid
+        .parse::<elastos_bundle_identity::LabCid>()
+        .is_err()
+    {
+        return (StatusCode::BAD_REQUEST, "cid_form_invalid").into_response();
+    }
+    let grant = match super::gateway::issue_home_resident_launch_token(
+        &state.data_dir,
+        &request.cid,
+        &context,
+    ) {
+        Ok(grant) => grant,
+        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    };
+    let result = async {
+        crate::runtime_control::ensure_runtime_for_home(&state.data_dir).await?;
+        let coords = load_live_runtime_coords(&state.data_dir)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+        let client = crate::tls_provider::reqwest_client_builder()
+            .timeout(std::time::Duration::from_secs(70))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let shell =
+            gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
+                .await?;
+        let answer = client
+            .post(format!("{}/api/launch/resident", coords.api_url))
+            .bearer_auth(shell)
+            .header("x-elastos-home-token", grant)
+            .json(&json!({"cid": request.cid}))
+            .send()
+            .await?;
+        let status = answer.status();
+        let content_type = answer.headers().get("content-type").cloned();
+        let bytes = answer.bytes().await?;
+        let mut response = (status, bytes).into_response();
+        if let Some(content_type) = content_type {
+            response.headers_mut().insert("content-type", content_type);
+        }
+        Ok::<_, anyhow::Error>(response)
+    }
+    .await;
+    result.unwrap_or_else(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime resident launch unavailable",
+        )
+            .into_response()
+    })
 }
 
 /// What the Runtime's open answers.

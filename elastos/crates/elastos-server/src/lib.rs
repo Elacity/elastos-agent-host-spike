@@ -86,9 +86,17 @@ pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
 pub mod documents;
+pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
+#[cfg(unix)]
+pub(crate) mod home_key_custody;
+#[cfg(unix)]
+pub use home_key_custody::{
+    probe_platform_kek, HomeKekBackend, HomeKeyVault, HomeVaultPoisonedError,
+    PlatformKekAvailability,
+};
 pub mod host_lock;
 pub(crate) mod host_trust;
 pub mod remote_seal_source;
@@ -135,6 +143,9 @@ pub mod room_service;
 pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[path = "server_infra/home_startup.rs"]
+mod server_infra;
 pub mod setup;
 pub mod shares;
 pub mod signature_envelope;

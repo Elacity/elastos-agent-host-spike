@@ -8,6 +8,7 @@ use crate::api::browser_engine_protocol::{
     BROWSER_ENGINE_CLEANUP_BINDING_SCHEMA, BROWSER_ENGINE_CLEANUP_RESULT_SCHEMA,
     BROWSER_ENGINE_PROTOCOL_VERSION, BROWSER_ENGINE_PROVIDER_ID,
 };
+use crate::setup::VerifiedBrowserImage;
 pub(super) use elastos_common::browser_protocol::{
     browser_display_generation_valid, browser_display_request_id_valid,
     validate_browser_display_attach_result, validate_browser_inspection_result,
@@ -77,6 +78,44 @@ impl BrowserSummaryQuery {
             self.remote_services.as_deref(),
             Some("0" | "false" | "omit")
         )
+    }
+}
+
+fn attach_vm_image(request: &mut serde_json::Value, image: Option<VerifiedBrowserImage>) {
+    if let Some((seed, [kernel, initrd])) = image {
+        request["verified_rootfs"] = serde_json::json!(seed);
+        request["kernel_sha256"] = kernel.into();
+        request["initrd_sha256"] = initrd.into();
+    }
+}
+
+fn local_launch_call(
+    mut request: serde_json::Value,
+    image: Option<VerifiedBrowserImage>,
+) -> Result<BrowserProviderResourceCall, (StatusCode, String)> {
+    attach_vm_image(&mut request, image);
+    browser_provider_resource_call(
+        "browser-engine",
+        "launch",
+        "elastos://browser-engine/launch".into(),
+        request,
+    )
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn local_and_remote_launch_requests_carry_both_boot_hashes() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(file.path()).unwrap();
+    let image = (seed, ["a".repeat(64), "b".repeat(64)]);
+    let request = serde_json::json!({"url":"https://example.com/"});
+    let local = local_launch_call(request.clone(), Some(image.clone())).unwrap();
+    let remote = gateway_browser_remote::remote_launch_request(request, Some(image.clone()));
+    for launch in [local.request, remote] {
+        assert_eq!(launch["op"], "launch");
+        assert_eq!(launch["verified_rootfs"], serde_json::json!(image.0));
+        assert_eq!(launch["kernel_sha256"], image.1[0]);
+        assert_eq!(launch["initrd_sha256"], image.1[1]);
     }
 }
 
@@ -1040,6 +1079,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     let stream_session = match internet
         .fence
         .scope(browser_reserve_stream_session(
+            state,
             registry.as_ref(),
             &stream_request,
         ))
@@ -1198,9 +1238,6 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         "guarantee_level": guarantee_level,
         "adapter_id": adapter_id,
     });
-    if let Some(seed) = verified_rootfs {
-        engine_launch_request["verified_rootfs"] = serde_json::json!(seed);
-    }
     if let Some(transport) = vz_transport_launch.as_ref() {
         engine_launch_request["page_id"] = serde_json::json!(launch_reservation.page_id());
         engine_launch_request["vm_id"] = serde_json::json!(launch_reservation.vm_id());
@@ -1208,12 +1245,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         engine_launch_request["transport_secret"] = transport.secret.clone();
     }
     mark_browser_launch_starting_vm(&launch_reservation).await;
-    let engine_call = match browser_provider_resource_call(
-        "browser-engine",
-        "launch",
-        "elastos://browser-engine/launch".to_string(),
-        engine_launch_request,
-    ) {
+    let engine_call = match local_launch_call(engine_launch_request, verified_rootfs) {
         Ok(call) => call,
         Err((status, message)) => {
             mark_browser_launch_failed(&launch_reservation, message.clone()).await;

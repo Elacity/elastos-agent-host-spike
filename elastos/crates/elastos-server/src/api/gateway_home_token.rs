@@ -701,15 +701,11 @@ pub(in crate::api) fn issue_home_agent_launch_token_with_context(
     executable_actor: &str,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
-    let issued_at = now_ts();
-    let expiry = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, 60)
-        .map_err(GrantLookup::into_error)?;
-    let token = issue_home_launch_token_at(
+    let token = issue_short_home_projection_launch_token_with_context(
         data_dir,
-        &HomeLaunchContext::projection(&format!("elastos://agent/{agent_id}"), executable_actor),
+        &format!("elastos://agent/{agent_id}"),
+        executable_actor,
         context,
-        issued_at,
-        LaunchExpiry::Cap(expiry),
     )?;
     #[cfg(test)]
     note_agent_launch_grant_minted(data_dir);
@@ -1087,6 +1083,70 @@ pub(crate) fn require_home_viewer_launch_token_context(
     Ok((required.launch_context.selected_resource, required.context))
 }
 
+/// Internal, CID-bound owner grant. Its lifetime is capped at one minute.
+pub(in crate::api) fn issue_home_resident_launch_token(
+    data_dir: &std::path::Path,
+    cid: &str,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    require_resident_owner(data_dir, context)?;
+    issue_short_home_projection_launch_token_with_context(
+        data_dir,
+        &format!("elastos://bundle/{cid}"),
+        "home-shell",
+        context,
+    )
+}
+
+/// Agent starts and resident starts share the same grant-bound, one-minute signer.
+fn issue_short_home_projection_launch_token_with_context(
+    data_dir: &std::path::Path,
+    selected_resource: &str,
+    executable_actor: &str,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    let issued_at = now_ts();
+    let expiry = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, 60)
+        .map_err(GrantLookup::into_error)?;
+    issue_home_launch_token_at(
+        data_dir,
+        &HomeLaunchContext::projection(selected_resource, executable_actor),
+        context,
+        issued_at,
+        LaunchExpiry::Cap(expiry),
+    )
+}
+
+pub(in crate::api) fn require_resident_owner(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    if context.root().kind() != Some(crate::auth::PrincipalKind::Human) {
+        anyhow::bail!("a human Home owner is required");
+    }
+    require_admin_principal(&home_launch_auth_data_dir(data_dir), context)
+}
+
+pub(crate) fn require_internal_shell_resident_principal(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    cid: &str,
+) -> anyhow::Result<crate::resource_bridge::BridgePrincipal> {
+    internal_shell_launch_grant_principal(data_dir, headers, &["home-shell"], |required| {
+        if required.launch_context
+            != HomeLaunchContext::projection(&format!("elastos://bundle/{cid}"), "home-shell")
+        {
+            anyhow::bail!("home_shell_resident_grant_mismatch");
+        }
+        require_resident_owner(data_dir, &required.context)?;
+        if required.expires_at.saturating_sub(required.issued_at) > 60 {
+            anyhow::bail!("home_shell_resident_grant_mismatch");
+        }
+        Ok(())
+    })
+    .map(|(principal, ())| principal)
+}
+
 pub(crate) fn require_internal_shell_content_open_context(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
@@ -1107,15 +1167,36 @@ pub(crate) fn require_internal_shell_content_open_context(
     Ok(required.context)
 }
 
-/// The same signed grant check as its sibling, but it hands back the typed
-/// principal a bridge may run as and the owner-checked document selection.
-/// Agent launches use the same constructor
-/// after their narrower grant check.
+/// Return the bridge principal and the owner-checked document selection, if any.
 pub(crate) fn require_internal_shell_launch_grant_principal(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
     allowed_apps: &[&str],
 ) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, Option<String>)> {
+    internal_shell_launch_grant_principal(data_dir, headers, allowed_apps, |required| {
+        let selected = &required.launch_context.selected_resource;
+        if !selected.contains("://") {
+            return Ok(None);
+        }
+        if required.launch_context.executable_actor != "documents" {
+            anyhow::bail!("document_launch_actor_mismatch");
+        }
+        // The guest receives the readable object after the owner check.
+        let auth_dir = home_launch_auth_data_dir(data_dir);
+        let principal = required.context.principal_id();
+        let launch = crate::documents::authorize_launch_uri(&auth_dir, principal, selected)?;
+        Ok(Some(launch.selection(&auth_dir, principal)?.to_string()))
+    })
+}
+
+/// Verify the grant once and apply the launch-specific checks before constructing
+/// the bridge principal.
+fn internal_shell_launch_grant_principal<T>(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    allowed_apps: &[&str],
+    check: impl FnOnce(&RequiredHomeLaunchToken) -> anyhow::Result<T>,
+) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, T)> {
     let required = require_home_launch_token_for_any_from_with_origin(
         data_dir,
         headers,
@@ -1123,30 +1204,10 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
         None,
         HomeLaunchOriginPolicy::InternalShell,
     )?;
-    let selected = required.launch_context.selected_resource;
-    let document = if selected.contains("://") {
-        if required.launch_context.executable_actor != "documents" {
-            anyhow::bail!("document_launch_actor_mismatch");
-        }
-        // Admission checks current object eligibility after the single grant verification.
-        // The guest receives the readable object, never a managed name it cannot read.
-        let auth_dir = home_launch_auth_data_dir(data_dir);
-        let launch = crate::documents::authorize_launch_uri(
-            &auth_dir,
-            required.context.principal_id(),
-            &selected,
-        )?;
-        Some(
-            launch
-                .selection(&auth_dir, required.context.principal_id())?
-                .to_string(),
-        )
-    } else {
-        None
-    };
+    let selection = check(&required)?;
     Ok((
         crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
-        document,
+        selection,
     ))
 }
 
@@ -1422,7 +1483,13 @@ pub(super) fn require_gateway_launch_for(
     headers: &HeaderMap,
     path: &str,
 ) -> anyhow::Result<()> {
-    if matches!(path, "/api/apps/home/launch" | "/api/home/launch/content") {
+    if matches!(
+        path,
+        "/api/apps/home/launch"
+            | "/api/home/launch/content"
+            | "/api/apps/home/launch/open"
+            | "/api/apps/home/launch/resident"
+    ) {
         return require_home_page_or_cli_launch_context(data_dir, headers).map(|_| ());
     }
     match launch_read_page(path) {
