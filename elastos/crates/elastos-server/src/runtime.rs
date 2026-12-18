@@ -5038,10 +5038,20 @@ impl Runtime {
                 ))
             }
             Some(signer) => signer,
+            #[cfg(unix)]
             None if closed_release => Signer::InstalledRelease,
+            #[cfg(unix)]
             None => {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_not_release_row".into(),
+                ))
+            }
+            // Held admission is Unix-only. An unsigned installed release
+            // keeps the platform refusal from verify_installed_release_capsule.
+            #[cfg(not(unix))]
+            None => {
+                return Err(ElastosError::InvalidManifest(
+                    "Signed capsule launch verification is unavailable on this platform".into(),
                 ))
             }
         };

@@ -4048,6 +4048,140 @@ async fn browser_admission_refuses_changed_asset_bytes_after_admission() {
     assert!(text.contains("asset bytes differ"), "{text}");
 }
 
+/// An archive-named browser capsule is larger than the folder walk, so its
+/// bundle id is the archive CID. The detached signature lives at
+/// `by-cid/<archive_cid>.sig.json`. After that file is cached, an in-place
+/// overwrite must miss the cache and refuse `bundle_signature_not_accepted`.
+#[tokio::test]
+async fn browser_admission_refuses_an_overwritten_archive_signature() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let archive = {
+        let payload = vec![b'x'; 64 * 1024 * 1024 + 1];
+        pack_manifest(
+            &closure_manifest("browser", &[]),
+            &[("payload.bin", payload.as_slice())],
+        )
+    };
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("browser".into(), archive.clone())],
+        &[],
+        &[],
+        Some([93; 32]),
+    );
+    install_row(&home, &admission, "browser", &archive, true).await;
+    let pins = admission.pins.as_ref().unwrap();
+    let row = pins.resolve("browser", false).unwrap();
+    let archive_cid = pins.record(&row).unwrap().bundle_cid.clone();
+    assert!(
+        archive_cid
+            .parse::<elastos_bundle_identity::LabCid>()
+            .is_err(),
+        "archive-named browser capsule was given a lab CID {archive_cid}"
+    );
+    let parsed = cid::Cid::try_from(archive_cid.as_str()).expect("archive cid");
+    assert_eq!(parsed.to_string(), archive_cid);
+    assert_eq!(parsed.codec(), 0x55);
+    assert_eq!(parsed.hash().code(), 0x12);
+    assert_eq!(parsed.hash().size(), 32);
+    let installed = home.data.join("capsules/browser");
+    let walked = crate::bundle_admission::walk_folder(
+        &installed,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .expect_err("an oversized browser folder must use its archive identity");
+    assert!(
+        crate::bundle_admission::archive_walk_limit(&walked),
+        "{walked}"
+    );
+
+    let store = home.data.join("capsules").join(BUNDLE_STORE);
+    fs::create_dir_all(&store).unwrap();
+    let signature = store.join(format!("{archive_cid}.sig.json"));
+    let publisher = ed25519_dalek::SigningKey::from_bytes(&[93; 32]);
+    fs::write(
+        &signature,
+        crate::bundle_admission::tests::signed(&archive_cid, &publisher),
+    )
+    .unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+
+    let first = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .expect("a valid archive signature admits the browser capsule");
+    assert!(
+        first.snapshot.admits_cache_reuse(),
+        "archive signature admission was not cached"
+    );
+    let cached = std::sync::Arc::clone(&first.snapshot);
+    drop(first);
+    let second = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&cached, &second.snapshot),
+        "the second admission did not reuse the cached snapshot"
+    );
+    drop(second);
+    drop(cached);
+
+    let foreign = ed25519_dalek::SigningKey::from_bytes(&[94; 32]);
+    fs::write(
+        &signature,
+        crate::bundle_admission::tests::signed(&archive_cid, &foreign),
+    )
+    .unwrap();
+    assert!(
+        model_unchanged_coarse_stamp_for_test(&home.data, "browser"),
+        "the cached snapshot could not take the live stamps"
+    );
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("an overwritten archive signature was served from the browser cache"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(text.contains("bundle_signature_not_accepted"), "{text}");
+
+    fs::write(
+        &signature,
+        crate::bundle_admission::tests::signed(&archive_cid, &publisher),
+    )
+    .unwrap();
+    admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .expect("the publisher signature admits the browser capsule again");
+}
+
+/// Off Unix, held release admission does not run. An unsigned installed
+/// release keeps the platform refusal instead of `bundle_not_release_row`.
+#[test]
+fn unsigned_release_launch_names_the_platform_on_a_non_unix_host() {
+    let source = include_str!("../runtime.rs");
+    let start = source.find("async fn run_signer(").expect("run_signer");
+    let next = source[start + 1..]
+        .find("\n    async fn ")
+        .expect("function after run_signer");
+    let body = &source[start..start + 1 + next];
+    let unix_at = body
+        .find("#[cfg(unix)]\n            None =>")
+        .expect("unix unsigned release refusal");
+    let other_at = body
+        .find("#[cfg(not(unix))]\n            None =>")
+        .expect("non-unix unsigned release refusal");
+    assert!(unix_at < other_at);
+    let unix_arm = &body[unix_at..other_at];
+    assert!(unix_arm.contains("bundle_not_release_row"), "{unix_arm}");
+    let other_arm = &body[other_at..];
+    let other_end = other_arm
+        .find("\n        };")
+        .expect("end of the signer match");
+    let other_arm = &other_arm[..other_end];
+    assert!(
+        other_arm.contains("Signed capsule launch verification is unavailable on this platform"),
+        "{other_arm}"
+    );
+    assert!(!other_arm.contains("bundle_not_release_row"), "{other_arm}");
+}
+
 /// Install supervisor capsules in the caller's isolated Home. The native
 /// row binds executable bytes separately from its capsule metadata archive.
 pub(crate) fn install_supervisor_capsules(

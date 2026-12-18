@@ -382,6 +382,24 @@ fn by_cid(data_dir: &Path) -> PathBuf {
     data_dir.join("capsules").join(crate::setup::BUNDLE_STORE)
 }
 
+/// `by-cid/<cid>.sig.json` when `text` is a CID this check accepts.
+///
+/// The text must parse as `cid::Cid`, print back as itself, use raw (`0x55`)
+/// or dag-pb (`0x70`), and name a 32-byte SHA-256. A lab folder CID is dag-pb
+/// and is included. A raw archive CID and a UnixFS CIDv0 are included too.
+#[cfg(unix)]
+pub(crate) fn canonical_signature_path(data_dir: &Path, text: &str) -> Option<PathBuf> {
+    let cid = cid::Cid::try_from(text).ok()?;
+    if cid.to_string() != text
+        || !matches!(cid.codec(), 0x55 | 0x70)
+        || cid.hash().code() != 0x12
+        || cid.hash().size() != 32
+    {
+        return None;
+    }
+    Some(by_cid(data_dir).join(format!("{cid}.sig.json")))
+}
+
 /// Read a signature file of at most [`MAX_SIGNATURE_FILE_BYTES`]. The read
 /// takes one byte more than that, which is how it learns that a file is over
 /// the cap; no more of such a file is read. Only [`check_bundle_signature`]
@@ -1033,15 +1051,9 @@ pub(crate) async fn admit_capsule(
         Ok(())
     };
     let archive_signature = |text: &str| {
-        let cid = cid::Cid::try_from(text).map_err(|_| BundleRefusal::SignatureNotAccepted)?;
-        if cid.to_string() != text
-            || !matches!(cid.codec(), 0x55 | 0x70)
-            || cid.hash().code() != 0x12
-            || cid.hash().size() != 32
-        {
+        let Some(file) = canonical_signature_path(store, text) else {
             return Err(BundleRefusal::SignatureNotAccepted);
-        }
-        let file = by_cid(store).join(format!("{cid}.sig.json"));
+        };
         match std::fs::symlink_metadata(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Ok(meta) if meta.is_file() => check_signature(&file, text),
@@ -2523,6 +2535,42 @@ pub(crate) mod tests {
         let accepted = check_bundle_signature(&path, &cid(cid_text), verifier)?;
         assert_eq!(Some(accepted.file.as_slice()), file);
         Ok(accepted.signer_did)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_signature_path_names_a_lab_cid_and_an_archive_cid() {
+        let root = std::path::Path::new("home");
+        let lab_cid: elastos_bundle_identity::LabCid = CID_A.parse().expect("lab cid");
+        assert_eq!(
+            canonical_signature_path(root, CID_A).expect("lab signature path"),
+            bundle_signature_path(root, &lab_cid)
+        );
+        let hash = cid::multihash::Multihash::<64>::wrap(0x12, &[0xab; 32]).expect("sha2-256");
+        let raw = cid::Cid::new_v1(0x55, hash).to_string();
+        assert!(
+            raw.parse::<elastos_bundle_identity::LabCid>().is_err(),
+            "{raw}"
+        );
+        let archived = canonical_signature_path(root, &raw).expect("raw archive signature path");
+        assert_eq!(
+            archived,
+            root.join("capsules")
+                .join(crate::setup::BUNDLE_STORE)
+                .join(format!("{raw}.sig.json"))
+        );
+        let unixfs = cid::Cid::new_v0(hash).expect("CIDv0").to_string();
+        assert!(unixfs.starts_with("Qm"), "{unixfs}");
+        let unixfs_path =
+            canonical_signature_path(root, &unixfs).expect("unixfs archive signature path");
+        assert!(
+            unixfs_path.ends_with(format!("by-cid/{unixfs}.sig.json")),
+            "{unixfs_path:?}"
+        );
+        assert!(canonical_signature_path(root, "not-a-cid").is_none());
+        let mut shortened = raw.clone();
+        assert!(shortened.pop().is_some());
+        assert!(canonical_signature_path(root, &shortened).is_none());
     }
 
     #[test]
