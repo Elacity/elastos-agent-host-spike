@@ -56,15 +56,19 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
     )
 }
 
-fn component_content_launch_refusal(viewer: Option<&str>) -> (StatusCode, Json<serde_json::Value>) {
-    let viewer = viewer.unwrap_or("the viewer");
-    (
-        StatusCode::CONFLICT,
-        Json(serde_json::json!({
-            "code": "component_content_launch_refused",
-            "error": format!("Home refuses this item until {viewer} can open it"),
-        })),
-    )
+// A component viewer needs a content launch before Home can issue its token.
+pub(super) fn check_content_launch(
+    target: &HomeTargetSummary,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    if target.role == CapsuleRole::Content && target.attach_kind == "component" {
+        let viewer = target.viewer.as_deref().unwrap_or("the viewer");
+        return Err((
+            StatusCode::CONFLICT,
+            "component_content_launch_refused",
+            format!("Home refuses this item until {viewer} can open it"),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn home_launch(
@@ -179,13 +183,12 @@ pub(super) async fn home_launch(
             .await
             .map_err(home_target_package_error)?;
     }
-    // Unit 13 opens a Bus v2 viewer for its content. Until that launch exists,
-    // Home names the refusal and does not sign a token for an empty result.
-    if target_summary.role == CapsuleRole::Content && target_summary.attach_kind == "component" {
-        return Err(component_content_launch_refusal(
-            target_summary.viewer.as_deref(),
-        ));
-    }
+    check_content_launch(&target_summary).map_err(|(status, code, error)| {
+        (
+            status,
+            Json(serde_json::json!({ "code": code, "error": error })),
+        )
+    })?;
 
     // Launch is the authenticated mutation boundary for state that used to
     // be changed by the target's first summary GET. Existing-only Profile

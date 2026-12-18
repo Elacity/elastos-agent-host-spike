@@ -3038,5 +3038,23 @@ mod tests {
             list_viewer_bound_capsules(data_dir.path(), "bus-viewer").is_empty(),
             "content stays unbound when the viewer component entrypoint is missing"
         );
+
+        // Restore the entrypoint so only the Bus contract excludes this viewer.
+        write_test_bus_v2_component(data_dir.path(), "bus-viewer", "viewer");
+        let viewer_dir = data_dir.path().join("capsules/bus-viewer");
+        let path = viewer_dir.join("capsule.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V1_CONTRACT);
+        manifest["wit_world_sha256"] =
+            serde_json::json!(elastos_common::elastos_bus_v1_wit_sha256());
+        fs::write(path, manifest.to_string()).unwrap();
+        assert!(load_capsule_manifest(&viewer_dir, "bus-viewer")
+            .unwrap()
+            .is_component_capsule());
+        assert!(
+            resolve_viewer_bound_capsule(data_dir.path(), "bus-content", "bus-viewer").is_none()
+        );
+        assert!(list_viewer_bound_capsules(data_dir.path(), "bus-viewer").is_empty());
     }
 }

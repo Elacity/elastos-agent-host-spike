@@ -11878,6 +11878,71 @@ async fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn shell_capsule_open_refuses_component_content_without_signing_a_token() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let app = gateway_router(test_state(data));
+    let owner = passkey_authority(data);
+    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
+    for (shell, interface, manifest) in [
+        (
+            "home-gui",
+            "elastos.shell.gui",
+            include_str!("../../../../../../capsules/home-gui/capsule.json"),
+        ),
+        (
+            "home-cli",
+            "elastos.shell.cli",
+            include_str!("../../../../../../capsules/home-cli/capsule.json"),
+        ),
+    ] {
+        std::fs::write(
+            data.join("capsules").join(shell).join("capsule.json"),
+            manifest,
+        )
+        .unwrap();
+        let token = app_token_for_authority_apps(data, shell, &owner, &[shell, HOME_CAPSULE_ID]);
+        let before = home_launch_signature_calls_for_test(data);
+        let open = |target: &str| {
+            home_test_post_json(
+                &app,
+                "/api/capsules/interfaces/invoke",
+                &token,
+                "null",
+                json!({
+                    "request_id": format!("open-{target}-{shell}"),
+                    "capsule": shell,
+                    "interface": interface,
+                    "method": "capsule.open",
+                    "input": {"target": target}
+                }),
+            )
+        };
+        let (status, result) = open("sample-note").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{shell}");
+        assert_eq!(
+            home_launch_signature_calls_for_test(data),
+            before,
+            "{shell}"
+        );
+        assert_eq!(result["code"], "component_content_launch_refused");
+        assert!(result["message"].as_str().unwrap().contains("documents"));
+        assert!(result.get("output").is_none());
+
+        let (status, game) = open("gba-ucity").await;
+        assert_eq!(status, StatusCode::OK, "{shell}");
+        assert_eq!(game["output"]["attach_kind"], "iframe");
+        assert!(game["output"]["route"]
+            .as_str()
+            .unwrap()
+            .starts_with("/apps/gba-emulator/?capsule=gba-ucity#home_token="));
+    }
+}
+
+#[cfg(unix)]
 fn bind_signed_release_runtime_to_running_image(data: &std::path::Path) {
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     use sha2::{Digest, Sha256};
