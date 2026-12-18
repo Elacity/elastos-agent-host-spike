@@ -45,6 +45,47 @@ fn real_retry_wait_respects_the_backoff() {
 }
 
 #[test]
+fn retry_wait_returns_and_does_not_use_an_absolute_deadline() {
+    let source = include_str!("../backends.rs");
+    let start = source
+        .find("pub(super) fn wait_for_retry")
+        .expect("wait_for_retry");
+    let rest = &source[start..];
+    let end = rest
+        .find("\n/// The wait before retry")
+        .expect("rate_limit_wait doc");
+    let body = &rest[..end];
+    assert!(
+        !body.contains("wait_timeout"),
+        "an absolute condvar wait can block with no timeout"
+    );
+    assert!(
+        !body.contains("clock_gettime"),
+        "the chain fence does not admit a clock read"
+    );
+    assert!(
+        body.contains("FUTEX_WAIT"),
+        "Linux retry wait is a relative futex"
+    );
+    assert!(
+        body.contains("MAX_RETRY_WAIT"),
+        "the retry wait has a bound"
+    );
+    let provider = provider_with_rpc("http://127.0.0.1:8545".into());
+    let delay = Duration::from_millis(20);
+    for _ in 0..20 {
+        let started = Instant::now();
+        (provider.sleep)(delay);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= delay, "retry wait returned early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "retry wait did not return: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
 fn evm_rpc_retries_a_rate_limited_request_until_it_succeeds() {
     let (url, counter) = spawn_scripted_rpc_server(vec![
         ScriptedReply::RateLimited(None),

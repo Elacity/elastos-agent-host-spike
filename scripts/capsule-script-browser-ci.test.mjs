@@ -202,19 +202,32 @@ const MUSL_CAPPED = {
 };
 const MUSL_REPORT = 'report Rust compile memory after every compile';
 
-function assertMuslMemoryCap(source) {
+function assertMuslMemoryCap(source, capped) {
   assertCapStep(source, { daemon: false });
-  assertJoins(source, MUSL_CAPPED);
+  assertJoins(source, capped);
   assertReports(source, [MUSL_REPORT]);
   assertSwapRemoval(source);
   const names = source.split(STEP).slice(1).map(step => step.match(/^name: ([^\n]+)\n/)?.[1]).filter(Boolean);
   assert.deepEqual(names.slice(names.indexOf('install the musl toolchain')),
-    ['install the musl toolchain', CAP, ...Object.keys(MUSL_CAPPED), MUSL_REPORT, REMOVE],
+    ['install the musl toolchain', CAP, ...Object.keys(capped), MUSL_REPORT, REMOVE],
     'the cap goes on before the first compile; the report, then the swap removal, end the job');
 }
 
 test('musl-check-linux compiles inside the test-elastos memory cap', () => {
-  assertMuslMemoryCap(musl);
+  assertMuslMemoryCap(musl, MUSL_CAPPED);
+});
+
+const muslArm = workflow.split('\n  musl-check-linux-arm64:\n')[1].split('\n  required:\n')[0];
+const MUSL_ARM_CAPPED = {
+  'check native musl release crates': 'bash scripts/check-release-musl.sh aarch64-unknown-linux-musl',
+  'start musl helpers under the fence': 'bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl',
+};
+
+test('musl-check-linux-arm64 compiles inside the test-elastos memory cap', () => {
+  assertMuslMemoryCap(muslArm, MUSL_ARM_CAPPED);
+  const fence = stepsNamed(muslArm, 'start musl helpers under the fence')[0];
+  assert.match(fence, /timeout-minutes: 40\n/);
+  assert.doesNotMatch(fence, /timeout-minutes: 45/);
 });
 
 test('a package-only browser invocation changes the feature graph', () => {
