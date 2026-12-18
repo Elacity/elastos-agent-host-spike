@@ -3,7 +3,7 @@
 package elastos:ui@0.2.0;
 
 interface ui {
-  use elastos:core/types.{bus-error, grant-id};
+  use elastos:core/types@0.1.0.{bus-error, grant-id};
   variant span { plain(string), strong(string), emphasis(string), code(string) }
   record image { grant: grant-id, alt: string }
   record button { action: string, label: list<span>, grant: option<grant-id> }
