@@ -71,13 +71,16 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
             }
         }
     }
+    // The vault is already open, so a missing wrapped key is not a legacy
+    // migration and not a first run. A planted plaintext file does not change that.
+    if HomeKeyVault::is_unlocked(dir) {
+        drop(guard);
+        anyhow::bail!("the wrapped recovery archive key is missing");
+    }
     if legacy {
         return HomeKeyVault::archive_key(dir);
     }
     drop(guard);
-    if HomeKeyVault::is_unlocked(dir) {
-        anyhow::bail!("the wrapped recovery archive key is missing");
-    }
     HomeKeyVault::ensure_first_run(dir)
 }
 
@@ -342,6 +345,33 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     padded.resize(8193, b' ');
     write_secret_bytes_atomic(&enc, &padded)?;
     assert!(unlock(phrase).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn unlocked_home_refuses_planted_legacy_key_when_wrapped_key_is_missing() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    HomeKeyVault::unlock_home(dir, zeroize::Zeroizing::new("twelve chars".into()))?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    let plain = recovery_archive_key_path(dir)?;
+    let enc = plain.with_extension("key.enc");
+    assert!(enc.is_file());
+    std::fs::remove_file(&enc)?;
+    open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+    let error = load_or_create_recovery_archive_key(dir)
+        .expect_err("a planted legacy key must not open an unlocked Home");
+    assert!(
+        error
+            .to_string()
+            .contains("the wrapped recovery archive key is missing"),
+        "{error:?}"
+    );
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(plain.is_file() && !enc.exists());
     Ok(())
 }
 

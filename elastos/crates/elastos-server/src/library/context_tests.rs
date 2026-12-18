@@ -1584,6 +1584,151 @@ fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
 }
 
 #[tokio::test]
+async fn gateway_confined_record_ops_wait_on_publications() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (helper_end, runtime_end) = tokio::io::duplex(8192);
+    let (runtime_read, runtime_write) = tokio::io::split(runtime_end);
+    let bridge = elastos_runtime::provider::ProviderBridge::from_io(
+        tokio::io::BufReader::new(runtime_read),
+        runtime_write,
+    );
+    let capsule =
+        elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::new(bridge), "object");
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider("object", Arc::new(capsule))
+        .await
+        .unwrap();
+    let (mut helper_read, mut helper_write) = tokio::io::split(helper_end);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(&mut helper_read);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            tx.send(line).await.unwrap();
+            helper_write
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .await
+                .unwrap();
+        }
+    });
+    let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        carrier_endpoint: None,
+        provider_registry: Some(registry),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().to_path_buf(),
+    });
+    let token = crate::api::gateway::issue_home_launch_token(dir.path(), "library").unwrap();
+    let post = |op: &'static str, body: Value| {
+        let app = app.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/provider/object/{op}"))
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("content-type", "application/json")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        })
+    };
+    let folder = "localhost://Users/stored-human-root/Documents";
+    let report = format!("{folder}/report.txt");
+    let uri = report.as_str();
+    let warmed = tokio::time::timeout(
+        Duration::from_secs(5),
+        post("rename", json!({"uri": uri, "name": "warm.txt"})),
+    )
+    .await
+    .expect("warmup rename")
+    .unwrap();
+    let warmed_status = warmed.status();
+    let warmed_body = axum::body::to_bytes(warmed.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        warmed_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&warmed_body)
+    );
+    let warmed_line = rx.recv().await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(warmed_line.trim()).unwrap()["op"],
+        "rename"
+    );
+    let ops = [
+        ("rename", json!({"uri": uri, "name": "renamed.txt"})),
+        ("move", json!({"uri": uri, "target_parent_uri": folder})),
+        ("trash", json!({"uri": uri})),
+        ("restore", json!({"uri": uri})),
+        ("delete_permanently", json!({"uri": uri})),
+        ("empty_trash", json!({})),
+    ];
+    let mut pending = Vec::new();
+    let guard = PUBLICATIONS.lock().await;
+    for (op, body) in &ops {
+        pending.push(post(op, body.clone()));
+    }
+    let mut early = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Some(line)) => early.push(line),
+            _ => break,
+        }
+    }
+    assert!(
+        early.is_empty(),
+        "confined provider saw a record change while publication held the lock: {early:?}"
+    );
+    drop(guard);
+    for (op, _) in &ops {
+        let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{op} did not reach the confined provider"))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(line.trim()).unwrap()["op"],
+            *op,
+            "{line}"
+        );
+    }
+    for task in pending {
+        let response = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("gateway record op")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn confined_rename_waits_for_publication_before_dispatch() {
     let c = coordinator().await;
     c.registry

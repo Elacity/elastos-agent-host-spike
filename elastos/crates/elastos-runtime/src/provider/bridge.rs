@@ -28,7 +28,7 @@ use serde::Serialize;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot::error::RecvError, Mutex};
 use tracing::{instrument::WithSubscriber, Instrument};
 
 use super::checked_executable::PreparedExecutable;
@@ -134,15 +134,13 @@ pub struct ProviderBridge {
     tail: BridgeTail,
 }
 
+pub type ObjectReply = tokio::sync::oneshot::Sender<Result<ObjectLine, String>>;
+pub type ObjectDone = tokio::sync::oneshot::Receiver<()>;
+
 /// An admission refusal supplies a local reply instead of a line to send.
-/// The callback keeps Home mutation state until the oneshot `done` fires after
-/// the helper reply; `ObjectLine` still carries parent-root activation.
-pub type ObjectAdmission = dyn Fn(
-        String,
-        tokio::sync::oneshot::Sender<Result<ObjectLine, String>>,
-        tokio::sync::oneshot::Receiver<()>,
-    ) + Send
-    + Sync;
+/// The callback keeps Home mutation state until `done` fires after the helper
+/// reply; `ObjectLine` still carries parent-root activation.
+pub type ObjectAdmission = dyn Fn(String, ObjectReply, ObjectDone) + Send + Sync;
 
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
@@ -2987,29 +2985,21 @@ impl ProviderBridge {
                 }
                 // Keep admission through the reply, even if the caller leaves.
                 // Wipe the wire after writing. Hold parent activation until the helper replies.
-                let _object_guard;
-                let _parent_lifecycle = if let Some(admit) = admission.filter(|_| op != "shutdown") {
+                let _kept = if let Some(admit) = admission.filter(|_| op != "shutdown") {
                     let (send, receive) = tokio::sync::oneshot::channel();
-                    let done;
-                    (_object_guard, done) = tokio::sync::oneshot::channel();
+                    let (guard, done) = tokio::sync::oneshot::channel();
                     tokio::task::spawn_blocking(move || admit(json, send, done));
-                    let line = match receive
-                        .await
-                        .map_err(|err| BridgeError::TaskJoin(err.to_string()))?
-                    {
+                    let join = |e: RecvError| BridgeError::TaskJoin(e.to_string());
+                    let line = match receive.await.map_err(join)? {
                         Ok(admitted) => admitted,
                         Err(reply) => return Ok(reply),
                     };
-                    io.writer
-                        .write_all(line.wire.as_bytes())
-                        .await
-                        .map_err(BridgeError::Io)?;
-                    line.parent_lifecycle
+                    let bytes = line.wire.as_bytes();
+                    io.writer.write_all(bytes).await.map_err(BridgeError::Io)?;
+                    Some((line.parent_lifecycle, guard))
                 } else {
-                    io.writer
-                        .write_all(json.as_bytes())
-                        .await
-                        .map_err(BridgeError::Io)?;
+                    let bytes = json.as_bytes();
+                    io.writer.write_all(bytes).await.map_err(BridgeError::Io)?;
                     None
                 };
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
