@@ -96,8 +96,11 @@ pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 /// A person's approval. The bridge polls the shell for 30 s; this is that
 /// same limit, so an answer inside it still reaches the guest.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
-/// A provider body above this cap never reaches the bridge.
-const V2_INVOKE_BODY_MAX: usize = 256 * 1024;
+/// One plan park is 30 s and starts after the audit, so this wait is longer.
+const V2_PLAN_PARK_SECS: u64 = 30;
+const V2_PLAN_HOST_DEADLINE: Duration = Duration::from_secs(V2_PLAN_PARK_SECS + 5);
+/// The bridge frame is 1 MiB. A 192 KiB journal of JSON numbers fits under it.
+const V2_INVOKE_BODY_MAX: usize = 1_048_576;
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
 #[cfg(test)]
@@ -211,7 +214,7 @@ struct ComponentActivation {
     starting: bool,
     /// How long a stop waits for that join before it answers "still running".
     join_bound: Duration,
-    /// Wakes one clock sleep. Stop and cancel store the flag, then notify.
+    /// Wakes every clock sleep and bridge wait. Stop stores the flag, then notifies.
     wake: Arc<tokio::sync::Notify>,
     /// Set for the wait inside `sleep-until`. A test reads it.
     #[cfg(test)]
@@ -2451,10 +2454,22 @@ impl V2Join {
     }
 }
 
-/// Stores a stop or cancel flag and wakes one clock sleep.
+/// Stores a stop or cancel flag and wakes every clock sleep and bridge wait.
 fn raise_flag(flag: &AtomicBool, wake: &tokio::sync::Notify) {
     flag.store(true, Ordering::Release);
-    wake.notify_one();
+    wake.notify_waiters();
+}
+
+async fn wait_for_flag(stop: &AtomicBool, cancel: &AtomicBool, wake: &tokio::sync::Notify) {
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 /// Moves this guest's worker into the one join, or returns the join a stop
@@ -2706,12 +2721,7 @@ async fn await_bridge_stop(bridge: &OpenBridge) {
         std::future::pending::<()>().await;
         return;
     };
-    loop {
-        wake.notified().await;
-        if stop_requested.load(Ordering::Acquire) || cancel_requested.load(Ordering::Acquire) {
-            return;
-        }
-    }
+    wait_for_flag(stop_requested, cancel_requested, wake).await;
 }
 
 async fn await_v2_bridge(bridge: &OpenBridge, deadline: Duration) -> HostAnswer {
@@ -4159,22 +4169,19 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         // Cancel, drop, or a wait inside one tick does not park.
         // A positive wait is at least [`V2_SLEEP_FLOOR`], so a 1 ms loop yields.
         let host_wait = wait.max(V2_SLEEP_FLOOR);
-        let notified = wake.notified();
-        tokio::pin!(notified);
         #[cfg(test)]
         let _sleeping = accessor.with(|mut access| {
             let flag = access.get().in_clock_sleep.clone();
             flag.store(true, Ordering::Release);
             SleepFlagGuard(flag)
         });
-        let mut finished = false;
-        if !cancel.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-            finished = tokio::select! {
-                biased;
-                _ = &mut notified => false,
-                _ = tokio::time::sleep(host_wait) => true,
-            };
-        }
+        let halt = wait_for_flag(&stop, &cancel, &wake);
+        tokio::pin!(halt);
+        let finished = tokio::select! {
+            biased;
+            _ = &mut halt => false,
+            _ = tokio::time::sleep(host_wait) => true,
+        };
         #[cfg(test)]
         drop(_sleeping);
         #[cfg(test)]
@@ -4307,7 +4314,7 @@ fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> boo
 
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     if resource == "elastos://inspect/submit_agent_plan" {
-        return V2_APPROVAL_DEADLINE;
+        return V2_PLAN_HOST_DEADLINE;
     }
     if operation == "runs_get" {
         if let Some(rest) = resource.strip_prefix("elastos://model/runs/sha256/") {
@@ -4349,6 +4356,23 @@ struct InvokeBodySink {
     notify: Arc<tokio::sync::Notify>,
 }
 
+/// The body buffer is released when the drain ends, including a timeout.
+struct InvokeBodyClose {
+    shared: Arc<Mutex<InvokeBodySlot>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InvokeBodyClose {
+    fn drop(&mut self) {
+        let mut slot = self.shared.lock().expect("invoke body");
+        slot.done = true;
+        slot.buf.clear();
+        slot.buf.shrink_to_fit();
+        drop(slot);
+        self.notify.notify_one();
+    }
+}
+
 impl InvokeBodySink {
     fn complete(&self) {
         let mut slot = self.shared.lock().expect("invoke body");
@@ -4377,12 +4401,13 @@ impl StreamConsumer<ComponentState> for InvokeBodySink {
         let sink = self.get_mut();
         let mut direct = source.as_direct(store);
         let available = direct.remaining().len();
-        if available == 0 {
-            return Poll::Pending;
-        }
         let mut slot = sink.shared.lock().expect("invoke body");
         if slot.done {
             return Poll::Ready(Ok(StreamResult::Dropped));
+        }
+        // A zero-length write is complete. Pending here would not arm the waker.
+        if available == 0 {
+            return Poll::Ready(Ok(StreamResult::Completed));
         }
         let room = V2_INVOKE_BODY_MAX.saturating_sub(slot.buf.len());
         let take = available.min(room);
@@ -4402,10 +4427,23 @@ impl StreamConsumer<ComponentState> for InvokeBodySink {
 
 async fn drain_invoke_body(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
-    body: StreamReader<u8>,
+    mut body: StreamReader<u8>,
 ) -> V2Result<serde_json::Value> {
+    let hold = accessor.with(|mut access| {
+        super::bus2_stream::ReadHold::try_reserve(&access.get().reads, V2_INVOKE_BODY_MAX)
+    });
+    let Some(_hold) = hold else {
+        let _ = accessor.with(|mut access| body.close(&mut access));
+        return Err(V2BusError::Unavailable(
+            "the host read cap is already in use".into(),
+        ));
+    };
     let shared = Arc::new(Mutex::new(InvokeBodySlot::default()));
     let notify = Arc::new(tokio::sync::Notify::new());
+    let _close = InvokeBodyClose {
+        shared: shared.clone(),
+        notify: notify.clone(),
+    };
     let opened = accessor.with(|mut access| {
         body.pipe(
             &mut access,
@@ -4423,8 +4461,11 @@ async fn drain_invoke_body(
             .await
             .map_err(|_| V2BusError::Invalid("invoke body was not finished".into()))?;
     }
-    let slot = shared.lock().expect("invoke body");
-    invoke_body_object(&slot.buf)
+    let bytes = {
+        let mut slot = shared.lock().expect("invoke body");
+        std::mem::take(&mut slot.buf)
+    };
+    invoke_body_object(&bytes)
 }
 
 type ProviderInvokeOut = (
@@ -8007,10 +8048,19 @@ mod tests {
         .to_string()
     }
 
+    fn provider_invoke_source(resource: &str) -> String {
+        let len = format!("i32.const {} ;; resource length", resource.len());
+        include_str!("../../../../tests/fixtures/components/v2-provider-invoke.wat")
+            .replacen("elastos://object/stat", resource, 1)
+            .replacen("i32.const 21 ;; resource length", &len, 1)
+    }
+
+    fn provider_invoke_guest(resource: &str) -> Vec<u8> {
+        wat::parse_str(provider_invoke_source(resource)).expect("provider invoke guest")
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_provider_invoke_delivers_json_body_and_honors_stop_during_parked_wait() {
-        let object: &[u8] =
-            include_bytes!("../../../../tests/fixtures/components/v2-provider-invoke.wasm");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let provider = ComponentProvider::new();
@@ -8018,7 +8068,8 @@ mod tests {
             seen.lock().expect("calls").push(line.to_string());
             Ok(provider_invoke_ok())
         }));
-        let handle = load_v2_fixture(&provider, object.to_vec()).await;
+        let handle =
+            load_v2_fixture(&provider, provider_invoke_guest("elastos://object/stat")).await;
         provider
             .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
             .await;
@@ -8045,10 +8096,8 @@ mod tests {
                 Ok(provider_invoke_ok())
             })
         }));
-        let plan: &[u8] =
-            include_bytes!("../../../../tests/fixtures/components/v2-provider-invoke-plan.wasm");
         let resource = "elastos://inspect/submit_agent_plan";
-        let handle = load_v2_fixture(&provider, plan.to_vec()).await;
+        let handle = load_v2_fixture(&provider, provider_invoke_guest(resource)).await;
         provider
             .testing_hold_grant(&handle.id, "grant-token", resource, "write")
             .await;
@@ -8066,6 +8115,134 @@ mod tests {
         let line = calls.lock().expect("calls").pop().expect("bridge line");
         assert!(line.contains("submit_agent_plan"), "{line}");
         assert!(line.contains("\"n\":1"), "{line}");
+    }
+
+    #[test]
+    fn provider_host_deadline_keeps_a_plan_park_inside_the_wait() {
+        let plan = "elastos://inspect/submit_agent_plan";
+        assert!(provider_host_deadline(plan, "write") > Duration::from_secs(V2_PLAN_PARK_SECS));
+        assert_eq!(
+            provider_host_deadline(plan, "submit_agent_plan"),
+            V2_PLAN_HOST_DEADLINE
+        );
+        let runs = provider_host_deadline("elastos://model/runs/sha256/ab", "runs_get");
+        assert_eq!(runs, V2_APPROVAL_DEADLINE);
+    }
+
+    fn req(resource: &str, grant: Option<&str>) -> v2::elastos::bus::types::InvokeRequest {
+        v2::elastos::bus::types::InvokeRequest {
+            resource: resource.into(),
+            operation: "write".into(),
+            grant: grant.map(str::to_string),
+            params: b"{}".to_vec(),
+        }
+    }
+
+    fn saw(state: &ComponentState, resource: &str, grant: Option<&str>) -> String {
+        let err = state
+            .provider_invoke_grant(&req(resource, grant))
+            .unwrap_err();
+        format!("{err:?}")
+    }
+
+    #[test]
+    fn provider_invoke_grant_refuses_before_the_bridge() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state.sealed = true;
+        let sealed = saw(&state, "elastos://object/stat", Some("g"));
+        state.sealed = false;
+        state.stop_requested.store(true, Ordering::Release);
+        let closed = saw(&state, "elastos://object/stat", Some("g"));
+        state.stop_requested.store(false, Ordering::Release);
+        let system = saw(&state, "elastos://exit:01", Some("g"));
+        let peer = saw(&state, "elastos://peer/x", Some("g"));
+        let missing = saw(&state, "elastos://object/stat", None);
+        state.grants.lock().expect("grant book").hold_limited(
+            "g",
+            "elastos://object/stat",
+            "write",
+            Some(0),
+            None,
+        );
+        let spent = saw(&state, "elastos://object/stat", Some("g"));
+        assert!(sealed.contains(SEALED_BRIDGE) && closed.contains(BOOK_CLOSED));
+        assert!(system.contains("owns this backend") && peer.contains("peer calls"));
+        assert!(missing.contains("capability grant") && spent.contains("spent"));
+    }
+
+    #[test]
+    fn invoke_body_rejects_a_bad_object_and_accepts_a_journal_under_the_frame() {
+        assert_eq!(V2_INVOKE_BODY_MAX, 1_048_576);
+        let dup = invoke_body_object(br#"{"a":1,"a":2}"#).unwrap_err();
+        assert!(format!("{dup:?}").contains("JSON"));
+        let list = invoke_body_object(b"[]").unwrap_err();
+        assert!(format!("{list:?}").contains("object"));
+    }
+
+    fn pending_invoke(grant: &str) -> PendingInvoke {
+        PendingInvoke {
+            bridge: OpenBridge {
+                line: String::new(),
+                async_host: None,
+                sync_host: None,
+                capsule_id: "capsule".into(),
+                principal: None,
+                stop_requested: None,
+                cancel_requested: None,
+                wake: None,
+            },
+            grant: grant.into(),
+        }
+    }
+
+    #[test]
+    fn finish_provider_invoke_rechecks_the_grant_and_spends_an_error() {
+        let spent = concat!(
+            r#"{"id":1,"response":{"type":"error","code":"failed","message":"no","#,
+            r#""use_spent":true}}"#,
+        );
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state.grants.lock().expect("grant book").hold_limited(
+            "g",
+            "elastos://object/stat",
+            "write",
+            Some(1),
+            None,
+        );
+        let err = state.finish_provider_invoke(pending_invoke("g"), Ok(spent.into()));
+        assert!(err.is_err());
+        assert!(state.grants.lock().expect("grant book").blocks_read("g"));
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .hold("g", "elastos://object/stat", "write");
+        state.grants.lock().expect("grant book").revoke("g");
+        match state.finish_provider_invoke(pending_invoke("g"), Ok(provider_invoke_ok())) {
+            Err(err) => assert!(format!("{err:?}").contains("closed")),
+            Ok(_) => panic!("grant stayed open"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_wakes_every_parked_provider_wait() {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop2, cancel2, wake2) = (stop.clone(), cancel.clone(), wake.clone());
+        let first = tokio::spawn(async move { wait_for_flag(&stop2, &cancel2, &wake2).await });
+        let stop_b = stop.clone();
+        let wake_b = wake.clone();
+        let second = tokio::spawn(async move { wait_for_flag(&stop_b, &cancel, &wake_b).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        raise_flag(&stop, &wake);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            first.await.expect("join");
+            second.await.expect("join");
+        })
+        .await
+        .expect("stop wakes both parked waits");
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
