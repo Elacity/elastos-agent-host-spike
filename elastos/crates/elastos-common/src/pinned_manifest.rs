@@ -93,47 +93,70 @@ impl fmt::Debug for PinnedManifest {
     }
 }
 
-/// Takes each `requires[i].cid` out of `value` and checks it. Anything that
-/// is not the expected shape is left as it is, for the strict parse to refuse
-/// in its own words. Every pin's form is checked first, in the manifest's
-/// order; the duplicate checks (names, then CIDs) run only after that, and
-/// only when there is a pin.
-fn take_pins(value: &mut serde_json::Value) -> Result<Vec<(String, String)>, PinnedManifestError> {
-    let refused = |code, requirement: &str| PinnedManifestError::Pin {
-        code,
-        requirement: requirement.to_string(),
-    };
-    let mut pins = Vec::new();
-    let mut names = Vec::new();
-    let requires = value
-        .get_mut("requires")
-        .and_then(|list| list.as_array_mut());
-    for requirement in requires.into_iter().flatten() {
-        let Some(object) = requirement.as_object_mut() else {
-            continue;
-        };
-        let name = object.get("name").and_then(|name| name.as_str());
-        let name = name.unwrap_or_default().to_string();
-        names.push(name.clone());
-        let Some(cid) = object.remove("cid") else {
-            continue;
-        };
-        let on_a_capsule = object.get("kind").and_then(|kind| kind.as_str()) == Some("capsule");
-        match cid.as_str().filter(|text| cid_form(text).is_some()) {
-            Some(text) if on_a_capsule => pins.push((name, text.to_string())),
-            _ => return Err(refused(PIN_FORM_INVALID, &name)),
+/// Both readers check pin form first, then repeated names, then repeated CIDs.
+/// Unpinned manifests keep their ordinary name rules.
+pub(crate) fn validate_pins<'a>(
+    requirements: impl Iterator<Item = (&'a str, bool, Option<&'a str>)> + Clone,
+) -> Result<(), (&'static str, &'a str)> {
+    let mut pinned = false;
+    for (name, capsule, cid) in requirements.clone() {
+        if let Some(cid) = cid {
+            if !capsule || cid_form(cid).is_none() {
+                return Err((PIN_FORM_INVALID, name));
+            }
+            pinned = true;
         }
     }
-    if pins.is_empty() {
-        return Ok(pins);
+    if !pinned {
+        return Ok(());
     }
-    let mut seen = BTreeSet::new();
-    if let Some(repeated) = names.iter().find(|name| !seen.insert(name.as_str())) {
-        return Err(refused(REQUIREMENT_DUPLICATE, repeated));
+    let mut names = BTreeSet::new();
+    for (name, _, _) in requirements.clone() {
+        if !names.insert(name) {
+            return Err((REQUIREMENT_DUPLICATE, name));
+        }
     }
-    let mut seen = BTreeSet::new();
-    if let Some((name, _)) = pins.iter().find(|(_, cid)| !seen.insert(cid.as_str())) {
-        return Err(refused(REQUIREMENT_DUPLICATE, name));
+    let mut pins = BTreeSet::new();
+    for (name, _, cid) in requirements {
+        if cid.is_some_and(|cid| !pins.insert(cid)) {
+            return Err((REQUIREMENT_DUPLICATE, name));
+        }
+    }
+    Ok(())
+}
+
+/// Preserve pin-specific errors before the ordinary decoder checks all fields.
+fn take_pins(value: &mut serde_json::Value) -> Result<Vec<(String, String)>, PinnedManifestError> {
+    let Some(requires) = value
+        .get_mut("requires")
+        .and_then(|list| list.as_array_mut())
+    else {
+        return Ok(Vec::new());
+    };
+    validate_pins(requires.iter().filter_map(|req| {
+        let object = req.as_object()?;
+        let name = object
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let capsule = object.get("kind").and_then(|v| v.as_str()) == Some("capsule");
+        // A present non-string (including null) is an invalid pin, never an absent one.
+        let cid = object.get("cid").map(|v| v.as_str().unwrap_or_default());
+        Some((name, capsule, cid))
+    }))
+    .map_err(|(code, name)| PinnedManifestError::Pin {
+        code,
+        requirement: name.to_owned(),
+    })?;
+
+    let mut pins = Vec::new();
+    for req in requires {
+        if let Some(serde_json::Value::String(cid)) =
+            req.as_object_mut().and_then(|obj| obj.remove("cid"))
+        {
+            let name = req.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            pins.push((name.to_owned(), cid));
+        }
     }
     Ok(pins)
 }
@@ -239,6 +262,24 @@ mod tests {
         serde_json::from_slice::<CapsuleManifest>(bytes)
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn both_readers_reject_positional_requirements() {
+        for entry in [
+            json!(["viewer", "capsule", ROOT_A]),
+            json!(["viewer", "capsule", "bad"]),
+            json!(["viewer", "capsule"]),
+        ] {
+            let bytes = requires(json!([entry]));
+            let ordinary = serde_json::from_slice::<CapsuleManifest>(&bytes);
+            let pinned = PinnedManifest::parse(&bytes);
+            assert!(ordinary.is_err(), "{entry}: {ordinary:?}");
+            assert!(
+                matches!(pinned, Err(PinnedManifestError::Unparsed(_))),
+                "{entry}: {pinned:?}"
+            );
+        }
     }
 
     #[test]
@@ -356,6 +397,8 @@ mod tests {
             pinned("last", "bafy")
         ]));
         assert_eq!(pin_refusal(&bytes), (PIN_FORM_INVALID, "last".to_string()));
+        let ordinary: CapsuleManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ordinary.validate().unwrap_err(), "pin_form_invalid: last");
     }
 
     #[test]

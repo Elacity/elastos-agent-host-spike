@@ -355,18 +355,44 @@ pub fn validate_model_content_path(path: &str) -> Result<(), String> {
 }
 
 /// A single typed capsule requirement.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CapsuleRequirement {
     pub name: String,
     pub kind: RequirementKind,
     /// A content ID identifies the requested bytes. Admission verifies the bundle.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "declared_cid"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cid: Option<String>,
+}
+
+// Serde also decodes a derived struct from positional fields. Admission reads
+// named fields, so require a map before delegating to the strict field decoder.
+impl<'de> Deserialize<'de> for CapsuleRequirement {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        struct RequirementMap;
+        impl<'de> serde::de::Visitor<'de> for RequirementMap {
+            type Value = CapsuleRequirement;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a requirement object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(remote = "CapsuleRequirement", deny_unknown_fields)]
+                struct Fields {
+                    name: String,
+                    kind: RequirementKind,
+                    #[serde(default, deserialize_with = "declared_cid")]
+                    cid: Option<String>,
+                }
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        reader.deserialize_map(RequirementMap)
+    }
 }
 
 // An absent pin is optional. An explicit null must not turn into a name-only dependency.
@@ -755,26 +781,17 @@ impl CapsuleManifest {
             }
         }
 
-        let pinned = self.has_pinned_requirements();
-        let mut names = BTreeSet::new();
-        let mut pins = BTreeSet::new();
-        for req in &self.requires {
-            if req.name.trim().is_empty() {
-                return Err("requirement name must not be empty".to_string());
-            }
-            if pinned && !names.insert(&req.name) {
-                return Err(format!("requirement_duplicate: {}", req.name));
-            }
-            if let Some(cid) = &req.cid {
-                if req.kind != RequirementKind::Capsule || crate::cid_form::cid_form(cid).is_none()
-                {
-                    return Err(format!("pin_form_invalid: {}", req.name));
-                }
-                if !pins.insert(cid) {
-                    return Err(format!("requirement_duplicate: {}", req.name));
-                }
-            }
+        if self.requires.iter().any(|req| req.name.trim().is_empty()) {
+            return Err("requirement name must not be empty".to_string());
         }
+        crate::pinned_manifest::validate_pins(self.requires.iter().map(|req| {
+            (
+                req.name.as_str(),
+                req.kind == RequirementKind::Capsule,
+                req.cid.as_deref(),
+            )
+        }))
+        .map_err(|(code, name)| format!("{code}: {name}"))?;
 
         if let Some(provides) = &self.provides {
             if !is_allowed_uri_scheme(provides) {

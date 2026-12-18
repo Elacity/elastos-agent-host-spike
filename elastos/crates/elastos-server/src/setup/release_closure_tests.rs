@@ -3777,15 +3777,27 @@ pub(crate) fn install_browser_admission_fixture(
 ) {
     let (home, admission, _) =
         signed_closure_fixture(&[(name.to_owned(), archive.clone())], &[], &[]);
+    let row = place_signed_route_fixture(&home.data, &admission, name, &archive);
+    (home, row)
+}
+
+// Use the signed archive and its receipts directly. The normal installer
+// checks dependencies itself, before the route under test gets to run.
+fn place_signed_route_fixture(
+    data: &Path,
+    admission: &crate::capsule_record::Admission,
+    name: &str,
+    archive: &[u8],
+) -> crate::capsule_record::AdmittedRow {
     let pins = admission.pins.as_ref().unwrap();
     let row = pins.resolve(name, false).unwrap();
-    let (_temp, folder) = crate::release_closure::unpack(&archive, &row).unwrap();
+    let (_temp, folder) = crate::release_closure::unpack(archive, &row).unwrap();
     write_recorded_receipts(&row, &folder, Some(pins)).unwrap();
-    let destination = home.data.join(row.info().install_path.as_ref().unwrap());
+    let destination = data.join(row.info().install_path.as_ref().unwrap());
     atomic_copy_dir(&folder, &destination).unwrap();
-    let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
-    atomic_write_file(&path, &archive).unwrap();
-    (home, row)
+    let path = crate::release_closure::archive_path(data, &row).unwrap();
+    atomic_write_file(&path, archive).unwrap();
+    row
 }
 
 #[tokio::test]
@@ -4202,6 +4214,13 @@ pub(crate) async fn install_row(
 /// the content capsule.
 #[cfg(unix)]
 pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::tests::Fixture {
+    signed_gba_home(|_| None).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn signed_gba_home(
+    viewer_pin: impl FnOnce(String) -> Option<String>,
+) -> crate::installed_release::tests::Fixture {
     let provider = pack_manifest(
         &closure_manifest("object-provider", &[]),
         &[("payload.bin", b"object-provider")],
@@ -4218,7 +4237,7 @@ pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::t
         "requires": [{"name": "object-provider", "kind": "capsule"}]
     });
     let viewer_archive = pack_manifest(&viewer, &[("index.html", b"<!doctype html>")]);
-    let content = serde_json::json!({
+    let mut content = serde_json::json!({
         "schema": "elastos.capsule/v1",
         "name": "gba-nonogram",
         "version": "0.1.0",
@@ -4230,6 +4249,11 @@ pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::t
         "entrypoint": "nonogram.gba",
         "viewer": "gba-emulator"
     });
+    if let Some(cid) = viewer_pin(bundle_cid_of(&viewer_archive)) {
+        content["requires"] = serde_json::json!([{
+            "name": "gba-emulator", "kind": "capsule", "cid": cid
+        }]);
+    }
     let content_archive = pack_manifest(&content, &[("nonogram.gba", b"rom")]);
     let (home, admission, _) = signed_closure_fixture(
         &[
@@ -4242,7 +4266,11 @@ pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::t
     );
     install_row(&home, &admission, "object-provider", &provider, true).await;
     install_row(&home, &admission, "gba-emulator", &viewer_archive, true).await;
-    install_row(&home, &admission, "gba-nonogram", &content_archive, true).await;
+    if content.get("requires").is_some() {
+        place_signed_route_fixture(&home.data, &admission, "gba-nonogram", &content_archive);
+    } else {
+        install_row(&home, &admission, "gba-nonogram", &content_archive, true).await;
+    }
     home
 }
 

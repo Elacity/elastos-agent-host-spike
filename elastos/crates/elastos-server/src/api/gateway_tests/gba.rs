@@ -955,14 +955,7 @@ async fn viewer_storage_whitespace_root_cannot_reach_the_agents_area() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token() {
-    let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
-    std::fs::write(
-        home.data.join("capsules/object-provider/payload.bin"),
-        b"tampered",
-    )
-    .unwrap();
+async fn launch_signed_nonogram(data: &std::path::Path) -> (StatusCode, serde_json::Value, u64) {
     let state = GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
@@ -972,12 +965,12 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
         browser_internet: Default::default(),
         walletconnect: Default::default(),
         identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
-        cache_dir: home.data.clone(),
-        data_dir: home.data.clone(),
+        cache_dir: data.to_owned(),
+        data_dir: data.to_owned(),
     };
-    let home_token = granted_home_app_token(&home.data);
+    let home_token = granted_home_app_token(data);
     let signature_calls = super::super::gateway_home_token::home_launch_signature_calls_for_test;
-    let before = signature_calls(&home.data);
+    let before = signature_calls(data);
     let response = gateway_router(state)
         .oneshot(
             Request::builder()
@@ -998,20 +991,62 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let text = String::from_utf8_lossy(&body);
-    // A tampered dependency is an admission refusal, not a failed upstream.
-    // 502 was the old materialization error. The named 403 is the refusal.
-    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
-    let refusal: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap(),
+        signature_calls(data) - before,
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_requires_the_signed_viewer_to_match_the_content_pin() {
+    use crate::bundle_admission::tests::CID_A;
+    use crate::setup::release_closure_tests::signed_gba_home;
+
+    let matching = signed_gba_home(Some).await;
+    let (status, launch, signed) = launch_signed_nonogram(&matching.data).await;
+    assert_eq!(status, StatusCode::OK, "{launch}");
+    assert!(launch["route"].as_str().is_some_and(
+        |route| route.contains("/apps/gba-emulator/") && route.contains("capsule=gba-nonogram")
+    ));
+    assert!(signed > 0);
+
+    // Sign the same content with a different valid pin. The viewer stays intact.
+    let mismatched = signed_gba_home(|_| Some(CID_A.into())).await;
+    let (status, refusal, signed) = launch_signed_nonogram(&mismatched.data).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refusal["code"], "capsule_admission_refused");
+    let error = refusal["error"].as_str().unwrap();
+    assert!(
+        error.contains("bundle_cid_mismatch") && error.contains(CID_A),
+        "{error}"
+    );
+    assert_eq!(
+        signed, 0,
+        "Home signed a launch token for a mismatched viewer"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token() {
+    let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
+    std::fs::write(
+        home.data.join("capsules/object-provider/payload.bin"),
+        b"tampered",
+    )
+    .unwrap();
+    let (status, refusal, signed) = launch_signed_nonogram(&home.data).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(refusal["code"], "capsule_admission_refused");
     let error = refusal["error"].as_str().unwrap_or("");
     assert!(
         error.contains("object-provider") && error.contains("installed bytes differ"),
-        "{text}"
+        "{error}"
     );
     assert_eq!(
-        signature_calls(&home.data),
-        before,
+        signed, 0,
         "package refusal must precede launch token issuance"
     );
 }

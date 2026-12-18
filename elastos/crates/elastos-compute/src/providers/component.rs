@@ -5307,6 +5307,31 @@ mod tests {
         assert!(!v2_resident_start_refused(8, cap));
         assert!(!v2_resident_start_refused(cap - 1, cap));
         assert!(v2_resident_start_refused(cap, cap));
+        assert!(v2_resident_start_refused(cap + 1, cap));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_default_provider_runs_nine_residents() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let mut guests = Vec::new();
+        for _ in 0..9 {
+            let guest = load_v2_fixture(&provider, bytes.clone()).await;
+            provider.start(&guest).await.unwrap();
+            guests.push(guest);
+        }
+        for guest in &guests {
+            assert_eq!(
+                provider.status(guest).await.unwrap(),
+                CapsuleStatus::Running
+            );
+        }
+        for guest in guests {
+            provider.stop(&guest).await.unwrap();
+        }
     }
 
     /// Two residents may run. The next start is refused, and the refusal names the cap.
