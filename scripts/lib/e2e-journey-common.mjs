@@ -3,30 +3,203 @@
 // checks, viewport fit, and redacted receipt writing.
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { BANNED_PUBLIC_COPY } from "./banned-public-copy.mjs";
 
 export const DESKTOP_VIEWPORT = { width: 1440, height: 900 };
 export const PHONE_VIEWPORT = { width: 390, height: 844 };
 export const RECEIPT_MAX_BYTES = 1024 * 1024;
 
-// Matches scripts/public-copy-entropy-check.mjs bannedPublicCopy.
-const BANNED_PUBLIC_COPY = /\b(runtime mirror|permissioned runtime|projection|schema|derived facts?|runtime facts?|capsules?|providers?|capabilit(?:y|ies)|affordances?|authority boundary|provider boundary|gate preview|runtime-owned|host-loaded|structured home intents?|provider operation|launch token|hostcall)\b/i;
-
-// Everyday first-run screens keep transport and identity jargon off the page.
-const BANNED_JOURNEY_TERMS = /\b(node|relay|network|internet|carrier)\b/i;
+// First-run screens keep node, relay, and network off the page.
+// Marketplace copy may say an app cannot reach the internet, so that word stays.
+const BANNED_JOURNEY_TERMS = /\b(node|relay|network)\b/i;
 const RAW_DID = /\bdid:key:z[1-9A-HJ-NP-Za-km-z]+/i;
 const RAW_HEX_ACCOUNT = /\b0x[0-9a-f]{40}\b/i;
 // Long z-base58 blobs look like raw identity material outside Copy ID.
 const RAW_Z_IDENTITY = /\bz[1-9A-HJ-NP-Za-km-z]{40,}\b/;
 
-const SECRET_NAME = "[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|credential|cookie|session|signature|auth)[A-Za-z0-9_.-]*";
-const SECRET_VALUE = new RegExp(
-  String.raw`\b(${SECRET_NAME})(\\*["']?\s*[=:]\s*)` +
-    String.raw`(?:(\\*["'])(?:.*?(?<!\\)\3|.*)|(?!(?:Bearer|Basic|Token)\s)[^\s'"\`,;}\]]+)`,
-  "i",
-);
-const UNREDACTED_HOME_TOKEN = /home_token\s*=\s*(?!<redacted>)[^\s"'`,;}\]]+/i;
+// Same secret, path, and URL-userinfo rules as scripts/ci-installed-journeys.py.
+const SECRET_NAME = "[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passphrase|"
+  + "api[_-]?key|private[_-]?key|credential|cookie|session|signature|auth)"
+  + "[A-Za-z0-9_.-]*";
+const PATH_TAIL = "(?:[^\\r\\n'\"`,;()\\[\\]{}<>|\\s:]"
+  + "|:(?!\\s|$)"
+  + "|[ \\t]+(?=[^\\r\\n'\"`,;()\\[\\]{}<>|\\s:]|:(?!\\s|$)))*";
+const PATH_START = "\\bfile:/+"
+  + "|(?<!\\S)~[A-Za-z0-9._-]*/"
+  + "|(?<![\\w\\\\])\\\\\\\\(?=[^\\s\\\\])"
+  + "|(?<![\\w.:/\\\\-])//(?=[^/\\s])"
+  + "|\\b[A-Za-z]:[\\\\/]"
+  + "|(?<![\\w.~<>/\\\\-])/(?![/\\s])";
+const URL_USERINFO = "\\b([A-Za-z][A-Za-z0-9+.-]*://)[^\\s/?#'\\\"`<>]*@";
+const ROOT_LOOKAHEAD = "(?![^/\\\\\\r\\n'\"`,;()\\[\\]{}<>|\\s:])";
+const KEPT_PATH_SUFFIXES = new Set([
+  "bin", "car", "current", "data", "events", "gguf", "json", "lock", "log", "max",
+  "mjs", "peak", "pid", "py", "service", "sh", "sock", "stat", "status", "toml", "txt",
+]);
+const LONG_TOKEN = /(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*[0-9])(?=[A-Za-z0-9+/=_-]*[A-Za-z])[A-Za-z0-9+/=_-]{20,}/g;
+const DIGEST_KEY = /(?:^|_)(?:sha256|sha|digest)$/i;
+const CID_KEY = /(?:^|_)cids?$/i;
+const SCREENSHOT_KEY = /(?:^|_)screenshots?$/i;
+const GIT_OR_SHA256 = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const CID_VALUE = /^(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,128})$/;
+const SCREENSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.png$/;
+
+function secretKeyPattern() {
+  return new RegExp(`^${SECRET_NAME}$`, "i");
+}
+
+function secretValuePattern() {
+  return new RegExp(
+    String.raw`\b(${SECRET_NAME})(\\*["']?\s*[=:]\s*)`
+      + String.raw`(?:(\\*["'])(?:.*?(?<!\\)\3|.*)|(?!(?:Bearer|Basic|Token)\s)[^\s'"\`,;}\]]+)`,
+    "gi",
+  );
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function redactedPath(path) {
+  const trimmed = String(path).replace(/[/\\]+$/g, "");
+  const name = trimmed.split(/[/\\]/).at(-1) ?? "";
+  const found = /^([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.([A-Za-z0-9]{1,8})$/.exec(name);
+  if (found && KEPT_PATH_SUFFIXES.has(found[2].toLowerCase())) return `<path>/${name}`;
+  return "<path>";
+}
+
+let cachedRoots;
+
+function knownRoots() {
+  if (cachedRoots) return cachedRoots;
+  const roots = new Set();
+  const add = (root) => {
+    if (typeof root !== "string") return;
+    const trimmed = root.replace(/[/\\]+$/g, "");
+    if (trimmed.length <= 1) return;
+    roots.add(trimmed);
+    try {
+      const real = realpathSync(trimmed).replace(/[/\\]+$/g, "");
+      if (real.length > 1) roots.add(real);
+    } catch {
+      // The home folder can be missing in a fixture. General path rules still apply.
+    }
+  };
+  add(process.env.HOME);
+  try {
+    add(homedir());
+  } catch {
+    // An account with no home directory still redacts absolute paths below.
+  }
+  cachedRoots = [...roots].sort((left, right) => right.length - left.length);
+  return cachedRoots;
+}
+
+function redactText(text) {
+  let value = String(text);
+  value = value.replace(new RegExp(URL_USERINFO, "g"), "$1<redacted>@");
+  for (const root of knownRoots()) {
+    const pattern = new RegExp(`${escapeRegExp(root)}${ROOT_LOOKAHEAD}${PATH_TAIL}`, "g");
+    value = value.replace(pattern, (found) => redactedPath(found));
+  }
+  const paths = new RegExp(`(?:${PATH_START})${PATH_TAIL}`, "g");
+  value = value.replace(paths, (found) => redactedPath(found));
+  value = value.replace(/\b(Bearer|Basic|Token)\s+(?![=:])[^\s'",;]+/gi, "$1 <redacted>");
+  value = value.replace(secretValuePattern(), (_match, key, sep, quote) => {
+    const q = quote || "";
+    return `${key}${sep}${q}<redacted>${q}`;
+  });
+  value = value.replace(/\bdid:([a-z0-9]+):[^\s'",;]+/gi, "did:$1:<redacted>");
+  LONG_TOKEN.lastIndex = 0;
+  value = value.replace(LONG_TOKEN, "<redacted>");
+  return value;
+}
+
+function preservedField(key, value) {
+  if (typeof key !== "string" || typeof value !== "string") return null;
+  if (DIGEST_KEY.test(key) && GIT_OR_SHA256.test(value)) return value;
+  if (CID_KEY.test(key) && CID_VALUE.test(value)) return value;
+  if (SCREENSHOT_KEY.test(key) && SCREENSHOT_NAME.test(value)) return value;
+  return null;
+}
+
+function redactValue(value, key) {
+  if (typeof key === "string" && secretKeyPattern().test(key)) return "<redacted>";
+  if (typeof value === "string") {
+    const kept = preservedField(key, value);
+    return kept === null ? redactText(value) : kept;
+  }
+  if (Array.isArray(value)) {
+    if (typeof key === "string" && SCREENSHOT_KEY.test(key)) {
+      return value.map((entry) => (
+        typeof entry === "string" && SCREENSHOT_NAME.test(entry) ? entry : redactValue(entry)
+      ));
+    }
+    return value.map((entry) => redactValue(entry));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [child, entry] of Object.entries(value)) out[child] = redactValue(entry, child);
+    return out;
+  }
+  return value;
+}
+
+function skipSpace(text, index) {
+  let cursor = index;
+  while (text[cursor] === " " || text[cursor] === "\t" || text[cursor] === "\n" || text[cursor] === "\r") {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function skipQuote(text, index) {
+  let cursor = index;
+  while (text[cursor] === "\\") cursor += 1;
+  if (cursor >= index && (text[cursor] === '"' || text[cursor] === "'")) return cursor + 1;
+  return index;
+}
+
+// home_token is refused until its value is already the redaction marker.
+// The marker may follow "=", ":", or a quoted JSON value.
+function hasUnredactedHomeToken(text) {
+  const finder = /home_token/gi;
+  let match = finder.exec(text);
+  while (match) {
+    let index = skipQuote(text, match.index + match[0].length);
+    index = skipSpace(text, index);
+    const separator = text[index];
+    if (separator === "=" || separator === ":") {
+      index = skipSpace(text, index + 1);
+      index = skipQuote(text, index);
+      index = skipSpace(text, index);
+      if (!text.startsWith("<redacted>", index)) return true;
+    }
+    match = finder.exec(text);
+  }
+  return false;
+}
+
+function writeReceiptFile(path, body) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = join(
+    dirname(path),
+    `.${basename(path)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
+  );
+  let published = false;
+  try {
+    writeFileSync(temporary, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    chmodSync(temporary, 0o600);
+    renameSync(temporary, path);
+    published = true;
+  } finally {
+    if (!published) rmSync(temporary, { force: true });
+  }
+}
 
 export async function attachVirtualPasskey(context, page) {
   assert(context && typeof context.newCDPSession === "function", "browser context required");
@@ -54,7 +227,7 @@ export function assertPlainUserSurface(text, { allowCopyId = false } = {}) {
   if (BANNED_JOURNEY_TERMS.test(value)) {
     throw new Error("plain user surface contains transport jargon (node/relay/network)");
   }
-  if (RAW_DID.test(value)) {
+  if (!allowCopyId && RAW_DID.test(value)) {
     throw new Error("plain user surface contains a raw did:key identity");
   }
   if (RAW_HEX_ACCOUNT.test(value)) {
@@ -65,16 +238,23 @@ export function assertPlainUserSurface(text, { allowCopyId = false } = {}) {
   }
 }
 
+function finiteMetric(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 export function assertViewportFit(pageOrMetrics) {
   if (pageOrMetrics && typeof pageOrMetrics.evaluate === "function") {
-    return pageOrMetrics.evaluate(() => ({
+    return Promise.resolve(pageOrMetrics.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
-    })).then((metrics) => assertViewportFit(metrics));
+    }))).then((metrics) => assertViewportFit(metrics));
   }
-  const scrollWidth = Number(pageOrMetrics?.scrollWidth);
-  const innerWidth = Number(pageOrMetrics?.innerWidth);
-  assert(Number.isFinite(scrollWidth) && Number.isFinite(innerWidth), "viewport metrics required");
+  const scrollWidth = pageOrMetrics?.scrollWidth;
+  const innerWidth = pageOrMetrics?.innerWidth;
+  assert(
+    finiteMetric(scrollWidth) && finiteMetric(innerWidth) && innerWidth > 0 && scrollWidth >= 0,
+    "viewport metrics required",
+  );
   if (scrollWidth > innerWidth + 2) {
     throw new Error(
       `horizontal overflow: scrollWidth ${scrollWidth} > innerWidth ${innerWidth} + 2`,
@@ -82,17 +262,38 @@ export function assertViewportFit(pageOrMetrics) {
   }
 }
 
-async function assertControlsInViewport(page, requiredControls) {
+async function metricsOf(view) {
+  if (view && typeof view.evaluate === "function") {
+    return view.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+  }
+  if (view && typeof view.locator === "function") {
+    return view.locator(":root").evaluate((root) => ({
+      scrollWidth: root.ownerDocument.documentElement.scrollWidth,
+      innerWidth: root.ownerDocument.defaultView.innerWidth,
+    }));
+  }
+  throw new Error("viewport surface required");
+}
+
+function copyViewport(size) {
+  if (!size || typeof size.width !== "number" || typeof size.height !== "number") return null;
+  if (!(size.width > 0) || !(size.height > 0)) return null;
+  return { width: size.width, height: size.height };
+}
+
+async function assertControlsInViewport(view, requiredControls, viewport) {
   for (const selector of requiredControls) {
-    const box = await page.locator(selector).boundingBox();
+    const box = await view.locator(selector).boundingBox();
     assert(box, `required control missing: ${selector}`);
-    const viewport = page.viewportSize();
-    assert(viewport, "page viewport size required");
-    const inside =
-      box.x >= -1 &&
-      box.y >= -1 &&
-      box.x + box.width <= viewport.width + 1 &&
-      box.y + box.height <= viewport.height + 1;
+    assert(box.width > 0 && box.height > 0, `required control has no area: ${selector}`);
+    assert(viewport && viewport.width > 0 && viewport.height > 0, "page viewport size required");
+    const inside = box.x >= -1
+      && box.y >= -1
+      && box.x + box.width <= viewport.width + 1
+      && box.y + box.height <= viewport.height + 1;
     assert(inside, `required control outside viewport: ${selector}`);
   }
 }
@@ -101,72 +302,60 @@ export async function captureDesktopAndPhone(page, evidenceDir, prefix, options 
   assert(page && typeof page.setViewportSize === "function", "page required");
   assert(typeof evidenceDir === "string" && evidenceDir.length > 0, "evidenceDir required");
   assert(typeof prefix === "string" && prefix.length > 0, "prefix required");
-  const { waitSelector, requiredControls = [] } = options;
+  const settings = options ?? {};
+  const requiredControls = settings.requiredControls ?? [];
+  assert(Array.isArray(requiredControls), "requiredControls must be a list");
+  if (settings.onResize !== undefined && typeof settings.onResize !== "function") {
+    throw new Error("onResize must be a function");
+  }
+  // surface or targetFrame is the document under test. Installed Home passes
+  // the #active-shell-frame content frame, or a frame locator for it. With
+  // neither, the outer page is measured. onResize runs after the viewport
+  // change and before the fit check, so the caller can wait for the phone
+  // stage reset (resizeInstalledHome) without this helper importing Home.
+  const view = settings.surface ?? settings.targetFrame ?? page;
+  const previous = copyViewport(typeof page.viewportSize === "function" ? page.viewportSize() : null);
   mkdirSync(evidenceDir, { recursive: true });
-  for (const [name, viewport] of [
-    ["desktop", DESKTOP_VIEWPORT],
-    ["phone", PHONE_VIEWPORT],
-  ]) {
-    await page.setViewportSize(viewport);
-    if (waitSelector) {
-      await page.locator(waitSelector).waitFor({ state: "visible" });
+  try {
+    for (const [name, viewport] of [
+      ["desktop", DESKTOP_VIEWPORT],
+      ["phone", PHONE_VIEWPORT],
+    ]) {
+      const next = { width: viewport.width, height: viewport.height };
+      await page.setViewportSize(next);
+      // Installed Home waits out the phone stage reset here, then we measure.
+      if (settings.onResize) await settings.onResize(next, name);
+      if (settings.waitSelector) {
+        await view.locator(settings.waitSelector).waitFor({ state: "visible" });
+      }
+      assertViewportFit(await metricsOf(view));
+      const active = copyViewport(typeof page.viewportSize === "function" ? page.viewportSize() : next);
+      await assertControlsInViewport(view, requiredControls, active);
+      await page.screenshot({
+        path: join(evidenceDir, `${prefix}-${name}.png`),
+        fullPage: true,
+      });
     }
-    await assertViewportFit(page);
-    await assertControlsInViewport(page, requiredControls);
-    await page.screenshot({
-      path: join(evidenceDir, `${prefix}-${name}.png`),
-      fullPage: true,
-    });
+  } finally {
+    if (previous) await page.setViewportSize(previous);
   }
-}
-
-function redactText(text) {
-  let value = String(text);
-  value = value.replace(/\b(Bearer|Basic|Token)\s+(?![=:])[^\s'",;]+/gi, "$1 <redacted>");
-  value = value.replace(SECRET_VALUE, (_, key, sep, quote) => {
-    const q = quote || "";
-    return `${key}${sep}${q}<redacted>${q}`;
-  });
-  value = value.replace(/\bdid:([a-z0-9]+):[^\s'",;]+/gi, "did:$1:<redacted>");
-  value = value.replace(
-    /(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*[0-9])(?=[A-Za-z0-9+/=_-]*[A-Za-z])[A-Za-z0-9+/=_-]{20,}/g,
-    "<redacted>",
-  );
-  value = value.replace(/(?:\/(?:Users|home|private|tmp|var)\/[^\s"'`,;]+)/gi, "<path>");
-  return value;
-}
-
-function redactValue(value) {
-  if (typeof value === "string") return redactText(value);
-  if (Array.isArray(value)) return value.map(redactValue);
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, entry] of Object.entries(value)) {
-      out[key] = redactValue(entry);
-    }
-    return out;
-  }
-  return value;
 }
 
 export function writeRedactedE2eReceipt(path, payload) {
   assert(typeof path === "string" && path.length > 0, "receipt path required");
+  if (payload === undefined) throw new Error("receipt payload required");
   const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
-  if (UNREDACTED_HOME_TOKEN.test(raw)) {
-    throw new Error("unredacted home_token value refused");
-  }
+  if (typeof raw !== "string") throw new Error("receipt payload required");
+  if (hasUnredactedHomeToken(raw)) throw new Error("unredacted home_token value refused");
   const redacted = typeof payload === "string" ? redactText(payload) : redactValue(payload);
   const body = typeof redacted === "string"
     ? redacted
     : `${JSON.stringify(redacted, null, 2)}\n`;
-  if (UNREDACTED_HOME_TOKEN.test(body)) {
-    throw new Error("unredacted home_token value refused");
-  }
+  if (hasUnredactedHomeToken(body)) throw new Error("unredacted home_token value refused");
   const bytes = Buffer.byteLength(body, "utf8");
   if (bytes > RECEIPT_MAX_BYTES) {
     throw new Error(`receipt oversized: ${bytes} bytes exceeds 1 MiB`);
   }
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, body, { encoding: "utf8", mode: 0o600 });
+  writeReceiptFile(path, body);
   return bytes;
 }

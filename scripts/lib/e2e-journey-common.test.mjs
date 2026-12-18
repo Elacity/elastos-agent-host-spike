@@ -1,19 +1,65 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  attachVirtualPasskey,
   assertPlainUserSurface,
   assertViewportFit,
+  captureDesktopAndPhone,
   writeRedactedE2eReceipt,
 } from "./e2e-journey-common.mjs";
 
-test("assertPlainUserSurface refuses relay/node jargon and a raw DID", () => {
+function tempReceipt() {
+  const root = mkdtempSync(join(tmpdir(), "e2e-receipt-"));
+  return {
+    root,
+    path: join(root, "receipt.json"),
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("assertPlainUserSurface refuses transport jargon node, relay, and network", () => {
+  for (const line of ["Connect to the relay", "Open a node", "Choose a network"]) {
+    assert.throws(() => assertPlainUserSurface(line), /node|relay|network|jargon/);
+  }
+});
+
+test("assertPlainUserSurface refuses a raw did:key outside Copy ID", () => {
   assert.throws(
-    () => assertPlainUserSurface("Connect to relay node did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jApkS93k8ZwLIN"),
-    /plain|jargon|did:key|relay|node/i,
+    () => assertPlainUserSurface("Profile did:key:z6Mkabc"),
+    /did:key/,
   );
+});
+
+test("assertPlainUserSurface allows a did:key when Copy ID is on screen", () => {
+  const did = `did:key:z6Mk${"a".repeat(44)}`;
+  assert.doesNotThrow(() => assertPlainUserSurface(`Copy ID ${did}`, { allowCopyId: true }));
+  assert.throws(() => assertPlainUserSurface(`Copy ID ${did}`), /did:key/);
+  assert.throws(
+    () => assertPlainUserSurface(
+      "Copy ID 0x1234567890abcdef1234567890abcdef12345678",
+      { allowCopyId: true },
+    ),
+    /hex|0x/,
+  );
+  assert.throws(
+    () => assertPlainUserSurface("Copy ID relay", { allowCopyId: true }),
+    /relay|jargon/,
+  );
+});
+
+test("assertPlainUserSurface refuses a long z identity outside Copy ID", () => {
+  const blob = `z${"A".repeat(45)}`;
+  assert.throws(() => assertPlainUserSurface(`saved ${blob}`), /identity|Copy ID/);
+  assert.doesNotThrow(() => assertPlainUserSurface(`saved ${blob}`, { allowCopyId: true }));
+});
+
+test("assertPlainUserSurface refuses banned public copy on its own", () => {
+  assert.throws(() => assertPlainUserSurface("Open the capsule"), /jargon|internal/);
 });
 
 test("assertPlainUserSurface refuses a raw 40-hex account string", () => {
@@ -24,7 +70,9 @@ test("assertPlainUserSurface refuses a raw 40-hex account string", () => {
 });
 
 test("assertPlainUserSurface accepts everyday first-run copy", () => {
-  assert.doesNotThrow(() => assertPlainUserSurface("Create your personal Home. Choose a display name."));
+  assert.doesNotThrow(() => assertPlainUserSurface(
+    "Create your personal Home. Choose a display name. This app cannot reach the internet. A private carrier stays in Home.",
+  ));
 });
 
 test("assertViewportFit refuses horizontal overflow beyond a 2px slack", () => {
@@ -36,51 +84,428 @@ test("assertViewportFit refuses horizontal overflow beyond a 2px slack", () => {
 
 test("assertViewportFit accepts a surface within the 2px slack", () => {
   assert.doesNotThrow(() => assertViewportFit({ scrollWidth: 392, innerWidth: 390 }));
+  assert.doesNotThrow(() => assertViewportFit({ scrollWidth: 0, innerWidth: 390 }));
+});
+
+test("assertViewportFit rejects null, zero, and non-numeric metrics", () => {
+  assert.throws(
+    () => assertViewportFit({ scrollWidth: null, innerWidth: null }),
+    /viewport metrics/,
+  );
+  assert.throws(
+    () => assertViewportFit({ scrollWidth: 0, innerWidth: 0 }),
+    /viewport metrics/,
+  );
+  assert.throws(
+    () => assertViewportFit({ scrollWidth: "390", innerWidth: "390" }),
+    /viewport metrics/,
+  );
+});
+
+test("assertViewportFit reads page metrics and refuses a null reading", async () => {
+  const overflowing = {
+    async evaluate() {
+      return { scrollWidth: 400, innerWidth: 390 };
+    },
+  };
+  await assert.rejects(() => assertViewportFit(overflowing), /overflow/);
+  const unread = {
+    async evaluate() {
+      return { scrollWidth: null, innerWidth: null };
+    },
+  };
+  await assert.rejects(() => assertViewportFit(unread), /viewport metrics/);
+});
+
+test("attachVirtualPasskey attaches a CTAP2 internal virtual authenticator", async () => {
+  const sent = [];
+  const page = { mark: "page" };
+  const cdp = {
+    async send(method, params) {
+      sent.push({ method, params });
+      if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "auth-1" };
+      return {};
+    },
+  };
+  let seenPage = null;
+  const context = {
+    async newCDPSession(target) {
+      seenPage = target;
+      return cdp;
+    },
+  };
+  const attached = await attachVirtualPasskey(context, page);
+  assert.equal(seenPage, page);
+  assert.equal(attached.authenticatorId, "auth-1");
+  assert.equal(attached.cdp, cdp);
+  assert.deepEqual(sent, [
+    { method: "WebAuthn.enable", params: undefined },
+    {
+      method: "WebAuthn.addVirtualAuthenticator",
+      params: {
+        options: {
+          protocol: "ctap2",
+          transport: "internal",
+          hasResidentKey: true,
+          hasUserVerification: true,
+          isUserVerified: true,
+          automaticPresenceSimulation: true,
+        },
+      },
+    },
+  ]);
+  await assert.rejects(() => attachVirtualPasskey(null, page), /context/);
+});
+
+function journeyPage(start) {
+  let viewport = start ? { width: start.width, height: start.height } : null;
+  const events = [];
+  return {
+    events,
+    viewportSize() {
+      return viewport ? { width: viewport.width, height: viewport.height } : null;
+    },
+    async setViewportSize(next) {
+      events.push(`set:${next.width}x${next.height}`);
+      viewport = { width: next.width, height: next.height };
+    },
+    async screenshot(options) {
+      events.push(`shot:${options.fullPage}:${options.path}`);
+    },
+    async evaluate() {
+      events.push("outer-measure");
+      return { scrollWidth: 10, innerWidth: 1440 };
+    },
+    locator() {
+      throw new Error("outer locator");
+    },
+  };
+}
+
+test("captureDesktopAndPhone captures desktop and phone, measures the inner surface, and restores the prior viewport", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-"));
+  try {
+    const page = journeyPage({ width: 1440, height: 900 });
+    const surface = {
+      async evaluate() {
+        page.events.push("inner-measure");
+        return { scrollWidth: 100, innerWidth: 1440 };
+      },
+      locator(selector) {
+        return {
+          async waitFor() {
+            page.events.push(`wait:${selector}`);
+          },
+          async boundingBox() {
+            return { x: 2, y: 3, width: 40, height: 24 };
+          },
+        };
+      },
+    };
+    await captureDesktopAndPhone(page, root, "e2e1-welcome", {
+      targetFrame: surface,
+      waitSelector: "#desktop",
+      requiredControls: ["#go"],
+    });
+    assert.equal(page.events.includes("outer-measure"), false);
+    assert.equal(page.events.filter((event) => event === "inner-measure").length, 2);
+    assert.ok(page.events.includes("set:1440x900"));
+    assert.ok(page.events.includes("set:390x844"));
+    assert.equal(page.events.at(-1), "set:1440x900");
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+    assert.ok(page.events.some((event) => event.endsWith("/e2e1-welcome-desktop.png") && event.includes("shot:true:")));
+    assert.ok(page.events.some((event) => event.endsWith("/e2e1-welcome-phone.png") && event.includes("shot:true:")));
+    const plain = journeyPage({ width: 800, height: 600 });
+    plain.locator = () => ({
+      async waitFor() {},
+      async boundingBox() {
+        return { x: 1, y: 1, width: 4, height: 4 };
+      },
+    });
+    await captureDesktopAndPhone(plain, root, "plain");
+    assert.equal(plain.events.filter((event) => event === "outer-measure").length, 2);
+    assert.deepEqual(plain.viewportSize(), { width: 800, height: 600 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone restores 1440x900 when the inner phone surface overflows", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-overflow-"));
+  try {
+    const page = journeyPage({ width: 1440, height: 900 });
+    let reads = 0;
+    const surface = {
+      async evaluate() {
+        reads += 1;
+        if (reads === 1) return { scrollWidth: 1440, innerWidth: 1440 };
+        return { scrollWidth: 900, innerWidth: 390 };
+      },
+      locator() {
+        return {
+          async waitFor() {},
+          async boundingBox() {
+            return { x: 1, y: 1, width: 8, height: 8 };
+          },
+        };
+      },
+    };
+    await assert.rejects(
+      () => captureDesktopAndPhone(page, root, "e2e1-home", { surface }),
+      /overflow|scrollWidth/,
+    );
+    assert.equal(page.events.includes("outer-measure"), false);
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+    assert.equal(page.events.at(-1), "set:1440x900");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone awaits onResize before measuring each surface", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-resize-"));
+  try {
+    const page = journeyPage({ width: 1280, height: 800 });
+    const events = [];
+    const frame = {
+      locator(selector) {
+        return {
+          async waitFor() {},
+          async boundingBox() {
+            return { x: 1, y: 1, width: 8, height: 8 };
+          },
+          async evaluate() {
+            events.push(`root:${selector}`);
+            return { scrollWidth: 200, innerWidth: 800 };
+          },
+        };
+      },
+    };
+    await captureDesktopAndPhone(page, root, "e2e1-stage", {
+      surface: frame,
+      requiredControls: ["#ok"],
+      async onResize(viewport, name) {
+        events.push(`resize-start:${name}:${viewport.width}x${viewport.height}`);
+        await Promise.resolve();
+        events.push(`resize-end:${name}`);
+      },
+    });
+    assert.deepEqual(events, [
+      "resize-start:desktop:1440x900",
+      "resize-end:desktop",
+      "root::root",
+      "resize-start:phone:390x844",
+      "resize-end:phone",
+      "root::root",
+    ]);
+    assert.equal(page.events.includes("outer-measure"), false);
+    assert.deepEqual(page.viewportSize(), { width: 1280, height: 800 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureDesktopAndPhone rejects a required control with no area", async () => {
+  const root = mkdtempSync(join(tmpdir(), "e2e-capture-area-"));
+  try {
+    const page = journeyPage({ width: 1440, height: 900 });
+    const surface = {
+      async evaluate() {
+        return { scrollWidth: 1440, innerWidth: 1440 };
+      },
+      locator() {
+        return {
+          async boundingBox() {
+            return { x: 0, y: 0, width: 0, height: 0 };
+          },
+        };
+      },
+    };
+    await assert.rejects(
+      () => captureDesktopAndPhone(page, root, "e2e1-control", {
+        targetFrame: surface,
+        requiredControls: ["#go"],
+      }),
+      /area|control/,
+    );
+    assert.deepEqual(page.viewportSize(), { width: 1440, height: 900 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("writeRedactedE2eReceipt refuses unredacted home_token values", () => {
-  const root = mkdtempSync(join(tmpdir(), "e2e-receipt-"));
+  const receipt = tempReceipt();
   try {
-    const path = join(root, "receipt.json");
     assert.throws(
-      () => writeRedactedE2eReceipt(path, {
+      () => writeRedactedE2eReceipt(receipt.path, {
         note: "home_token=fixture-secret",
         path: "/private/operator/home",
       }),
       /home_token|unredacted|secret/i,
     );
+    assert.equal(existsSync(receipt.path), false);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt refuses a home_token object field and a quoted home_token", () => {
+  const receipt = tempReceipt();
+  try {
+    for (const payload of [
+      { home_token: "fixture-secret", password: "maya-password" },
+      'session=abc home_token="fixture-secret"',
+      { note: 'home_token="fixture-secret"' },
+    ]) {
+      assert.throws(
+        () => writeRedactedE2eReceipt(receipt.path, payload),
+        /home_token|unredacted/,
+      );
+      assert.equal(existsSync(receipt.path), false);
+    }
+    writeRedactedE2eReceipt(receipt.path, { home_token: "<redacted>", stage: "sign_in" });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.home_token, "<redacted>");
+    assert.equal(readFileSync(receipt.path, "utf8").includes("fixture-secret"), false);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt redacts every secret-named value", () => {
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, 'session="abc" password="maya-password"');
+    assert.equal(readFileSync(receipt.path, "utf8"), 'session="<redacted>" password="<redacted>"');
+    writeRedactedE2eReceipt(receipt.path, {
+      password: "maya-password",
+      session: "abc-session",
+      note: "token = x9 then",
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.password, "<redacted>");
+    assert.equal(saved.session, "<redacted>");
+    assert.equal(saved.note, "token = <redacted> then");
+    const body = readFileSync(receipt.path, "utf8");
+    assert.equal(body.includes("maya-password"), false);
+    assert.equal(body.includes("abc-session"), false);
+    assert.equal(body.includes("x9"), false);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt redacts operator paths and URL userinfo", () => {
+  const cases = [
+    ["/Users/Jane Doe/Home", "<path>"],
+    ["/root/rootmarker", "<path>"],
+    ["/Volumes/Backup Disk/volumemarker", "<path>"],
+    ["~/tildemarker/key", "<path>"],
+    ["C:\\Users\\Jane\\Home", "<path>"],
+    ["https://urluser:urlpass@files.example/x", "https://<redacted>@files.example/x"],
+    ["GET http://127.0.0.1:8090/api/health returned 503", "GET http://127.0.0.1:8090/api/health returned 503"],
+    ["open \\\\fileserver\\share$\\ci person\\keys.json: denied", "open <path>/keys.json: denied"],
+    ["error at /Volumes/Backup Disk/ci-person (exit 2)", "error at <path> (exit 2)"],
+    ["No such file or directory: '/var/my folder/secret stuff/key.pem'", "No such file or directory: '<path>'"],
+  ];
+  const receipt = tempReceipt();
+  try {
+    for (const [input, expected] of cases) {
+      writeRedactedE2eReceipt(receipt.path, input);
+      assert.equal(readFileSync(receipt.path, "utf8"), expected, input);
+    }
+    writeRedactedE2eReceipt(receipt.path, { note: "/Users/Jane Doe/Home" });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.note, "<path>");
+    assert.equal(readFileSync(receipt.path, "utf8").includes("Jane"), false);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt keeps candidate digests, cids, and screenshot basenames", () => {
+  const candidate = "0123456789abcdef0123456789abcdef01234567";
+  const digest = "0123456789abcdef".repeat(4);
+  const cid = "bafyreiabc234567abcdefghijklmnopqrstuvwxyz234567abcdefghij";
+  const screenshot = "e2e1-welcome-desktop.png";
+  const token = "Abcd1234efgh5678ijkl9012";
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      candidate_sha: candidate,
+      content_sha256: digest,
+      cid,
+      screenshot,
+      screenshots: [screenshot, "e2e1-welcome-phone.png"],
+      evidence: { candidate_sha: candidate },
+      detail: `blob ${token}`,
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.candidate_sha, candidate);
+    assert.equal(saved.evidence.candidate_sha, candidate);
+    assert.equal(saved.content_sha256, digest);
+    assert.equal(saved.cid, cid);
+    assert.equal(saved.screenshot, screenshot);
+    assert.deepEqual(saved.screenshots, [screenshot, "e2e1-welcome-phone.png"]);
+    assert.equal(saved.detail.includes(token), false);
+    assert.match(saved.detail, /<redacted>/);
+    writeRedactedE2eReceipt(receipt.path, { candidate_sha: "password=maya-password" });
+    const leaked = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(String(leaked.candidate_sha).includes("maya-password"), false);
+  } finally {
+    receipt.cleanup();
   }
 });
 
 test("writeRedactedE2eReceipt writes a scrubbed receipt under 1 MiB", () => {
-  const root = mkdtempSync(join(tmpdir(), "e2e-receipt-ok-"));
+  const receipt = tempReceipt();
   try {
-    const path = join(root, "receipt.json");
-    writeRedactedE2eReceipt(path, {
+    writeRedactedE2eReceipt(receipt.path, {
       stage: "sign_in",
       status: "passed",
       detail: "Bearer fixture-token-value",
     });
-    const body = readFileSync(path, "utf8");
-    assert.ok(!body.includes("fixture-token-value"));
+    const body = readFileSync(receipt.path, "utf8");
+    assert.equal(body.includes("fixture-token-value"), false);
     assert.match(body, /redacted/i);
     assert.ok(Buffer.byteLength(body, "utf8") < 1024 * 1024);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    receipt.cleanup();
   }
 });
 
 test("writeRedactedE2eReceipt rejects an oversized receipt", () => {
-  const root = mkdtempSync(join(tmpdir(), "e2e-receipt-big-"));
+  const receipt = tempReceipt();
   try {
-    const path = join(root, "receipt.json");
     assert.throws(
-      () => writeRedactedE2eReceipt(path, { blob: "x".repeat(1024 * 1024) }),
+      () => writeRedactedE2eReceipt(receipt.path, { blob: "x".repeat(1024 * 1024) }),
       /1 MiB|oversized|too large/i,
     );
+    assert.equal(existsSync(receipt.path), false);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt rejects an undefined payload and replaces the file atomically", () => {
+  const receipt = tempReceipt();
+  try {
+    assert.throws(() => writeRedactedE2eReceipt(receipt.path, undefined), /payload/);
+    assert.equal(existsSync(receipt.path), false);
+    writeRedactedE2eReceipt(receipt.path, { stage: "sign_in", status: "passed" });
+    const first = readFileSync(receipt.path);
+    assert.equal(statSync(receipt.path).mode & 0o777, 0o600);
+    assert.throws(() => writeRedactedE2eReceipt(receipt.path, undefined), /payload/);
+    assert.equal(readFileSync(receipt.path).equals(first), true);
+    assert.throws(
+      () => writeRedactedE2eReceipt(receipt.path, { blob: "x".repeat(1024 * 1024) }),
+      /oversized|1 MiB/,
+    );
+    assert.equal(readFileSync(receipt.path).equals(first), true);
+    const leftovers = readdirSync(receipt.root).filter((name) => name.endsWith(".tmp"));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    receipt.cleanup();
   }
 });

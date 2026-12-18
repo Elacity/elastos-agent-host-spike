@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { readFileSync } from "node:fs";
+import { BANNED_PUBLIC_COPY as bannedPublicCopy } from "./lib/banned-public-copy.mjs";
 import { assertCommunityRecoveryCopy } from "./lib/community-recovery-copy.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -18,8 +19,6 @@ const surfaces = [
   "wallet",
   "browser",
 ];
-const bannedPublicCopy = /\b(runtime mirror|permissioned runtime|projection|schema|derived facts?|runtime facts?|capsules?|providers?|capabilit(?:y|ies)|affordances?|authority boundary|provider boundary|gate preview|runtime-owned|host-loaded|structured home intents?|provider operation|launch token|hostcall)\b/i;
-
 function read(path) {
   return readFileSync(new URL(path, root), "utf8");
 }
