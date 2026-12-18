@@ -8138,8 +8138,6 @@ pub fn commit_recovered_root_reassignment(
             stored.principal_id != protection.principal_id
                 || stored.localhost_root != protection.localhost_root
         });
-        attach_recovery_archive(data_dir, &mut protection, &kit)?;
-        state.principal_root_protections.push(protection);
         state.sessions.push(StoredAuthSession {
             grant: replacement_grant,
             revoked_at: None,
@@ -8150,6 +8148,8 @@ pub fn commit_recovered_root_reassignment(
             RecoveryReassignmentTestFault::AuditChainRejection,
         )?;
         push_audit_event(data_dir, state, signed_audit_event)?;
+        attach_recovery_archive(data_dir, &mut protection, &kit)?;
+        state.principal_root_protections.push(protection);
         Ok(record)
     })
 }
@@ -14283,14 +14283,7 @@ pub(crate) mod tests {
         let recovered_root = reassignment.recovered_localhost_root.clone();
         let protection = serde_json::to_value(&reassignment.protection).unwrap();
         let audit = serde_json::to_value(&reassignment.signed_audit_event).unwrap();
-        let admin = upsert_principal_for_binding_as_role(
-            data_dir.path(),
-            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-            "person:local:home-admin".to_string(),
-            RuntimePrincipalRole::Admin,
-            10,
-        )
-        .unwrap();
+        let admin = import_admin(data_dir.path());
         let kit = serde_json::to_value(&reassignment.kit).unwrap();
         let before = load_auth_state(data_dir.path()).unwrap();
         let device_key_path = elastos_identity::device_key_path(data_dir.path());
@@ -14498,26 +14491,41 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn fresh_import_home(dir: &Path) -> (RecoveredRootReassignment, PrincipalRecord) {
+        let (reassignment, current, _) = recovered_root_reassignment_fixture(dir);
+        // Keep the imported Kit, but start the destination without local custody.
+        mutate_auth_state_for_test(dir, |s| s.principal_root_protections.clear());
+        crate::HomeKeyVault::lock(dir);
+        let path = recovery_archive_key_path(dir).unwrap();
+        std::fs::remove_file(path.with_extension("key.enc")).unwrap();
+        import_admin(dir);
+        (reassignment, current)
+    }
+
+    #[cfg(unix)]
+    fn import_admin(dir: &Path) -> PrincipalRecord {
+        upsert_principal_for_binding_as_role(
+            dir,
+            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
+            "person:local:home-admin".to_string(),
+            RuntimePrincipalRole::Admin,
+            10,
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn recovered_root_reassignment_refused_at_commit_leaves_no_archive_key() {
         for case in ["importer-revoked", "audit-rejected"] {
             let data_dir = tempfile::tempdir().unwrap();
-            let (reassignment, current, _) = recovered_root_reassignment_fixture(data_dir.path());
-            upsert_principal_for_binding_as_role(
-                data_dir.path(),
-                passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-                "person:local:home-admin".to_string(),
-                RuntimePrincipalRole::Admin,
-                10,
-            )
-            .unwrap();
+            let (reassignment, current) = fresh_import_home(data_dir.path());
             match case {
                 // Revoked after the route's pre-check, before the commit.
                 "importer-revoked" => {
                     revoke_passkey_binding(data_dir.path(), &current.proof_binding_id, now_ts())
                         .unwrap();
                 }
-                // Refused after the archive was sealed inside the commit.
                 "audit-rejected" => inject_recovery_reassignment_test_fault(
                     data_dir.path(),
                     RecoveryReassignmentTestFault::AuditChainRejection,
@@ -14532,6 +14540,7 @@ pub(crate) mod tests {
             commit_recovered_root_reassignment(data_dir.path(), reassignment).unwrap_err();
 
             assert!(!key_path.exists(), "{case}");
+            assert!(!key_path.with_extension("key.enc").exists(), "{case}");
             assert_eq!(std::fs::read(&auth_path).unwrap(), before, "{case}");
         }
     }
@@ -14540,15 +14549,7 @@ pub(crate) mod tests {
     #[test]
     fn recovered_root_reassignment_keeps_archive_key_once_auth_state_is_written() {
         let data_dir = tempfile::tempdir().unwrap();
-        let (reassignment, _, _) = recovered_root_reassignment_fixture(data_dir.path());
-        upsert_principal_for_binding_as_role(
-            data_dir.path(),
-            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-            "person:local:home-admin".to_string(),
-            RuntimePrincipalRole::Admin,
-            10,
-        )
-        .unwrap();
+        let (reassignment, _) = fresh_import_home(data_dir.path());
         let principal_id = reassignment.recovered_principal_id.clone();
         let localhost_root = reassignment.recovered_localhost_root.clone();
         let key_path = recovery_archive_key_path(data_dir.path()).unwrap();
@@ -21370,14 +21371,7 @@ pub(crate) mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let (reassignment, _, _) = recovered_root_reassignment_fixture(data_dir.path());
         insert_test_agent(data_dir.path());
-        upsert_principal_for_binding_as_role(
-            data_dir.path(),
-            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-            "person:local:home-admin".to_string(),
-            RuntimePrincipalRole::Admin,
-            10,
-        )
-        .expect("account upsert of a person succeeds");
+        import_admin(data_dir.path());
         commit_recovered_root_reassignment(data_dir.path(), reassignment)
             .expect("recovered root reassignment of a person succeeds");
     }

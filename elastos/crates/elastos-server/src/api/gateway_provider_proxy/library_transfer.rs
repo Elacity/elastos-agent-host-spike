@@ -156,7 +156,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload(
         None
     };
     if completed {
-        crate::library::library_event_notifier().notify_waiters();
+        crate::library::notify_library_events();
     }
     if let Err(err) = append_provider_effect_audit(
         &state.data_dir,
@@ -520,7 +520,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_finish(
     };
     if completed {
         let _ = remove_library_upload_session(&state.data_dir, &upload_id);
-        crate::library::library_event_notifier().notify_waiters();
+        crate::library::notify_library_events();
     }
     if let Err(err) = append_provider_effect_audit(
         &state.data_dir,
@@ -1226,14 +1226,18 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
         principal_id: context.principal_id().to_string(),
         cursor: String::new(),
         initialized: false,
+        changes: crate::library::subscribe_library_events(),
         wait_before_poll: false,
     };
     let stream = futures_lite::stream::unfold(stream_state, |mut stream_state| async move {
         if stream_state.wait_before_poll {
-            crate::library::library_event_notifier().notified().await;
+            stream_state.changes.changed().await.ok()?;
             stream_state.wait_before_poll = false;
         }
         loop {
+            // Consume only changes that preceded this read. A wake during the
+            // request or between SSE frames stays pending for this subscriber.
+            stream_state.changes.borrow_and_update();
             match library_events_since_cursor(
                 &stream_state.registry,
                 &stream_state.data_dir,
@@ -1267,7 +1271,7 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
                     return Some((Ok::<SseEvent, Infallible>(event), stream_state));
                 }
             }
-            crate::library::library_event_notifier().notified().await;
+            stream_state.changes.changed().await.ok()?;
         }
     });
 
@@ -1296,6 +1300,7 @@ struct LibraryEventsStreamState {
     principal_id: String,
     cursor: String,
     initialized: bool,
+    changes: tokio::sync::watch::Receiver<u64>,
     wait_before_poll: bool,
 }
 

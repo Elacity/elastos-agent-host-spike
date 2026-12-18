@@ -98,10 +98,17 @@ pub(crate) const RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE: &str =
 pub(crate) const RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE: &str =
     "Runtime custody viewer operations require the verified viewer gateway route";
 
-static LIBRARY_EVENT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+fn library_event_generation() -> &'static tokio::sync::watch::Sender<u64> {
+    static EVENTS: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+    EVENTS.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
 
-pub(crate) fn library_event_notifier() -> &'static tokio::sync::Notify {
-    LIBRARY_EVENT_NOTIFY.get_or_init(tokio::sync::Notify::new)
+pub(crate) fn subscribe_library_events() -> tokio::sync::watch::Receiver<u64> {
+    library_event_generation().subscribe()
+}
+
+pub(crate) fn notify_library_events() {
+    library_event_generation().send_modify(|generation| *generation = generation.wrapping_add(1));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10363,7 +10370,7 @@ fn append_library_event_in_context(
         events.drain(0..keep_from);
     }
     write_library_events_with_root_in_context(data_dir, context, &events)?;
-    library_event_notifier().notify_waiters();
+    notify_library_events();
     Ok(event)
 }
 
@@ -13582,13 +13589,17 @@ pub(crate) mod publish_tests {
 
     #[cfg(unix)]
     async fn home(principal: &'static str) -> Home {
+        home_in(tempfile::tempdir().unwrap(), principal).await
+    }
+
+    #[cfg(unix)]
+    async fn home_in(dir: tempfile::TempDir, principal: &'static str) -> Home {
         let registry = Arc::new(ProviderRegistry::new());
         let content = Arc::new(RecordingContent::default());
         registry
             .register_sub_provider("content", content.clone())
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let root = crate::auth::principal_localhost_root(principal);
         crate::auth::store_test_human_principal(dir.path(), principal);
         crate::auth::store_test_principal_root_protection_for(dir.path(), principal, &root);
@@ -13713,6 +13724,40 @@ pub(crate) mod publish_tests {
         assert_eq!(trash["status"], "error", "{trash}");
         assert_eq!(trash["message"], "home_locked", "{trash}");
         assert!(home.path(path).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_run_startup_rebuilds_published_cids() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        crate::HomeKeyVault::ensure_first_run(temp.path())?;
+        let home = home_in(temp, "person:local:publisher").await;
+        let dir = home.dir.path();
+        crate::collaboration_discovery_runtime::tests::fixture_passkey_proof_binding(
+            dir,
+            home.principal,
+            "publisher",
+        );
+        home.write("Documents/notes.txt", b"published").await;
+        let published = home.publish("Documents/notes.txt").await;
+        let cid = published["data"]["cid"].as_str().unwrap();
+        fs::remove_file(published_index_path(dir))?;
+        crate::HomeKeyVault::lock(dir);
+        assert!(!crate::auth::reads::archive_requires_passphrase(dir)?);
+
+        let path = dir.to_owned();
+        let (done, ready) = std::sync::mpsc::channel();
+        let scan = std::thread::spawn(move || {
+            reconcile_published_cids(&path);
+            done.send(()).unwrap();
+        });
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first-run startup hung while opening a published record");
+        scan.join().unwrap();
+        assert!(cid_is_published_here(dir, cid));
+        crate::HomeKeyVault::lock(dir);
         Ok(())
     }
 

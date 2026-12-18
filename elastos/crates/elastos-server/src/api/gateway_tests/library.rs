@@ -23469,40 +23469,36 @@ async fn locked_library_events_wait_instead_of_spinning() {
         .header("x-elastos-home-token", token)
         .body(Body::empty())
         .unwrap();
-    let reader = tokio::spawn(async move {
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            axum::body::to_bytes(response.into_body(), 256 * 1024),
-        )
-        .await;
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while calls.load(Ordering::SeqCst) < 1 {
-        assert!(
-            Instant::now() < deadline,
-            "library events never asked the object provider"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    use futures_lite::StreamExt;
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("home_locked"));
+    // Wake once while the consumer is paused between SSE frames.
+    let before = calls.load(Ordering::SeqCst);
+    crate::library::notify_library_events();
+    tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("missed the single wake between frames")
+        .unwrap()
+        .unwrap();
+    assert!(calls.load(Ordering::SeqCst) > before);
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        while stream.next().await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let samples = times.lock().unwrap().clone();
     let burst = samples.windows(8).any(|window| {
         window.last().unwrap().saturating_duration_since(window[0]) < Duration::from_millis(2)
     });
     assert!(!burst, "locked library events spun {} times", samples.len());
-    let before = calls.load(Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while calls.load(Ordering::SeqCst) <= before {
-        crate::library::library_event_notifier().notify_waiters();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            Instant::now() < deadline,
-            "library events did not resume after a wake"
-        );
-    }
-    reader.abort();
 }
 
 #[cfg(unix)]

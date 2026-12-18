@@ -1,5 +1,6 @@
 //! Runtime opens the archive key from the unlocked Home vault.
-//! Only unlock can migrate a legacy key or create a new wrapped key.
+//! First run uses device custody until the owner sets a passphrase.
+//! Only unlock can migrate a legacy key.
 
 use super::*;
 use crate::auth_state_files::*;
@@ -82,9 +83,10 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
 
 pub(crate) fn open_first_run(dir: &Path) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
-    let (signing, did) = elastos_identity::load_or_create_did(dir)?;
-    let seed = zeroize::Zeroizing::new(signing.to_bytes());
-    let kek = first_run_archive_kek(&seed);
+    let device = elastos_identity::load_or_create_device_key(dir)?;
+    let (_, did) = elastos_identity::derive_did(&device);
+    let kek = first_run_archive_kek(&device);
+    drop(device);
     let path = recovery_archive_key_path(dir)?;
     let guard = lock_directory(dir, &path)?;
     if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
@@ -119,15 +121,21 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
         cfg!(feature = "passphrase-unlock"),
         PASSPHRASE_UNLOCK_DISABLED
     );
-    let (signing, did) = elastos_identity::load_existing_did(dir)?;
+    let device = elastos_identity::load_existing_device_key(dir)?;
+    let (_, did) = elastos_identity::derive_did(&device);
     let path = recovery_archive_key_path(dir)?;
     let guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
     let (kek, archive) = if envelope_present(dir, &enc)? {
         let envelope = Envelope::read(&enc, PURPOSE)?;
         if envelope.is_first_run() {
-            let seed = zeroize::Zeroizing::new(signing.to_bytes());
-            rewrap_first_run(&did, &enc, envelope, &first_run_archive_kek(&seed), backend)?
+            rewrap_first_run(
+                &did,
+                &enc,
+                envelope,
+                &first_run_archive_kek(&device),
+                backend,
+            )?
         } else {
             let kek = backend.derive_passphrase_kek(&envelope.salt)?;
             let key = envelope.open(&did, &kek)?;

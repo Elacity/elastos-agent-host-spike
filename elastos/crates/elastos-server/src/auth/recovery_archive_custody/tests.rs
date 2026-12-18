@@ -5,6 +5,41 @@ use zeroize::Zeroizing;
 
 const PHRASE: &str = "test Home passphrase";
 
+#[test]
+fn first_run_archive_uses_device_hkdf_not_provider_seed() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let archive = load_or_create_recovery_archive_key(dir)?;
+    let device = elastos_identity::load_existing_device_key(dir)?;
+    let (signing, did) = elastos_identity::load_existing_did(dir)?;
+    let seed = Zeroizing::new(signing.to_bytes());
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let envelope = Envelope::read(&enc, PURPOSE)?;
+    let domain = b"elastos.home.first-run-archive-kek/v1";
+    let old = Key::new(
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update(&seed[..])
+            .finalize()
+            .into(),
+    );
+    assert!(envelope.open(&did, &old).is_err());
+    let derive = |input: &[u8]| {
+        let mut key = Key::default();
+        hkdf::Hkdf::<Sha256>::new(None, input)
+            .expand(domain, &mut *key)
+            .unwrap();
+        key
+    };
+    let kek = derive(&device[..]);
+    assert!(kek != derive(&seed[..]) && kek != seed);
+    assert!(envelope.open(&did, &derive(&seed[..])).is_err());
+    assert!(envelope.open(&did, &kek)? == archive);
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
 fn unlock_home(dir: &Path) -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
 }

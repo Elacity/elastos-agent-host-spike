@@ -1215,47 +1215,66 @@ pub async fn gateway_security(
         "Unknown security command"
     );
     let holders = live_home_key_holders(dir).await?;
-    if holders.is_empty() {
-        anyhow::bail!("Start Home before using elastos security.");
+    apply_home_security(dir, &holders, action, async |holder, op| {
+        post_home_security(dir, holder, op, &passphrase).await
+    })
+    .await
+}
+
+#[cfg(unix)]
+pub(crate) async fn apply_home_security<T>(
+    dir: &Path,
+    holders: &[T],
+    action: &str,
+    mut send: impl AsyncFnMut(&T, &str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    // Capture the initial state before the first unlock can change the
+    // shared envelope. First-run holders report open even with a cold vault.
+    let mut rollback = Vec::new();
+    if action == "unlock" {
+        let converting = !crate::auth::reads::archive_requires_passphrase(dir)?;
+        for holder in holders {
+            let was_open = send(holder, "status").await?;
+            if converting || !was_open {
+                rollback.push(holder);
+            }
+        }
     }
-    let mut opened = Vec::new();
-    let mut reports = Vec::new();
+
+    let mut report = None;
     for holder in holders {
-        let before = if action == "unlock" {
-            Some(
-                post_home_security(
-                    dir,
-                    &holder,
-                    "status",
-                    &zeroize::Zeroizing::new(String::new()),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        match post_home_security(dir, &holder, action, &passphrase).await {
+        let result = send(holder, action).await.and_then(|open| {
+            anyhow::ensure!(action != "unlock" || open, "Home stayed locked.");
+            anyhow::ensure!(
+                action != "lock" || !open,
+                "Home stayed unlocked. Run `elastos security wrap-keys` first."
+            );
+            Ok(open)
+        });
+        match result {
             Ok(open) => {
-                if action == "unlock" && before == Some(false) && open {
-                    opened.push(holder);
+                if report
+                    .replace(open)
+                    .is_some_and(|previous| previous != open)
+                {
+                    anyhow::bail!("Home archive key state is mixed. One process is locked and another is unlocked. Run `elastos security lock` or `elastos security unlock`.");
                 }
-                reports.push(open);
             }
             Err(error) => {
-                for holder in &opened {
-                    let _ = post_home_security(
-                        dir,
-                        holder,
-                        "lock",
-                        &zeroize::Zeroizing::new(String::new()),
-                    )
-                    .await;
+                let mut incomplete = false;
+                for holder in rollback {
+                    if !matches!(send(holder, "lock").await, Ok(false)) {
+                        incomplete = true;
+                    }
+                }
+                if incomplete {
+                    anyhow::bail!("{error} Could not confirm the lock after this error. Check `elastos security status`.");
                 }
                 return Err(error);
             }
         }
     }
-    Ok(reports.iter().all(|open| *open))
+    report.ok_or_else(|| anyhow::anyhow!("Start Home before using elastos security."))
 }
 
 #[cfg(unix)]

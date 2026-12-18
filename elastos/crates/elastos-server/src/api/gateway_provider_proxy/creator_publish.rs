@@ -883,7 +883,7 @@ pub(super) async fn gateway_provider_proxy_inner(
     if let Some(request_id) = &library_audit {
         let completed = response.get("status").and_then(|value| value.as_str()) == Some("ok");
         if completed && library_operation_emits_events(&op) {
-            crate::library::library_event_notifier().notify_waiters();
+            crate::library::notify_library_events();
         }
         if let Err(err) = append_provider_effect_audit(
             &state.data_dir,

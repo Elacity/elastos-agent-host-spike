@@ -3328,7 +3328,7 @@ async fn fresh_installed_home_sets_up_profile_and_exports_recovery_kit_unlocked(
     let saved: Value = serde_json::from_slice(&std::fs::read(&wrapped)?)?;
     assert_eq!(saved.as_object().unwrap().len(), 8);
     assert_eq!(saved["kek_backend"], "first-run");
-    assert_eq!(saved["kdf_params"], "home-did");
+    assert_eq!(saved["kdf_params"], "device-hkdf-sha256/v1");
     let intent = json!({
         "principal_id": authority.principal_id,
         "localhost_root": principal.localhost_root,

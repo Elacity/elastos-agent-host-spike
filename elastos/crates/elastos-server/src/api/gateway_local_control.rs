@@ -203,9 +203,14 @@ fn home_security_command(
     match action.as_str() {
         "status" if phrase.is_empty() => {}
         "lock" if phrase.is_empty() => {
-            if archive_passphrase_required(&dir)? {
-                HomeKeyVault::lock(&dir);
+            if !archive_passphrase_required(&dir)? {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Set a passphrase with `elastos security wrap-keys` before locking Home."
+                        .into(),
+                ));
             }
+            HomeKeyVault::lock(&dir);
         }
         "unlock" => {
             if let Err(error) = HomeKeyVault::unlock_home(&dir, phrase) {
@@ -603,6 +608,80 @@ mod tests {
             text.contains("passphrase-unlock"),
             "disabled unlock hid its cause: {text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_run_lock_requires_wrap_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        for wrapped in [false, true] {
+            if wrapped {
+                crate::HomeKeyVault::ensure_first_run(dir).unwrap();
+            }
+            let (_, reason) =
+                home_security_command(dir.to_owned(), "lock".into(), Default::default())
+                    .unwrap_err();
+            assert!(reason.contains("elastos security wrap-keys"));
+        }
+        crate::HomeKeyVault::lock(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_reports_mixed_home_key_holders() {
+        let home = tempfile::tempdir().unwrap();
+        let result = crate::runtime_control::apply_home_security(
+            home.path(),
+            &[true, false],
+            "status",
+            async |open, op| {
+                assert_eq!(op, "status");
+                Ok(*open)
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("mixed"));
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn failed_second_unlock_locks_converted_first_run_gateway() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        crate::HomeKeyVault::ensure_first_run(dir)?;
+        crate::HomeKeyVault::lock(dir);
+        let error = crate::runtime_control::apply_home_security(
+            dir,
+            &["gateway", "runtime"],
+            "unlock",
+            async |holder, op| {
+                if *holder == "runtime" {
+                    return match op {
+                        "status" => Ok(!crate::auth::reads::archive_requires_passphrase(dir)?),
+                        "lock" => Ok(false),
+                        _ => anyhow::bail!("fixture refusal"),
+                    };
+                }
+                let phrase = if op == "unlock" {
+                    "test Home passphrase"
+                } else {
+                    ""
+                };
+                home_security_command(
+                    dir.to_owned(),
+                    op.into(),
+                    zeroize::Zeroizing::new(phrase.into()),
+                )
+                .map_err(|(_, text)| anyhow::anyhow!(text))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("fixture refusal"), "{error}");
+        assert!(crate::auth::reads::archive_requires_passphrase(dir)?);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        Ok(())
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]

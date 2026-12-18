@@ -17,7 +17,7 @@ pub(crate) type Key = Zeroizing<[u8; 32]>;
 const SCHEMA: &str = "elastos.home.wrapped-key/v1";
 const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
 const FIRST_RUN_BACKEND: &str = "first-run";
-const FIRST_RUN_KDF: &str = "home-did";
+const FIRST_RUN_KDF: &str = "device-hkdf-sha256/v1";
 const FIRST_RUN_KEK_DOMAIN: &[u8] = b"elastos.home.first-run-archive-kek/v1";
 pub enum PlatformKekAvailability {
     Unavailable,
@@ -29,13 +29,11 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
     "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
 
-pub(crate) fn first_run_archive_kek(seed: &[u8; 32]) -> Key {
-    let mut hasher = Sha256::new();
-    hasher.update(FIRST_RUN_KEK_DOMAIN);
-    hasher.update(seed);
-    let digest = hasher.finalize();
+pub(crate) fn first_run_archive_kek(device: &Key) -> Key {
     let mut key = Key::default();
-    key.copy_from_slice(&digest);
+    hkdf::Hkdf::<Sha256>::new(None, &device[..])
+        .expand(FIRST_RUN_KEK_DOMAIN, &mut *key)
+        .expect("32 bytes fit HKDF-SHA256");
     key
 }
 
@@ -193,6 +191,9 @@ pub struct HomeKeyVault {
     pub(crate) _kek: Key,
     pub(crate) archive: Key,
 }
+// Scans can lazily open the first-run key. Explicit lock and unlock take
+// the scan guard first, then the vault guard, in that order.
+static SCANS: HomeMutexes = OnceLock::new();
 static LOCKS: HomeMutexes = OnceLock::new();
 static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
 
@@ -229,7 +230,7 @@ impl HomeKeyVault {
         task: StartupTask,
         action: impl Fn(&Path) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let _guard = home_mutex(&LOCKS, dir)
+        let _scan = home_mutex(&SCANS, dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
         match action(dir) {
@@ -257,6 +258,9 @@ impl HomeKeyVault {
 
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
         let dir = dir.canonicalize()?;
+        let _scan = home_mutex(&SCANS, &dir)
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?;
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
@@ -286,6 +290,9 @@ impl HomeKeyVault {
 
     pub fn lock(dir: &Path) {
         let dir = home_key(dir);
+        let _scan = home_mutex(&SCANS, &dir)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -294,7 +301,7 @@ impl HomeKeyVault {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&dir);
         drop(_guard);
-        crate::library::library_event_notifier().notify_waiters();
+        crate::library::notify_library_events();
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {
@@ -327,7 +334,7 @@ fn commit_vault(dir: PathBuf, vault: HomeKeyVault) -> Result<()> {
             }
         }
     }
-    crate::library::library_event_notifier().notify_waiters();
+    crate::library::notify_library_events();
     Ok(())
 }
 
