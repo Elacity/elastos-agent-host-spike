@@ -339,7 +339,7 @@ pub struct AdmittedProvider {
 
 /// Manifest bytes compiled into this Runtime. The fence binding is the
 /// template match in `rights`, not a second signature on these bytes. These
-/// three helpers have no separate signed manifest: the binary is the
+/// four helpers have no separate signed manifest: the binary is the
 /// authority. Every other provider still reads `capsules/<key>/capsule.json`
 /// from the data directory.
 fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
@@ -352,6 +352,9 @@ fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
         )),
         "chain-provider" => Some(include_str!(
             "../../../../capsules/chain-provider/capsule.json"
+        )),
+        "model-provider" => Some(include_str!(
+            "../../../../capsules/model-provider/capsule.json"
         )),
         _ => None,
     }
@@ -378,9 +381,9 @@ fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
 
 impl AdmittedProvider {
     /// `Ok(None)` when no row resolves for `key` here; `Err` when a resolved
-    /// row or its manifest does not verify. Localhost, object, and chain read
-    /// the manifest compiled into this binary. Every other provider still
-    /// reads `capsules/<key>/capsule.json`.
+    /// row or its manifest does not verify. Localhost, object, chain, and
+    /// model-provider read the manifest compiled into this binary. Every
+    /// other provider still reads `capsules/<key>/capsule.json`.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
         let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
         let signers = setup::installed_release_signers(data_dir)?;
@@ -1282,6 +1285,76 @@ ns['main']()
                     .unwrap();
             assert!(admitted.is_none(), "{key}");
         }
+    }
+
+    #[cfg(unix)]
+    /// model-provider authority (rights and engine_rights) comes from the
+    /// signed binary. A missing or tampered on-disk capsule.json cannot widen
+    /// or replace it.
+    #[test]
+    fn model_provider_admits_embedded_authority_when_on_disk_manifest_is_missing_or_tampered() {
+        let raw = include_str!("../../../../capsules/model-provider/capsule.json");
+        let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+        let expected = manifest.authority.as_ref().unwrap();
+        assert!(
+            !expected.engine_rights.is_empty(),
+            "compiled-in model-provider authority must declare engine_rights"
+        );
+        let (_temp, data_dir) =
+            helper_home("model-provider", manifest.provides.as_deref().unwrap());
+        let path = data_dir.join("capsules/model-provider/capsule.json");
+        assert!(!path.exists());
+
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        let authority = admitted.unwrap().authority().clone();
+        assert_eq!(&authority, expected);
+        assert_eq!(authority.engine_rights, expected.engine_rights);
+        assert!(log.is_empty(), "missing file must be silent: {log}");
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_str(raw).unwrap();
+        tampered["permissions"]["confinement"]["rights"] = serde_json::json!([]);
+        tampered["permissions"]["confinement"]["engine_rights"] = serde_json::json!([]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(admitted.unwrap().authority(), expected);
+        assert!(
+            log.contains("differs from the signed binary") && log.contains("ignoring"),
+            "{log}"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(admitted.unwrap().authority(), expected);
+        assert!(
+            log.contains("is ignored") && log.contains("signed binary is the authority"),
+            "{log}"
+        );
     }
 
     #[cfg(unix)]
