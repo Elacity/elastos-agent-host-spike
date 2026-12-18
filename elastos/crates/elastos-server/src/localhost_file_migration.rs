@@ -372,7 +372,13 @@ fn kill_checkpoint(point: &str) {
         return;
     }
     if let Ok(root) = std::env::var("ELASTOS_LOCALHOST_MIGRATION_CHILD_ROOT") {
-        let _ = std::fs::write(Path::new(&root).join("kill-probe"), point);
+        use std::io::Write;
+
+        // The parent sends SIGKILL as soon as the probe appears.
+        let mut probe = tempfile::NamedTempFile::new_in(&root).unwrap();
+        probe.write_all(point.as_bytes()).unwrap();
+        probe.as_file().sync_all().unwrap();
+        probe.persist(Path::new(&root).join("kill-probe")).unwrap();
     }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -716,8 +722,6 @@ fn replace_file_fsync_rename(
             return Err(err);
         }
     };
-    #[cfg(test)]
-    kill_checkpoint("temp-created");
     if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
         discard_temp(&dir, &tmp);
         return Err(err);
@@ -738,6 +742,8 @@ fn replace_file_fsync_rename(
         discard_temp(&dir, &tmp);
         return Err(err);
     }
+    #[cfg(test)]
+    kill_checkpoint("temp-created");
     drop(file);
     run_before_rename(path);
     // The check and rename are not one operation. After this check returns

@@ -1,3 +1,4 @@
+import { readHomeOrigin } from "./wallet-api.js?v=wallet-20260523a";
 import { pendingRequests } from "./wallet-activity.js?v=wallet-20261115a";
 import {
   isBitcoinProofRequest,
@@ -132,6 +133,18 @@ export function createWalletRequests({
       actions.append(approve);
     } else if (isBitcoinProofRequest(request)) {
       actions.append(actionButton("Open UniSat", "walletOpenMethod", "wallet-unisat"));
+    } else if (connectorId === "wallet-metamask" && request.intent === "transaction_intent") {
+      const button = Object.assign(actionButton("Continue", "walletReview", requestId), {disabled:true});
+      actions.append(button);
+      const headers = shellHeaders(), homeToken = headers["x-elastos-home-token"];
+      const current = () => card.isConnected && card.dataset.walletRequestId === requestId && homeToken && homeToken === shellHeaders()["x-elastos-home-token"];
+      fetchJson(`/api/apps/wallet/wallet/approvals/${encodeURIComponent(requestId)}/review`, { headers, cache: "no-store" })
+        .then(({request_id, requesting_app, transaction:t, payload_hash:payloadHash, expires_at}) => {
+          if (!current() || request_id !== requestId || !/^0x[0-9a-f]{64}$/.test(payloadHash) || expires_at*1000 <= Date.now()) throw Error();
+          main.append(textNode("div", `App ${requesting_app} · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payloadHash}`, "wallet-transaction"));
+          button.disabled = false;
+          button.onclick = () => current() && window.top.postMessage({type:"home:review-transaction",homeToken,requestId,payloadHash},readHomeOrigin());
+        }).catch(() => { if (current()) main.append(textNode("small", "Review unavailable. Refresh Wallet or reject this request.")); });
     } else if (connectorId === "wallet-metamask") {
       actions.append(actionButton("Open MetaMask", "walletOpenMethod", connectorId));
     }

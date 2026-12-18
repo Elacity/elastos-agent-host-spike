@@ -454,6 +454,7 @@ mod tests {
         BACKEND_REPORT_SCHEMA, RUN_EVENT_SCHEMA, RUN_OUTPUT_TEXT_SCHEMA,
     };
     use crate::journal::{deterministic_run_id, RunJournal, StoredRun};
+    #[cfg(unix)]
     use crate::test_support::FIXTURE_EVENT_TIMEOUT;
     use elastos_model_contract::{RUNTIME_ACCESS_BINDING_SCHEMA, RUNTIME_CREATE_BINDING_SCHEMA};
     use serde_json::{json, Value};
@@ -462,13 +463,16 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc, Arc, Mutex,
+        mpsc as std_mpsc, Arc, Condvar, Mutex,
     };
     use std::thread;
     use std::time::{Duration, Instant};
 
-    const SHUTDOWN_RETURN_BOUND: Duration = Duration::from_millis(500);
+    // EOF shutdown can take about a second under load. Keep its promptness
+    // check well below the 30-second fixture hang guard.
+    const SHUTDOWN_RETURN_BOUND: Duration = Duration::from_secs(3);
     const TEST_LOCAL_TEXT_STREAM_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+    const FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
 
     struct ResponseAction {
         status_line: &'static str,
@@ -485,6 +489,7 @@ mod tests {
         base_url: String,
         marker: String,
         requests: Arc<Mutex<Vec<String>>>,
+        request_signal: Arc<Condvar>,
         request_active: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         join: Option<thread::JoinHandle<()>>,
@@ -655,10 +660,12 @@ mod tests {
         let marker = next_test_server_marker();
         let base_url = format!("http://{}/{marker}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let request_signal = Arc::new(Condvar::new());
         let request_active = Arc::new(AtomicBool::new(false));
         let request_active_clone = Arc::clone(&request_active);
         let shutdown = Arc::new(AtomicBool::new(false));
         let requests_clone = Arc::clone(&requests);
+        let request_signal_clone = Arc::clone(&request_signal);
         let shutdown_clone = Arc::clone(&shutdown);
         let marker_clone = marker.clone();
         let join = thread::spawn(move || {
@@ -703,10 +710,11 @@ mod tests {
                     }
                     panic!("unexpected test server request");
                 };
-                requests_clone
-                    .lock()
-                    .unwrap()
-                    .push(request_without_marker(&request, &marker_clone));
+                {
+                    let mut recorded = requests_clone.lock().unwrap();
+                    recorded.push(request_without_marker(&request, &marker_clone));
+                    request_signal_clone.notify_all();
+                }
                 request_active_clone.store(true, Ordering::SeqCst);
                 write_response(&mut stream, &action);
                 if let Some(release) = action.hold_open {
@@ -729,6 +737,7 @@ mod tests {
             base_url,
             marker,
             requests,
+            request_signal,
             request_active,
             shutdown,
             join: Some(join),
@@ -931,7 +940,7 @@ mod tests {
 
     #[cfg(unix)]
     fn wait_for_fake_llama_event(path: &Path, expected: &str) {
-        wait_for_fake_llama_event_with_timeout(path, expected, FIXTURE_EVENT_TIMEOUT);
+        wait_for_fake_llama_event_with_timeout(path, expected, FIXTURE_HANG_GUARD);
     }
 
     #[cfg(unix)]
@@ -1207,12 +1216,9 @@ mod tests {
             &provider,
             init_request(&root, vec![offer.clone(), added.clone()]),
         );
-        let created = create.recv_timeout(FIXTURE_EVENT_TIMEOUT).unwrap().unwrap();
+        let created = create.recv_timeout(FIXTURE_HANG_GUARD).unwrap().unwrap();
         assert_eq!(created["status"], "ok");
-        let refreshed = refresh
-            .recv_timeout(FIXTURE_EVENT_TIMEOUT)
-            .unwrap()
-            .unwrap();
+        let refreshed = refresh.recv_timeout(FIXTURE_HANG_GUARD).unwrap().unwrap();
         assert!(refreshed["status"] == "ok" || refreshed["code"] == "selection_unavailable");
         wait_for_flag(&started);
         let run_id = created["data"]["run_id"].as_str().unwrap();
@@ -1294,7 +1300,7 @@ mod tests {
             request.value["config"]["extra"]["runtime_admitted_offers"] = json!([]);
             request
         };
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         loop {
             // Drop every withdrawal reply, including the first effectful one.
             // A terminal journal result can precede the worker's exit update.
@@ -1416,7 +1422,7 @@ mod tests {
             response.await.unwrap()
         }
         async fn finish_workers(coordinator: &mut ProviderCoordinator) {
-            let deadline = tokio::time::Instant::now() + FIXTURE_EVENT_TIMEOUT;
+            let deadline = tokio::time::Instant::now() + FIXTURE_HANG_GUARD;
             while !coordinator
                 .provider
                 .as_ref()
@@ -1746,16 +1752,17 @@ mod tests {
     }
 
     /// Sends one request while the test holds an upstream response stalled.
-    /// The stall lasts until the test releases it, so any response proves the
-    /// request did not wait on that upstream. The bound only turns such a hang
-    /// into a failure; it is not a latency budget, so load cannot fail it.
+    /// The hang guard fails a request that does not return. A return shows the
+    /// request avoided that stall only when the upstream runtime limit outlasts
+    /// the guard, or the stalled request is still active. The guard is not a
+    /// latency budget, so load cannot fail it.
     fn request_during_stall(
         provider: &ProviderCoordinatorHandle,
         envelope: ProviderEnvelope,
         description: &str,
     ) -> Value {
         spawn_request(provider, envelope)
-            .recv_timeout(FIXTURE_EVENT_TIMEOUT)
+            .recv_timeout(FIXTURE_HANG_GUARD)
             .unwrap_or_else(|_| panic!("{description} must return while the upstream is stalled"))
             .unwrap()
     }
@@ -1775,7 +1782,7 @@ mod tests {
         run_id: &str,
         binding: &RuntimeAccessBinding,
     ) -> Value {
-        wait_for_terminal_with_timeout(provider, run_id, binding, FIXTURE_EVENT_TIMEOUT)
+        wait_for_terminal_with_timeout(provider, run_id, binding, FIXTURE_HANG_GUARD)
     }
 
     fn wait_for_terminal_with_timeout(
@@ -1804,7 +1811,7 @@ mod tests {
 
     fn load_run(provider: &ProviderCoordinatorHandle, run_id: &str) -> StoredRun {
         provider
-            .inspect_stored_run_for_test(run_id, Instant::now() + FIXTURE_EVENT_TIMEOUT)
+            .inspect_stored_run_for_test(run_id, Instant::now() + FIXTURE_HANG_GUARD)
             .unwrap_or_else(|err| panic!("failed to inspect run {run_id}: {err:?}"))
     }
 
@@ -1927,7 +1934,7 @@ mod tests {
     }
 
     fn wait_for_flag(flag: &Arc<AtomicBool>) {
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         while !flag.load(Ordering::Relaxed) {
             assert!(
                 Instant::now() < deadline,
@@ -1939,21 +1946,24 @@ mod tests {
 
     fn wait_for_one_shot(receiver: &std_mpsc::Receiver<()>, description: &str) {
         receiver
-            .recv_timeout(FIXTURE_EVENT_TIMEOUT)
+            .recv_timeout(FIXTURE_HANG_GUARD)
             .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
     }
 
     fn wait_for_request_count(server: &TestServer, expected: usize) {
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
-        loop {
-            if server.requests.lock().unwrap().len() == expected {
-                return;
-            }
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
+        let mut requests = server.requests.lock().unwrap();
+        while requests.len() != expected {
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
+                !remaining.is_zero(),
                 "timed out waiting for {expected} test server request(s)"
             );
-            thread::sleep(Duration::from_millis(5));
+            let (guard, _) = server
+                .request_signal
+                .wait_timeout(requests, remaining)
+                .unwrap();
+            requests = guard;
         }
     }
 
@@ -1963,7 +1973,7 @@ mod tests {
         description: &str,
         predicate: impl Fn(&StoredRun) -> bool,
     ) -> StoredRun {
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         loop {
             let run = provider
                 .inspect_stored_run_for_test(run_id, deadline)
@@ -2236,7 +2246,7 @@ mod tests {
         binding: &RuntimeAccessBinding,
         expected_request_count: usize,
     ) {
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         while server.requests.lock().unwrap().len() < expected_request_count {
             let _ = get_run(provider, run_id, binding);
             assert!(
@@ -2315,7 +2325,7 @@ mod tests {
         let corrupt = b"not a stored run";
         std::fs::write(&path, corrupt).unwrap();
         let error = provider
-            .inspect_stored_run_for_test(&run_id, Instant::now() + FIXTURE_EVENT_TIMEOUT)
+            .inspect_stored_run_for_test(&run_id, Instant::now() + FIXTURE_HANG_GUARD)
             .unwrap_err();
         assert_eq!(error.code(), "journal_corrupt");
         assert_eq!(std::fs::read(&path).unwrap().as_slice(), corrupt);
@@ -2423,7 +2433,12 @@ mod tests {
     fn stalled_artifact_status_does_not_block_unrelated_status_request() {
         let (stalled, release, stalled_started) = stalled_status_json_action();
         let server = start_server(vec![stalled]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        let mut offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // The status worker's HTTP timeout is this limit. It stays above the
+        // hang guard so a blocked status call fails the guard before that
+        // timeout can answer with a still-running status.
+        offer.policy.runtime_ms_limit = 60_000;
+        assert!(Duration::from_millis(offer.policy.runtime_ms_limit) > FIXTURE_HANG_GUARD);
         let root = temp_root("artifact-status-prompt");
         let input = artifact_input("status");
         let binding = create_binding("request:artifact-status-prompt", &offer, &input);
@@ -2445,6 +2460,7 @@ mod tests {
             },
             "unrelated status request",
         );
+        assert!(server.request_active.load(Ordering::SeqCst));
         assert_eq!(status_response["status"], "ok");
         assert_eq!(
             status_response["data"]["provider"],
@@ -2453,7 +2469,7 @@ mod tests {
 
         release.store(true, Ordering::Relaxed);
         let stalled_response = stalled_get
-            .recv_timeout(FIXTURE_EVENT_TIMEOUT)
+            .recv_timeout(FIXTURE_HANG_GUARD)
             .unwrap_or_else(|_| panic!("stalled get must finish after release"))
             .unwrap();
         assert_eq!(stalled_response["status"], "ok");
@@ -3010,7 +3026,12 @@ mod tests {
         let server = start_server(vec![stalled]);
         // A cancel that starts after its settlement deadline settles unknown
         // without sending; keep the deadline beyond any scheduling delay.
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
+        let mut offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
+        // The cancel worker's HTTP timeout is this limit. It stays above the
+        // hang guard so a blocked runs_get or runs_events fails the guard
+        // before that timeout can answer with a still-reconciling run.
+        offer.policy.runtime_ms_limit = 60_000;
+        assert!(Duration::from_millis(offer.policy.runtime_ms_limit) > FIXTURE_HANG_GUARD);
         let root = temp_root("artifact-cancel-nonblocking");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-nonblocking", &offer, &input);
@@ -3097,7 +3118,7 @@ mod tests {
     #[test]
     fn restart_of_reserved_artifact_cancel_does_not_resend_post() {
         let mut server = start_server(vec![json_action(json!({"state":"running"}))]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 30_000);
         let root = temp_root("artifact-cancel-restart");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-restart", &offer, &input);
@@ -3107,7 +3128,7 @@ mod tests {
             &binding,
             "job-123",
             true,
-            crate::journal::now_ms().saturating_add(1_000),
+            crate::journal::now_ms().saturating_add(30_000),
         );
         let mut provider = ProviderCoordinatorHandle::start();
         init_provider(&provider, &root, vec![offer.clone()]);
@@ -3152,7 +3173,7 @@ mod tests {
             json_action(json!({})),
             json_action(json!({"state":"cancelled"})),
         ]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 30_000);
         let root = temp_root("artifact-cancel-settled");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-settled", &offer, &input);
@@ -3341,7 +3362,76 @@ mod tests {
 
         provider.shutdown_on_eof();
     }
+    // A cancel completion that lands after the settlement deadline must
+    // settle the run unknown without issuing the retry: the deadline bounds
+    // the whole settlement wait, so the reconcile refuses to poll once it
+    // passes. The stalled cancel is released only after the deadline, so the
+    // worker's own completion settles the run. Pins the deadline semantics
+    // the cancel retry tests rely on.
+    #[test]
+    fn artifact_cancel_completion_after_settlement_deadline_settles_unknown_without_retry() {
+        let (stalled, release, started_flag) = stalled_cancel_json_action();
+        let server = start_server(vec![
+            stalled,
+            json_action(json!({"state":"running"})),
+            json_action(json!({"state":"running"})),
+        ]);
+        // The settlement deadline must stay beyond any scheduling delay (the
+        // cancel worker refuses to send after it, so a deadline the worker can
+        // miss would skip the POST entirely and never enter the stalled
+        // handler below); the test then waits the deadline out before
+        // releasing the stall.
+        let mut offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
+        // The cancel worker's HTTP timeout is this limit; keep it above the
+        // whole stalled hold (the settlement deadline) so the release, not a
+        // client timeout, completes the request.
+        offer.policy.runtime_ms_limit = 120_000;
+        let root = temp_root("artifact-cancel-settlement-deadline");
+        let input = artifact_input("cancel");
+        let binding = create_binding(
+            "request:artifact-cancel-settlement-deadline",
+            &offer,
+            &input,
+        );
+        let run_id = seed_active_artifact_run_with_next_poll(
+            &root,
+            &offer,
+            &binding,
+            "job-123",
+            crate::journal::now_ms().saturating_add(60_000),
+        );
+        let mut provider = ProviderCoordinatorHandle::start();
+        init_provider(&provider, &root, vec![offer.clone()]);
 
+        let response = cancel_run(&provider, &run_id, &access_binding(&binding));
+        assert_eq!(response["data"]["status"], "reconciling");
+        wait_for_one_shot(&started_flag, "stalled cancel response entry");
+        // Hold the cancel open past its settlement deadline, then release it:
+        // the worker completes after the deadline, so its own result — not a
+        // reconcile poll driven by runs_get — settles the run.
+        let cancel_deadline_ms = load_run(&provider, &run_id)
+            .backend_state
+            .and_then(|state| state["cancel_deadline_ms"].as_u64())
+            .unwrap_or_else(|| panic!("cancel reservation records the settlement deadline"));
+        while crate::journal::now_ms() < cancel_deadline_ms {
+            thread::sleep(Duration::from_millis(10));
+        }
+        release.store(true, Ordering::Relaxed);
+        // Passive wait: a runs_get before the settled status is observed
+        // would let the reconcile deadline settle the run and hide a broken
+        // worker-side deadline check.
+        let run = wait_for_run_state(
+            &provider,
+            &run_id,
+            "post-deadline cancel completion settles the run unknown",
+            |run| run.status == crate::contract::RunStatus::SettlementUnknown,
+        );
+        assert_eq!(run.status, crate::contract::RunStatus::SettlementUnknown);
+        let terminal = wait_for_terminal(&provider, &run_id, &access_binding(&binding));
+        assert_eq!(terminal["data"]["status"], "settlement_unknown");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        provider.shutdown_on_eof();
+    }
     #[test]
     fn artifact_cancel_oversized_body_preserves_reconciling_and_private_details_stay_hidden() {
         let server = start_server(vec![
@@ -3349,7 +3439,10 @@ mod tests {
             json_action(json!({"state":"running"})),
             json_action(json!({"state":"running"})),
         ]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // A cancel completion delayed past the settlement deadline settles
+        // the run unknown and never issues the retry; keep the deadline
+        // beyond any scheduling delay so the retry is always exercised.
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
         let root = temp_root("artifact-cancel-oversized");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-oversized", &offer, &input);
@@ -3395,7 +3488,10 @@ mod tests {
             json_action(json!({"state":"running"})),
             json_action(json!({"state":"running"})),
         ]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // A cancel completion delayed past the settlement deadline settles
+        // the run unknown and never issues the retry; keep the deadline
+        // beyond any scheduling delay so the retry is always exercised.
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
         let root = temp_root("artifact-cancel-truncated");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-truncated", &offer, &input);
@@ -3823,7 +3919,7 @@ mod tests {
         );
         let mut added = offer.clone();
         added.id = "later-model".into();
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         loop {
             let refreshed = provider
                 .request(init_request(&root, vec![offer.clone(), added.clone()]))
@@ -3864,7 +3960,7 @@ mod tests {
         let binding = create_binding("request:stop-startup", &offer, &input);
         let created = create_run(&provider, &offer, &binding, &input);
         let run_id = created["data"]["run_id"].as_str().unwrap();
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         while !fake_llama_events(&events)
             .iter()
             .any(|event| event.starts_with("start:"))
@@ -3941,7 +4037,7 @@ mod tests {
             .route_request(cancel_run_envelope(run_id, &access_binding(&binding)))
             .await
             .unwrap();
-        let mut update = tokio::time::timeout(FIXTURE_EVENT_TIMEOUT, coordinator.updates.recv())
+        let mut update = tokio::time::timeout(FIXTURE_HANG_GUARD, coordinator.updates.recv())
             .await
             .unwrap()
             .unwrap();
@@ -4050,11 +4146,10 @@ mod tests {
                 .retained_worker_ids()
                 .is_empty()
             {
-                let update =
-                    tokio::time::timeout(FIXTURE_EVENT_TIMEOUT, coordinator.updates.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let update = tokio::time::timeout(FIXTURE_HANG_GUARD, coordinator.updates.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 coordinator.handle_update(update).await;
             }
             coordinator
@@ -4077,11 +4172,10 @@ mod tests {
                 .retained_worker_ids()
                 .is_empty()
             {
-                let update =
-                    tokio::time::timeout(FIXTURE_EVENT_TIMEOUT, coordinator.updates.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let update = tokio::time::timeout(FIXTURE_HANG_GUARD, coordinator.updates.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 coordinator.handle_update(update).await;
             }
             let completed = coordinator
@@ -4359,7 +4453,7 @@ mod tests {
         let binding = create_binding("request:local-no-poll-deadline", &offer, &input);
         let created = create_run(&provider, &offer, &binding, &input);
         let run_id = created["data"]["run_id"].as_str().unwrap();
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
         let run = loop {
             let run = provider
                 .inspect_stored_run_for_test(run_id, deadline)
@@ -5572,7 +5666,7 @@ mod tests {
             update_tx,
         };
         runtime.block_on(async {
-            let apply = tokio::time::timeout(FIXTURE_EVENT_TIMEOUT, coordinator.updates.recv())
+            let apply = tokio::time::timeout(FIXTURE_HANG_GUARD, coordinator.updates.recv())
                 .await
                 .expect("timed out waiting for create worker apply update")
                 .expect("create worker apply update was dropped");
@@ -5591,7 +5685,7 @@ mod tests {
             }
             coordinator.handle_update(apply).await;
 
-            let exited = tokio::time::timeout(FIXTURE_EVENT_TIMEOUT, coordinator.updates.recv())
+            let exited = tokio::time::timeout(FIXTURE_HANG_GUARD, coordinator.updates.recv())
                 .await
                 .expect("timed out waiting for create worker exit update")
                 .expect("create worker exit update was dropped");
