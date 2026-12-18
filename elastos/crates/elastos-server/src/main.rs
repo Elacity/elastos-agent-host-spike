@@ -166,7 +166,8 @@ enum Commands {
     /// Start the runtime daemon with HTTP API
     #[command(hide = true)]
     Serve {
-        /// Address to bind (0.0.0.0/[::] or a LAN IP serves content; Inbox stays on loopback)
+        /// Address to bind. Content may use 0.0.0.0, [::], or a LAN IP.
+        /// Preview Inbox attaches on its own loopback port.
         #[arg(short, long, default_value = "0.0.0.0:3000")]
         addr: String,
 
@@ -2234,8 +2235,69 @@ fn web_preview_url(
 
 const PREVIEW_INBOX_SUPPORTED: bool = cfg!(unix);
 
+struct StopPreviewInbox {
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for StopPreviewInbox {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn bind_preview_inbox_listener(
+    content: std::net::SocketAddr,
+) -> anyhow::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    let ip = match content.ip() {
+        std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    };
+    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    anyhow::ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "preview inbox did not bind a loopback port"
+    );
+    Ok((tokio::net::TcpListener::from_std(listener)?, addr))
+}
+
+fn preview_inbox_server(
+    content: &api::server::ServerConfig,
+    secret: String,
+    listener: tokio::net::TcpListener,
+    addr: std::net::SocketAddr,
+) -> api::server::ServerConfig {
+    api::server::ServerConfig {
+        runtime: Arc::clone(&content.runtime),
+        session_registry: Arc::clone(&content.session_registry),
+        capability_manager: Arc::clone(&content.capability_manager),
+        capability_store: Arc::clone(&content.capability_store),
+        pending_store: Arc::clone(&content.pending_store),
+        namespace_store: content.namespace_store.clone(),
+        provider_registry: content.provider_registry.clone(),
+        audit_log: content.audit_log.clone(),
+        identity_state: content.identity_state.clone(),
+        docs_dir: None,
+        addr: addr.to_string(),
+        capsule_dir: None,
+        data_dir: content.data_dir.clone(),
+        local_apps_dir: content.local_apps_dir.clone(),
+        tls_config: None,
+        supervisor: content.supervisor.clone(),
+        ready_tx: None,
+        attach_secret: Some(secret),
+        host_helpers: Vec::new(),
+        agents_only: content.agents_only,
+        listener: Some(listener),
+    }
+}
+
 // Publish before opening a browser or tunnel. The returned server owns
 // the coordinates until it stops, including when the caller cancels it.
+// Content keeps the caller's listener. Preview Inbox attaches on a second
+// loopback listener, so a LAN or tunneled content socket does not mount
+// /api/auth/attach and does not receive the attach secret.
 fn serve_web_capsule_with(
     mut config: api::server::ServerConfig,
     home: &std::path::Path,
@@ -2244,18 +2306,35 @@ fn serve_web_capsule_with(
 ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
     // Windows can serve content, but cannot store private attach coordinates.
     let inbox = if private_coords_supported {
-        let (secret, guard) = runtime_control::publish_preview(home, config.addr.parse()?)?;
-        config.attach_secret = Some(secret);
+        let content_addr: std::net::SocketAddr = config.addr.parse()?;
+        let (listener, inbox_addr) = bind_preview_inbox_listener(content_addr)?;
+        let (secret, guard) = runtime_control::publish_preview(home, inbox_addr)?;
+        let inbox_config = preview_inbox_server(&config, secret, listener, inbox_addr);
+        config.attach_secret = None;
         println!("Review access requests with elastos inbox.");
-        Some(guard)
+        Some((guard, inbox_config))
     } else {
         config.attach_secret = None;
         println!("Preview Inbox is unavailable on this platform.");
         None
     };
     Ok(async move {
-        let _inbox = inbox;
-        serve(config).await
+        let inbox = match inbox {
+            Some((guard, mut inbox_config)) => {
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                inbox_config.ready_tx = Some(ready_tx);
+                let task = tokio::spawn(api::server::start_server_with_sessions(inbox_config));
+                if ready_rx.await.is_err() {
+                    task.abort();
+                    return Err(anyhow::anyhow!("preview inbox stopped before it listened"));
+                }
+                Some((guard, StopPreviewInbox { task }))
+            }
+            None => None,
+        };
+        let result = serve(config).await;
+        drop(inbox);
+        result
     })
 }
 
@@ -3543,23 +3622,19 @@ mod tests {
         use axum::{body::Body, http::Request};
         use serde_json::{json, Value};
         use tower::ServiceExt;
-        async fn post(
-            app: &axum::Router,
-            path: &str,
+        async fn post_inbox(
+            client: &reqwest::Client,
+            url: &str,
             token: Option<&str>,
             body: Value,
         ) -> anyhow::Result<Value> {
-            let mut request = Request::post(path).header("content-type", "application/json");
+            let mut request = client.post(url).json(&body);
             if let Some(token) = token {
-                request = request.header("authorization", format!("Bearer {token}"));
+                request = request.bearer_auth(token);
             }
-            let response = app
-                .clone()
-                .oneshot(request.body(Body::from(body.to_string()))?)
-                .await?;
-            assert_eq!(response.status(), 200, "{path}");
-            let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
-            Ok(serde_json::from_slice(&bytes)?)
+            let response = request.send().await?;
+            assert_eq!(response.status(), 200, "{url}");
+            Ok(response.json().await?)
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -3570,34 +3645,54 @@ mod tests {
             home,
             super::PREVIEW_INBOX_SUPPORTED,
             async |config| {
+                assert!(config.attach_secret.is_none());
                 let coords = super::runtime_control::preview_coords(home).unwrap();
-                assert_eq!(coords.api_url, format!("http://{}", config.addr));
+                let inbox: std::net::SocketAddr = coords
+                    .api_url
+                    .trim_start_matches("http://")
+                    .parse()
+                    .expect("inbox url is a socket");
+                assert!(inbox.ip().is_loopback());
+                assert_ne!(inbox.port(), 0);
+                assert_ne!(coords.api_url, format!("http://{}", config.addr));
+                let secret = coords.attach_secret.clone();
                 let session = config
                     .session_registry
                     .create_session(super::session::SessionType::Capsule, None)
                     .await;
                 let app = super::api::server::build_router(config)?;
-                let shell = post(
-                    &app,
-                    "/api/auth/attach",
+                let refused = app
+                    .oneshot(
+                        Request::post("/api/auth/attach")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"secret": secret.clone(), "scope": "shell"}).to_string(),
+                            ))?,
+                    )
+                    .await?;
+                assert!(matches!(refused.status().as_u16(), 404 | 405));
+                let client = reqwest::Client::new();
+                let shell = post_inbox(
+                    &client,
+                    &format!("{}/api/auth/attach", coords.api_url),
                     None,
-                    json!({"secret":coords.attach_secret,"scope":"shell"}),
+                    json!({"secret": secret.clone(), "scope": "shell"}),
                 )
                 .await?;
                 let token = shell["token"].as_str().unwrap();
                 for decision in ["deny", "grant"] {
-                    let request = post(
-                        &app,
-                        "/api/capability/request",
+                    let request = post_inbox(
+                        &client,
+                        &format!("{}/api/capability/request", coords.api_url),
                         Some(&session.token),
                         json!({"resource":"elastos://peer/*","action":"execute"}),
                     )
                     .await?;
                     assert_eq!(request["status"], "pending");
                     assert!(request.get("token").is_none());
-                    let answer = post(
-                        &app,
-                        &format!("/api/capability/{decision}"),
+                    let answer = post_inbox(
+                        &client,
+                        &format!("{}/api/capability/{decision}", coords.api_url),
                         Some(token),
                         json!({"request_id":request["request_id"]}),
                     )
@@ -3741,16 +3836,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let mut config = preview_config(&dir, None).await;
-        // Explicit LAN bind must not stop preview startup; Inbox stays loopback.
-        config.addr = "192.168.200.50:0".into();
+        // Explicit LAN bind must not stop preview startup. Inbox is a real
+        // loopback socket, and the content config does not carry the secret.
+        config.addr = "192.168.200.50:9".into();
         super::serve_web_capsule_with(
             config,
             home,
             super::PREVIEW_INBOX_SUPPORTED,
             async |config| {
+                assert!(config.attach_secret.is_none());
                 let coords = super::runtime_control::preview_coords(home).unwrap();
-                assert_eq!(coords.api_url, "http://127.0.0.1:0");
-                assert!(config.attach_secret.is_some());
+                let inbox: std::net::SocketAddr = coords
+                    .api_url
+                    .trim_start_matches("http://")
+                    .parse()
+                    .unwrap();
+                assert!(inbox.ip().is_loopback());
+                assert_ne!(inbox.port(), 0);
+                assert_ne!(inbox.port(), 9);
                 Ok(())
             },
         )
@@ -3758,6 +3861,155 @@ mod tests {
         .await
         .unwrap();
         assert!(!home.join("preview-coords.json").exists());
+    }
+
+    /// Content may bind a real LAN address. Inbox attaches on a different
+    /// loopback socket this process holds, and the content port on loopback
+    /// must not receive the attach secret.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_lan_preview_inbox_uses_its_own_loopback_listener() {
+        use super::chat_cmd::request_attached_capability as ask;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (content_listener, content_addr) = bound_explicit_lan_listener()
+            .expect("bind a real non-loopback address for the content listener");
+        assert!(!content_addr.ip().is_loopback());
+        assert!(!content_addr.ip().is_unspecified());
+        assert_ne!(content_addr.port(), 0);
+        let decoy_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            content_addr.port(),
+        );
+        let decoy_listener = tokio::net::TcpListener::bind(decoy_addr)
+            .await
+            .expect("the content port is free on loopback");
+        let decoy_hits = Arc::new(AtomicUsize::new(0));
+        let record_hits = Arc::clone(&decoy_hits);
+        let decoy = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let record_hits = Arc::clone(&record_hits);
+                async move {
+                    record_hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            });
+            axum::serve(decoy_listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = preview_config(&dir, None).await;
+        let pending = config.pending_store.clone();
+        let sessions = config.session_registry.clone();
+        let app_session = sessions
+            .create_session(super::session::SessionType::Capsule, None)
+            .await;
+        let capsule_token = app_session.token.clone();
+        config.addr = content_addr.to_string();
+        config.listener = Some(content_listener);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        config.ready_tx = Some(ready_tx);
+        let server = tokio::spawn(
+            super::serve_web_capsule_with(
+                config,
+                home,
+                super::PREVIEW_INBOX_SUPPORTED,
+                super::api::server::start_server_with_sessions,
+            )
+            .unwrap(),
+        );
+        ready_rx
+            .await
+            .expect("content listener did not become ready");
+        let coords = super::runtime_control::preview_coords(home).unwrap();
+        let inbox: std::net::SocketAddr = coords
+            .api_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("inbox url is a socket");
+        assert!(inbox.ip().is_loopback(), "{}", coords.api_url);
+        assert_ne!(inbox.port(), 0);
+        assert_ne!(inbox.port(), content_addr.port());
+        let client = reqwest::Client::new();
+        let content_url = format!("http://{content_addr}");
+        let attach = client
+            .post(format!("{content_url}/api/auth/attach"))
+            .json(&serde_json::json!({
+                "secret": coords.attach_secret,
+                "scope": "shell"
+            }))
+            .send()
+            .await
+            .expect("content listener accepts a connection");
+        let attach_status = attach.status().as_u16();
+        let request = ask(
+            &client,
+            &content_url,
+            &capsule_token,
+            "elastos://peer/*",
+            "execute",
+        );
+        let decide = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            super::api::gateway::preview_inbox(home, None, None)
+                .await
+                .unwrap();
+            assert_eq!(pending.pending_count().await, 1);
+            super::api::gateway::preview_inbox(home, Some(row.id.to_string()), None)
+                .await
+                .unwrap();
+        };
+        let grant = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, decide).0
+        })
+        .await;
+        let hits = decoy_hits.load(Ordering::SeqCst);
+        decoy.abort();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            hits, 0,
+            "preview inbox contacted loopback on the content port"
+        );
+        assert!(
+            matches!(attach_status, 404 | 405),
+            "content listener mounted attach and returned {attach_status}"
+        );
+        let grant = grant.expect("preview inbox timed out").expect("grant");
+        assert!(!grant.is_empty());
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    fn bound_explicit_lan_listener(
+    ) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+        let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        // Selecting a local address does not send a datagram.
+        probe.connect("192.0.2.1:9")?;
+        let ip = probe.local_addr()?.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no explicit LAN address",
+            ));
+        }
+        let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        if addr.ip().is_loopback() || addr.ip().is_unspecified() || addr.port() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "LAN bind was not an explicit address",
+            ));
+        }
+        Ok((tokio::net::TcpListener::from_std(listener)?, addr))
     }
 
     async fn preview_config(

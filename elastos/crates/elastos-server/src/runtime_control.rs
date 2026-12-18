@@ -745,18 +745,17 @@ pub(crate) struct GatewayRuntimeCoordsGuard {
 
 // The standalone preview holds the Home host lock. Its Inbox attaches
 // separately from operator, gateway and managed Runtime clients.
+// `addr` is the loopback socket this process already bound for Inbox.
+// Rewriting a content address onto that same port would name a socket
+// this preview does not hold.
 pub fn publish_preview(
     data: &Path,
-    mut addr: std::net::SocketAddr,
+    addr: std::net::SocketAddr,
 ) -> anyhow::Result<(String, impl Drop)> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    // Content may bind on LAN or 0.0.0.0; Inbox attach stays on loopback.
-    if !addr.ip().is_loopback() {
-        addr.set_ip(match addr.ip() {
-            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-        });
-    }
+    anyhow::ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "preview inbox requires the bound loopback socket it listens on, not {addr}"
+    );
     LoopbackHttpBaseUrl::parse(&format!("http://{addr}"))?;
     let secret = hex::encode(rand::random::<[u8; 32]>());
     let path = data.join("preview-coords.json");
@@ -2359,15 +2358,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn publish_preview_rewrites_lan_bind_to_loopback_for_inbox() {
+    fn publish_preview_refuses_a_lan_address_that_it_does_not_listen_on() {
         let dir = tempfile::tempdir().unwrap();
         let lan: std::net::SocketAddr = "192.168.50.20:8765".parse().unwrap();
-        let (secret, guard) = publish_preview(dir.path(), lan).unwrap();
-        assert!(!secret.is_empty());
+        let error = publish_preview(dir.path(), lan)
+            .map(|_| ())
+            .expect_err("a LAN address is not the inbox socket");
+        assert!(error.to_string().contains("bound loopback"), "{error}");
+        assert!(!dir.path().join("preview-coords.json").exists());
+        for raw in ["0.0.0.0:8765", "[::]:8765", "127.0.0.1:0", "[::1]:0"] {
+            let addr: std::net::SocketAddr = raw.parse().unwrap();
+            assert!(
+                publish_preview(dir.path(), addr).is_err(),
+                "{raw} must not be published as the inbox"
+            );
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (secret, guard) = publish_preview(dir.path(), addr).unwrap();
         let coords = preview_coords(dir.path()).unwrap();
-        assert_eq!(coords.api_url, "http://127.0.0.1:8765");
+        assert_eq!(coords.api_url, format!("http://{addr}"));
+        assert_eq!(coords.attach_secret, secret);
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
         drop(guard);
         assert!(!dir.path().join("preview-coords.json").exists());
+        drop(listener);
     }
 
     #[test]
