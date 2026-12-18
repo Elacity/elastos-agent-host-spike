@@ -767,6 +767,18 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "Inbox launch token", "inbox", "The Inbox summary requires the Inbox launch token"),
     ),
     row(
+        "elastos-server/src/api/gateway_inbox.rs",
+        "release_preview_shell",
+        "bearer_auth",
+        1,
+        mark(
+            "home-own",
+            "preview shell token",
+            "Inbox",
+            "The Inbox detaches its own preview shell session with the token it attached",
+        ),
+    ),
+    row(
         "elastos-server/src/api/gateway_model_service.rs",
         "remote_context",
         "HomeLaunchTokenContext::resolved",

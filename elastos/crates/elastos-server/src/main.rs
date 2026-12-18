@@ -2293,12 +2293,13 @@ fn preview_inbox_server(
     }
 }
 
-// Publish before opening a browser or tunnel. The returned server owns
-// the coordinates until it stops, including when the caller cancels it.
-// Content keeps the caller's listener. Preview Inbox attaches on a second
-// loopback listener, so a LAN or tunneled content socket does not mount
-// /api/auth/attach and does not receive the attach secret.
-fn serve_web_capsule_with(
+// Inbox is listening before this returns, so the tunnel and the review
+// hint see a live listener. The returned server owns the coordinates until
+// it stops, including when the caller cancels it. Content keeps the
+// caller's listener. Preview Inbox attaches on a second loopback listener,
+// so a LAN or tunneled content socket does not mount /api/auth/attach and
+// does not receive the attach secret.
+async fn serve_web_capsule_with(
     mut config: api::server::ServerConfig,
     home: &std::path::Path,
     private_coords_supported: bool,
@@ -2309,29 +2310,23 @@ fn serve_web_capsule_with(
         let content_addr: std::net::SocketAddr = config.addr.parse()?;
         let (listener, inbox_addr) = bind_preview_inbox_listener(content_addr)?;
         let (secret, guard) = runtime_control::publish_preview(home, inbox_addr)?;
-        let inbox_config = preview_inbox_server(&config, secret, listener, inbox_addr);
+        let mut inbox_config = preview_inbox_server(&config, secret, listener, inbox_addr);
         config.attach_secret = None;
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        inbox_config.ready_tx = Some(ready_tx);
+        let task = tokio::spawn(api::server::start_server_with_sessions(inbox_config));
+        if ready_rx.await.is_err() {
+            task.abort();
+            return Err(anyhow::anyhow!("preview inbox stopped before it listened"));
+        }
         println!("Review access requests with elastos inbox.");
-        Some((guard, inbox_config))
+        Some((guard, StopPreviewInbox { task }))
     } else {
         config.attach_secret = None;
         println!("Preview Inbox is unavailable on this platform.");
         None
     };
     Ok(async move {
-        let inbox = match inbox {
-            Some((guard, mut inbox_config)) => {
-                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                inbox_config.ready_tx = Some(ready_tx);
-                let task = tokio::spawn(api::server::start_server_with_sessions(inbox_config));
-                if ready_rx.await.is_err() {
-                    task.abort();
-                    return Err(anyhow::anyhow!("preview inbox stopped before it listened"));
-                }
-                Some((guard, StopPreviewInbox { task }))
-            }
-            None => None,
-        };
         let result = serve(config).await;
         drop(inbox);
         result
@@ -2418,7 +2413,8 @@ async fn serve_web_capsule(
             &default_data_dir(),
             PREVIEW_INBOX_SUPPORTED,
             api::server::start_server_with_sessions,
-        )?;
+        )
+        .await?;
 
         let local_url = format!("http://{}", addr);
         let mut public_tunnel = None;
@@ -3611,6 +3607,7 @@ mod tests {
             assert!(matches!(response.status().as_u16(), 404 | 405));
             Ok(())
         })
+        .await
         .unwrap()
         .await
         .unwrap();
@@ -3703,6 +3700,7 @@ mod tests {
                 Ok(())
             },
         )
+        .await
         .unwrap()
         .await
         .unwrap();
@@ -3719,7 +3717,8 @@ mod tests {
             dir.path(),
             super::PREVIEW_INBOX_SUPPORTED,
             super::api::server::start_server_with_sessions,
-        );
+        )
+        .await;
         assert!(result.is_err());
     }
 
@@ -3776,6 +3775,7 @@ mod tests {
                 super::PREVIEW_INBOX_SUPPORTED,
                 super::api::server::start_server_with_sessions,
             )
+            .await
             .unwrap(),
         );
         ready_rx.await.unwrap();
@@ -3857,6 +3857,7 @@ mod tests {
                 Ok(())
             },
         )
+        .await
         .unwrap()
         .await
         .unwrap();
@@ -3873,8 +3874,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let (content_listener, content_addr) = bound_explicit_lan_listener()
-            .expect("bind a real non-loopback address for the content listener");
+        let (content_listener, content_addr) = match bound_explicit_lan_listener() {
+            Ok(bound) => bound,
+            Err(err) if lan_bind_error_skips(&err) => {
+                eprintln!("explicit LAN preview skipped: {err}");
+                return;
+            }
+            Err(err) => {
+                panic!("bind a real non-loopback address for the content listener: {err}")
+            }
+        };
         assert!(!content_addr.ip().is_loopback());
         assert!(!content_addr.ip().is_unspecified());
         assert_ne!(content_addr.port(), 0);
@@ -3918,6 +3927,7 @@ mod tests {
                 super::PREVIEW_INBOX_SUPPORTED,
                 super::api::server::start_server_with_sessions,
             )
+            .await
             .unwrap(),
         );
         ready_rx
@@ -3985,6 +3995,60 @@ mod tests {
         let grant = grant.expect("preview inbox timed out").expect("grant");
         assert!(!grant.is_empty());
         assert!(!home.join("preview-coords.json").exists());
+    }
+
+    /// Inbox accepts connections before the helper returns, so a review
+    /// during tunnel startup reaches a live listener.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_inbox_answers_before_content_serve_is_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = preview_config(&dir, None).await;
+        let pending = super::serve_web_capsule_with(config, home, true, async |_config| Ok(()))
+            .await
+            .unwrap();
+        let coords = super::runtime_control::preview_coords(home).unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("{}/api/health", coords.api_url))
+            .send()
+            .await;
+        let answered = response.as_ref().is_ok_and(|res| res.status().is_success());
+        drop(pending);
+        assert!(
+            answered,
+            "inbox must answer before content serve is polled: {response:?}"
+        );
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    fn lan_bind_error_skips(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NetworkUnreachable
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_lan_probe_skips_and_other_bind_errors_do_not() {
+        let unreachable = std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "network unreachable",
+        );
+        let missing = std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no explicit LAN address",
+        );
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        assert!(lan_bind_error_skips(&unreachable));
+        assert!(lan_bind_error_skips(&missing));
+        assert!(!lan_bind_error_skips(&refused));
     }
 
     #[cfg(unix)]
