@@ -11943,6 +11943,93 @@ async fn shell_capsule_open_refuses_component_content_without_signing_a_token() 
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_home_gui(data);
+    for (shell, interface_id, manifest) in [
+        (
+            HOME_GUI_SHELL_ID,
+            "elastos.shell.gui",
+            include_str!("../../../../../../capsules/home-gui/capsule.json"),
+        ),
+        (
+            HOME_CLI_SHELL_ID,
+            "elastos.shell.cli",
+            include_str!("../../../../../../capsules/home-cli/capsule.json"),
+        ),
+    ] {
+        let path = data.join("capsules").join(shell).join("capsule.json");
+        let mut installed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let source: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        let interface = source["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|interface| interface["id"] == interface_id)
+            .unwrap();
+        installed["interfaces"] = json!([interface]);
+        std::fs::write(&path, serde_json::to_vec(&installed).unwrap()).unwrap();
+    }
+    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID];
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &targets);
+    bind_signed_release_runtime_to_running_image(data);
+    let _runtime = start_fake_runtime(
+        data,
+        Arc::new(TokioMutex::new(FakePeerBus::default())),
+        "bus-v2-component-open",
+    )
+    .await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+    for (shell, interface) in [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ] {
+        let token = app_token_for_authority_apps(data, shell, &owner, &[shell, HOME_CAPSULE_ID]);
+        for target in targets {
+            let before = home_launch_signature_calls_for_test(data);
+            let (status, result) = home_test_post_json(
+                &app,
+                "/api/capsules/interfaces/invoke",
+                &token,
+                "null",
+                json!({
+                    "request_id": format!("open-{target}-{shell}"),
+                    "capsule": shell,
+                    "interface": interface,
+                    "method": "capsule.open",
+                    "input": {"target": target}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{shell} {target} {result}");
+            assert_eq!(result["output"]["target"], target, "{result}");
+            assert_eq!(result["output"]["attach_kind"], "component", "{result}");
+            assert_eq!(result["output"]["launch_status"], "launched", "{result}");
+            // Runtime launch signs one grant. A component has no page route, so
+            // capsule.open must not sign a second token into that route.
+            let signatures = home_launch_signature_calls_for_test(data);
+            assert_eq!(
+                signatures,
+                before + 1,
+                "{shell} {target} signed {signatures} after {before}"
+            );
+            assert_eq!(result["output"]["route"], "", "{shell} {target} {result}");
+            assert!(
+                !result.to_string().contains("home_token"),
+                "{shell} {target} {result}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 fn bind_signed_release_runtime_to_running_image(data: &std::path::Path) {
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     use sha2::{Digest, Sha256};

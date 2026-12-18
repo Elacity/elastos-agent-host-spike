@@ -856,24 +856,31 @@ async fn dispatch_capsule_launch_affordance(
     if let Some(message) = runtime_launch_failure(launch.as_ref()) {
         return Err((StatusCode::BAD_GATEWAY, "runtime_launch_failed", message));
     }
-    let route = append_home_launch_token(
-        &state.data_dir,
-        &target_summary.route,
-        target_summary.target.as_str(),
-        target_summary
-            .viewer
-            .as_deref()
-            .unwrap_or(target_summary.target.as_str()),
-        &BTreeMap::new(),
-        context,
-    )
-    .map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "launch_token_failed",
-            err.to_string(),
+    // A component has no web page. Home launch already returns an empty route
+    // for that attach kind. capsule.open must do the same and must not mint a
+    // projection bearer into a fragment-only route.
+    let route = if target_summary.attach_kind == "component" {
+        String::new()
+    } else {
+        append_home_launch_token(
+            &state.data_dir,
+            &target_summary.route,
+            target_summary.target.as_str(),
+            target_summary
+                .viewer
+                .as_deref()
+                .unwrap_or(target_summary.target.as_str()),
+            &BTreeMap::new(),
+            context,
         )
-    })?;
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "launch_token_failed",
+                err.to_string(),
+            )
+        })?
+    };
 
     Ok(serde_json::json!({
         "target": target_summary.target,
