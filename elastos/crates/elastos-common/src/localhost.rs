@@ -106,12 +106,18 @@ fn resource_authority(uri: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Whole-text length at which a `baf` name is a base32 CIDv1.
+/// `ContentUri::detect_type` uses this same cutoff. `cid_form` is only the
+/// dag-pb package root, so raw and dag-cbor CIDv1 names are recognised here.
+const BASE32_CIDV1_MIN_LEN: usize = 50;
+
 fn is_content_address_name(name: &str) -> bool {
-    name.starts_with("sha256:") || crate::cid_form(name).is_some()
+    name.starts_with("sha256:") || (name.starts_with("baf") && name.len() >= BASE32_CIDV1_MIN_LEN)
 }
 
 /// Parses `localhost://<service>[/<rest>]` for a lowercase local service name
-/// that is neither a file/webspace root nor a blockchain/peer namespace.
+/// that is neither a file/webspace root, a blockchain/peer namespace, nor a
+/// content address.
 pub fn parse_local_service_uri(uri: &str) -> Option<(&str, &str)> {
     let rest = uri.strip_prefix("localhost://")?;
     let (service, remainder) = match rest.find('/') {
@@ -121,6 +127,7 @@ pub fn parse_local_service_uri(uri: &str) -> Option<(&str, &str)> {
     if !is_local_service_name_token(service)
         || is_localhost_root_name(service)
         || is_elastos_network_name(service)
+        || is_content_address_name(service)
     {
         return None;
     }
@@ -576,6 +583,18 @@ mod tests {
             "elastos://Users/self/note.md"
         );
         assert_eq!(
+            canonicalize_resource_uri("elastos://users/self/note.md").as_ref(),
+            "elastos://users/self/note.md"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://elastos/SystemServices").as_ref(),
+            "elastos://elastos/SystemServices"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://webspaces/demo").as_ref(),
+            "elastos://webspaces/demo"
+        );
+        assert_eq!(
             canonicalize_resource_uri(
                 "elastos://bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
             )
@@ -589,6 +608,68 @@ mod tests {
         assert_eq!(
             canonicalize_resource_uri("elastos://exit/open_stream").as_ref(),
             "localhost://exit/open_stream"
+        );
+    }
+
+    /// NS-1 unit 1: raw-codec and dag-cbor CIDv1 names are content addresses.
+    /// They stay on `elastos://`, and `localhost://<cid>` is not a local service.
+    #[test]
+    fn raw_and_dag_cbor_cidv1_names_are_not_local_services() {
+        // Raw CIDv1 (codec 0x55) from `cid_form`'s refused-spelling vector.
+        const RAW_CID: &str = "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa";
+        // CIDv1 dag-cbor (codec 0x71), sha2-256 of the empty input.
+        const DAG_CBOR_CID: &str = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        // Dag-pb package root. `cid_form` already keeps this on `elastos://`;
+        // `parse_local_service_uri` must refuse it too.
+        const DAG_PB_CID: &str = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+
+        for cid in [RAW_CID, DAG_CBOR_CID, DAG_PB_CID] {
+            let elastos = format!("elastos://{cid}");
+            assert_eq!(
+                canonicalize_resource_uri(&elastos).as_ref(),
+                elastos,
+                "{cid}"
+            );
+            assert_eq!(
+                parse_local_service_uri(&format!("localhost://{cid}")),
+                None,
+                "{cid}"
+            );
+            assert_eq!(
+                parse_local_service_uri(&format!("localhost://{cid}/blob")),
+                None,
+                "{cid}"
+            );
+        }
+
+        // The cutoff is the whole text, not "baf" plus 50 more characters.
+        // One character under it stays a local service. The cutoff itself,
+        // and a long name that does not start with `baf`, pin both halves.
+        let under = format!("baf{}", "a".repeat(46));
+        assert_eq!(under.len(), 49);
+        let under_uri = format!("elastos://{under}/ping");
+        assert_eq!(
+            canonicalize_resource_uri(&under_uri).as_ref(),
+            format!("localhost://{under}/ping")
+        );
+        assert_eq!(
+            parse_local_service_uri(&format!("localhost://{under}/ping"))
+                .map(|(service, _)| service),
+            Some(under.as_str())
+        );
+        let cutoff = format!("baf{}", "a".repeat(47));
+        assert_eq!(cutoff.len(), 50);
+        let cutoff_uri = format!("elastos://{cutoff}");
+        assert_eq!(canonicalize_resource_uri(&cutoff_uri).as_ref(), cutoff_uri);
+        assert_eq!(
+            parse_local_service_uri(&format!("localhost://{cutoff}")),
+            None
+        );
+        let ordinary = "m".repeat(50);
+        let ordinary_uri = format!("elastos://{ordinary}/ping");
+        assert_eq!(
+            canonicalize_resource_uri(&ordinary_uri).as_ref(),
+            format!("localhost://{ordinary}/ping")
         );
     }
 
