@@ -1,0 +1,470 @@
+use std::path::Path;
+
+use elastos_runtime::auth::RuntimeAuditEventV1;
+use zeroize::Zeroize;
+
+use super::{
+    now_ts, push_audit_event, random_secret_hex, save_auth_state, sign_audit_event, AuthState,
+    OwnerEnrollmentPhase, PrincipalKind, RuntimePrincipalRole,
+};
+
+pub(crate) fn setup_closed(state: &AuthState) -> bool {
+    state.owner_setup_completed_at.is_some() || human_admin(state)
+}
+
+fn human_admin(state: &AuthState) -> bool {
+    state.principals.iter().any(|principal| {
+        principal.kind == PrincipalKind::Human && principal.role == RuntimePrincipalRole::Admin
+    })
+}
+pub(super) fn close_setup_key(
+    data_dir: &Path,
+    state: &mut AuthState,
+    now: u64,
+) -> anyhow::Result<()> {
+    if let Some(enrollment) = state.owner_enrollment.as_mut() {
+        enrollment.secret_digest.zeroize();
+    }
+    state.owner_enrollment = None;
+    if state.owner_setup_completed_at.is_none() {
+        state.owner_setup_completed_at = Some(now);
+    }
+    if state
+        .audit
+        .iter()
+        .any(|event| event.event_type == "auth.setup_key.destroyed")
+    {
+        return Ok(());
+    }
+    let owner = state.principals.iter().find(|principal| {
+        principal.kind == PrincipalKind::Human && principal.role == RuntimePrincipalRole::Admin
+    });
+    let event = sign_audit_event(
+        data_dir,
+        RuntimeAuditEventV1 {
+            schema: RuntimeAuditEventV1::SCHEMA.into(),
+            event_id: format!("audit:{}", random_secret_hex()),
+            event_type: "auth.setup_key.destroyed".into(),
+            principal_id: owner.map(|principal| principal.principal_id.clone()),
+            proof_binding_id: owner.map(|principal| principal.proof_binding_id.clone()),
+            session_id: state
+                .sessions
+                .last()
+                .filter(|session| {
+                    session.revoked_at.is_none()
+                        && owner.is_some_and(|p| p.principal_id == session.grant.principal_id)
+                })
+                .map(|session| session.grant.session_id.clone()),
+            challenge_id: None,
+            capsule_id: None,
+            result: "ok".into(),
+            reason: "setup key destroyed after first owner".into(),
+            occurred_at: now,
+            signer_did: None,
+            signature: None,
+        },
+    )?;
+    push_audit_event(data_dir, state, event)
+}
+
+pub(super) fn legacy_setup_on_load(state: &AuthState) -> bool {
+    let consumed = state.owner_enrollment.as_ref().is_some_and(|enrollment| {
+        matches!(enrollment.phase, OwnerEnrollmentPhase::Consumed { .. })
+    });
+    consumed || (state.owner_enrollment.is_some() && human_admin(state))
+}
+
+pub(super) fn scrub_loaded_legacy_setup(
+    data_dir: &Path,
+    state: &mut AuthState,
+    loaded_legacy: bool,
+) -> anyhow::Result<()> {
+    if loaded_legacy {
+        close_setup_key(data_dir, state, now_ts())?;
+    }
+    Ok(())
+}
+pub(super) fn clear_owner_recovery(state: &mut AuthState) {
+    if let Some(recovery) = state.owner_recovery.as_mut() {
+        recovery.secret_digest.zeroize();
+    }
+    state.owner_recovery = None;
+}
+
+pub(super) fn destroy_expired_owner_recovery(
+    data_dir: &Path,
+    state: &mut AuthState,
+    now: u64,
+) -> anyhow::Result<bool> {
+    if state
+        .owner_recovery
+        .as_ref()
+        .is_none_or(|armed| armed.expires_at > now)
+    {
+        return Ok(false);
+    }
+    clear_owner_recovery(state);
+    save_auth_state(data_dir, state, None)?;
+    Ok(true)
+}
+
+pub(super) fn refuse_arm_if_setup_closed(data_dir: &Path) -> anyhow::Result<()> {
+    if super::reads::verify_ready(data_dir).is_ok_and(|verified| verified.owner_setup_completed()) {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_closed_setup(state: &AuthState) -> anyhow::Result<()> {
+    if setup_closed(state) {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn guard_closed_begin(state: &mut AuthState) -> anyhow::Result<()> {
+    if !setup_closed(state) {
+        return Ok(());
+    }
+    if state.principals.is_empty() {
+        return super::enrollment_denied();
+    }
+    if let Some(enrollment) = state.owner_enrollment.as_mut() {
+        enrollment.secret_digest.zeroize();
+    }
+    state.owner_enrollment = None;
+    Ok(())
+}
+
+pub(super) fn refuse_setup_replay(
+    state: &AuthState,
+    claimant: &str,
+    ceremony_id: &str,
+) -> anyhow::Result<()> {
+    if state.owner_setup_completed_at.is_some() && !claimant.is_empty() && !ceremony_id.is_empty() {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_consumed_enrollment(
+    data_dir: &Path,
+    state: &mut AuthState,
+    phase: &OwnerEnrollmentPhase,
+    now: u64,
+) -> anyhow::Result<()> {
+    if !matches!(phase, OwnerEnrollmentPhase::Consumed { .. }) {
+        return Ok(());
+    }
+    close_setup_key(data_dir, state, now)?;
+    super::save_auth_state(data_dir, state, None)?;
+    super::enrollment_denied()
+}
+
+pub(super) fn refuse_expired_owner_recovery(
+    data_dir: &Path,
+    state: &mut AuthState,
+    now: u64,
+) -> anyhow::Result<()> {
+    if destroy_expired_owner_recovery(data_dir, state, now)? {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn scrub_expired_owner_recovery(data_dir: &Path) -> anyhow::Result<()> {
+    let now = super::now_ts();
+    super::mutate_auth_state(data_dir, |state| {
+        // Another request may have cleared the code, or the operator replaced it.
+        destroy_expired_owner_recovery(data_dir, state, now)?;
+        super::enrollment_denied()
+    })
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn expire_owner_recovery_for_test(data_dir: &Path) {
+    super::mutate_auth_state(data_dir, |state| {
+        state.owner_recovery.as_mut().unwrap().expires_at = 1;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn assert_setup_key_absent_for_test(root: &Path, secret: &str) {
+    use sha2::Digest;
+    let file = std::fs::read_to_string(super::auth_state_path(root).unwrap()).unwrap();
+    let digest_hex = hex::encode(sha2::Sha256::digest(secret.as_bytes()));
+    assert!(!file.contains("owner_enrollment"), "{file}");
+    assert!(!file.contains("secret_digest"), "{file}");
+    assert!(!file.contains(&digest_hex), "{file}");
+    assert!(file.contains("owner_setup_completed_at"), "{file}");
+    assert!(file.contains("auth.setup_key.destroyed"), "{file}");
+    assert!(
+        super::arm_owner_enrollment(root, "https://home.example", "home.example", 300).is_err()
+    );
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn assert_saved_recovery_for_test(root: &Path, before: &[u8], case: &str) {
+    let saved = std::fs::read(super::auth_state_path(root).unwrap()).unwrap();
+    if case != "expired" {
+        assert_eq!(saved, before, "{case}");
+        return;
+    }
+    let mut expected: serde_json::Value = serde_json::from_slice(before).unwrap();
+    expected.as_object_mut().unwrap().remove("owner_recovery");
+    let actual: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(actual, expected, "{case}");
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn assert_one_owner_grant_for_test<T>(grants: &[anyhow::Result<Option<T>>]) {
+    assert_eq!(
+        grants
+            .iter()
+            .filter(|result| matches!(result, Ok(Some(_))))
+            .count(),
+        1
+    );
+}
+
+#[cfg(all(test, unix))]
+fn recovery_client(code: &str) -> super::OwnerRecoveryClient<'_> {
+    super::OwnerRecoveryClient {
+        origin: "http://localhost:61180",
+        rp_id: "localhost",
+        code,
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn assert_expired_recovery_scrubbed_for_test(root: &Path, code: &str) {
+    expire_owner_recovery_for_test(root);
+    let read = || std::fs::read(super::auth_state_path(root).unwrap()).unwrap();
+    let deny = |presented: &str| {
+        super::check_owner_recovery_code(root, &recovery_client(presented)).is_err()
+    };
+    assert!(deny(code));
+    let after = read();
+    assert!(!String::from_utf8_lossy(&after).contains("owner_recovery"));
+    let wrong = super::random_secret_hex();
+    assert!(deny(&wrong));
+    assert_eq!(read(), after, "expired");
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn assert_concurrent_expiry_for_test(root: &Path) {
+    let arm =
+        || super::arm_owner_recovery(root, "http://localhost:61180", "localhost", 300).unwrap();
+    let _expired = arm();
+    expire_owner_recovery_for_test(root);
+    let both_read = std::sync::Barrier::new(2);
+    let request = || {
+        let snapshot = super::load_auth_state(root);
+        both_read.wait();
+        assert!(snapshot.unwrap().owner_recovery.unwrap().expires_at <= now_ts());
+        scrub_expired_owner_recovery(root)
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(request);
+        for result in [request(), other.join().unwrap()] {
+            assert!(result.unwrap_err().is::<super::OwnerEnrollmentDenied>());
+        }
+    });
+    assert!(super::load_auth_state(root)
+        .unwrap()
+        .owner_recovery
+        .is_none());
+
+    // A delayed scrub must also refuse after the operator replaces the code.
+    let fresh = arm();
+    let path = super::auth_state_path(root).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(scrub_expired_owner_recovery(root)
+        .unwrap_err()
+        .is::<super::OwnerEnrollmentDenied>());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    super::check_owner_recovery_code(root, &recovery_client(&fresh)).unwrap();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::*;
+
+    fn owner_completion() -> OwnerEnrollmentCompletion<'static> {
+        OwnerEnrollmentCompletion {
+            intent: None,
+            names: OwnerEnrollmentNames {
+                display_name: Some("Owner"),
+                profile_display_name: None,
+            },
+        }
+    }
+
+    #[test]
+    fn setup_key_is_destroyed_when_first_owner_onboarding_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let secret =
+            arm_owner_enrollment(root.path(), "https://home.example", "home.example", 300).unwrap();
+        let mut identity = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        let admission = OwnerAdmission {
+            origin: "https://home.example",
+            rp_id: "home.example",
+            claimant: &secret,
+            loopback: false,
+        };
+        let (ceremony, options) = begin_owner_enrollment_with_intent(
+            root.path(),
+            &mut identity,
+            &admission,
+            "setup-key",
+            None,
+            now_ts(),
+        )
+        .unwrap()
+        .unwrap();
+        let response = owner_attestation_for_test(
+            &options.unwrap().public_key.challenge,
+            admission.rp_id,
+            admission.origin,
+        );
+        let mut complete = || {
+            complete_owner_enrollment_with_intent(
+                root.path(),
+                &mut identity,
+                &admission,
+                &ceremony,
+                Some(&response),
+                owner_completion(),
+                now_ts(),
+            )
+        };
+        let grant = complete().unwrap().unwrap();
+        super::assert_setup_key_absent_for_test(root.path(), &secret);
+        assert!(
+            complete().is_err(),
+            "setup secret replayed after destruction"
+        );
+        assert!(arm_owner_enrollment(root.path(), admission.origin, admission.rp_id, 300).is_err());
+
+        let saved = load_auth_state(root.path()).unwrap();
+        let event = saved.audit.last().unwrap();
+        assert_eq!(event.event_type, "auth.setup_key.destroyed");
+        assert_eq!(event.session_id.as_ref(), Some(&grant.session_id));
+
+        // A legacy Home can still have an armed key when a guest signs in last.
+        let legacy = tempfile::tempdir().unwrap();
+        let path = legacy.path();
+        arm_owner_enrollment(path, admission.origin, admission.rp_id, 300).unwrap();
+        let guest = store_test_human_principal(path, "person:guest");
+        mutate_auth_state(path, |state| {
+            state.principals.extend(saved.principals);
+            state.sessions = saved.sessions;
+            state.sessions[0].grant.principal_id = guest.principal_id;
+            state.sessions[0].grant.proof_binding_id = guest.proof_binding_id;
+            Ok(())
+        })
+        .unwrap();
+        mutate_auth_state(path, |_| Ok(())).unwrap();
+        let migrated = load_auth_state(path).unwrap();
+        let event = migrated.audit.last().unwrap();
+        assert_eq!(event.event_type, "auth.setup_key.destroyed");
+        assert!(event.session_id.is_none());
+    }
+
+    #[test]
+    fn tombstone_only_refuses_arm_and_begin() {
+        let root = tempfile::tempdir().unwrap();
+        arm_owner_enrollment(root.path(), "https://home.example", "home.example", 300).unwrap();
+        mutate_auth_state(root.path(), |state| {
+            state.owner_enrollment = None;
+            state.owner_setup_completed_at = Some(1);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            arm_owner_enrollment(root.path(), "https://home.example", "home.example", 300).is_err()
+        );
+        let mut identity = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        let secret = "ab".repeat(32);
+        assert!(begin_owner_enrollment_with_intent(
+            root.path(),
+            &mut identity,
+            &OwnerAdmission {
+                origin: "http://127.0.0.1:61180",
+                rp_id: "127.0.0.1",
+                claimant: &secret,
+                loopback: true,
+            },
+            "tombstone",
+            None,
+            now_ts(),
+        )
+        .is_err());
+    }
+
+    fn plant_consumed(root: &std::path::Path) -> String {
+        let secret = arm_owner_enrollment(root, "https://home.example", "home.example", 300)
+            .unwrap()
+            .to_string();
+        mutate_auth_state(root, |state| {
+            let mut value = serde_json::to_value(state.owner_enrollment.take().unwrap()).unwrap();
+            value["phase"] = serde_json::from_str(concat!(
+                "{\"phase\":\"Consumed\",\"session_id\":\"auth:legacy\",",
+                "\"verification\":{\"ceremony_id\":\"legacy\",\"response_digest\":",
+                "[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],",
+                "\"candidate\":{\"credential\":{\"credential_id\":\"c\",\"public_key\":\"k\",",
+                "\"sign_count\":1,\"rp_id\":\"home.example\"},",
+                "\"origin\":\"https://home.example\",\"user_verified\":true}}}"
+            ))
+            .unwrap();
+            state.owner_enrollment = serde_json::from_value(value).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        secret
+    }
+
+    #[test]
+    fn legacy_consumed_is_scrubbed_on_the_next_save_and_on_replay() {
+        let root = tempfile::tempdir().unwrap();
+        plant_consumed(root.path());
+        assert!(load_auth_state(root.path())
+            .unwrap()
+            .owner_enrollment
+            .is_some());
+        mutate_auth_state(root.path(), |_| Ok(())).unwrap();
+        let saved = load_auth_state(root.path()).unwrap();
+        assert!(saved.owner_enrollment.is_none());
+        assert!(saved.owner_setup_completed_at.is_some());
+
+        let replay = tempfile::tempdir().unwrap();
+        let secret = plant_consumed(replay.path());
+        let mut identity = elastos_identity::IdentityManager::new(replay.path().into()).unwrap();
+        assert!(complete_owner_enrollment_with_intent(
+            replay.path(),
+            &mut identity,
+            &OwnerAdmission {
+                origin: "https://home.example",
+                rp_id: "home.example",
+                claimant: &secret,
+                loopback: false,
+            },
+            "legacy",
+            None,
+            OwnerEnrollmentCompletion {
+                intent: None,
+                names: OwnerEnrollmentNames {
+                    display_name: None,
+                    profile_display_name: None,
+                },
+            },
+            now_ts(),
+        )
+        .is_err());
+        let saved = load_auth_state(replay.path()).unwrap();
+        assert!(saved.owner_enrollment.is_none());
+        assert!(saved.principals.is_empty());
+    }
+}

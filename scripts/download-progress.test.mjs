@@ -116,15 +116,15 @@ test("update admission handles a missing candidate with an error", async () => {
 test("changed capsule entry points retain download progress and current cache versions", async () => {
   const { readFile } = await import("node:fs/promises");
   for (const [name, entry, version, progressModule] of [
-    ["system", "system.js", "wallet-signin-2", "transfer-progress.js"],
-    ["library", "src/app.js", "download-progress-20261112", "model.js"],
-    ["archive-manager", "archive-manager.js", "download-progress-20261112", "byte-format.js"],
-    ["browser", "browser.js", "download-progress-20261112", "browser-status.js"],
+    ["system", "system.js", "wallet-signin-2", "transfer-progress.js?v=download-progress-20261112"],
+    ["library", "src/app.js", "download-progress-20261112", "model.js?v=download-progress-20261112"],
+    ["archive-manager", "archive-manager.js", "download-progress-20261112", "byte-format.js?v=download-progress-20261112"],
+    ["browser", "browser.js", "download-progress-20261112", "browser-status.js?v=browser-20261216a"],
   ]) {
     const html = await readFile(new URL(`../capsules/${name}/browser/index.html`, import.meta.url), "utf8");
     assert.ok(html.includes(`${entry}?v=${version}\"`), `${name} loads its current entry point`);
     const source = await readFile(new URL(`../capsules/${name}/browser/${entry}`, import.meta.url), "utf8");
-    assert.ok(source.includes(`./${progressModule}?v=download-progress-20261112\"`), `${name} retains the current progress module`);
+    assert.ok(source.includes(`./${progressModule}"`), `${name} retains the current progress module`);
     if (name === "system") assert.match(html, /^<link rel="stylesheet" href="\.\/elastos-ui\.css">$/m);
   }
 });
