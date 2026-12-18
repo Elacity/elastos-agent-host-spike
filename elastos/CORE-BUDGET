@@ -320,4 +320,7 @@
 # python3 scripts/core-size.py --report, 15 Dec 2026.
 # #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
 # #2089 keeps CLI folder admission in elastos-server. python3 scripts/core-size.py measured 18236 Runtime code lines (+0).
-18236
+# +31: SEC-CON-1 unit 1 hardens confined engine and model-provider processes with
+# chdir("/") and RLIMIT_CORE = 0 (Linux pre-exec and macOS watcher payload).
+# Measured 18236 -> 18267 with python3 scripts/core-size.py --check after fmt.
+18267

@@ -616,6 +616,81 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     assert_eq!(owner.network_isolation().await, None);
 }
 
+#[tokio::test]
+async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
+    let work = tempfile::tempdir().unwrap();
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(work.path()).unwrap();
+    let raised = libc::rlimit {
+        rlim_cur: 1 << 20,
+        rlim_max: 1 << 20,
+    };
+    let mut previous_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut previous_core) },
+        0
+    );
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let cwd = fs::read_link(format!("/proc/{}/cwd", generation.0)).unwrap();
+        assert_eq!(
+            cwd,
+            PathBuf::from("/"),
+            "confined engine cwd must be / (got {cwd:?})"
+        );
+        let limits = fs::read_to_string(format!("/proc/{}/limits", generation.0)).unwrap();
+        let core = limits
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .expect("Max core file size row");
+        let columns: Vec<_> = core.split_whitespace().collect();
+        assert!(
+            columns.len() >= 5,
+            "unexpected Max core file size row: {core}"
+        );
+        assert_eq!(columns[3], "0", "soft RLIMIT_CORE must be 0: {core}");
+        assert_eq!(columns[4], "0", "hard RLIMIT_CORE must be 0: {core}");
+    }
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    assert!(local_model_broker::matches_generation(&stream, generation));
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let at = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&response[at + 4..]).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(body["cwd"], "/", "{body}");
+        assert_eq!(body["core_soft"], 0, "{body}");
+        assert_eq!(body["core_hard"], 0, "{body}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = body;
+    }
+    owner.release(Some("slot-a")).await.unwrap();
+    // Restoring a higher hard limit can fail without privilege; soft restore is enough.
+    let restore = libc::rlimit {
+        rlim_cur: previous_core.rlim_cur.min(raised.rlim_max),
+        rlim_max: raised.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &restore) }, 0);
+    std::env::set_current_dir(previous).unwrap();
+}
+
 // Start through the same engine fence as the owner, retaining stdout before
 // child::start consumes the spec. No output drainer competes with the witness.
 #[cfg(target_os = "linux")]
