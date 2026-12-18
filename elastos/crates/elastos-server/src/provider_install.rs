@@ -1734,11 +1734,11 @@ impl StartAttempts {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static LIVE_WATCH_STARTS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn note_live_watch_start(data_dir: &Path) {
     let mut starts = LIVE_WATCH_STARTS
         .lock()
@@ -1747,7 +1747,7 @@ fn note_live_watch_start(data_dir: &Path) {
     *count = count.saturating_add(1);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn live_watch_starts(data_dir: &Path) -> u64 {
     LIVE_WATCH_STARTS
         .lock()
@@ -1757,11 +1757,11 @@ pub(crate) fn live_watch_starts(data_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static LIVE_WATCH_EXITS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn note_live_watch_exit(data_dir: &Path) {
     let mut exits = LIVE_WATCH_EXITS
         .lock()
@@ -1770,7 +1770,7 @@ fn note_live_watch_exit(data_dir: &Path) {
     *count = count.saturating_add(1);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn live_watch_exits(data_dir: &Path) -> u64 {
     LIVE_WATCH_EXITS
         .lock()
@@ -1781,11 +1781,11 @@ pub(crate) fn live_watch_exits(data_dir: &Path) -> u64 {
 }
 
 fn record_counted_exit(data_dir: &Path, counted_exit: bool) {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if counted_exit {
         note_live_watch_exit(data_dir);
     }
-    #[cfg(not(test))]
+    #[cfg(not(all(test, unix)))]
     {
         let _ = (data_dir, counted_exit);
     }
@@ -1930,7 +1930,7 @@ async fn reconcile_providers(
                             }
                         }
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     if scope.attempts.is_some() {
                         note_live_watch_start(data_dir);
                     }
@@ -2733,6 +2733,58 @@ mod startup_wiring_tests {
     }
 
     #[test]
+    fn live_watch_counters_compile_only_for_unix_tests() {
+        let source = include_str!("provider_install.rs");
+        for needle in [
+            "static LIVE_WATCH_STARTS",
+            "fn note_live_watch_start(",
+            "pub(crate) fn live_watch_starts(",
+            "static LIVE_WATCH_EXITS",
+            "fn note_live_watch_exit(",
+            "pub(crate) fn live_watch_exits(",
+        ] {
+            assert_eq!(
+                attribute_line(source, needle),
+                "#[cfg(all(test, unix))]",
+                "{needle} is compiled into non-Unix tests"
+            );
+        }
+        let record = source_fn(source, "fn record_counted_exit(");
+        assert!(
+            record.contains("#[cfg(all(test, unix))]"),
+            "an exit count is recorded on a non-Unix test build"
+        );
+        assert!(
+            !record.contains("#[cfg(test)]"),
+            "record_counted_exit still calls the counter on every test target"
+        );
+        let reconcile = source_fn(source, "async fn reconcile_providers(");
+        let call = reconcile
+            .find("note_live_watch_start(")
+            .expect("live start counter");
+        let gate = reconcile[..call].rfind("#[cfg(").expect("cfg");
+        assert!(
+            reconcile[gate..call].contains("all(test, unix)"),
+            "the live start counter runs on a non-Unix test build"
+        );
+    }
+
+    #[test]
+    fn example_provider_registered_stays_on_macos_and_linux() {
+        let tests = include_str!("bundle_start_tests.rs");
+        let registered = tests
+            .find("async fn example_provider_registered(")
+            .expect("example_provider_registered");
+        let before = tests[..registered].trim_end();
+        let cfg_at = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+        assert_eq!(
+            before[cfg_at..].trim(),
+            "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]",
+            "example_provider_registered is unused on other Unix targets"
+        );
+    }
+
+    #[test]
     fn empty_scheme_is_not_a_full_interner() {
         let error = super::claim_scheme_before_spawn("").unwrap_err();
         let text = error.to_string();
@@ -2754,6 +2806,15 @@ mod startup_wiring_tests {
             arm[shutdown..].contains("received?"),
             "the ctrl_c error still returns after the provider is shut down"
         );
+    }
+
+    fn attribute_line<'a>(source: &'a str, needle: &str) -> &'a str {
+        let at = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        let before = source[..at].trim_end();
+        let start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+        &before[start..]
     }
 
     fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {

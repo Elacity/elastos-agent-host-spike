@@ -7882,6 +7882,7 @@ int main(void) {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn example_provider_registered(registry: &ProviderRegistry) -> bool {
         registry.has_provider("example").await
     }
