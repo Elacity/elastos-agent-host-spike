@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
+use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
@@ -678,6 +679,9 @@ pub struct Runtime {
     /// Launches kept for their page after the program's start is over, by a
     /// launch id of their own (`page_launch.rs`). The bridge never reads them.
     pub(crate) page_launches: crate::page_launch::PageLaunches,
+    /// The rights check for a capsule whose manifest declares `access`.
+    /// A Runtime with no rights adapter installed refuses every check.
+    access_gate: RwLock<Arc<dyn AccessGate>>,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -2493,6 +2497,10 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
+fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
+    RwLock::new(Arc::new(crate::access_gate::DenyAllAccessGate))
+}
+
 impl Runtime {
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
@@ -2532,6 +2540,7 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            access_gate: closed_access_gate(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2574,11 +2583,35 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            access_gate: closed_access_gate(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Replace the rights check. The next paid-capsule check uses `gate`.
+    pub async fn set_access_gate(&self, gate: Arc<dyn AccessGate>) {
+        *self.access_gate.write().await = gate;
+    }
+
+    /// Ask the installed rights check whether `principal_id` holds `policy`.
+    /// `session` is the launch session when the caller has one.
+    /// The default check refuses with [`AccessDenial::NotConfigured`].
+    pub async fn check_capsule_access(
+        &self,
+        principal_id: &str,
+        policy: &elastos_common::AccessPolicy,
+        session: Option<&str>,
+    ) -> std::result::Result<AccessGrant, AccessDenial> {
+        let gate = Arc::clone(&*self.access_gate.read().await);
+        let query = AccessQuery {
+            principal_id: principal_id.to_string(),
+            policy: policy.clone(),
+            session: session.map(str::to_string),
+        };
+        gate.check_access(&query).await
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`

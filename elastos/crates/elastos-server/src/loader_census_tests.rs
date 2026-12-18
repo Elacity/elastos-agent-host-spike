@@ -2556,3 +2556,59 @@ fn vm_host_tools_refuse_debugfs_validator_fixed_path_plant() {
     );
     assert!(std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err());
 }
+
+/// Production text of one crate file, with test items, comments and strings
+/// removed. A file this unit has not added yet is empty, so the parent fails
+/// on the gateway imports rather than on a missing path.
+fn mit_core_production(file: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(file);
+    if !path.is_file() {
+        return String::new();
+    }
+    let raw = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {file}: {err}"));
+    source::code_only(&source::without_test_items(&raw))
+}
+
+/// MIT core files name no product rights adapter. The capsule prefix is built
+/// from parts so this census file does not carry the brand it forbids.
+#[test]
+fn mit_core_names_no_product_rights_adapter() {
+    let capsule_prefix = ["ELA", "CITY_"].concat();
+    let forbidden = [
+        capsule_prefix.as_str(),
+        "AuthorityGateway",
+        "elastos_protected_content",
+    ];
+    let files = [
+        "elastos-server/src/runtime.rs",
+        "elastos-server/src/bundle_admission.rs",
+        "elastos-server/src/component.rs",
+        "elastos-server/src/access_gate.rs",
+        "elastos-server/src/api/gateway_provider_proxy.rs",
+        "elastos-compute/src/providers/component.rs",
+        "elastos-common/src/manifest.rs",
+        "elastos-common/src/access_proof.rs",
+    ];
+    let mut hits = Vec::new();
+    for file in files {
+        let text = mit_core_production(file);
+        for token in forbidden {
+            if text.contains(token) {
+                hits.push(format!("{file} contains {token}"));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "MIT core production code names a product rights adapter: {hits:?}"
+    );
+    let gate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("elastos-server/src/access_gate.rs");
+    assert!(
+        gate.is_file(),
+        "the neutral access gate file is part of the MIT core seam"
+    );
+}
