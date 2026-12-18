@@ -46,8 +46,6 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::io;
 use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, BufReader};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -94,8 +92,8 @@ pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
 #[path = "carrier_exit.rs"]
 mod browser_exit;
 pub(crate) use browser_exit::{
-    sign_service_message, verify_service_message, BrowserExitGrant, EXIT_GRANT_MAX_STREAMS,
-    EXIT_GRANT_TTL_SECS,
+    commit_browser_exit, sign_service_message, verify_service_message, BrowserExitDrain,
+    BrowserExitGrant, BrowserExitPermit, EXIT_GRANT_MAX_STREAMS, EXIT_GRANT_TTL_SECS,
 };
 #[path = "carrier_engine.rs"]
 mod browser_engine;
@@ -3089,7 +3087,8 @@ async fn handle_browser_carrier_exit_stream(
         source,
         reservations,
     } = admission;
-    let admitted = async {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let admitted = BrowserExitPermit::admit_incoming(data_dir, async |permit| {
         let authority = browser_exit::BrowserExitAuthority {
             data_dir: data_dir.to_path_buf(),
             network: network.context("Exit contact authority unavailable")?,
@@ -3097,6 +3096,7 @@ async fn handle_browser_carrier_exit_stream(
             request: data.clone(),
         };
         let grant = authority.read().await?;
+        permit.check()?;
         let reservation = reservations.reserve(
             &grant,
             data["stream_id"]
@@ -3109,10 +3109,10 @@ async fn handle_browser_carrier_exit_stream(
             authority.read().await? == grant,
             "Exit authority changed during admission"
         );
-        Ok::<_, anyhow::Error>((authority, grant, reservation, relay))
-    };
-    let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), admitted).await;
-    let (authority, grant, _reservation, (relay_path, relay_stream_id)) = match admitted {
+        Ok((authority, grant, reservation, relay))
+    });
+    let admitted = tokio::time::timeout_at(deadline, admitted).await;
+    let (permit, (authority, grant, _reservation, (relay_path, relay_stream_id))) = match admitted {
         Ok(Ok(admitted)) => admitted,
         failed => {
             match failed {
@@ -3126,14 +3126,23 @@ async fn handle_browser_carrier_exit_stream(
                 "code":"browser_exit_permission_denied", "error":"Runtime Exit grant is unavailable or does not authorize this stream"})).await;
         }
     };
-    write_json_line(send, &serde_json::json!({"ok": true})).await?;
-    let result = tokio::select! {
-        result = bridge_browser_carrier_stream_to_relay(send, recv, buffered, relay_path,
-            data["stream_id"].as_str().unwrap().to_string(), relay_stream_id.clone(),
-            data["target"].as_str().unwrap().to_string()) => result,
-        result = authority.until_revoked(&grant) => result,
+    // Keep every exit after reservation on the exact close path, even if
+    // authority changes during the provider call or the acknowledgement fails.
+    let splice = async |send: &mut iroh::endpoint::SendStream| {
+        anyhow::ensure!(
+            tokio::time::timeout_at(deadline, authority.read()).await?? == grant,
+            "Exit authority changed during admission"
+        );
+        permit.check()?;
+        write_json_line(send, &serde_json::json!({"ok": true})).await?;
+        tokio::select! {
+            result = bridge_browser_carrier_stream_to_relay(send, recv, buffered,
+                (&permit, relay_path), data["stream_id"].as_str().unwrap().to_string(),
+                relay_stream_id.clone(), data["target"].as_str().unwrap().to_string()) => result,
+            result = authority.until_revoked(&grant) => result,
+        }
     };
-    // The local relay owns its network connection; dropping the bridge closes it.
+    let result = permit.run_incoming(send, splice).await;
     // Provider accounting receives an exact close even when authority has changed.
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -3283,7 +3292,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     send: &mut iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     buffered: Vec<u8>,
-    relay_path: PathBuf,
+    (permit, relay_path): (&BrowserExitPermit, PathBuf),
     stream_id: String,
     relay_id: String,
     target: String,
@@ -3298,12 +3307,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     )
     .await??;
     let trusted = browser_carrier_relay_header(&line, &stream_id, &relay_id, &target)?;
-    let mut relay_stream = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        UnixStream::connect(&relay_path),
-    )
-    .await??;
-    relay_stream.write_all(&trusted).await?;
+    let mut relay_stream = permit.connect(&relay_path, &trusted).await?;
     let (relay_read, mut relay_write) = relay_stream.split();
     let activity = RelayActivity::new();
     let mut reader = activity.reader(reader);
@@ -3327,7 +3331,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     _send: &mut iroh::endpoint::SendStream,
     _recv: iroh::endpoint::RecvStream,
     _buffered: Vec<u8>,
-    _relay_path: PathBuf,
+    _relay: (&BrowserExitPermit, PathBuf),
     _stream_id: String,
     _relay_id: String,
     _target: String,

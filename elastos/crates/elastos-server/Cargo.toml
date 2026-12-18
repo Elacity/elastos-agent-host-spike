@@ -9,6 +9,11 @@ description = "ElastOS Server - HTTP API, CLI, and orchestration"
 name = "elastos"
 path = "src/main.rs"
 
+[[example]]
+name = "joined_browser_vm_launch"
+path = "examples/joined_browser_vm_launch.rs"
+required-features = ["browser-vm-joined-launch"]
+
 [dependencies]
 exit-provider = { path = "../../../capsules/exit-provider", default-features = false }
 elastos-runtime = { path = "../elastos-runtime" }
@@ -207,6 +212,7 @@ product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.
 prototype-agents = []
+browser-vm-joined-launch = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
