@@ -4,6 +4,8 @@
 // answers. That round-trip can take longer than a local 5 s guess on a loaded
 // CI runner, while the pulse itself lasts only 1.2 s. Capture the pulse with a
 // MutationObserver, then wait on that latch with the shared browser deadline.
+// A button that already says Copied when armed is a previous pulse, so the
+// latch waits for a mutation after arming.
 import { browserWaitTimeoutMs } from "./browser-wait-timeout.mjs";
 
 export async function observeCopiedFeedback(frame, selector) {
@@ -29,7 +31,6 @@ export async function observeCopiedFeedback(frame, selector) {
       characterData: true,
       attributeFilter: ["title", "aria-label"],
     });
-    markIfCopied();
     return { state, stop: () => observer.disconnect() };
   }, selector);
   return {
