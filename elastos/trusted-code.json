@@ -148,6 +148,7 @@
     "elastos/crates/elastos-server/src/host_trust.rs",
     "elastos/crates/elastos-server/src/enclave/mod.rs",
     "elastos/crates/elastos-server/src/enclave/manager.rs",
+    "elastos/crates/elastos-server/src/enclave/recovery.rs",
     "elastos/crates/elastos-server/src/enclave/store.rs",
     "elastos/crates/elastos-server/src/enclave/wipe.rs",
     "elastos/crates/elastos-server/src/enclave/key.rs"

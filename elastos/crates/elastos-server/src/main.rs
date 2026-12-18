@@ -93,6 +93,15 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
     !is_interactive_frontdoor_command(argv)
 }
 
+#[cfg(unix)]
+fn process_group_grace(argv: &[String]) -> std::time::Duration {
+    // Hosts drain HTTP for up to two seconds before retiring services and slots.
+    let host = matches!(argv.first().map(String::as_str), Some("gateway" | "serve"))
+        || (matches!(argv.first().map(String::as_str), None | Some("home"))
+            && argv.iter().any(|arg| arg == "--browser"));
+    std::time::Duration::from_secs(if host { 15 } else { 2 })
+}
+
 #[derive(Parser)]
 #[command(name = "elastos")]
 #[command(about = "ElastOS - sovereign Home and runtime\n\n\
@@ -1402,11 +1411,7 @@ async fn run() -> anyhow::Result<()> {
                 libc::setpgid(0, 0);
             }
 
-            // Gateway shutdown owns draining and awaiting separate child groups.
-            // Its two-second HTTP drain must finish before the host lock is released.
-            let gateway_lifecycle = argv.first().is_some_and(|arg| arg == "gateway")
-                || (matches!(argv.first().map(String::as_str), None | Some("home"))
-                    && argv.iter().any(|arg| arg == "--browser"));
+            let grace = process_group_grace(&argv);
             // Register both streams before the parent watcher can send TERM.
             let mut sigint =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -1422,12 +1427,7 @@ async fn run() -> anyhow::Result<()> {
                 unsafe {
                     libc::kill(0, libc::SIGTERM);
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(if gateway_lifecycle {
-                    15
-                } else {
-                    2
-                }))
-                .await;
+                tokio::time::sleep(grace).await;
                 // Force kill if still alive
                 unsafe {
                     libc::kill(0, libc::SIGKILL);
@@ -3084,6 +3084,18 @@ mod tests {
         }
         sites.sort();
         assert_eq!(sites, ["gateway_entry.rs", "update_controller.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_has_time_for_teardown_after_http_drain() {
+        let grace = super::process_group_grace(&["serve".into()]);
+        assert!(grace > std::time::Duration::from_secs(2));
+        assert_eq!(grace, super::process_group_grace(&["gateway".into()]));
+        assert_eq!(
+            super::process_group_grace(&["run".into()]),
+            std::time::Duration::from_secs(2)
+        );
     }
 
     #[cfg(unix)]
