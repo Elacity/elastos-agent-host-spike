@@ -645,6 +645,72 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn status_says_locked_when_plaintext_sits_beside_first_run() {
+        use std::io::Write;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        crate::HomeKeyVault::ensure_first_run(dir).unwrap();
+        crate::HomeKeyVault::lock(dir);
+        let plain = crate::auth::auth_state_path(dir)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("recovery-archive.key");
+        crate::auth_state_files::open_new_secret_file(&plain)
+            .unwrap()
+            .write_all(&[9; 32])
+            .unwrap();
+        let open =
+            home_security_command(dir.to_owned(), "status".into(), Default::default()).unwrap();
+        assert!(
+            !open,
+            "status claimed the Home was unlocked while a plaintext archive key remains"
+        );
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn wrong_passphrase_on_an_open_home_does_not_lock_holders() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir)?;
+        crate::HomeKeyVault::unlock_for_test(dir)?;
+        assert!(crate::HomeKeyVault::is_unlocked(dir));
+        assert!(crate::auth::reads::archive_requires_passphrase(dir)?);
+        let mut locked = Vec::new();
+        let error = crate::runtime_control::apply_home_security(
+            dir,
+            &["gateway", "runtime"],
+            "unlock",
+            async |holder, op| match op {
+                "unlock" => anyhow::bail!("wrong passphrase"),
+                "lock" => {
+                    locked.push(*holder);
+                    crate::HomeKeyVault::lock(dir);
+                    Ok(false)
+                }
+                _ => Ok(true),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("wrong passphrase"), "{error}");
+        assert!(
+            !error.to_string().contains("Could not confirm the lock"),
+            "{error}"
+        );
+        assert!(
+            locked.is_empty(),
+            "a wrong passphrase locked holders: {locked:?}"
+        );
+        assert!(crate::HomeKeyVault::is_unlocked(dir));
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn unlock_failure_before_conversion_skips_false_lock_rollback() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
