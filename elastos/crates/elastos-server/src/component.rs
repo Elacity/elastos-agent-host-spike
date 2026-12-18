@@ -24,6 +24,7 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
 ];
 
 /// Exact core builtins for the generated Bus v2 async guest, by module and name.
@@ -1215,6 +1216,19 @@ mod tests {
         wat::parse_str(format!("(component {imports})")).unwrap()
     }
 
+    /// KIT-2 unit 1: Bus v2 admits the `modules` host interface instance.
+    /// Fails by assertion until `ALLOWED_BUS_V2_IMPORTS` lists
+    /// `elastos:bus/modules@2.0.0`.
+    #[test]
+    fn v2_admits_the_modules_host_interface() {
+        let bytes = component_with_imports(&[(
+            "elastos:bus/modules@2.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT)
+            .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
+    }
+
     #[test]
     fn v2_refuses_the_removed_credentials_interface() {
         let err = validate_component_imports_for_contract(
@@ -1245,6 +1259,7 @@ mod tests {
             "elastos:bus/clock@2.0.0",
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
+            "elastos:bus/modules@2.0.0",
         ];
         assert_eq!(ALLOWED_BUS_V2_IMPORTS, v2_imports);
         validate_component_imports_for_contract(&wat_imports(v2_imports), ELASTOS_BUS_V2_CONTRACT)

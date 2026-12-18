@@ -4242,6 +4242,34 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
     }
 }
 
+/// KIT-2 unit 1 fail-closed stub: the WIT and allowlists admit `modules`,
+/// but the host refuses every call until a later unit wires verification.
+impl v2::elastos::bus::modules::Host for ComponentState {
+    fn inputs(
+        &mut self,
+    ) -> std::result::Result<
+        v2::elastos::bus::modules::BundleInputs,
+        v2::elastos::bus::types::BusError,
+    > {
+        Err(V2BusError::Unavailable(
+            "modules hostcall is not enabled".into(),
+        ))
+    }
+}
+
+impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn instantiate(
+        _accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        _name: String,
+        _module: Vec<u8>,
+        _input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
+        Err(V2BusError::Unavailable(
+            "modules hostcall is not enabled".into(),
+        ))
+    }
+}
+
 fn present_error(err: crate::providers::bus2_ui::PresentError) -> V2BusError {
     match err {
         crate::providers::bus2_ui::PresentError::Invalid(message) => V2BusError::Invalid(message),

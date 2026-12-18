@@ -77,7 +77,7 @@ export function checkBusWit() {
   const proofWit = readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit"), "utf8")
     .replace("  record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }\n", "")
     .replace("interface credentials { use types.{credential}; presented: func() -> list<credential>; }\n", "")
-    .replace("import ui; import credentials;", "import ui;");
+    .replace("import ui; import modules; import credentials;", "import ui; import modules;");
   assert.equal(
     readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit"), "utf8"),
     proofWit,
@@ -167,7 +167,7 @@ export function checkBusWit() {
   const v2Wit = readFileSync(v2WitPath, "utf8");
   includes(v2Wit, "package elastos:bus@2.0.0;", "v2 WIT package declaration missing");
   const v2World = section(v2Wit, "world", "product-capsule-v2");
-  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui"];
+  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "modules"];
 
   // The world must carry exactly these items: an extra import or export would
   // silently widen the authority the runtime binds.
@@ -204,6 +204,10 @@ export function checkBusWit() {
     clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
     random: ["fill: func(len: u32) -> list<u8>;"],
     ui: ["present: async func(document: list<block>) -> result<_, bus-error>;"],
+    modules: [
+      "inputs: func() -> result<bundle-inputs, bus-error>;",
+      "instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;",
+    ],
     lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
   };
   for (const [interfaceName, required] of Object.entries(v2RequiredInterfaces)) {
@@ -211,8 +215,8 @@ export function checkBusWit() {
     for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
   }
 
-  // Guests import the seven world interfaces plus the types interface for the
-  // shared record and variant definitions, so all eight names form the authority
+  // Guests import the eight world interfaces plus the types interface for the
+  // shared record and variant definitions, so all nine names form the authority
   // table. The componentize tool and the runtime validator must both carry it.
   const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
   // The componentize binary and `elastos build-capsule` both include this module.
