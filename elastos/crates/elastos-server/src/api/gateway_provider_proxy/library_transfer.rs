@@ -1226,8 +1226,13 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
         principal_id: context.principal_id().to_string(),
         cursor: String::new(),
         initialized: false,
+        wait_before_poll: false,
     };
     let stream = futures_lite::stream::unfold(stream_state, |mut stream_state| async move {
+        if stream_state.wait_before_poll {
+            crate::library::library_event_notifier().notified().await;
+            stream_state.wait_before_poll = false;
+        }
         loop {
             match library_events_since_cursor(
                 &stream_state.registry,
@@ -1258,6 +1263,7 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
                         "message": err.to_string(),
                         "events": [],
                     }));
+                    stream_state.wait_before_poll = true;
                     return Some((Ok::<SseEvent, Infallible>(event), stream_state));
                 }
             }
@@ -1290,6 +1296,7 @@ struct LibraryEventsStreamState {
     principal_id: String,
     cursor: String,
     initialized: bool,
+    wait_before_poll: bool,
 }
 
 async fn library_events_since_cursor(

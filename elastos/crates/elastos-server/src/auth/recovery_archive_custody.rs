@@ -45,11 +45,72 @@ fn envelope_present(dir: &Path, enc: &Path) -> Result<bool> {
 
 pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
-    let path = recovery_archive_key_path(dir)?.with_extension("key.enc");
-    let _guard = lock_directory(dir, &path)?;
-    let key = HomeKeyVault::archive_key(dir)?;
-    Envelope::read(&path, PURPOSE)?.validate_structure()?;
-    Ok(key)
+    let path = recovery_archive_key_path(dir)?;
+    let enc = path.with_extension("key.enc");
+    let guard = lock_directory(dir, &path)?;
+    let wrapped = observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some();
+    let legacy = !wrapped && observe_optional_regular_file_identity(&path, PURPOSE)?.is_some();
+    if wrapped {
+        match Envelope::read(&enc, PURPOSE) {
+            Ok(envelope) if envelope.is_first_run() => {
+                drop(guard);
+                if let Ok(key) = HomeKeyVault::archive_key(dir) {
+                    return Ok(key);
+                }
+                return HomeKeyVault::ensure_first_run(dir);
+            }
+            Ok(envelope) => {
+                let key = HomeKeyVault::archive_key(dir)?;
+                envelope.validate_structure()?;
+                return Ok(key);
+            }
+            Err(error) => {
+                HomeKeyVault::archive_key(dir)?;
+                return Err(error);
+            }
+        }
+    }
+    if legacy {
+        return HomeKeyVault::archive_key(dir);
+    }
+    drop(guard);
+    if HomeKeyVault::is_unlocked(dir) {
+        anyhow::bail!("the wrapped recovery archive key is missing");
+    }
+    HomeKeyVault::ensure_first_run(dir)
+}
+
+pub(crate) fn open_first_run(dir: &Path) -> Result<(HomeKeyVault, File)> {
+    ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    let (signing, did) = elastos_identity::load_or_create_did(dir)?;
+    let seed = zeroize::Zeroizing::new(signing.to_bytes());
+    let kek = first_run_archive_kek(&seed);
+    let path = recovery_archive_key_path(dir)?;
+    let guard = lock_directory(dir, &path)?;
+    if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
+        return Err(HomeLockedError.into());
+    }
+    let enc = path.with_extension("key.enc");
+    let archive = if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
+        let envelope = Envelope::read(&enc, PURPOSE)?;
+        ensure!(envelope.is_first_run(), "Home passphrase is required");
+        envelope.validate_structure()?;
+        envelope.open(&did, &kek)?
+    } else {
+        let key = key_for_first_unlock(&path)?;
+        let salt = rand::random();
+        write_secret_json_atomic(
+            &enc,
+            &Envelope::wrap_first_run((PURPOSE, &did), salt, &kek, &key)?,
+        )?;
+        let verified = Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?;
+        ensure!(
+            bool::from(key.ct_eq(&*verified)),
+            "the saved key differs from the recovery archive key"
+        );
+        key
+    };
+    Ok((HomeKeyVault { _kek: kek, archive }, guard))
 }
 
 pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
@@ -58,15 +119,20 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
         cfg!(feature = "passphrase-unlock"),
         PASSPHRASE_UNLOCK_DISABLED
     );
-    let did = elastos_identity::load_existing_did(dir)?.1;
+    let (signing, did) = elastos_identity::load_existing_did(dir)?;
     let path = recovery_archive_key_path(dir)?;
     let guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
     let (kek, archive) = if envelope_present(dir, &enc)? {
         let envelope = Envelope::read(&enc, PURPOSE)?;
-        let kek = backend.derive_passphrase_kek(&envelope.salt)?;
-        let key = envelope.open(&did, &kek)?;
-        (kek, key)
+        if envelope.is_first_run() {
+            let seed = zeroize::Zeroizing::new(signing.to_bytes());
+            rewrap_first_run(&did, &enc, envelope, &first_run_archive_kek(&seed), backend)?
+        } else {
+            let kek = backend.derive_passphrase_kek(&envelope.salt)?;
+            let key = envelope.open(&did, &kek)?;
+            (kek, key)
+        }
     } else {
         let salt = rand::random();
         let kek = backend.derive_passphrase_kek(&salt)?;
@@ -85,6 +151,31 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     Ok((HomeKeyVault { _kek: kek, archive }, guard))
 }
 
+fn rewrap_first_run(
+    did: &str,
+    enc: &Path,
+    envelope: Envelope,
+    first_run_kek: &Key,
+    backend: impl HomeKekBackend,
+) -> Result<(Key, Key)> {
+    let archive = envelope.open(did, first_run_kek)?;
+    let salt = rand::random();
+    let kek = backend.derive_passphrase_kek(&salt)?;
+    let wrapped = Envelope::wrap((PURPOSE, did), salt, &kek, &archive)?;
+    let checked = wrapped.open(did, &kek)?;
+    ensure!(
+        bool::from(archive.ct_eq(&*checked)),
+        "the saved key differs from the recovery archive key"
+    );
+    write_secret_json_atomic(enc, &wrapped)?;
+    let verified = Envelope::read(enc, PURPOSE)?.open(did, &kek)?;
+    ensure!(
+        bool::from(archive.ct_eq(&*verified)),
+        "the saved key differs from the recovery archive key"
+    );
+    Ok((kek, archive))
+}
+
 #[cfg(test)]
 #[cfg(feature = "passphrase-unlock")]
 #[test]
@@ -94,13 +185,26 @@ fn installed_home_unlock_opens_archive_without_plaintext() -> Result<()> {
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
     let plain = recovery_archive_key_path(dir)?;
-    assert!(attach_recovery_archive(dir, &mut protection, &kit).is_err());
-    assert!(!plain.try_exists()?);
-    HomeKeyVault::unlock_home(dir, zeroize::Zeroizing::new("twelve chars".into()))?;
-    assert!(HomeKeyVault::is_unlocked(dir));
+    attach_recovery_archive(dir, &mut protection, &kit)?;
     assert!(!plain.try_exists()?);
     assert!(plain.with_extension("key.enc").is_file());
-    attach_recovery_archive(dir, &mut protection, &kit)?;
+    let key = load_or_create_recovery_archive_key(dir)?;
+    HomeKeyVault::lock(dir);
+    assert_eq!(load_or_create_recovery_archive_key(dir)?, key);
+    let phrase = zeroize::Zeroizing::new("twelve chars".into());
+    HomeKeyVault::unlock_home(dir, phrase)?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(!plain.try_exists()?);
+    let saved = std::fs::read(plain.with_extension("key.enc"))?;
+    let json: serde_json::Value = serde_json::from_slice(&saved)?;
+    assert_eq!(json["kek_backend"], "passphrase");
+    assert_eq!(load_or_create_recovery_archive_key(dir)?, key);
+    HomeKeyVault::lock(dir);
+    assert!(
+        load_or_create_recovery_archive_key(dir).is_err_and(|error| error.is::<HomeLockedError>())
+    );
+    HomeKeyVault::unlock_home(dir, zeroize::Zeroizing::new("twelve chars".into()))?;
+    assert_eq!(load_or_create_recovery_archive_key(dir)?, key);
     assert!(protection.protectors[0].archive.is_some());
     assert!(!plain.try_exists()?);
     Ok(())
@@ -144,25 +248,26 @@ fn fixture_archive_opens_without_passphrase_feature() -> Result<()> {
 
 #[cfg(test)]
 #[test]
-fn fresh_locked_home_refuses_archive_attach_without_plaintext() -> Result<()> {
-    check_locked_attach(false)
+fn fresh_home_attaches_archive_without_plaintext() -> Result<()> {
+    let (mut protection, kit) = crate::api::auth_gateway::unarchived_test_kit()?;
+    let home = tempfile::tempdir()?;
+    let plain = recovery_archive_key_path(home.path())?;
+    attach_recovery_archive(home.path(), &mut protection, &kit)?;
+    assert!(!plain.try_exists()?);
+    assert!(plain.with_extension("key.enc").is_file());
+    assert!(write_secret_bytes_atomic(&plain, &[7; 32]).is_err());
+    assert!(protection.protectors[0].archive.is_some());
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
 fn locked_archive_refuses_attach_without_creating_plaintext() -> anyhow::Result<()> {
-    check_locked_attach(true)
-}
-
-#[cfg(test)]
-fn check_locked_attach(wrapped: bool) -> Result<()> {
     let (mut protection, kit) = crate::api::auth_gateway::unarchived_test_kit()?;
     let home = tempfile::tempdir()?;
     let plain = recovery_archive_key_path(home.path())?;
-    if wrapped {
-        std::fs::create_dir_all(plain.parent().unwrap())?;
-        write_secret_bytes_atomic(&plain.with_extension("key.enc"), b"{}")?;
-    }
+    std::fs::create_dir_all(plain.parent().unwrap())?;
+    write_secret_bytes_atomic(&plain.with_extension("key.enc"), b"{}")?;
     let result = attach_recovery_archive(home.path(), &mut protection, &kit);
     assert!(!plain.try_exists()?);
     assert!(write_secret_bytes_atomic(&plain, &[7; 32]).is_err());

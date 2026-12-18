@@ -23393,6 +23393,118 @@ async fn creator_listing_is_served_to_peers_when_its_members_are_asked_to_copy_i
     );
 }
 
+#[tokio::test]
+async fn locked_library_events_wait_instead_of_spinning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct CountingLockedEvents {
+        calls: Arc<AtomicUsize>,
+        times: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CountingLockedEvents {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("raw requests only".into()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["elastos"]
+        }
+
+        fn name(&self) -> &'static str {
+            "counting-locked-events"
+        }
+
+        async fn send_raw(
+            &self,
+            _request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.times.lock().unwrap().push(Instant::now());
+            Ok(json!({
+                "status": "error",
+                "code": "home_locked",
+                "message": "home_locked"
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    seed_source_browser_capsules(dir.path());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider(
+            "object",
+            Arc::new(CountingLockedEvents {
+                calls: calls.clone(),
+                times: times.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    let state = GatewayState {
+        provider_registry: Some(registry),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().to_path_buf(),
+    };
+    let token = issue_home_launch_token(dir.path(), LIBRARY_CAPSULE_ID).unwrap();
+    let app = gateway_router(state);
+    let request = test_browser_request("localhost:61180", "null")
+        .uri("/api/provider/object/events/stream")
+        .header("x-elastos-home-token", token)
+        .body(Body::empty())
+        .unwrap();
+    let reader = tokio::spawn(async move {
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(response.into_body(), 256 * 1024),
+        )
+        .await;
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "library events never asked the object provider"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let samples = times.lock().unwrap().clone();
+    let burst = samples.windows(8).any(|window| {
+        window.last().unwrap().saturating_duration_since(window[0]) < Duration::from_millis(2)
+    });
+    assert!(!burst, "locked library events spun {} times", samples.len());
+    let before = calls.load(Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::SeqCst) <= before {
+        crate::library::library_event_notifier().notify_waiters();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            Instant::now() < deadline,
+            "library events did not resume after a wake"
+        );
+    }
+    reader.abort();
+}
+
 #[cfg(unix)]
 mod public_metadata;
 

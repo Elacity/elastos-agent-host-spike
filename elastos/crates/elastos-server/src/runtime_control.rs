@@ -1202,8 +1202,8 @@ pub async fn operator_runtime_staleness_reason(
     Ok(None)
 }
 
-/// Connect only to the live gateway that published this Home's private
-/// coordinates. Use one shell session, with proxy and redirect handling off.
+/// Reach every live process that holds this Home's key: the gateway and the
+/// operator runtime started by `elastos serve`. Each process opens its own vault.
 #[cfg(unix)]
 pub async fn gateway_security(
     dir: &Path,
@@ -1214,17 +1214,138 @@ pub async fn gateway_security(
         matches!(action, "unlock" | "lock" | "status"),
         "Unknown security command"
     );
-    let path = gateway_runtime_coord_path(dir);
-    let coords = read_private_runtime_coords(&path)
-        .filter(|c| {
-            c.is_gateway_runtime()
-                && !c.attach_secret.is_empty()
-                && pid_is_alive(c.pid)
-                && !c.process_start.is_empty()
-                && crate::update_controller::child::process_start(c.pid).as_ref()
-                    == Some(&c.process_start)
-        })
-        .ok_or_else(|| anyhow::anyhow!("Start Home before using elastos security."))?;
+    let holders = live_home_key_holders(dir).await?;
+    if holders.is_empty() {
+        anyhow::bail!("Start Home before using elastos security.");
+    }
+    let mut opened = Vec::new();
+    let mut reports = Vec::new();
+    for holder in holders {
+        let before = if action == "unlock" {
+            Some(
+                post_home_security(
+                    dir,
+                    &holder,
+                    "status",
+                    &zeroize::Zeroizing::new(String::new()),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        match post_home_security(dir, &holder, action, &passphrase).await {
+            Ok(open) => {
+                if action == "unlock" && before == Some(false) && open {
+                    opened.push(holder);
+                }
+                reports.push(open);
+            }
+            Err(error) => {
+                for holder in &opened {
+                    let _ = post_home_security(
+                        dir,
+                        holder,
+                        "lock",
+                        &zeroize::Zeroizing::new(String::new()),
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(reports.iter().all(|open| *open))
+}
+
+#[cfg(unix)]
+struct HomeKeyHolder {
+    gateway: bool,
+    coords: RuntimeCoords,
+}
+
+#[cfg(unix)]
+async fn live_home_key_holders(dir: &Path) -> anyhow::Result<Vec<HomeKeyHolder>> {
+    let mut holders = Vec::new();
+    if let Some(coords) = live_gateway_holder(dir)? {
+        holders.push(HomeKeyHolder {
+            gateway: true,
+            coords,
+        });
+    }
+    if let Some(coords) = live_operator_holder(dir).await? {
+        holders.push(HomeKeyHolder {
+            gateway: false,
+            coords,
+        });
+    }
+    Ok(holders)
+}
+
+#[cfg(unix)]
+fn live_gateway_holder(dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
+    let Some(coords) = read_private_runtime_coords(&gateway_runtime_coord_path(dir)) else {
+        return Ok(None);
+    };
+    if !coords.is_gateway_runtime() || coords.attach_secret.is_empty() || !pid_is_alive(coords.pid)
+    {
+        return Ok(None);
+    }
+    if coords.process_start.is_empty()
+        || crate::update_controller::child::process_start(coords.pid).as_ref()
+            != Some(&coords.process_start)
+    {
+        anyhow::bail!("Home restarted. Try again.");
+    }
+    Ok(Some(coords))
+}
+
+#[cfg(unix)]
+async fn live_operator_holder(dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
+    let path = runtime_coord_path(dir);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let peeked = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RuntimeCoords>(&bytes).ok());
+    let Some(peeked) = peeked else {
+        return Ok(None);
+    };
+    if !peeked.is_operator_runtime() {
+        return Ok(None);
+    }
+    if let Some(coords) = read_operator_runtime_coords(&path).await {
+        return Ok(Some(coords));
+    }
+    if !path.is_file() || !pid_is_alive(peeked.pid) {
+        return Ok(None);
+    }
+    anyhow::bail!("The managed Runtime is not answering. Restart it with `elastos serve`.")
+}
+
+#[cfg(unix)]
+async fn post_home_security(
+    dir: &Path,
+    holder: &HomeKeyHolder,
+    action: &str,
+    passphrase: &zeroize::Zeroizing<String>,
+) -> anyhow::Result<bool> {
+    let path = if holder.gateway {
+        gateway_runtime_coord_path(dir)
+    } else {
+        runtime_coord_path(dir)
+    };
+    let current = if holder.gateway {
+        read_private_runtime_coords(&path)
+    } else {
+        read_operator_runtime_coords(&path).await
+    };
+    anyhow::ensure!(
+        current.as_ref() == Some(&holder.coords),
+        "Home restarted. Try again."
+    );
+    let coords = current.expect("checked above");
     let base = LoopbackHttpBaseUrl::parse(&coords.api_url)?;
     let client = crate::tls_provider::reqwest_client_builder()
         .no_proxy()
@@ -1234,21 +1355,36 @@ pub async fn gateway_security(
     let token = call_attach(&client, &base, &coords.attach_secret, "shell")
         .await
         .map_err(|_| anyhow::anyhow!("Could not attach to Home."))?;
-    anyhow::ensure!(
-        read_private_runtime_coords(&path).as_ref() == Some(&coords),
-        "Home restarted. Try again."
-    );
+    let body = if action == "unlock" {
+        passphrase.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
     let response = client
         .post(base.join(&format!("/api/security/{action}"))?)
         .bearer_auth(token)
-        .body(passphrase.as_bytes().to_vec())
+        .body(body)
         .send()
         .await?;
-    anyhow::ensure!(
-        response.status() != reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-        "Home could not open the archive key. Check the passphrase and key file."
-    );
-    Ok(response.error_for_status()?.json().await?)
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response.json().await?);
+    }
+    let text = response.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::NOT_IMPLEMENTED
+        || text.contains(crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED)
+    {
+        anyhow::bail!(text);
+    }
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        if text.is_empty() {
+            anyhow::bail!(
+                "Home could not open the archive key. Check the passphrase and key file."
+            );
+        }
+        anyhow::bail!(text);
+    }
+    anyhow::bail!("Home security command failed ({status}). {text}")
 }
 
 async fn call_attach(

@@ -587,11 +587,31 @@ pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeySta
         None
     };
     let present = wrapped_path.is_some() || legacy_path.is_some();
+    let first_run = wrapped_path.as_ref().is_some_and(|path| {
+        crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(path, "recovery-archive")
+            .ok()
+            .is_some_and(|envelope| envelope.is_first_run())
+    });
     Ok(ArchiveKeyState {
-        locked: present && !crate::HomeKeyVault::is_unlocked(data_dir),
+        locked: present && !first_run && !crate::HomeKeyVault::is_unlocked(data_dir),
         wrapped_path,
         legacy_path,
     })
+}
+
+#[cfg(unix)]
+pub(crate) fn archive_requires_passphrase(data_dir: &Path) -> anyhow::Result<bool> {
+    let state = archive_key_state(data_dir)?;
+    if state.legacy_path.is_some() {
+        return Ok(true);
+    }
+    let Some(path) = state.wrapped_path else {
+        return Ok(false);
+    };
+    match crate::home_key_custody::WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive") {
+        Ok(envelope) => Ok(!envelope.is_first_run()),
+        Err(_) => Ok(true),
+    }
 }
 
 /// Validate the Home key once per snapshot, including Homes with no objects.
@@ -1038,7 +1058,7 @@ mod locked_startup {
         assert!(output.status.success(), "{stderr}");
         assert_eq!(
             stderr.trim(),
-            "[gateway] Home is locked. Unlock Home to open protected files."
+            "[gateway] Home is locked. Run `elastos security unlock` to open protected files."
         );
         Ok(())
     }

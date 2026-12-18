@@ -149,12 +149,7 @@ fn gateway_local_control_router(
         .route("/api/provider/peer/get_ticket", post(peer_get_ticket))
         .with_state(GatewayPeerControlState { registry });
     #[cfg(unix)]
-    let peer = peer.merge(
-        Router::new()
-            .route("/api/security/:action", post(home_security))
-            .layer(axum::extract::DefaultBodyLimit::max(4096))
-            .with_state(data_dir.to_owned()),
-    );
+    let peer = peer.merge(home_key_router(data_dir.to_owned()));
     #[cfg(not(unix))]
     let _ = data_dir;
     let peer = peer
@@ -170,28 +165,81 @@ fn gateway_local_control_router(
         .merge(peer)
 }
 
-// Only the private gateway listener has this shell-authenticated route.
-// The gateway owns the Home directory. The caller supplies no path or key.
+/// Shell route for this process's Home key. The caller supplies no path.
+#[cfg(unix)]
+pub(crate) fn home_key_router(data_dir: std::path::PathBuf) -> Router {
+    Router::new()
+        .route("/api/security/:action", post(home_security))
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
+        .with_state(data_dir)
+}
+
 #[cfg(unix)]
 async fn home_security(
     State(dir): State<std::path::PathBuf>,
     axum::extract::Path(action): axum::extract::Path<String>,
     body: String,
-) -> Result<Json<bool>, StatusCode> {
-    use crate::HomeKeyVault;
+) -> Result<Json<bool>, (StatusCode, String)> {
     let phrase = zeroize::Zeroizing::new(body);
-    tokio::task::spawn_blocking(move || {
-        match action.as_str() {
-            "status" if phrase.is_empty() => (),
-            "lock" if phrase.is_empty() => HomeKeyVault::lock(&dir),
-            "unlock" => HomeKeyVault::unlock_home(&dir, phrase)
-                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
-            _ => return Err(StatusCode::BAD_REQUEST),
+    tokio::task::spawn_blocking(move || home_security_command(dir, action, phrase))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Home could not finish the security command.".to_string(),
+            )
+        })?
+        .map(Json)
+}
+
+#[cfg(unix)]
+fn home_security_command(
+    dir: std::path::PathBuf,
+    action: String,
+    phrase: zeroize::Zeroizing<String>,
+) -> Result<bool, (StatusCode, String)> {
+    use crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED;
+    use crate::HomeKeyVault;
+    match action.as_str() {
+        "status" if phrase.is_empty() => {}
+        "lock" if phrase.is_empty() => {
+            if archive_passphrase_required(&dir)? {
+                HomeKeyVault::lock(&dir);
+            }
         }
-        Ok(Json(HomeKeyVault::is_unlocked(&dir)))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        "unlock" => {
+            if let Err(error) = HomeKeyVault::unlock_home(&dir, phrase) {
+                tracing::warn!(%error, "Home archive unlock failed");
+                let text = error.to_string();
+                let status = if text.contains(PASSPHRASE_UNLOCK_DISABLED) {
+                    StatusCode::NOT_IMPLEMENTED
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                };
+                return Err((status, text));
+            }
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Unknown security command".to_string(),
+            ));
+        }
+    }
+    crate::auth::reads::archive_key_state(&dir)
+        .map(|state| !state.locked)
+        .map_err(security_command_error)
+}
+
+#[cfg(unix)]
+fn archive_passphrase_required(dir: &std::path::Path) -> Result<bool, (StatusCode, String)> {
+    crate::auth::reads::archive_requires_passphrase(dir).map_err(security_command_error)
+}
+
+#[cfg(unix)]
+fn security_command_error(error: anyhow::Error) -> (StatusCode, String) {
+    tracing::warn!(%error, "Home archive status failed");
+    (StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
 }
 
 async fn peer_get_ticket(
@@ -487,5 +535,344 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(target).unwrap(), b"foreign-bytes");
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn home_security_reports_the_unlock_error() {
+        use axum::body::Body;
+        use axum::http::header::AUTHORIZATION;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _client, shell) = super::test_security_router(dir.path()).await;
+        let response = app
+            .oneshot(
+                Request::post("/api/security/unlock")
+                    .header(AUTHORIZATION, format!("Bearer {shell}"))
+                    .body(Body::from("short"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("12"),
+            "unlock hid the passphrase error: {text}"
+        );
+    }
+
+    #[cfg(all(unix, not(feature = "passphrase-unlock")))]
+    #[tokio::test]
+    async fn home_security_reports_disabled_passphrase_unlock() {
+        use axum::body::Body;
+        use axum::http::header::AUTHORIZATION;
+        use axum::http::Request;
+        use elastos_runtime::session::SessionType;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let app = gateway_local_control_router(
+            dir.path(),
+            Arc::new(ProviderRegistry::new()),
+            sessions,
+            "test".into(),
+        );
+        let response = app
+            .oneshot(
+                Request::post("/api/security/unlock")
+                    .header(AUTHORIZATION, format!("Bearer {}", shell.token))
+                    .body(Body::from("test Home passphrase"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("passphrase-unlock"),
+            "disabled unlock hid its cause: {text}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    const MANAGED_RUNTIME_TEST: &str =
+        "api::gateway_local_control::tests::installed_home_cli_unlock_lets_the_managed_runtime_read";
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn installed_home_cli_unlock_lets_the_managed_runtime_read() {
+        if std::env::var_os("ELASTOS_HOME_KEY_ROLE").is_some() {
+            serve_installed_home_holder().await.unwrap();
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let principal = "person:local:managed-runtime";
+        crate::auth::store_test_principal_root_protection(dir, principal);
+        let uri = format!(
+            "{}/Documents/test.txt",
+            crate::auth::principal_localhost_root(principal)
+        );
+        let wrote = crate::library::test_object_request(
+            dir,
+            &serde_json::json!({
+                "principal_id": principal,
+                "op": "write",
+                "uri": uri,
+                "data": "dGVzdA=="
+            }),
+        );
+        assert_eq!(wrote["status"], "ok", "{wrote}");
+        crate::HomeKeyVault::lock(dir);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+
+        let gateway_log = dir.join("gateway.log");
+        let runtime_log = dir.join("runtime.log");
+        let gateway = KillChild(spawn_holder("gateway", dir, &gateway_log));
+        let runtime = KillChild(spawn_holder("runtime", dir, &runtime_log));
+        wait_file(&dir.join("gateway.ready"), &gateway_log).await;
+        wait_file(&dir.join("runtime.ready"), &runtime_log).await;
+        let gateway_coords = read_coords(&crate::runtime_control::gateway_runtime_coord_path(dir));
+        let runtime_coords = read_coords(&crate::runtime_control::runtime_coord_path(dir));
+        wait_health(&gateway_coords.api_url, &gateway_log).await;
+        wait_health(&runtime_coords.api_url, &runtime_log).await;
+
+        let locked = read_through_runtime(dir, principal, &uri).await;
+        assert_eq!(locked["code"], "home_locked", "{locked}");
+        let opened = crate::runtime_control::gateway_security(
+            dir,
+            "unlock",
+            zeroize::Zeroizing::new("test Home passphrase".to_string()),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{}", holder_logs(dir)));
+        assert!(opened, "CLI reported the Home locked after unlock");
+        let read = read_through_runtime(dir, principal, &uri).await;
+        assert_eq!(read["data"]["data"], "dGVzdA==", "{read}");
+        let locked_again = crate::runtime_control::gateway_security(
+            dir,
+            "lock",
+            zeroize::Zeroizing::new(String::new()),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{}", holder_logs(dir)));
+        assert!(!locked_again, "CLI reported the Home unlocked after lock");
+        let closed = read_through_runtime(dir, principal, &uri).await;
+        assert_eq!(closed["code"], "home_locked", "{closed}");
+        drop(gateway);
+        drop(runtime);
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    fn spawn_holder(role: &str, dir: &Path, log_path: &Path) -> std::process::Child {
+        use std::process::Stdio;
+        let log = std::fs::File::create(log_path).unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", MANAGED_RUNTIME_TEST, "--nocapture"])
+            .env("ELASTOS_HOME_KEY_ROLE", role)
+            .env("ELASTOS_HOME_KEY_DIR", dir)
+            .env("ELASTOS_HOME_KEY_READY", dir.join(format!("{role}.ready")))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    struct KillChild(std::process::Child);
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn wait_file(path: &Path, log_path: &Path) {
+        let start = std::time::Instant::now();
+        while !path.is_file() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "holder did not publish {}\n{}",
+                path.display(),
+                std::fs::read_to_string(log_path).unwrap_or_default()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn wait_health(url: &str, log_path: &Path) {
+        let client = reqwest::Client::new();
+        let start = std::time::Instant::now();
+        loop {
+            if client
+                .get(format!("{url}/api/health"))
+                .send()
+                .await
+                .ok()
+                .is_some_and(|response| response.status().is_success())
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "health never answered at {url}\n{}",
+                std::fs::read_to_string(log_path).unwrap_or_default()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    fn read_coords(path: &Path) -> crate::runtime_control::RuntimeCoords {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    fn holder_logs(dir: &Path) -> String {
+        format!(
+            "gateway:\n{}\nruntime:\n{}",
+            std::fs::read_to_string(dir.join("gateway.log")).unwrap_or_default(),
+            std::fs::read_to_string(dir.join("runtime.log")).unwrap_or_default()
+        )
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn read_through_runtime(dir: &Path, principal: &str, uri: &str) -> serde_json::Value {
+        let coords = read_coords(&crate::runtime_control::runtime_coord_path(dir));
+        let client = reqwest::Client::new();
+        let attach = client
+            .post(format!("{}/api/auth/attach", coords.api_url))
+            .json(&serde_json::json!({
+                "secret": coords.attach_secret,
+                "scope": "shell"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let token = attach["token"].as_str().unwrap();
+        let response = client
+            .post(format!("{}/api/object/read", coords.api_url))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "principal_id": principal,
+                "op": "read",
+                "uri": uri
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        response
+            .json()
+            .await
+            .unwrap_or(serde_json::json!({"http_status": status.as_u16()}))
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn serve_installed_home_holder() -> anyhow::Result<()> {
+        let role = std::env::var("ELASTOS_HOME_KEY_ROLE")?;
+        let dir = std::path::PathBuf::from(std::env::var("ELASTOS_HOME_KEY_DIR")?);
+        let ready = std::path::PathBuf::from(std::env::var("ELASTOS_HOME_KEY_READY")?);
+        if role == "gateway" {
+            let _control =
+                start_gateway_local_control(&dir, Arc::new(ProviderRegistry::new())).await?;
+            std::fs::write(&ready, b"gateway")?;
+            std::future::pending::<()>().await;
+            return Ok(());
+        }
+        anyhow::ensure!(role == "runtime", "unknown holder role {role}");
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let mut secret = [0u8; 32];
+        getrandom::getrandom(&mut secret)
+            .map_err(|error| anyhow::anyhow!("OS randomness unavailable: {error}"))?;
+        let attach_secret = hex::encode(secret);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = operator_holder_router(dir.clone(), sessions, attach_secret.clone());
+        let coords = crate::runtime_control::RuntimeCoords {
+            api_url: format!("http://{address}"),
+            attach_secret,
+            pid: std::process::id(),
+            runtime_kind: crate::runtime_control::RUNTIME_KIND_OPERATOR.to_string(),
+            binary_sha256: crate::runtime_control::sha256_file(&std::env::current_exe()?)?,
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: crate::update_controller::child::process_start(std::process::id())
+                .unwrap_or_default(),
+            home_url: String::new(),
+        };
+        crate::runtime_control::write_runtime_coords(
+            &crate::runtime_control::runtime_coord_path(&dir),
+            &coords,
+        )?;
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("operator holder stopped: {error}");
+            }
+        });
+        std::fs::write(&ready, b"runtime")?;
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    fn operator_holder_router(
+        dir: std::path::PathBuf,
+        sessions: Arc<SessionRegistry>,
+        secret: String,
+    ) -> Router {
+        gateway_local_control_router(
+            &dir,
+            Arc::new(ProviderRegistry::new()),
+            sessions.clone(),
+            secret,
+        )
+        .merge(
+            Router::new()
+                .route("/api/object/read", post(runtime_archive_read))
+                .layer(axum::extract::DefaultBodyLimit::max(4096))
+                .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
+                .layer(axum_middleware::from_fn_with_state(
+                    middleware::ApiState {
+                        session_registry: sessions,
+                    },
+                    middleware::auth_middleware,
+                ))
+                .with_state(dir),
+        )
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn runtime_archive_read(
+        State(dir): State<std::path::PathBuf>,
+        body: String,
+    ) -> Result<Json<serde_json::Value>, StatusCode> {
+        let request = serde_json::from_str(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        Ok(Json(crate::library::test_object_request(&dir, &request)))
     }
 }
