@@ -65,7 +65,7 @@ pub(crate) fn summarize_provider_install(
     if !shown.scheme.is_empty() {
         summary.push(format!(
             "This provider offers the {} service.",
-            sanitize_label(&shown.scheme)
+            sanitize_visible(&shown.scheme)
         ));
     }
     if !shown.operations.is_empty() {
@@ -112,8 +112,8 @@ fn split_actions(actions: &str) -> Vec<&str> {
 
 fn describe_resource_ask(resource: &str, actions: &[&str]) -> String {
     let action_words = describe_actions(actions);
-    if let Some(scope) = personal_folder(resource) {
-        return format!("{action_words} personal files in {scope}.");
+    if let Some(phrase) = personal_scope_phrase(resource) {
+        return format!("{action_words} {phrase}.");
     }
     if let Some(service) = service_name(resource) {
         return format!("{action_words} the {service} service.");
@@ -170,7 +170,12 @@ fn authority_segments(after_scheme: &str) -> (Vec<&str>, bool) {
     (parts, wildcard)
 }
 
-fn personal_folder(resource: &str) -> Option<String> {
+/// Phrase after the action words for a personal-files ask.
+///
+/// A user-root ask (`Users/<owner>` or `Users/<owner>/*`) names every file for
+/// that owner. A named subfolder keeps the folder name, including a literal
+/// `Home` folder, so the two never share one sentence.
+fn personal_scope_phrase(resource: &str) -> Option<String> {
     let rest = resource.strip_prefix("localhost://")?;
     let (parts, wildcard) = authority_segments(rest);
     let mut parts = parts.into_iter();
@@ -181,15 +186,15 @@ fn personal_folder(resource: &str) -> Option<String> {
     let owner = parts.next()?;
     let folder = parts.map(escape_single_line).collect::<Vec<_>>().join("/");
     let owner = escape_single_line(owner);
-    let scope = if folder.is_empty() {
-        format!("{owner}'s Home folder")
+    let base = if folder.is_empty() {
+        format!("all personal files for {owner}")
     } else {
-        format!("{owner}'s {folder} folder")
+        format!("personal files in {owner}'s {folder} folder")
     };
     if wildcard {
-        Some(format!("{scope} and below"))
+        Some(format!("{base} and below"))
     } else {
-        Some(scope)
+        Some(base)
     }
 }
 
@@ -221,7 +226,7 @@ fn describe_right(right: &str) -> String {
         "model-gpu" => "Use the local model accelerator".to_string(),
         "engine" => "Use the local engine".to_string(),
         other if other.starts_with("and ") => sanitize_visible(other),
-        other => format!("Requested right: {}", sanitize_label(other)),
+        other => format!("Requested right: {}", sanitize_visible_or_empty(other)),
     };
     match detail {
         Some(detail) if !detail.is_empty() => {
@@ -235,6 +240,16 @@ fn describe_right(right: &str) -> String {
 /// The manifest's own names are not rewritten.
 fn sanitize_visible(text: &str) -> String {
     escape_single_line(text)
+}
+
+/// Like `sanitize_visible`, with an explicit marker when the value is empty.
+fn sanitize_visible_or_empty(text: &str) -> String {
+    let visible = sanitize_visible(text);
+    if visible.is_empty() {
+        "(empty)".into()
+    } else {
+        visible
+    }
 }
 
 fn escape_single_line(text: &str) -> String {
@@ -254,33 +269,8 @@ fn escape_single_line(text: &str) -> String {
     out
 }
 
-fn sanitize_label(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for part in text.split(|c: char| c.is_whitespace() || c == '/' || c == ':') {
-        if part.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('-');
-        }
-        out.push_str(&escape_single_line(part));
-    }
-    if out.is_empty() {
-        "named".into()
-    } else {
-        out
-    }
-}
-
 fn sanitize_resource(resource: &str) -> String {
-    let mut out = String::with_capacity(resource.len());
-    for part in resource.split('/') {
-        if !out.is_empty() {
-            out.push('/');
-        }
-        out.push_str(&escape_single_line(part));
-    }
-    out
+    escape_single_line(resource)
 }
 
 #[cfg(test)]
@@ -396,7 +386,7 @@ mod tests {
             "owner and subpath must stay visible: {text}"
         );
         assert!(
-            text.contains("Write personal files in alice's Home folder and below."),
+            text.contains("Write all personal files for alice and below."),
             "case-insensitive users, owner, and recursive scope must stay visible: {text}"
         );
         assert!(
@@ -433,11 +423,23 @@ mod tests {
             ("elastos://acme*", "Read the acme* service."),
             (
                 "localhost://Users/alice/*",
+                "Read all personal files for alice and below.",
+            ),
+            (
+                "localhost://Users/alice",
+                "Read all personal files for alice.",
+            ),
+            (
+                "localhost://Users/alice/Home/*",
                 "Read personal files in alice's Home folder and below.",
             ),
             (
+                "localhost://Users/alice/Home",
+                "Read personal files in alice's Home folder.",
+            ),
+            (
                 "localhost://Users/alice*",
-                "Read personal files in alice*'s Home folder.",
+                "Read all personal files for alice*.",
             ),
             (
                 "localhost://Users/me/Notes/*/",
@@ -522,6 +524,15 @@ mod tests {
             "Read the requested resource custom://network/photos."
         );
         assert_ne!(unknown_scheme, other_scheme);
+        assert_eq!(
+            summarize_manifest_asks(&[ManifestAsk {
+                resource: "/etc/passwd".into(),
+                actions: vec![AskAction::Read],
+            }])
+            .render(),
+            "Read the requested resource /etc/passwd.",
+            "leading slash must stay visible"
+        );
 
         let rights = [
             ("storage", "Keep files in its own isolated storage."),
@@ -532,10 +543,51 @@ mod tests {
             ("network", "Requested right: network."),
             ("my-network", "Requested right: my-network."),
             ("carrier-bridge", "Requested right: carrier-bridge."),
+            ("a/b", "Requested right: a/b."),
+            ("a b", "Requested right: a b."),
+            ("", "Requested right: (empty)."),
         ];
         for (right, line) in rights {
             assert_eq!(describe_right(right), line, "{right}");
         }
+        assert_ne!(
+            describe_right("a/b"),
+            describe_right("a b"),
+            "slash and space must stay distinct right ids"
+        );
+        let scheme_slash = summarize_provider_install(
+            &InstallRequest {
+                bundle_cid: "bafy-scheme-slash".into(),
+                publisher_did: "did:key:z".into(),
+                scheme: "a/b".into(),
+                operations: vec![],
+                asks: vec![],
+                rights: vec![],
+            },
+            None,
+        )
+        .render();
+        let scheme_colon = summarize_provider_install(
+            &InstallRequest {
+                bundle_cid: "bafy-scheme-colon".into(),
+                publisher_did: "did:key:z".into(),
+                scheme: "a:b".into(),
+                operations: vec![],
+                asks: vec![],
+                rights: vec![],
+            },
+            None,
+        )
+        .render();
+        assert!(
+            scheme_slash.contains("This provider offers the a/b service."),
+            "{scheme_slash}"
+        );
+        assert!(
+            scheme_colon.contains("This provider offers the a:b service."),
+            "{scheme_colon}"
+        );
+        assert_ne!(scheme_slash.lines().next(), scheme_colon.lines().next());
 
         let text = summarize_manifest_asks(&[ManifestAsk {
             resource: "elastos://notes/page".into(),
