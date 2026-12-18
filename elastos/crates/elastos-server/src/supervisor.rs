@@ -99,7 +99,8 @@ struct RunningCapsule {
 
 struct RunningGateway {
     addr: String,
-    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<()>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1481,6 +1482,17 @@ impl Supervisor {
         Ok(dest)
     }
 
+    pub(crate) async fn shutdown_gateway(&self) -> Result<()> {
+        let running = self.gateway.write().await.take();
+        if let Some(running) = running {
+            // A process signal may already have started the drain. Either way
+            // the gateway owns the vault lock and its signed audit record.
+            let _ = running.stop.send(());
+            running.task.await.context("join gateway shutdown")??;
+        }
+        Ok(())
+    }
+
     /// Start the runtime content gateway once and reuse it across commands.
     async fn start_gateway(&self, addr: &str, cache_dir: Option<String>) -> Result<String> {
         {
@@ -1509,29 +1521,35 @@ impl Supervisor {
         let carrier_endpoint = self.carrier_endpoint.clone();
         let capability_manager = self.capability_manager.clone();
 
+        let shutdown = crate::api::gateway::shutdown_signal()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn({
             let listen_addr = listen_addr.clone();
             let cache_path = cache_path.clone();
             let data_dir = self.data_dir.clone();
             async move {
-                if let Err(e) =
-                    crate::api::gateway::start_gateway_server_with_collaboration_context(
-                        &listen_addr,
-                        Some(registry),
-                        crate::api::gateway::GatewayCollaborationContext {
-                            capability_manager,
-                            chat_product_port: collaboration_chat_product_port,
-                            presence_product_port: collaboration_presence_product_port,
-                            discovery_service: collaboration_discovery_service,
-                            carrier_endpoint,
-                        },
-                        cache_path,
-                        data_dir,
-                    )
-                    .await
-                {
-                    tracing::error!("Gateway server exited with error: {}", e);
-                }
+                crate::api::gateway::start_gateway_server_with_shutdown(
+                    &listen_addr,
+                    Some(registry),
+                    crate::api::gateway::GatewayCollaborationContext {
+                        capability_manager,
+                        chat_product_port: collaboration_chat_product_port,
+                        presence_product_port: collaboration_presence_product_port,
+                        discovery_service: collaboration_discovery_service,
+                        carrier_endpoint,
+                    },
+                    cache_path,
+                    data_dir,
+                    None,
+                    async move {
+                        tokio::select! {
+                            () = shutdown => {},
+                            Ok(()) = stopped => {},
+                        }
+                    },
+                )
+                .await
+                .inspect_err(|e| tracing::error!("Gateway server exited with error: {}", e))
             }
         });
 
@@ -1539,6 +1557,7 @@ impl Supervisor {
             let mut gateway = self.gateway.write().await;
             *gateway = Some(RunningGateway {
                 addr: listen_addr.clone(),
+                stop,
                 task,
             });
         }
@@ -2224,6 +2243,40 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[cfg(feature = "passphrase-unlock")]
+    #[tokio::test]
+    async fn public_gateway_stop_waits_for_vault_lock_and_audit() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        let manifest = serde_json::from_str(r#"{"external":{},"profiles":{}}"#).unwrap();
+        let sup = Supervisor::new(dir.to_owned(), manifest);
+        let data = dir.to_owned();
+        // Model the gateway still draining a connection when the command stops.
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            stopped.await?;
+            tokio::task::yield_now().await;
+            crate::home_key_custody::lock_and_record(&data, None, "gateway shutdown")
+        });
+        *sup.gateway.write().await = Some(RunningGateway {
+            addr: "127.0.0.1:0".into(),
+            stop,
+            task,
+        });
+        assert!(crate::HomeKeyVault::is_unlocked(dir));
+        crate::gateway_cmd::stop_public_gateway(&sup, &[])
+            .await
+            .unwrap();
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        let state = crate::auth::load_auth_state(dir).unwrap();
+        assert_eq!(state.audit.last().unwrap().event_type, "auth.home.locked");
+        crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
     }
 
     #[test]

@@ -82,7 +82,9 @@ impl BeginLimiter {
             _ => elastos_identity::webauthn::signin_peer_network(peer),
         };
         let key = (root.to_path_buf(), network);
-        if !self.clients.contains_key(&key)
+        // Verified owners share one slot per Home, independent of peer capacity.
+        if !matches!(kind, CeremonyKind::HomeUnlock)
+            && !self.clients.contains_key(&key)
             && !key.1.is_some_and(|peer| peer.is_loopback())
             && self.clients.len() >= MAX_CLIENTS
         {
@@ -163,6 +165,33 @@ pub(in crate::api) fn admit_passkey_begin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_signin_table_preserves_the_shared_home_unlock_budget() {
+        let mut limiter = BeginLimiter::default();
+        let root = Path::new("home");
+        let now = Instant::now();
+        for client in 0..MAX_CLIENTS {
+            let peer = Some(IpAddr::V4((0xc000_0200 + client as u32).into()));
+            limiter
+                .admit(root, peer, CeremonyKind::Authentication, now)
+                .unwrap();
+        }
+        let remote = Some([198, 51, 100, 1].into());
+        let local = Some([127, 0, 0, 1].into());
+        assert_eq!(
+            limiter.admit(root, remote, CeremonyKind::Authentication, now),
+            Err(CHALLENGE_WINDOW)
+        );
+        let unlock = CeremonyKind::from_path("/api/auth/home/unlock").unwrap();
+        let wrap = CeremonyKind::from_path("/api/auth/home/wrap-keys").unwrap();
+        limiter.admit(root, local, unlock, now).unwrap();
+        for _ in 1..MAX_SHORT_BEGINS {
+            limiter.admit(root, remote, wrap, now).unwrap();
+        }
+        assert_eq!(limiter.admit(root, local, wrap, now), Err(SHORT_WINDOW));
+        assert_eq!(limiter.admit(root, remote, unlock, now), Err(SHORT_WINDOW));
+    }
 
     #[test]
     fn unlock_and_wrap_share_one_budget_per_home_across_peers() {

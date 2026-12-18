@@ -342,12 +342,12 @@ use gateway_room::*;
 pub(crate) use gateway_room::{
     cookie_value_from_headers, request_uses_tls, set_browser_session_cookie_header,
 };
-pub(crate) use gateway_server::advertised_gateway_urls;
 pub use gateway_server::start_gateway_server;
-#[cfg(unix)]
-pub(crate) use gateway_server::start_gateway_server_with_collaboration_context;
 pub(crate) use gateway_server::start_gateway_server_with_ready;
+#[cfg(unix)]
+pub(crate) use gateway_server::start_gateway_server_with_shutdown;
 pub use gateway_server::GatewayCollaborationContext;
+pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
 use gateway_transaction_effects::*;

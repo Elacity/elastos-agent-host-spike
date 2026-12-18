@@ -201,6 +201,7 @@ where
 
     let components_data = tokio::fs::read_to_string(&components_path).await?;
     let registry: setup::ComponentsManifest = serde_json::from_str(&components_data)?;
+    let mut teardown = None;
 
     let GatewayControlPlane {
         provider_registry,
@@ -318,6 +319,7 @@ where
             handles.push(handle);
         }
 
+        let shutdown = api::gateway::shutdown_signal()?;
         let gateway_resp = supervisor_require_ok(
             &sup,
             supervisor::SupervisorRequest::StartGateway {
@@ -327,6 +329,7 @@ where
         )
         .await?;
         let effective_addr = gateway_resp.path.unwrap_or(bind_addr);
+        teardown = Some((sup, handles));
 
         println!("Gateway: http://{}", effective_addr);
 
@@ -396,15 +399,7 @@ where
         }
 
         eprintln!("[gateway] runtime gateway running; press Ctrl+C to stop");
-        tokio::signal::ctrl_c().await?;
-
-        for handle in handles.iter().rev() {
-            let _ = sup
-                .handle_request(supervisor::SupervisorRequest::StopCapsule {
-                    handle: handle.clone(),
-                })
-                .await;
-        }
+        shutdown.await;
         let _ = crate::browser_app_hosts::record_ephemeral_browser_app_urls(
             &data_dir,
             public_apps.iter().map(String::as_str),
@@ -413,6 +408,12 @@ where
         Ok(())
     }
     .await;
+    // Tunnel setup can also fail after the HTTP gateway starts.
+    let run_result = if let Some((sup, handles)) = teardown {
+        run_result.and(stop_public_gateway(&sup, &handles).await)
+    } else {
+        run_result
+    };
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -428,6 +429,24 @@ where
         None,
     )
     .await
+}
+
+pub(crate) async fn stop_public_gateway(
+    sup: &supervisor::Supervisor,
+    handles: &[String],
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let result = sup.shutdown_gateway().await;
+    #[cfg(not(unix))]
+    let result = Ok(());
+    for handle in handles.iter().rev() {
+        let _ = sup
+            .handle_request(supervisor::SupervisorRequest::StopCapsule {
+                handle: handle.clone(),
+            })
+            .await;
+    }
+    result
 }
 
 /// The Home gateway's public IPFS supervisor, with what its stop needs.

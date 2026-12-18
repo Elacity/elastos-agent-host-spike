@@ -174,12 +174,103 @@ async fn security_refusal_preserves_bounded_gateway_guidance() {
     }
 }
 
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn partial_terminal_passphrase_remains_interruptible() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::time::{Duration, Instant};
+
+    if let Ok(mode) = std::env::var("HOME_PASSPHRASE_PTY_CHILD") {
+        let result = read_passphrase().await;
+        if mode == "complete" {
+            assert!(matches!(result, Ok(line) if *line == "partial input\n"));
+        } else {
+            assert!(
+                matches!(result, Err(err) if err.to_string() == "Home passphrase entry cancelled")
+            );
+        }
+        return;
+    }
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two fresh descriptors. Each File takes ownership once.
+    let (mut master, slave) = unsafe {
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                null,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let settings = || unsafe {
+        // SAFETY: the slave remains open and tcgetattr succeeded before reading.
+        let mut attrs = std::mem::MaybeUninit::uninit();
+        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), attrs.as_mut_ptr()), 0);
+        (
+            attrs.assume_init().c_lflag,
+            libc::fcntl(slave.as_raw_fd(), libc::F_GETFL),
+        )
+    };
+    let initial = settings();
+    assert_ne!(initial.0 & libc::ECHO, 0);
+    for mode in ["interrupt", "terminate", "complete"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "security_cmd::partial_terminal_passphrase_remains_interruptible",
+                "--nocapture",
+            ])
+            .env("HOME_PASSPHRASE_PTY_CHILD", mode)
+            .stdin(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while settings().0 & libc::ECHO != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Ctrl-D makes a partial canonical line readable without a newline.
+        master.write_all(b"partial\x04").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        use nix::{
+            sys::signal::{kill, Signal},
+            unistd::Pid,
+        };
+        let pid = Pid::from_raw(child.id() as i32);
+        match mode {
+            "interrupt" => kill(pid, Signal::SIGINT).unwrap(),
+            "terminate" => kill(pid, Signal::SIGTERM).unwrap(),
+            _ => master.write_all(b" input\n").unwrap(),
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("partial passphrase timed out during {mode}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(settings(), initial);
+    }
+}
+
 #[cfg(unix)]
 async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use std::io::{BufRead, IsTerminal, Read, Write};
-    struct Echo(libc::termios);
-    impl Drop for Echo {
+    struct TerminalSettings(libc::termios, OFlag);
+    impl Drop for TerminalSettings {
         fn drop(&mut self) {
+            let _ = fcntl(std::io::stdin(), FcntlArg::F_SETFL(self.1));
             // SAFETY: restore the settings read from the same open terminal.
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
@@ -187,12 +278,15 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
             eprintln!();
         }
     }
+    // At most 128 UTF-8 scalars, CRLF, and one byte to detect overflow.
+    const LIMIT: usize = 515;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
     let stdin = std::io::stdin();
-    let _echo = if stdin.is_terminal() {
+    if stdin.is_terminal() {
         use tokio::signal::unix::{signal, SignalKind};
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
-        let terminal = tokio::io::unix::AsyncFd::new(std::io::stdin())?;
+        let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
         // SAFETY: tcgetattr initializes the structure on success.
         let mut saved = std::mem::MaybeUninit::uninit();
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } != 0 {
@@ -204,25 +298,42 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
         if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let guard = Echo(saved);
+        let _guard = TerminalSettings(saved, flags);
+        fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        let terminal = tokio::io::unix::AsyncFd::new(stdin)?;
         eprint!("Home passphrase: ");
         std::io::stderr().flush()?;
-        // Wait for a canonical line without trapping shutdown in a blocking read.
-        tokio::select! {
-            biased;
-            _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
-            _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
-            ready = terminal.readable() => drop(ready?),
+        // Ctrl-D can deliver part of a line. Keep both signals live until
+        // newline or EOF, and decode only after joining any split UTF-8.
+        let mut bytes = zeroize::Zeroizing::new([0u8; LIMIT]);
+        let mut used = 0;
+        while used < LIMIT {
+            let count = tokio::select! {
+                biased;
+                _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                result = terminal.async_io(tokio::io::Interest::READABLE, |fd| {
+                    nix::unistd::read(fd, &mut bytes[used..]).map_err(std::io::Error::from)
+                }) => match result {
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                },
+            };
+            if count == 0 {
+                break;
+            }
+            if let Some(end) = bytes[used..used + count].iter().position(|b| *b == b'\n') {
+                used += end + 1;
+                break;
+            }
+            used += count;
         }
-        Some(guard)
+        line.push_str(std::str::from_utf8(&bytes[..used])?);
     } else {
-        None
-    };
-    let mut line = zeroize::Zeroizing::new(String::new());
-    // At most 128 UTF-8 scalars, CRLF, and one byte to detect overflow.
-    stdin.lock().take(515).read_line(&mut line)?;
+        stdin.lock().take(LIMIT as u64).read_line(&mut line)?;
+    }
     anyhow::ensure!(
-        line.len() <= 514 && (12..=128).contains(&line.trim().chars().count()),
+        line.len() < LIMIT && (12..=128).contains(&line.trim().chars().count()),
         "Use 12 to 128 characters"
     );
     Ok(line)
