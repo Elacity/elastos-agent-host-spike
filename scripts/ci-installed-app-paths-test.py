@@ -2,6 +2,7 @@
 """scripts/ci-installed-app-paths.py: its rule on plain path lists, its reading of a
 pull request in throwaway git repositories, and the rule against this repository."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -334,6 +335,23 @@ class RepositoryTest(unittest.TestCase):
                 target = os.path.normpath(os.path.join(os.path.dirname(name), os.readlink(REPO / name)))
                 self.assertFalse(paths.is_notes_or_lab(target) or target.rstrip("/") in ("lab", "docs"),
                                  f"{name} points into the notes folders")
+
+
+class IdleRamJourneyTest(unittest.TestCase):
+    """The idle-memory journey is registered and refuses one byte over the budget file."""
+
+    def test_perf_idle_ram_refuses_one_byte_over_the_budget(self):
+        journey = load("ci_installed_journeys", REPO / "scripts/ci-installed-journeys.py")
+        self.assertIn("perf-idle-ram", getattr(journey, "JOURNEY_HANDLERS", {}))
+        budgets = json.loads((REPO / "elastos/perf-budgets.json").read_text())
+        budget = budgets["home_idle_ram_mib"] * 1024 * 1024
+        self.assertEqual(budgets["home_idle_ram_mib"], 250)
+        handler = journey.JOURNEY_HANDLERS["perf-idle-ram"]
+        over = handler(sample_bytes=budget + 1)
+        self.assertFalse(over["pass"])
+        self.assertEqual(over["budget_mib"], 250)
+        self.assertIn("250", over["cause"])
+        self.assertTrue(handler(sample_bytes=budget)["pass"])
 
 
 if __name__ == "__main__":

@@ -108,6 +108,7 @@ release() {
   python3 scripts/holder-canary-fixture-test.py
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
+  python3 scripts/perf-measure-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
   python3 scripts/ci-download-cache-test.py

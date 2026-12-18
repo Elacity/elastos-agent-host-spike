@@ -2587,6 +2587,162 @@ def prepare_assets(root, data, binary):
                     "--managed-state", str(data / "receipts/source-home-capsules.json"), *capsule_args], check=True, timeout=60)
 
 
+
+_PERF = None
+PASSKEY_REGISTRATION = """
+import { createRequire } from "node:module";
+const { chromium } = createRequire(process.env.PERF_PLAYWRIGHT_PACKAGE)("playwright");
+const browser = await chromium.launch({ headless: true, args: ["--user-data-dir=" + process.argv[3]] });
+try {
+  const page = await (await browser.newContext()).newPage();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+  }});
+  const completed = page.waitForResponse((response) => response.url().endsWith("/api/auth/passkey/register/complete"));
+  const opened = await page.goto(process.argv[2] + "/home/", { waitUntil: "domcontentloaded" });
+  if (!opened || !opened.ok()) throw new Error("passkey registration failed");
+  await page.locator("#home-unlock-name").fill("Idle sample");
+  await page.locator("#home-unlock-primary").click();
+  if (!(await completed).ok()) throw new Error("passkey registration failed");
+  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+} finally {
+  await browser.close();
+}
+"""
+
+
+def perf_module():
+    global _PERF
+    if _PERF is None:
+        _PERF = runpy.run_path(str(Path(__file__).with_name("perf_measure.py")))
+    return _PERF
+
+
+def perf_idle_ram_journey(sample_bytes=None, budgets_path=None, home=None, data=None, evidence=None, release_gate=False):
+    measure = perf_module()
+    if sample_bytes is not None:
+        return measure["evaluate_idle_sample"](sample_bytes, budgets_path)
+    if home is None or data is None or evidence is None:
+        raise RuntimeError("idle memory journey needs an installed Home")
+    run_perf_idle_ram(Path(home), Path(data), Path(evidence), release_gate, measure)
+
+
+JOURNEY_HANDLERS = {"perf-idle-ram": perf_idle_ram_journey}
+
+
+def _command_listing():
+    try:
+        return subprocess.check_output(["ps", "-axww", "-o", "command="], text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("the browser process could not be checked") from error
+
+
+def register_configured_home(home, browse, environment, profile):
+    script = home / "idle-passkey.private.mjs"
+    package = Path(__file__).resolve().parents[1] / "elastos/tools/browser-playwright-engine/package.json"
+    script.write_text(PASSKEY_REGISTRATION)
+    env = dict(environment, PERF_PLAYWRIGHT_PACKAGE=str(package))
+    try:
+        with (home / "idle-passkey.private.log").open("wb") as handle:
+            try:
+                completed = subprocess.run(["node", str(script), f"http://{browse}", str(profile)],
+                                           env=env, stdout=handle, stderr=handle, check=False, timeout=180)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError("passkey registration failed") from error
+        if completed.returncode != 0:
+            raise RuntimeError("passkey registration failed")
+    finally:
+        script.unlink(missing_ok=True)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and str(profile) in _command_listing():
+        time.sleep(0.2)
+    if str(profile) in _command_listing():
+        raise RuntimeError("the browser process is still running")
+
+
+def run_perf_idle_ram(home, data, evidence, release_gate, measure):
+    evidence.mkdir(parents=True, exist_ok=True)
+    destination = home.parent / "idle-ram-home"
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("idle memory journey requires a fresh Home")
+    data = fresh_fixture(home, data, destination, include_engine=False)
+    home = destination
+    try:
+        installation = json.loads((data / "receipts/source-home-installation.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("installation receipt is unreadable") from error
+    binary = measure["runtime_sha256"](data / "bin/elastos", installation)
+    if release_gate:
+        measure["assert_release_binaries"](data)
+    number = free_port()
+    address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
+    environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
+    finite = child = log = failure = cleanup_failure = None
+    try:
+        if sys.platform == "linux":
+            finite = FiniteRuntime(home, data, address, environment, 4)
+            child = finite.start()
+        elif sys.platform == "darwin":
+            log = (home / "idle-runtime.private.log").open("wb")
+            child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", address],
+                                     env=environment, stdout=log, stderr=log, start_new_session=True)
+        else:
+            raise RuntimeError("idle memory journey is unavailable on this operating system")
+        wait_healthy(child, browse, "Home", evidence=evidence / "perf-idle-ram.json")
+        profile = home / "idle-browser-profile"
+        profile.mkdir(mode=0o700)
+        register_configured_home(home, browse, environment, profile)
+        samples, runtime_pid = [], finite.pid if finite is not None else child.pid
+        for delay in (5, 1, 1):
+            time.sleep(delay)
+            if finite is not None and finite.error:
+                raise RuntimeError("idle memory journey lost its process accounting")
+            if str(profile) in _command_listing():
+                raise RuntimeError("the browser process is still running")
+            owned = {pid: row for pid, row in owned_processes(process_rows(), runtime_pid, data).items()
+                     if pid != os.getpid() and str(profile) not in row.get("command", "")}
+            if runtime_pid not in owned:
+                raise RuntimeError("owned process list is missing the runtime")
+            cgroup_bytes = None
+            if finite is not None:
+                cgroup = measure["read_cgroup_memory"](finite.group)
+                if cgroup is None:
+                    raise RuntimeError("cgroup memory sample is unreadable")
+                cgroup_bytes = cgroup["current_bytes"]
+            samples.append(measure["collect_sample"](owned, measure["sample_process"], cgroup_bytes))
+        candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", candidate):
+            raise RuntimeError("idle memory journey candidate is unreadable")
+        receipt = measure["judge_samples"](samples, candidate=candidate, platform=installation.get("platform"),
+                                           binary_sha256=binary, require_cgroup=finite is not None)
+        (evidence / "perf-idle-ram.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        if not receipt["pass"]:
+            raise RuntimeError(receipt["cause"])
+    except Exception as error:
+        failure = error
+    finally:
+        try:
+            if finite is not None:
+                stopped = finite.finish()
+            elif child is not None:
+                stopped = cleanup_runtime(child, data)
+            else:
+                stopped = {"status": "passed"}
+            if stopped.get("status") != "passed":
+                cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
+        except Exception:
+            cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
+        if log is not None:
+            log.close()
+    if failure:
+        raise failure
+    if cleanup_failure:
+        raise cleanup_failure
+
+
 def require_message_receipt(path):
     if not path.is_file():
         raise RuntimeError("installed message journey has no receipt")
@@ -2707,6 +2863,8 @@ if __name__ == "__main__":
     parser.add_argument("--carrier-get", action="store_true")
     parser.add_argument("--finite-memory", type=int, choices=[1, 4])
     parser.add_argument("--model-repair", action="store_true", help="real Stop, Get different model and interrupted Get/Home restart/Retry")
+    parser.add_argument("--perf-idle-ram", action="store_true")
+    parser.add_argument("--release-gate", action="store_true")
     parser.add_argument("--two-home-messages", action="store_true")
     parser.add_argument("--network-arrangement", choices=MESSAGE_NETWORKS.keys(), default="same-host")
     parser.add_argument("--bundle-cid-bin", type=Path)
@@ -2716,6 +2874,15 @@ if __name__ == "__main__":
     parser.add_argument("--node-data", type=Path)
     parser.add_argument("--node-repo", type=Path, help="checkout the node Home was installed from")
     args = parser.parse_args()
+    if args.perf_idle_ram:
+        if any((args.repeat, args.home_only, args.carrier_get, args.finite_memory,
+                args.model_repair, args.two_home_messages)):
+            parser.error("idle memory is a separate installed journey")
+        perf_idle_ram_journey(home=args.home.resolve(), data=args.data.resolve(),
+                              evidence=args.evidence.resolve(), release_gate=args.release_gate)
+        raise SystemExit(0)
+    if args.release_gate:
+        parser.error("idle memory is a separate installed journey")
     if args.two_home_messages:
         if args.repeat or args.home_only or args.carrier_get or args.finite_memory or args.model_repair:
             parser.error("two-Home messages is a separate installed journey")
