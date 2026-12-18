@@ -618,13 +618,32 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
 
 #[tokio::test]
 async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
+    // Process-wide cwd and RLIMIT_CORE changes stay inside this subprocess so
+    // parallel tests never inherit a deleted workdir or a lowered hard core.
+    const ISOLATED: &str = "ELASTOS_ENGINE_CORE_LIMIT_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let test = concat!(
+            "provider::engine_owner::tests::",
+            "confined_engine_runs_with_root_cwd_and_zero_core_limit"
+        );
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(ISOLATED, "1")
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated engine core-limit plant: {}\n--- plant stdout ---\n{}\n--- plant stderr ---\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let work = tempfile::tempdir().unwrap();
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(work.path()).unwrap();
-    let raised = libc::rlimit {
-        rlim_cur: 1 << 20,
-        rlim_max: 1 << 20,
-    };
     let mut previous_core = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -633,7 +652,15 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
         unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut previous_core) },
         0
     );
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+    // Raise only the soft limit within the existing hard limit; never raise hard
+    // (EPERM when ulimit -Hc is low) and never permanently lower RLIM_INFINITY.
+    if previous_core.rlim_max > 0 {
+        let raised = libc::rlimit {
+            rlim_cur: (1 << 20).min(previous_core.rlim_max),
+            rlim_max: previous_core.rlim_max,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+    }
     let fixture = Fixture::new();
     let owner = fixture.owner(authority()).await;
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
@@ -650,13 +677,14 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
             .lines()
             .find(|line| line.starts_with("Max core file size"))
             .expect("Max core file size row");
+        // Label is four words; soft and hard follow as columns 4 and 5.
         let columns: Vec<_> = core.split_whitespace().collect();
         assert!(
-            columns.len() >= 5,
+            columns.len() >= 6,
             "unexpected Max core file size row: {core}"
         );
-        assert_eq!(columns[3], "0", "soft RLIMIT_CORE must be 0: {core}");
-        assert_eq!(columns[4], "0", "hard RLIMIT_CORE must be 0: {core}");
+        assert_eq!(columns[4], "0", "soft RLIMIT_CORE must be 0: {core}");
+        assert_eq!(columns[5], "0", "hard RLIMIT_CORE must be 0: {core}");
     }
     let mut stream = UnixStream::connect(&socket).await.unwrap();
     assert!(local_model_broker::matches_generation(&stream, generation));
@@ -679,15 +707,15 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = body;
+        // prlimit64(RLIMIT_CORE) is admitted; getcwd is not (empty cwd string).
+        assert_eq!(body["core_soft"], 0, "{body}");
+        assert_eq!(body["core_hard"], 0, "{body}");
     }
     owner.release(Some("slot-a")).await.unwrap();
-    // Restoring a higher hard limit can fail without privilege; soft restore is enough.
-    let restore = libc::rlimit {
-        rlim_cur: previous_core.rlim_cur.min(raised.rlim_max),
-        rlim_max: raised.rlim_max,
-    };
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &restore) }, 0);
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &previous_core) },
+        0
+    );
     std::env::set_current_dir(previous).unwrap();
 }
 
