@@ -3020,7 +3020,9 @@ async fn authorize_and_dispatch_resource_invoke(
             resource_error_response("capability_denied", "Capability validation failed"),
         );
     }
-    dispatch.use_spent = dispatch.operation == "read";
+    // Stamp every spent capability invoke, including write/execute/object, so
+    // the Bus v2 host closes one-use grants after the bridge spends them.
+    dispatch.use_spent = true;
     let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
         finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
@@ -8145,6 +8147,51 @@ pub(crate) mod tests {
             .expect("spent check");
         assert_eq!(denied["response"]["code"], "capability_denied", "{denied}");
         assert_eq!(capability_use_successes(&ctx, &token.id().to_string()), 1);
+    }
+
+    /// A spent write grant stamps `use_spent` the same way a spent read does,
+    /// so the Bus v2 host can close the grant for every spent invoke.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_component_invoke_marks_use_spent() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-spent-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let object_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-spent.json",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![object_uri.clone()]);
+        let write_token = bridge_token(&ctx, &object_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 31,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-spent.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"spent-write".to_vec(),
+                    "append": false
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(
+            written["response"]["use_spent"], true,
+            "a granted write must stamp use_spent after spend: {written}"
+        );
     }
 
     /// A plan grant whose dispatch was dropped is refused for the present
