@@ -5346,6 +5346,12 @@ impl Runtime {
             (BundleKind::Provider, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Provider, None))
             }
+            (BundleKind::CarrierLibrary, _) => {
+                return Err(bundle_admission::misplaced(
+                    BundleKind::CarrierLibrary,
+                    None,
+                ))
+            }
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
@@ -5361,7 +5367,10 @@ impl Runtime {
                     content.map_err(BundleRefusal::ContentListingTooLong)?,
                 ))
             }
-            BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
+            BundleKind::Program
+            | BundleKind::Page
+            | BundleKind::Provider
+            | BundleKind::CarrierLibrary => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let root_pin = admitted.cid().to_string();

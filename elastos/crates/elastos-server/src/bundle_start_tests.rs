@@ -5797,11 +5797,14 @@ fn provider_manifest() -> serde_json::Value {
 }
 
 /// The same authority shape as [`provider_manifest`], on the unreserved
-/// Carrier claim. `reason`, `capabilities` and `audit_events` are all set:
+/// connection claim, as an `elastos.carrier-library/v1` library. Stdio
+/// providers that claim the same provides are refused at admission.
+/// `reason`, `capabilities` and `audit_events` are all set:
 /// `authority.validate()` refuses the key alone.
 fn carrier_manifest() -> serde_json::Value {
     let mut manifest = provider_manifest();
     manifest["name"] = serde_json::json!("carrier");
+    manifest["runtime_abi"] = serde_json::json!("elastos.carrier-library/v1");
     manifest["provides"] = serde_json::json!("elastos://carrier");
     manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
     manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
@@ -6000,14 +6003,16 @@ async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
 }
 
 fn carrier_library_manifest() -> serde_json::Value {
-    let mut manifest = carrier_manifest();
-    manifest["runtime_abi"] = "elastos.carrier-library/v1".into();
-    manifest
+    carrier_manifest()
 }
 
+/// A signed `elastos.carrier-library/v1` bundle stages into the store and a
+/// pending install. A stdio provider that claims the same provides is refused
+/// before any write. Falsifier: drop the CarrierLibraryV1 admit branch, or
+/// drop the stdio `provides_is_carrier` guard.
 #[cfg(unix)]
 #[tokio::test]
-async fn carrier_library_has_cid_but_cannot_stage() {
+async fn carrier_library_stages_and_stdio_claim_is_refused() {
     let publisher = key(215);
     let home = Home::trusting(&[&publisher]).await;
     let shipped = b"carrier-binary-b";
@@ -6025,25 +6030,40 @@ async fn carrier_library_has_cid_but_cannot_stage() {
         let cid = bundle_cid(&folder).unwrap_or_else(|e| panic!("{e}"));
         fs::write(&sig, signed(&cid, &publisher)).unwrap();
 
-        let refusal = stage_bundle(&home.runtime, &data, &folder, &sig)
+        let staged = stage_bundle(&home.runtime, &data, &folder, &sig)
+            .await
+            .unwrap_or_else(|e| panic!("{claim}: {e}"));
+        assert!(staged.files_written);
+        assert_eq!(staged.cid, cid);
+        let id = cid.parse().unwrap();
+        assert!(bundle_slot(&data, &id).exists());
+        assert!(bundle_signature_path(&data, &id).exists());
+        let pending = crate::provider_install::pending(&data).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].bundle_cid, cid);
+        assert_eq!(pending[0].scheme, "carrier");
+
+        let mut stdio = provider_manifest();
+        stdio["provides"] = claim.into();
+        stdio["authority"]["capabilities"][0]["resource"] = claim.into();
+        let squat = write_bundle(&home, "stdio-squat", &stdio, b"stdio", None);
+        let squat_cid = bundle_cid(&squat).unwrap();
+        let squat_sig = home.dir.path().join("stdio.sig.json");
+        fs::write(&squat_sig, signed(&squat_cid, &publisher)).unwrap();
+        let refusal = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
             .await
             .unwrap_err();
         assert_eq!(refusal.code(), "bundle_not_a_component", "{claim}");
-        let id = cid.parse().unwrap();
-        assert!(!bundle_slot(&data, &id).exists());
-        assert!(!bundle_signature_path(&data, &id).exists());
-        assert!(!data.join(".provider-bundle.lock").exists());
-        assert!(!data.exists());
-        assert!(crate::provider_install::pending(&data).unwrap().is_empty());
+        assert!(!bundle_slot(&data, &squat_cid.parse().unwrap()).exists());
+        assert_eq!(
+            crate::provider_install::pending(&data).unwrap().len(),
+            1,
+            "{claim}"
+        );
 
-        // Keep the original record and signature. The signature check comes first.
-        fs::write(folder.join(ENTRYPOINT), b"carrier-binary-c").unwrap();
-        assert_ne!(bundle_cid(&folder).unwrap(), cid);
-        let refusal = stage_bundle(&home.runtime, &data, &folder, &sig)
+        crate::provider_install::uninstall_provider_bundle(&data, &cid)
             .await
-            .unwrap_err();
-        assert_eq!(refusal.code(), "bundle_signature_names_another_cid");
-        assert!(!data.exists());
+            .unwrap();
     }
 }
 
