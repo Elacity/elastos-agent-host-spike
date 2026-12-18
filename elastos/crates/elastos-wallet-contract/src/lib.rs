@@ -1219,8 +1219,8 @@ impl WalletProviderRequestV2 {
     }
 
     pub fn decode_at(bytes: &[u8], now: u64) -> ContractResult<Self> {
-        require_version(serde_json::from_slice(bytes)?, WALLET_REQUEST_SCHEMA)?;
-        serde_json::from_slice::<Self>(bytes)?.validated(now)
+        let document: WipingJson = serde_json::from_slice(bytes)?;
+        Self::decode_value_at(&document, now)
     }
 
     /// Decode the provider's guarded JSON directly, without another wire buffer.
@@ -2356,7 +2356,8 @@ mod tests {
         let raw = WIPED_KEYS.get();
         WIPED_KEYS.set(0);
         assert!(WalletProviderRequestV2::decode_value_at(&value, NOW + 1).is_err());
-        assert_eq!((raw, WIPED_KEYS.get()), (count, count));
+        // decode_at also drops the guarded document, which holds these secrets.
+        assert_eq!((raw, WIPED_KEYS.get()), (count * 2, count));
     }
 
     #[test]
@@ -2370,6 +2371,42 @@ mod tests {
         .unwrap();
         value["operation"]["params"]["zzz_unknown"] = json!(true);
         assert_late_rejection(value, 1);
+    }
+
+    #[test]
+    fn decode_at_wipes_an_escaped_recovery_key_when_params_precede_kind() {
+        let mut value = serde_json::to_value(request(
+            WalletProviderOperationV2::ImportManagedRecoveryKey {
+                recovery_key: recovery_key(),
+                label: None,
+            },
+        ))
+        .unwrap();
+        value.as_object_mut().unwrap().remove("operation");
+        let rest = &serde_json::to_string(&value).unwrap()[1..];
+        // The escape owns the key. Params before kind stores that copy before
+        // the variant exists: on the bare object, on an unknown kind, and when
+        // an unknown field arrives before kind.
+        let secret = r#"{"params":{"recovery_key":{"private_key_hex":"4\u0032"}},"#;
+        let late_unknown = concat!(
+            r#"{"params":{"recovery_key":{"private_key_hex":"4\u0032"}},"#,
+            r#""zzz_unknown":true,"kind":"import_managed_recovery_key"}"#,
+        );
+        let wires = [
+            format!("{secret}\"kind\":\"import_managed_recovery_key\",\"zzz_unknown\":true}}"),
+            format!("{{\"operation\":{secret}\"kind\":\"not_a_kind\"}},{rest}"),
+            format!("{{\"operation\":{late_unknown},{rest}"),
+        ];
+        for wire in wires {
+            assert!(wire.contains(r"4\u0032"));
+            let params_at = wire.find("\"params\"").unwrap();
+            if let Some(kind_at) = wire.find("\"kind\"") {
+                assert!(params_at < kind_at);
+            }
+            WIPED_KEYS.set(0);
+            assert!(WalletProviderRequestV2::decode_at(wire.as_bytes(), NOW + 1).is_err());
+            assert!(WIPED_KEYS.get() >= 1);
+        }
     }
 
     #[test]
@@ -2424,10 +2461,11 @@ mod tests {
             let bytes = serde_json::to_vec(&request).unwrap();
             let value = serde_json::to_value(&request).unwrap();
             // Expiry precedes hashing. A hash mismatch also creates a canonical copy.
+            // decode_at also drops the guarded document, which holds `keys` secrets.
             for (now, expected) in [(NOW + 3600, keys), (NOW + 1, 2 * keys)] {
                 WIPED_KEYS.set(0);
                 assert!(WalletProviderRequestV2::decode_at(&bytes, now).is_err());
-                assert_eq!(WIPED_KEYS.get(), expected);
+                assert_eq!(WIPED_KEYS.get(), expected + keys);
                 WIPED_KEYS.set(0);
                 assert!(WalletProviderRequestV2::decode_value_at(&value, now).is_err());
                 assert_eq!(WIPED_KEYS.get(), expected);
@@ -2436,6 +2474,7 @@ mod tests {
 
         // `request_sha256` follows `operation` in the map. Serde builds the
         // operation, then rejects the number, and never reaches `validated`.
+        // decode_at also drops the guarded document.
         for keys in [1usize, 2] {
             let operation = if keys == 1 {
                 WalletProviderOperationV2::ImportManagedRecoveryKey {
@@ -2463,14 +2502,14 @@ mod tests {
             );
             WIPED_KEYS.set(0);
             assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + 1).is_err());
-            assert_eq!(WIPED_KEYS.get(), keys);
+            assert_eq!(WIPED_KEYS.get(), keys * 2);
             WIPED_KEYS.set(0);
             assert!(WalletProviderRequestV2::decode_value_at(&value, NOW + 1).is_err());
             assert_eq!(WIPED_KEYS.get(), keys);
         }
 
         // The second entry fails after its key is parsed. The first completed
-        // entry and that partial key must both be cleared.
+        // entry, that partial key, and the guarded document must all be cleared.
         let mut partial_set = recovery_set();
         partial_set.keys.push(ManagedRecoveryKeyEntryV1 {
             account_id: "wallet-account:managed:eip155:ela:2".into(),
@@ -2492,7 +2531,7 @@ mod tests {
         );
         WIPED_KEYS.set(0);
         assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + 1).is_err());
-        assert_eq!(WIPED_KEYS.get(), 2);
+        assert_eq!(WIPED_KEYS.get(), 4);
         WIPED_KEYS.set(0);
         assert!(WalletProviderRequestV2::decode_value_at(&value, NOW + 1).is_err());
         assert_eq!(WIPED_KEYS.get(), 2);
