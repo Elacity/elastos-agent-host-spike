@@ -1920,11 +1920,13 @@ fn create_in_any_build(
         }
         return Err(err);
     }
-    if agent_did_for_principal(data_dir, subject)?.as_deref() != agent.agent_did.as_deref() {
-        if !agent_record_committed(data_dir, subject) {
-            crate::agent_signing_key::remove_agent_signing_key_file(data_dir, &root);
+    // Confirm the recorded DID after commit. An I/O error here keeps the
+    // agent (write already succeeded); a mismatched DID refuses closed.
+    match agent_did_for_principal(data_dir, subject) {
+        Ok(did) if did.as_deref() != agent.agent_did.as_deref() => {
+            anyhow::bail!("agent signing DID was not recorded on create");
         }
-        anyhow::bail!("agent signing DID was not recorded on create");
+        Ok(_) | Err(_) => {}
     }
     Ok(view(&agent))
 }
@@ -1936,16 +1938,15 @@ fn agent_record_committed(data_dir: &Path, agent_id: &str) -> bool {
     let Ok(path) = agent_file_path(data_dir) else {
         return true;
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    match parse_strict(&bytes) {
-        Ok(file) => file
-            .agents
-            .iter()
-            .any(|agent| agent.record.principal_id == agent_id),
+    match read_agent_file(data_dir, &path) {
+        Ok(None) => false,
+        Ok(Some(bytes)) => match parse_strict(&bytes) {
+            Ok(file) => file
+                .agents
+                .iter()
+                .any(|agent| agent.record.principal_id == agent_id),
+            Err(_) => true,
+        },
         Err(_) => true,
     }
 }

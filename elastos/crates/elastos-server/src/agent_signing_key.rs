@@ -303,15 +303,10 @@ pub(crate) fn verify_agent_signing_key(
 
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
-/// No production caller wires this yet. The acceptance test that signs for a
-/// launched agent belongs to a later unit, and this crate's callers today are
-/// the unit tests. The function stays behind the same `cfg(test)` as those
-/// callers. A non-test copy would be unused, and a public copy would be a
-/// signing oracle for every crate that links this one. Admission already
-/// checks the same bundle through `verify_agent_signing_key`. `stored_agent`
-/// refuses a Home with agents off, an inactive agent, a retired agent, and an
-/// owner who is not an admin, before the key is opened.
-#[cfg(all(test, unix))]
+/// `admit_launch` is the production caller: every admitted launch proves the
+/// sealed key can domain-sign before the guest starts. `stored_agent` refuses a
+/// Home with agents off, an inactive agent, a retired agent, and an owner who
+/// is not an admin, before the key is opened. Guests never receive the key.
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,
     owner_id: &str,
@@ -320,21 +315,21 @@ pub(crate) fn sign_agent_envelope(
     payload: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
     let stored = crate::agents::stored_agent(data_dir, owner_id, agent_id)?;
-    let key = Zeroizing::new(crate::auth::open_agent_root_data_key(
-        data_dir,
-        &stored.protection,
-    )?);
-    let Some(recorded_did) = stored.agent_did.as_deref() else {
-        return Err(Refused(crate::agent_admission::NO_SIGNING_KEY.to_string()).into());
-    };
-    let (_did, signing_key) = open_verified_signing_key(data_dir, &stored, &key, recorded_did)?;
-    crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn sign_agent_envelope_is_reachable() {
-    let err =
-        sign_agent_envelope(Path::new("/"), "", "", "", b"").expect_err("empty ids refuse closed");
-    assert!(!err.to_string().is_empty());
+    #[cfg(not(unix))]
+    {
+        let _ = (stored, domain, payload);
+        return Err(Refused(PLATFORM_REFUSED.to_string()).into());
+    }
+    #[cfg(unix)]
+    {
+        let key = Zeroizing::new(crate::auth::open_agent_root_data_key(
+            data_dir,
+            &stored.protection,
+        )?);
+        let Some(recorded_did) = stored.agent_did.as_deref() else {
+            return Err(Refused(crate::agent_admission::NO_SIGNING_KEY.to_string()).into());
+        };
+        let (_did, signing_key) = open_verified_signing_key(data_dir, &stored, &key, recorded_did)?;
+        crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
+    }
 }

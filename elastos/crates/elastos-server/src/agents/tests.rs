@@ -2139,6 +2139,9 @@ fn sign_agent_envelope_refuses_without_the_feature() {
     assert_eq!(error.to_string(), FEATURE_OFF);
 }
 
+/// Failing-first (plan Unit 1): symbols that exist on `spike/agent-host` only.
+/// On the parent, `agent_did` is Null and `signing-key.json` is absent, so the
+/// assertions fail; this body does not name Unit 1 modules or accessors.
 #[cfg(feature = "prototype-agents")]
 #[test]
 fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
@@ -2181,14 +2184,10 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
     assert!(agent_did.starts_with("did:key:z6Mk"), "{agent_did}");
     assert_ne!(agent_did, device_did);
     assert_ne!(agent_did, profile_did);
-    assert_eq!(
-        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
-        Some(agent_did.clone())
-    );
     let root = crate::auth::principal_kind_localhost_root(&created.agent_id, PrincipalKind::Agent);
     let key_path = elastos_common::localhost::rooted_localhost_fs_path(
         home.path(),
-        &crate::agent_signing_key::agent_signing_key_uri(&root),
+        &format!("{root}/.AppData/ElastOS/Agent/signing-key.json"),
     )
     .unwrap();
     let meta = std::fs::metadata(&key_path).expect("signing-key.json exists");
@@ -2197,6 +2196,57 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
     let text = String::from_utf8_lossy(&on_disk);
     assert!(text.contains("elastos.principal-root.object/v1"));
     assert!(!text.contains("signing_seed_hex"));
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    records["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_did");
+    home.plant(&records);
+    let _ = std::fs::remove_file(&key_path);
+    assert_eq!(
+        admit_walked(
+            home.path(),
+            home.path(),
+            host.path(),
+            Some(OWNER_ID),
+            Some(created.agent_id.as_str()),
+        )
+        .unwrap_err()
+        .to_string(),
+        "this agent has no recorded signing key, so no launch can verify its identity"
+    );
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn admitted_agent_actor_did_matches_and_signs() {
+    let home = Home::new();
+    let (host, host_cid) = host_capsule(
+        crate::agent_admission::tests::AGENT_HOST,
+        b"agent host entrypoint",
+    );
+    turn_on(&home);
+    let admit_host = |name: &str| {
+        Ok(
+            crate::agent_admission::VerifiedAgentHost::unchecked_for_test(
+                name,
+                crate::agent_admission::tests::AGENT_HOST_CID,
+                &host_cid,
+            ),
+        )
+    };
+    let mut body = request("request-admit-sign");
+    body.agent_host = crate::agent_admission::tests::AGENT_HOST.to_string();
+    let created = create(home.path(), &home.caller(), &body, admit_host, 9).unwrap();
+    let agent_did = created
+        .agent_did
+        .clone()
+        .expect("created agent carries agent_did");
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
+        Some(agent_did.clone())
+    );
     set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
     let admitted = admit_walked(
         home.path(),
@@ -2226,25 +2276,6 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
         crate::signature_envelope::verify_envelope(&signature, domain, &policy).unwrap();
     assert_eq!(verified_payload, payload);
     assert_eq!(signer_did, agent_did);
-    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
-    records["agents"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("agent_did");
-    home.plant(&records);
-    let _ = std::fs::remove_file(&key_path);
-    assert_eq!(
-        admit_walked(
-            home.path(),
-            home.path(),
-            host.path(),
-            Some(OWNER_ID),
-            Some(created.agent_id.as_str()),
-        )
-        .unwrap_err()
-        .to_string(),
-        crate::agent_admission::NO_SIGNING_KEY
-    );
 }
 
 #[cfg(feature = "prototype-agents")]

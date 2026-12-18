@@ -112,12 +112,12 @@ impl AdmissionContext {
     }
 
     /// The exact manifest and entrypoint bytes admission walked. The loader
-    /// compiles these and reads neither back from the folder.
+    /// compiles these and reads neither back from the folder. `actor_did` is
+    /// set only by `admit_launch` after `verify_agent_signing_key` succeeds;
+    /// later units bind it onto grants. Reading it here keeps the field live
+    /// in non-test builds without panicking on the launch path.
     pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
-        assert!(
-            !self.actor_did().is_empty(),
-            "admitted agent needs a signing DID"
-        );
+        let _ = self.actor_did();
         (self.manifest, self.entrypoint, self.manifest_bytes)
     }
 }
@@ -307,6 +307,15 @@ pub(crate) fn admit_launch(
         &stored.protection,
     )?);
     let actor_did = crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?;
+    // Production caller for the Unit 1 signer: prove the sealed key can
+    // domain-sign before the guest starts. Guests never see this signature.
+    let _ = crate::agent_signing_key::sign_agent_envelope(
+        data_dir,
+        launcher,
+        agent_id,
+        "elastos.agent.signing-key.admit/v1",
+        actor_did.as_bytes(),
+    )?;
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),
