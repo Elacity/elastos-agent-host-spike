@@ -1474,6 +1474,7 @@ h3 {
   box-shadow: 0 0 0 1px color-mix(in oklab, var(--accent) 55%, transparent);
 }
 
+.wallet-transaction { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .wallet-request-main {
   display: grid;
   gap: 3px;

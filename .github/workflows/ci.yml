@@ -42,7 +42,7 @@ env:
   RUSTFLAGS: "-D warnings"
   # Reviewed ARM64 archive pin, shared by the producer and every CI consumer.
   CI_LLAMA_AMD64_SHA256: 13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028
-  CI_LLAMA_ARM64_SHA256: a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8
+  CI_LLAMA_ARM64_SHA256: 183eeb4fbf939043a7a802a7971f8d73796074b8a981b3c792121a1fd5beac9f
   # The released Runtime the mixed-version Community gate pairs the head with.
   CI_MIXED_VERSION_TAG: ${{ inputs.mixed_version_tag || 'v2.0.1' }}
   # An explicit dispatch ref may select a tag independently of the workflow ref.
