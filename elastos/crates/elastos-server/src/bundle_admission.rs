@@ -948,8 +948,14 @@ pub(crate) enum AdmissionPolicy<'a> {
 
 #[derive(Debug)]
 pub(crate) struct AdmittedFolder {
+    // Folder launch readers live on Unix only (`admit_folder_on_unix`).
+    // Non-Unix staging returns this type for `provider` alone; keep the
+    // other fields off that build so `-D warnings` stays clean.
+    #[cfg(unix)]
     pub(crate) cid: String,
+    #[cfg(unix)]
     pub(crate) manifest: Vec<u8>,
+    #[cfg(unix)]
     pub(crate) publisher: Option<String>,
     pub(crate) provider: Option<AdmittedBundle>,
 }
@@ -1518,9 +1524,14 @@ async fn staged_without_release(
         store,
     )
     .await?;
+    #[cfg(not(unix))]
+    let _ = manifest;
     Ok(AdmittedFolder {
+        #[cfg(unix)]
         cid: bundle.cid().to_string(),
+        #[cfg(unix)]
         manifest,
+        #[cfg(unix)]
         publisher: Some(signed.accepted().signer_did.clone()),
         provider,
     })

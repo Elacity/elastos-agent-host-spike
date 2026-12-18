@@ -7184,9 +7184,29 @@ fn write_signature_to_waiting_reader(
     }
 }
 
+/// Wait until a non-blocking write open returns ENXIO (no reader). Opening
+/// while a reader is still attached must drop that handle without writing so
+/// the first payload stays on one read.
+fn wait_until_fifo_has_no_reader(path: &Path, stop: &std::sync::mpsc::Receiver<()>) -> bool {
+    loop {
+        if stop_requested(stop) {
+            return false;
+        }
+        match open_signature_writer(path) {
+            Ok(_file) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                return true;
+            }
+            Err(error) => panic!("open signature fifo: {error}"),
+        }
+    }
+}
+
 /// The first payload is what the first read accepts. The second is what a
-/// later read of the same path would accept. A gap lets the first reader
-/// close before the next open, so the two payloads stay on two reads.
+/// later read of the same path would accept. Wait for the first reader to
+/// close (ENXIO) before the next open so the two payloads stay on two reads.
 fn deliver_changed_signature(
     path: &Path,
     first: &[u8],
@@ -7196,8 +7216,7 @@ fn deliver_changed_signature(
     if !write_signature_to_waiting_reader(path, first, stop) {
         return;
     }
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    if stop_requested(stop) {
+    if !wait_until_fifo_has_no_reader(path, stop) {
         return;
     }
     let _wrote = write_signature_to_waiting_reader(path, second, stop);
