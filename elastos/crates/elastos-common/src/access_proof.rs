@@ -1,10 +1,13 @@
 //! Paid-item access proof format and guest-runnable verifier (P2-8).
 //!
 //! A proof binds one paid item, holder DID, finalized chain block, launch
-//! session, expiry timestamp, and Ed25519 `did:key` rights signer under a
-//! domain-separated, length-prefixed canonical encoding. Verification uses no
-//! filesystem, network, or wall-clock access so both host code and WASM
-//! capsules can execute the exact same check.
+//! session, challenge nonce, expiry timestamp, and Ed25519 `did:key` rights
+//! signer under a domain-separated, length-prefixed canonical encoding.
+//! Verification uses no filesystem or wall-clock access so both host code and
+//! WASM capsules can execute the exact same check.
+//!
+//! Callers pass `now` as Unix epoch seconds. Guest `clock::now_ms()` is
+//! monotonic uptime and must never be compared with `expires_at`.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -19,6 +22,12 @@ pub const ACCESS_PROOF_DOMAIN: &str = "elastos.access-proof/v1";
 /// Maximum byte length of any variable-length string field in an access proof.
 pub const MAX_ACCESS_PROOF_FIELD_BYTES: usize = 512;
 
+/// Minimum accepted challenge nonce length in bytes.
+pub const MIN_ACCESS_PROOF_NONCE_BYTES: usize = 16;
+
+/// Maximum accepted challenge nonce length in bytes.
+pub const MAX_ACCESS_PROOF_NONCE_BYTES: usize = 64;
+
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const MULTICODEC_ED25519_PUB: [u8; 2] = [0xed, 0x01];
 const DID_KEY_PREFIX: &str = "did:key:z";
@@ -28,6 +37,9 @@ const DID_KEY_DECODED_BYTES: usize = 34;
 const ED25519_SIGNATURE_BYTES: usize = 64;
 
 /// Paid-item access proof attested by a rights signer for one launch session.
+///
+/// `expires_at` is a Unix epoch second. Guests must not feed monotonic uptime
+/// into verification; bind freshness with `nonce` instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessProof {
@@ -37,6 +49,7 @@ pub struct AccessProof {
     pub session: String,
     pub expires_at: u64,
     pub signer_did: String,
+    pub nonce: Vec<u8>,
 }
 
 /// Plain-language refusal reason from access-proof encoding or verification.
@@ -72,6 +85,9 @@ pub enum AccessProofError {
     #[error("access proof session does not match the expected launch session")]
     WrongSession,
 
+    #[error("access proof nonce does not match the expected challenge nonce")]
+    WrongNonce,
+
     #[error("access proof has expired")]
     Expired,
 
@@ -86,6 +102,10 @@ impl AccessProof {
         validate_text_field(&self.item_id, "item_id")?;
         validate_text_field(&self.holder_did, "holder_did")?;
         validate_text_field(&self.session, "session")?;
+        if self.expires_at == 0 {
+            return Err(AccessProofError::InvalidField("expires_at"));
+        }
+        validate_nonce(&self.nonce)?;
         let _ = decode_did_key_point(&self.signer_did)?;
         Ok(())
     }
@@ -103,6 +123,7 @@ impl AccessProof {
         write_str(&mut out, &self.session, "session")?;
         out.extend_from_slice(&self.expires_at.to_be_bytes());
         write_str(&mut out, &self.signer_did, "signer_did")?;
+        write_bytes(&mut out, &self.nonce, "nonce")?;
         Ok(out)
     }
 
@@ -121,6 +142,7 @@ impl AccessProof {
         let session = read_str(rest, &mut cursor, "session")?;
         let expires_at = read_u64(rest, &mut cursor)?;
         let signer_did = read_str(rest, &mut cursor, "signer_did")?;
+        let nonce = read_bytes(rest, &mut cursor, "nonce")?;
         if cursor != rest.len() {
             return Err(AccessProofError::TrailingBytes);
         }
@@ -131,6 +153,7 @@ impl AccessProof {
             session,
             expires_at,
             signer_did,
+            nonce,
         };
         if proof.canonical_bytes()?.as_slice() != bytes {
             return Err(AccessProofError::InvalidField("non-canonical encoding"));
@@ -139,41 +162,59 @@ impl AccessProof {
     }
 }
 
-/// Verify an access proof and its Ed25519 signature against the expected item,
-/// holder DID, launch session, trusted signer list, and caller-supplied time.
+/// Caller expectations for [`verify`].
+///
+/// `now_unix_secs` is Unix epoch seconds, not monotonic guest uptime from
+/// `clock::now_ms()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessProofChallenge<'a> {
+    pub trusted_signer_dids: &'a [&'a str],
+    pub expected_item_id: &'a str,
+    pub expected_holder_did: &'a str,
+    pub expected_session: &'a str,
+    pub expected_nonce: &'a [u8],
+    pub now_unix_secs: u64,
+}
+
+/// Verify an access proof and its Ed25519 signature against the challenge.
 pub fn verify(
     proof: &AccessProof,
     signature: &[u8],
-    trusted_signer_dids: &[&str],
-    expected_item_id: &str,
-    expected_holder_did: &str,
-    expected_session: &str,
-    now: u64,
+    challenge: &AccessProofChallenge<'_>,
 ) -> Result<(), AccessProofError> {
-    validate_text_field(expected_item_id, "expected_item_id")?;
-    validate_text_field(expected_holder_did, "expected_holder_did")?;
-    validate_text_field(expected_session, "expected_session")?;
+    validate_text_field(challenge.expected_item_id, "expected_item_id")?;
+    validate_text_field(challenge.expected_holder_did, "expected_holder_did")?;
+    validate_text_field(challenge.expected_session, "expected_session")?;
+    validate_nonce(challenge.expected_nonce)?;
     validate_text_field(&proof.item_id, "item_id")?;
     validate_text_field(&proof.holder_did, "holder_did")?;
     validate_text_field(&proof.session, "session")?;
+    if proof.expires_at == 0 {
+        return Err(AccessProofError::InvalidField("expires_at"));
+    }
+    validate_nonce(&proof.nonce)?;
 
     let (signer_pubkey, signer_point) = decode_did_key_point(&proof.signer_did)?;
-    let trusted = trusted_signer_dids
+    let trusted = challenge
+        .trusted_signer_dids
         .iter()
         .any(|candidate| *candidate == proof.signer_did);
     if !trusted {
         return Err(AccessProofError::UntrustedSigner);
     }
-    if proof.item_id != expected_item_id {
+    if proof.item_id != challenge.expected_item_id {
         return Err(AccessProofError::WrongItem);
     }
-    if proof.holder_did != expected_holder_did {
+    if proof.holder_did != challenge.expected_holder_did {
         return Err(AccessProofError::WrongHolder);
     }
-    if proof.session != expected_session {
+    if proof.session != challenge.expected_session {
         return Err(AccessProofError::WrongSession);
     }
-    if now >= proof.expires_at {
+    if proof.nonce.as_slice() != challenge.expected_nonce {
+        return Err(AccessProofError::WrongNonce);
+    }
+    if challenge.now_unix_secs >= proof.expires_at {
         return Err(AccessProofError::Expired);
     }
 
@@ -203,10 +244,30 @@ fn validate_text_field(value: &str, field: &'static str) -> Result<(), AccessPro
     Ok(())
 }
 
+fn validate_nonce(nonce: &[u8]) -> Result<(), AccessProofError> {
+    let len_ok =
+        (MIN_ACCESS_PROOF_NONCE_BYTES..=MAX_ACCESS_PROOF_NONCE_BYTES).contains(&nonce.len());
+    if !len_ok || nonce.iter().all(|&byte| byte == 0) {
+        return Err(AccessProofError::InvalidField("nonce"));
+    }
+    Ok(())
+}
+
 fn write_str(out: &mut Vec<u8>, value: &str, field: &'static str) -> Result<(), AccessProofError> {
     let len = u16::try_from(value.len()).map_err(|_| AccessProofError::InvalidField(field))?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn write_bytes(
+    out: &mut Vec<u8>,
+    value: &[u8],
+    field: &'static str,
+) -> Result<(), AccessProofError> {
+    let len = u16::try_from(value.len()).map_err(|_| AccessProofError::InvalidField(field))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(value);
     Ok(())
 }
 
@@ -247,6 +308,21 @@ fn read_str(
     let raw = take_slice(input, cursor, len)?;
     let text = std::str::from_utf8(raw).map_err(|_| AccessProofError::InvalidUtf8(field))?;
     Ok(text.to_string())
+}
+
+fn read_bytes(
+    input: &[u8],
+    cursor: &mut usize,
+    field: &'static str,
+) -> Result<Vec<u8>, AccessProofError> {
+    let len_bytes: [u8; 2] = take_slice(input, cursor, 2)?
+        .try_into()
+        .map_err(|_| AccessProofError::UnexpectedEnd)?;
+    let len = usize::from(u16::from_be_bytes(len_bytes));
+    if !(MIN_ACCESS_PROOF_NONCE_BYTES..=MAX_ACCESS_PROOF_NONCE_BYTES).contains(&len) {
+        return Err(AccessProofError::InvalidField(field));
+    }
+    Ok(take_slice(input, cursor, len)?.to_vec())
 }
 
 fn encode_did_key_raw(public_key: &[u8; 32]) -> String {
@@ -794,6 +870,57 @@ fn verify_ed25519_strict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AccessPolicy;
+
+    fn test_nonce() -> Vec<u8> {
+        vec![0x42u8; 32]
+    }
+
+    macro_rules! verify {
+        (
+            $proof:expr,
+            $signature:expr,
+            $trusted:expr,
+            $item:expr,
+            $holder:expr,
+            $session:expr,
+            $nonce:expr,
+            $now:expr $(,)?
+        ) => {
+            $crate::access_proof::verify(
+                $proof,
+                $signature,
+                &AccessProofChallenge {
+                    trusted_signer_dids: $trusted,
+                    expected_item_id: $item,
+                    expected_holder_did: $holder,
+                    expected_session: $session,
+                    expected_nonce: $nonce,
+                    now_unix_secs: $now,
+                },
+            )
+        };
+        (
+            $proof:expr,
+            $signature:expr,
+            $trusted:expr,
+            $item:expr,
+            $holder:expr,
+            $session:expr,
+            $now:expr $(,)?
+        ) => {
+            verify!(
+                $proof,
+                $signature,
+                $trusted,
+                $item,
+                $holder,
+                $session,
+                &test_nonce(),
+                $now,
+            )
+        };
+    }
 
     fn le_bytes_to_u256(bytes: &[u8; 32]) -> [u64; 4] {
         [
@@ -877,6 +1004,96 @@ mod tests {
     }
 
     #[test]
+    fn access_proof_canonical_bytes_accept_trailing_length_prefixed_nonce() {
+        // PAID-1-U1 failing-first: parent TrailingBytes; now round-trips + nonce refusals.
+        let (seed, signer_did) = test_signer([0x55; 32]);
+        let nonce = vec![0xABu8; 32];
+        let proof = AccessProof {
+            item_id: "ab".to_string(),
+            holder_did: "cd".to_string(),
+            block: 77,
+            session: "sess".to_string(),
+            expires_at: 2_000,
+            signer_did: signer_did.clone(),
+            nonce: nonce.clone(),
+        };
+        assert_eq!(
+            AccessProof::from_canonical_bytes(&proof.canonical_bytes().unwrap()),
+            Ok(proof.clone())
+        );
+        let signature = sign_proof(&seed, &proof);
+        let trusted = [signer_did.as_str()];
+        assert_eq!(
+            verify!(&proof, &signature, &trusted, "ab", "cd", "sess", &nonce, 1_999),
+            Ok(())
+        );
+        assert_eq!(
+            verify!(
+                &proof,
+                &signature,
+                &trusted,
+                "ab",
+                "cd",
+                "sess",
+                &[0xACu8; 32],
+                1_999
+            ),
+            Err(AccessProofError::WrongNonce)
+        );
+        for bad in [
+            Vec::<u8>::new(),
+            vec![0x01; 15],
+            vec![0u8; 32],
+            vec![0x01; 65],
+        ] {
+            assert_eq!(
+                verify!(&proof, &signature, &trusted, "ab", "cd", "sess", &bad, 1_999),
+                Err(AccessProofError::InvalidField("nonce"))
+            );
+            assert_eq!(
+                AccessProof {
+                    nonce: bad,
+                    ..proof.clone()
+                }
+                .validate(),
+                Err(AccessProofError::InvalidField("nonce"))
+            );
+        }
+        let mut tampered = proof.clone();
+        tampered.nonce[0] ^= 0x01;
+        assert_eq!(
+            verify!(
+                &tampered,
+                &signature,
+                &trusted,
+                "ab",
+                "cd",
+                "sess",
+                &tampered.nonce,
+                1_999
+            ),
+            Err(AccessProofError::InvalidSignature)
+        );
+        assert_eq!(
+            AccessProof {
+                expires_at: 0,
+                ..proof
+            }
+            .validate(),
+            Err(AccessProofError::InvalidField("expires_at"))
+        );
+        let policy = AccessPolicy {
+            chain: "esc".into(),
+            contract: "0x1111111111111111111111111111111111111111".into(),
+            item_id: "42".into(),
+        };
+        assert_eq!(
+            policy.canonical_item_id(),
+            "esc:0x1111111111111111111111111111111111111111:42"
+        );
+    }
+
+    #[test]
     fn access_proof_signature_covers_signer_did_with_fixed_key() {
         let (seed, signer_did) = test_signer([0x11; 32]);
         let (_, other_signer_did) = test_signer([0x22; 32]);
@@ -887,6 +1104,7 @@ mod tests {
             session: "session".into(),
             expires_at: 2_000,
             signer_did,
+            nonce: test_nonce(),
         };
         let (key, point) = decode_did_key_point(&proof.signer_did).unwrap();
         let signature = sign_proof(&seed, &proof);
@@ -922,13 +1140,14 @@ mod tests {
             session: session.to_string(),
             expires_at,
             signer_did: signer_did.clone(),
+            nonce: test_nonce(),
         };
         let signature = sign_proof(&signer_seed, &proof);
         let trusted = [signer_did.as_str()];
 
         // Accepted proof (including one second before expiry).
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -940,7 +1159,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -954,7 +1173,7 @@ mod tests {
 
         // Wrong item.
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -968,7 +1187,7 @@ mod tests {
 
         // Wrong holder DID.
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -982,7 +1201,7 @@ mod tests {
 
         // Wrong launch session.
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -996,7 +1215,7 @@ mod tests {
 
         // Expired at exact boundary and after boundary.
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -1008,7 +1227,7 @@ mod tests {
             Err(AccessProofError::Expired)
         );
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &trusted,
@@ -1023,7 +1242,7 @@ mod tests {
         // Signer not in trusted list (empty or different trusted signer).
         let no_trusted: &[&str] = &[];
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 no_trusted,
@@ -1035,7 +1254,7 @@ mod tests {
             Err(AccessProofError::UntrustedSigner)
         );
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature,
                 &[second_signer_did.as_str()],
@@ -1051,7 +1270,7 @@ mod tests {
         let mut flipped = signature;
         flipped[0] ^= 0x01;
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &flipped,
                 &trusted,
@@ -1063,7 +1282,7 @@ mod tests {
             Err(AccessProofError::InvalidSignature)
         );
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &signature[..63],
                 &trusted,
@@ -1076,7 +1295,7 @@ mod tests {
         );
         let wrong_key_sig = sign_proof(&second_seed, &proof);
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &wrong_key_sig,
                 &trusted,
@@ -1093,7 +1312,7 @@ mod tests {
         let mut tampered_item = proof.clone();
         tampered_item.item_id = "esc:0x1111111111111111111111111111111111111111:43".to_string();
         assert_eq!(
-            verify(
+            verify!(
                 &tampered_item,
                 &signature,
                 &trusted,
@@ -1108,7 +1327,7 @@ mod tests {
         let mut tampered_holder = proof.clone();
         tampered_holder.holder_did = other_holder_did.clone();
         assert_eq!(
-            verify(
+            verify!(
                 &tampered_holder,
                 &signature,
                 &trusted,
@@ -1123,7 +1342,7 @@ mod tests {
         let mut tampered_block = proof.clone();
         tampered_block.block += 1;
         assert_eq!(
-            verify(
+            verify!(
                 &tampered_block,
                 &signature,
                 &trusted,
@@ -1138,7 +1357,7 @@ mod tests {
         let mut tampered_session = proof.clone();
         tampered_session.session = "session-launch-tampered".to_string();
         assert_eq!(
-            verify(
+            verify!(
                 &tampered_session,
                 &signature,
                 &trusted,
@@ -1153,7 +1372,7 @@ mod tests {
         let mut tampered_expiry = proof.clone();
         tampered_expiry.expires_at += 60;
         assert_eq!(
-            verify(
+            verify!(
                 &tampered_expiry,
                 &signature,
                 &trusted,
@@ -1169,7 +1388,7 @@ mod tests {
         tampered_signer.signer_did = second_signer_did.clone();
         let both_trusted = [signer_did.as_str(), second_signer_did.as_str()];
         assert_eq!(
-            verify(
+            verify!(
                 &tampered_signer,
                 &signature,
                 &both_trusted,
@@ -1192,6 +1411,7 @@ mod tests {
             session: "sess".to_string(),
             expires_at: 2_000,
             signer_did: signer_did.clone(),
+            nonce: test_nonce(),
         };
         let encoded = proof.canonical_bytes().unwrap();
         assert_eq!(
@@ -1203,6 +1423,7 @@ mod tests {
         let shifted = AccessProof {
             item_id: "a".to_string(),
             holder_did: "bcd".to_string(),
+            nonce: test_nonce(),
             ..proof.clone()
         };
         assert_ne!(encoded, shifted.canonical_bytes().unwrap());
@@ -1232,23 +1453,25 @@ mod tests {
         let (seed, did) = test_signer([0x66; 32]);
         let valid = AccessProof {
             signer_did: did.clone(),
+            nonce: test_nonce(),
             ..proof
         };
         let sig = sign_proof(&seed, &valid);
         assert_eq!(
-            verify(&valid, &sig, &[did.as_str()], "", "cd", "sess", 1_000),
+            verify!(&valid, &sig, &[did.as_str()], "", "cd", "sess", 1_000),
             Err(AccessProofError::InvalidField("expected_item_id"))
         );
         assert_eq!(
-            verify(&valid, &sig, &[did.as_str()], "ab", "", "sess", 1_000),
+            verify!(&valid, &sig, &[did.as_str()], "ab", "", "sess", 1_000),
             Err(AccessProofError::InvalidField("expected_holder_did"))
         );
         assert_eq!(
-            verify(&valid, &sig, &[did.as_str()], "ab", "cd", "", 1_000),
+            verify!(&valid, &sig, &[did.as_str()], "ab", "cd", "", 1_000),
             Err(AccessProofError::InvalidField("expected_session"))
         );
         let padded = AccessProof {
             session: " sess".to_string(),
+            nonce: test_nonce(),
             ..valid
         };
         assert_eq!(
@@ -1321,10 +1544,11 @@ mod tests {
             session: "session-1".to_string(),
             expires_at: 2_000,
             signer_did: valid_did.clone(),
+            nonce: test_nonce(),
         };
         let sig = sign_proof(&seed, &proof);
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &sig,
                 &[valid_did.as_str()],
@@ -1353,7 +1577,7 @@ mod tests {
         let mut malleable_sig = sig;
         malleable_sig[32..64].copy_from_slice(&u256_to_le_bytes(&malleable_s));
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &malleable_sig,
                 &[valid_did.as_str()],
@@ -1369,7 +1593,7 @@ mod tests {
         let mut small_r_sig = sig;
         small_r_sig[0..32].copy_from_slice(&identity);
         assert_eq!(
-            verify(
+            verify!(
                 &proof,
                 &small_r_sig,
                 &[valid_did.as_str()],
