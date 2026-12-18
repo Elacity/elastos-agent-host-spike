@@ -21,7 +21,7 @@ const MAX_UPDATE_CARD_RULES_PER_RIGHT: usize = 4;
 const MAX_UPDATE_CARD_RULE_CHARS: usize = 160;
 const MAX_UPDATE_CARD_RIGHT_ID_CHARS: usize = 64;
 const WATCHER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const LIVE_START_ATTEMPTS: u32 = 4;
+pub(crate) const LIVE_START_ATTEMPTS: u32 = 4;
 const LIVE_START_TRACKED: usize = 128;
 const LIVE_START_BACKOFF_FLOOR: std::time::Duration = std::time::Duration::from_secs(2);
 const LIVE_START_BACKOFF_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1604,10 +1604,16 @@ struct StartAttempt {
     failures: u32,
     next_at: tokio::time::Instant,
     terminal: bool,
+    /// Set while this watcher believes the grant's process is in the running map.
+    /// Cleared when that process is gone, which counts as one failed live start.
+    running: bool,
 }
 
 /// Failed live starts, keyed by the approved bundle and the approval time.
-/// A new approval or a new bundle starts over. The map stays in the watcher.
+/// A start that returns and then leaves the running map counts too, so a
+/// provider that exits after init backs off instead of respawning every tick.
+/// Removing the grant, or approving it again with a new time, starts over.
+/// The map stays in the watcher.
 struct StartAttempts {
     by_grant: BTreeMap<(String, u64), StartAttempt>,
 }
@@ -1659,6 +1665,7 @@ impl StartAttempts {
                 failures: 0,
                 next_at: tokio::time::Instant::now(),
                 terminal: false,
+                running: false,
             });
         if attempt.terminal {
             return;
@@ -1666,10 +1673,11 @@ impl StartAttempts {
         attempt.failures = attempt.failures.saturating_add(1);
         if attempt.failures >= LIVE_START_ATTEMPTS {
             attempt.terminal = true;
+            attempt.running = false;
             tracing::warn!(
                 %cid,
                 granted_at,
-                "Approved provider stays stopped until the owner approves it again"
+                "Approved provider stays stopped until Home restarts or the provider is uninstalled and approved again"
             );
             return;
         }
@@ -1678,6 +1686,108 @@ impl StartAttempts {
             .saturating_mul(1_u32 << shift)
             .min(LIVE_START_BACKOFF_CEILING);
         attempt.next_at = tokio::time::Instant::now() + delay;
+    }
+
+    /// Remember a launch that is in the running map. A later pass that finds
+    /// it gone counts that launch through `count_exit`.
+    fn note_running(&mut self, cid: &str, granted_at: u64) {
+        self.make_room(cid, granted_at);
+        let attempt = self
+            .by_grant
+            .entry((cid.to_string(), granted_at))
+            .or_insert(StartAttempt {
+                failures: 0,
+                next_at: tokio::time::Instant::now(),
+                terminal: false,
+                running: false,
+            });
+        if !attempt.terminal {
+            attempt.running = true;
+        }
+    }
+
+    fn take_exit(&mut self, cid: &str, granted_at: u64) -> bool {
+        let Some(attempt) = self
+            .by_grant
+            .iter_mut()
+            .find_map(|((key_cid, key_at), attempt)| {
+                (key_cid == cid && *key_at == granted_at).then_some(attempt)
+            })
+        else {
+            return false;
+        };
+        if !attempt.running {
+            return false;
+        }
+        attempt.running = false;
+        true
+    }
+
+    /// Count a launch that has left the running map, then say whether another
+    /// start is allowed. The bool is true only when this pass counted that exit.
+    fn count_exit(&mut self, cid: &str, granted_at: u64) -> (LiveStart, bool) {
+        let counted = self.take_exit(cid, granted_at);
+        if counted {
+            self.record(cid, granted_at);
+        }
+        (self.decision(cid, granted_at), counted)
+    }
+}
+
+#[cfg(test)]
+static LIVE_WATCH_STARTS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn note_live_watch_start(data_dir: &Path) {
+    let mut starts = LIVE_WATCH_STARTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let count = starts.entry(data_dir.to_path_buf()).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+#[cfg(test)]
+pub(crate) fn live_watch_starts(data_dir: &Path) -> u64 {
+    LIVE_WATCH_STARTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(data_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+static LIVE_WATCH_EXITS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn note_live_watch_exit(data_dir: &Path) {
+    let mut exits = LIVE_WATCH_EXITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let count = exits.entry(data_dir.to_path_buf()).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+#[cfg(test)]
+pub(crate) fn live_watch_exits(data_dir: &Path) -> u64 {
+    LIVE_WATCH_EXITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(data_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn record_counted_exit(data_dir: &Path, counted_exit: bool) {
+    #[cfg(test)]
+    if counted_exit {
+        note_live_watch_exit(data_dir);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (data_dir, counted_exit);
     }
 }
 
@@ -1773,28 +1883,57 @@ async fn reconcile_providers(
                         continue;
                     }
                 };
-                if let Some(approved_at) = approved_at {
-                    let decision = scope
-                        .attempts
-                        .as_ref()
-                        .map(|attempts| attempts.decision(&cid, approved_at))
-                        .unwrap_or(LiveStart::Ready);
-                    match decision {
-                        LiveStart::Stop => continue,
-                        LiveStart::Wait => {
-                            healthy = false;
-                            continue;
-                        }
-                        LiveStart::Ready => {}
-                    }
-                }
                 let started = runtime
                     .running_bundle_providers
                     .lock()
                     .await
                     .values()
                     .any(|entry| entry.cid == cid);
-                if !started {
+                if let (true, true, Some(attempts), Some(approved_at)) =
+                    (started, old.is_none(), scope.attempts.as_mut(), approved_at)
+                {
+                    // The process is up. Remember the launch so a later exit
+                    // counts, and leave a running provider alone.
+                    attempts.note_running(&cid, approved_at);
+                } else if !started {
+                    if let Some(approved_at) = approved_at {
+                        let decision = scope
+                            .attempts
+                            .as_ref()
+                            .map(|attempts| attempts.decision(&cid, approved_at))
+                            .unwrap_or(LiveStart::Ready);
+                        match decision {
+                            LiveStart::Stop => continue,
+                            LiveStart::Wait => {
+                                healthy = false;
+                                continue;
+                            }
+                            LiveStart::Ready => {}
+                        }
+                        // A launch that returned and then left the running map
+                        // is one failed live start. This is what stops a
+                        // provider that answers init and then exits.
+                        if old.is_none() {
+                            let (decision, counted_exit) = scope
+                                .attempts
+                                .as_mut()
+                                .map(|attempts| attempts.count_exit(&cid, approved_at))
+                                .unwrap_or((LiveStart::Ready, false));
+                            record_counted_exit(data_dir, counted_exit);
+                            match decision {
+                                LiveStart::Stop => continue,
+                                LiveStart::Wait => {
+                                    healthy = false;
+                                    continue;
+                                }
+                                LiveStart::Ready => {}
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    if scope.attempts.is_some() {
+                        note_live_watch_start(data_dir);
+                    }
                     if let Err(error) =
                         start_approved_provider_bundle(runtime, registry, data_dir, &cid).await
                     {
@@ -1845,6 +1984,11 @@ async fn reconcile_providers(
                             }
                         }
                         continue;
+                    }
+                    if let (true, Some(attempts), Some(approved_at)) =
+                        (old.is_none(), scope.attempts.as_mut(), approved_at)
+                    {
+                        attempts.note_running(&cid, approved_at);
                     }
                 }
                 if let Some(old) = old {
@@ -2545,6 +2689,47 @@ mod startup_wiring_tests {
             .find("attempts.record(")
             .expect("a failed new grant is recorded");
         assert!(stop < record);
+        assert!(
+            reconcile.contains("note_running("),
+            "a live start is not remembered, so an exit after init respawns every tick"
+        );
+        assert!(
+            reconcile.contains("count_exit("),
+            "an exit after init is not counted toward the live start limit"
+        );
+        let record_fn = source_fn(include_str!("provider_install.rs"), "fn record(");
+        assert!(
+            record_fn
+                .contains("until Home restarts or the provider is uninstalled and approved again"),
+            "the stop warning tells the owner to approve a grant that is already stored"
+        );
+    }
+
+    #[test]
+    fn home_builds_the_provider_runtime_before_any_grant_exists() {
+        let infra = include_str!("server_infra.rs");
+        let start = infra
+            .find("let approved_provider_runtime = if let Some(runtime) = runtime {")
+            .expect("approved provider runtime decision");
+        let end = infra[start..]
+            .find("Ok(ServerInfrastructure {")
+            .map(|index| start + index)
+            .expect("infrastructure return");
+        let body = &infra[start..end];
+        assert!(
+            !body.contains("approved_providers_present"),
+            "Home with no stored grant never builds the runtime, so the first approval waits for a restart"
+        );
+        assert_eq!(
+            body.matches("create_runtime(").count(),
+            1,
+            "the gateway path builds one provider runtime whether or not a grant is already stored"
+        );
+        let gateway = include_str!("gateway_cmd.rs");
+        assert!(
+            gateway.contains("watch_updates("),
+            "the gateway does not start the provider watcher"
+        );
     }
 
     #[test]

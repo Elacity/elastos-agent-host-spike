@@ -49,8 +49,10 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
-    /// The Runtime Home created so approved providers can be shut down.
-    /// `elastos serve` keeps its own Runtime and leaves this empty.
+    /// Runtime that starts approved providers and shuts them down with Home.
+    /// Home keeps it even when no third-party grant is stored yet, so the
+    /// first Inbox approval can start while Home is running. `elastos serve`
+    /// keeps its own Runtime and leaves this empty.
     pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 
@@ -2645,7 +2647,9 @@ async fn setup_server_infrastructure_impl(
         )
         .await;
         None
-    } else if elastos_server::provider_install::approved_providers_present(&data_dir) {
+    } else {
+        // Build this even when the grant file is empty. The watcher is what
+        // starts the first approval; it cannot run without a runtime.
         match crate::create_runtime(data_dir.join("storage")).await {
             Ok(runtime) => {
                 let runtime = Arc::new(runtime);
@@ -2662,8 +2666,6 @@ async fn setup_server_infrastructure_impl(
                 None
             }
         }
-    } else {
-        None
     };
     Ok(ServerInfrastructure {
         audit_log,
