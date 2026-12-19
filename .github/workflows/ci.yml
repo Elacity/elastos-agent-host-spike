@@ -42,7 +42,7 @@ env:
   RUSTFLAGS: "-D warnings"
   # Reviewed ARM64 archive pin, shared by the producer and every CI consumer.
   CI_LLAMA_AMD64_SHA256: 13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028
-  CI_LLAMA_ARM64_SHA256: a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8
+  CI_LLAMA_ARM64_SHA256: 183eeb4fbf939043a7a802a7971f8d73796074b8a981b3c792121a1fd5beac9f
   # The released Runtime the mixed-version Community gate pairs the head with.
   CI_MIXED_VERSION_TAG: ${{ inputs.mixed_version_tag || 'v2.0.1' }}
   # An explicit dispatch ref may select a tag independently of the workflow ref.
@@ -269,8 +269,8 @@ jobs:
           exit "$failed"
 
   # The Runtime core's code lines (elastos/crates/elastos-runtime without tests, comments or
-  # blank lines) against elastos/CORE-BUDGET. Growing the core means raising the budget in the
-  # same pull request, where reviewers see it.
+  # blank lines) against elastos/CORE-BUDGET plus elastos/core-budget.d/*.toml. Growing the
+  # core means adding a delta file with a reason in the same pull request, where reviewers see it.
   core-size:
     name: core-size
     runs-on: ubuntu-24.04
@@ -299,7 +299,9 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" != pull_request ]] || base=(--base "origin/$BASE_REF")
           python3 -I scripts/core-size.py --report ${base[@]+"${base[@]}"} | tee -a "$GITHUB_STEP_SUMMARY"
       - name: core size against elastos/CORE-BUDGET
-        run: python3 -I scripts/core-size.py --check
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: base=(); [[ "$GITHUB_EVENT_NAME" != pull_request ]] || base=(--base "origin/$BASE_REF"); python3 -I scripts/core-size.py --check ${base[@]+"${base[@]}"}
 
   # Only trusted CI runs save verified engines. PRs and release-package.yml
   # restore exact develop-llama keys for each architecture. On AMD64 both
@@ -2086,15 +2088,19 @@ jobs:
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}
           save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
-      # B4-R slice 4: the same named rows the Linux test-elastos job runs.
+      # Main run 49993799174 hit the 60-minute test limit during the cold debug build.
+      # Build in separate directories before the capacity check so it accounts for disk use.
+      - name: build the B4-R test binary
+        timeout-minutes: 90
+        working-directory: elastos
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/b4r-s4-target
+          CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/b4r-s4-build
+        run: cargo test --locked -p elastos-server --lib --no-run
+      # Reuse the binary for the same three tests as the Linux test-elastos job.
       # `--exact` plus the one-passed guard rejects a filter that selects nothing.
-      # Its own $RUNNER_TEMP target and build dirs keep this cold debug build out of
-      # the job's fresh intermediates; it runs before the capacity reservation so the
-      # reclaim measures the disk this build has already used.
       - name: B4-R named localhost decision tests
-        # 20 Nov: the cold debug build alone took 25m04s on the hosted Mac (run 44658596104)
-        # and hit the old 25-minute limit after the tests had already started passing.
-        timeout-minutes: 60
+        timeout-minutes: 20
         working-directory: elastos
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/b4r-s4-target
@@ -2689,6 +2695,251 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Run the same installed update on native ARM64. The harness requires the
+  # Ubuntu umask 002 journey for aarch64-linux as well as x86_64-linux.
+  update-hop-linux-arm64:
+    name: update-hop-linux-arm64
+    runs-on: ubuntu-22.04-arm
+    if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
+    timeout-minutes: 150
+    needs: [installed-app-paths, fork-gate]
+    env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
+      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
+    steps:
+      - name: set job build directories
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/source-home-linux-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/source-home-linux-build" >> "$GITHUB_ENV"
+      - name: use CI journey release profile
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=false" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: configure Rust compile cache
+        if: env.CI_USE_CACHE == 'true'
+        uses: ./.github/actions/rust-compile-cache
+        with:
+          sccache-cache-size: 4G
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: env.CI_USE_CACHE == 'true'
+        with:
+          workspaces: elastos
+          prefix-key: source-home-registry
+          shared-key: journey
+          cache-targets: false
+          cache-directories: ${{ env.SCCACHE_DIR }}
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host' }}
+      - name: verify ARM64 and free hosted runner disk
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64 || { echo "The Linux ARM64 hop requires aarch64." >&2; exit 1; }
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -Pk . "$RUNNER_TEMP" "$HOME"
+      - name: require fresh Linux build artifacts
+        run: |
+          set -euo pipefail
+          for directory in "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"; do
+            test ! -e "$directory"
+            test ! -L "$directory"
+            mkdir -m 700 "$directory"
+          done
+      - name: prepare apt archive cache permissions
+        run: |
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 755 /var/cache/apt/archives /var/cache/apt/ci-lists
+          sudo install -o "$(id -u)" -g "$(id -g)" -m 644 /dev/null /var/cache/apt/ci-mirror
+          sudo install -o "$(id -u)" -g "$(id -g)" -m 644 /dev/null /var/cache/apt/ci-packages
+          sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/cache/apt/ci-lists
+      - name: restore Ubuntu prerequisite archives
+        if: env.CI_USE_CACHE == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            /var/cache/apt/archives/*.deb
+            /var/cache/apt/ci-lists
+            /var/cache/apt/ci-mirror
+            /var/cache/apt/ci-packages
+          key: apt-ubuntu-22.04-arm-${{ runner.arch }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.CI_APT_PACKAGES }}-${{ github.run_id }}
+          restore-keys: apt-ubuntu-22.04-arm-${{ runner.arch }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.CI_APT_PACKAGES }}-
+      - name: install host prerequisites
+        timeout-minutes: 13
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: bind Kubo cache to its pin
+        id: kubo-pin
+        run: |
+          echo "KUBO_CACHE_DIR=$RUNNER_TEMP/kubo-cache" >> "$GITHUB_ENV"
+          python3 scripts/ci-kubo-cache.py key linux-arm64 "$RUNNER_TEMP/kubo-cache"
+      - name: restore verified Kubo inputs
+        if: env.CI_USE_CACHE == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.kubo-pin.outputs.paths }}
+          key: ${{ steps.kubo-pin.outputs.key }}
+      - name: verify or download Kubo inputs
+        timeout-minutes: 10
+        run: python3 scripts/ci-kubo-cache.py fetch linux-arm64 "$KUBO_CACHE_DIR"
+      - name: source-home into isolated HOME
+        env:
+          ELASTOS_COLLABORATION_STARTUP_MODE: isolated
+          SETUP_SOURCE_HOME_INSTALL_KUBO: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/source-home-logs"
+          USER_HOME="${HOME}"
+          SOURCE_HOME="${RUNNER_TEMP}/elastos-source-home"
+          export ELASTOS_NODE_BIN="$(command -v node)"
+          export ELASTOS_BROWSER_VM_TURNSERVER_BIN="$(command -v turnserver)"
+          [[ "${ELASTOS_NODE_BIN}" == /* && -x "${ELASTOS_NODE_BIN}" ]] || { echo 'CI requires its installed Node executable.' >&2; exit 1; }
+          [[ "${ELASTOS_BROWSER_VM_TURNSERVER_BIN}" == /* && -x "${ELASTOS_BROWSER_VM_TURNSERVER_BIN}" ]] || { echo 'CI requires its installed TURN executable.' >&2; exit 1; }
+          mkdir -p "${SOURCE_HOME}"
+          export CARGO_HOME="${CARGO_HOME:-${USER_HOME}/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-${USER_HOME}/.rustup}"
+          export HOME="${SOURCE_HOME}"
+          export XDG_DATA_HOME="${SOURCE_HOME}/.local/share"
+          export PATH="${CARGO_HOME}/bin:${PATH}"
+          MEDIA_TOOLS_DIR="${RUNNER_TEMP}/source-home-media-tools"
+          install -d -m 700 "${MEDIA_TOOLS_DIR}"
+          for tool in ffmpeg ffprobe; do
+            install -m 700 "$(command -v "${tool}")" "${MEDIA_TOOLS_DIR}/${tool}"
+          done
+          export SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR="${MEDIA_TOOLS_DIR}"
+          export ELASTOS_RELEASE_VERSION="$(cargo metadata --no-deps --format-version 1 --manifest-path elastos/Cargo.toml \
+            | python3 -I -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "elastos-server"))')"
+          scripts/setup-source-home.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/setup-source-home.log"
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        env:
+          CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04 }}
+        run: bash scripts/ci-apt-prerequisites.sh
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: prepare installed Home browser
+        timeout-minutes: 20
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
+          else
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --with-deps --only-shell
+          fi
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium
+      - name: install the pinned published release
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          python3 scripts/update-hop-compare.py install-previous-release \
+            "$RUNNER_TEMP/previous-release-home" "$RUNNER_TEMP/previous-release"
+      - name: build two actual Runtime versions
+        timeout-minutes: 70
+        run: |
+          set -euo pipefail
+          CI_HOP_ROOT="$HOME/.local/share/elastos-ci-update-hop"
+          test ! -e "$CI_HOP_ROOT"
+          mkdir -p "$CI_HOP_ROOT"
+          echo "CI_HOP_ROOT=$CI_HOP_ROOT" >> "$GITHUB_ENV"
+          df -Pk "$CI_HOP_ROOT"
+          python3 scripts/update-hop-compare.py build-ci-hop "$CI_HOP_ROOT/build-inputs" \
+            --runtime "$CARGO_TARGET_DIR/release/elastos" --previous "$RUNNER_TEMP/previous-release"
+      - name: generate disposable signed install and update fixture
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 scripts/update-hop-compare.py generate-ci-hop "$CI_HOP_ROOT/package" \
+            --runtime "$CI_HOP_ROOT/build-inputs/elastos-old" \
+            --next-runtime "$CI_HOP_ROOT/build-inputs/elastos-new" \
+            --system-runtime "$CI_HOP_ROOT/build-inputs/elastos-system" \
+            --build-receipt "$CI_HOP_ROOT/build-inputs/build.json" \
+            --support-home "$RUNNER_TEMP/elastos-source-home/.local/share/elastos" \
+            --previous "$RUNNER_TEMP/previous-release" \
+            > "$CI_HOP_ROOT/generation.json"
+      - name: prove installed Home account and System update with Carrier hop and refusals
+        timeout-minutes: 75
+        env:
+          ELASTOS_CI_FIXTURE_SCOPE: ci-rehearsal
+          ELASTOS_CI_REQUIRE_REAL_RUNTIME: "1"
+        run: |
+          set -euo pipefail
+          export ELASTOS_CI_FIXTURE_MANIFEST_SHA256="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$CI_HOP_ROOT/generation.json")"
+          python3 scripts/update-hop-compare.py inspect "$CI_HOP_ROOT/package/fixture.json"
+          python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json" "$CI_HOP_ROOT/package/results"
+      - name: require the update from the published release, no new provider warnings, signed Undo and legacy refusal
+        run: |
+          set -euo pipefail
+          python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: retain the safe CI hop receipt
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: linux-arm64-cli-update-hop-receipt
+          path: |
+            ${{ env.CI_HOP_ROOT }}/package/results/result.json
+            ${{ env.CI_HOP_ROOT }}/package/results/home-system/*.png
+            ${{ env.CI_HOP_ROOT }}/package/results/diagnostics/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Rust compile cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: |
+          sccache --show-stats
+          sccache --show-stats --stats-format=json > "$RUNNER_TEMP/source-home-sccache.json"
+          {
+            echo '### Rust compiler cache'
+            echo '```text'
+            sccache --show-stats
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Rust compile cache holds no Actions credential
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: |
+          test -z "${ACTIONS_RUNTIME_TOKEN:-}"
+          # The daemon that the cache action started compiled every step above.
+          seen=0
+          for pid in $(pgrep -x sccache || true); do
+            if [ "$RUNNER_OS" = Linux ]; then
+              environ=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" || true)
+            else
+              environ=$(ps -wwE -o command= -p "$pid" || true)
+            fi
+            if grep -qF ACTIONS_RUNTIME_TOKEN= <<< "$environ"; then
+              echo "::error::sccache daemon $pid holds ACTIONS_RUNTIME_TOKEN"
+              exit 1
+            fi
+            if grep -qF SCCACHE_DIR= <<< "$environ"; then seen=$((seen + 1)); fi
+          done
+          # Both runners show a same-user daemon's environment; reading none proves nothing.
+          if [ "$seen" = 0 ]; then
+            echo "::error::no readable sccache daemon environment"
+            exit 1
+          fi
+      - name: upload source-home logs
+        if: failure()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: update-hop-linux-arm64-logs
+          path: ${{ runner.temp }}/source-home-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
   # The musl release check moved out of the source-home journeys: it compiles the
   # same release targets per architecture while the journeys rebuild their Homes.
   musl-check-linux:
@@ -2808,16 +3059,70 @@ jobs:
         # mirrors; a bare apt-get here fails the merge queue on one mirror error.
         timeout-minutes: 10
         run: bash scripts/ci-apt-prerequisites.sh
+      # The helper fence step builds the elastos-server lib-test (`cargo test --lib`), the
+      # rustc that peaks at 14.5 GB in test-elastos. Run 47819202349 lost this 16 GB hosted
+      # runner in that step ("The hosted runner lost communication"). So both Cargo steps
+      # run in test-elastos's cgroup: 12 GB with swap allowed, zswap on. This job runs no
+      # compile cache daemon, so the cap step moves none; each Cargo step joins the cgroup.
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          swapon --show
+          free -m
+          df -h /
       - name: check native musl release crates
         timeout-minutes: 30
-        run: bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # 45, not 30: measured 8 Dec 2026, this arm64 job took 24 to 41 minutes in
-        # passing merge-queue runs, and twice its one test passed just as a cold
-        # 20-minute compile reached the 30-minute limit. The step runs the same
-        # test; only the compile time is allowed for.
-        timeout-minutes: 45
-        run: bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
+        # 40 is the backstop, five minutes under the old 45-minute hang ceiling.
+        # Passing uncapped runs measured 24 to 41 minutes on 8 Dec. The script
+        # stops at 39 minutes, names the cargo that stalled, and kills its whole
+        # session, so GitHub does not have to kill the step.
+        timeout-minutes: 40
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
 
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned
@@ -2829,7 +3134,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, musl-check-linux, musl-check-linux-arm64]
+    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
@@ -2845,7 +3150,7 @@ jobs:
           # Lane pull requests (spark/*) run only the quick checks.
           full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
                         "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
-                        "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux",
+                        "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
                         "musl-check-linux", "musl-check-linux-arm64"}
           may_skip = set(full_proof) if os.environ["SPARK_PULL_REQUEST"] == "true" else set()
           if os.environ["PULL_REQUEST"] != "true":
@@ -2858,7 +3163,7 @@ jobs:
               may_skip.add("release-upstream-assets")
           # A pull request that changes only notes and lab files skips the installed-app jobs.
           if os.environ["PULL_REQUEST"] == "true" and needs.get("installed-app-paths", {}).get("outputs", {}).get("run") == "false":
-              may_skip.update(("source-home-linux", "source-home-linux-arm64", "update-hop-linux", "musl-check-linux", "musl-check-linux-arm64"))
+              may_skip.update(("source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64"))
           # The archive parser may be skipped only when its paths job wrote the
           # exact answer run=false, and only on a pull request or after the merge
           # (a push or the schedule). A merge queue and a manual run do not skip

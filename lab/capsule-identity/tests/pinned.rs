@@ -7,7 +7,8 @@ mod common;
 use capsule_identity::{checked_bundle, encode_entries, lab_cid, BundleEntry, Refusal};
 use common::*;
 use elastos_common::{
-    CapsuleManifest, PinnedManifest, PinnedManifestError, PIN_FORM_INVALID, REQUIREMENT_DUPLICATE,
+    CapsuleManifest, PinnedManifest, PinnedManifestError, RequirementKind, PIN_FORM_INVALID,
+    REQUIREMENT_DUPLICATE,
 };
 
 /// web-app's manifest with one more key, `requires`, as given.
@@ -46,12 +47,27 @@ fn a_bundle_whose_manifest_pins_a_requirement_is_named() {
         "[{}]",
         pin("example-content", CONTENT_SAMPLE_LAB_CID)
     ));
-    // The ordinary manifest type refuses these bytes: it has no `cid` key.
-    // Until this slice that refusal was the bundle's.
-    let ordinary = serde_json::from_slice::<CapsuleManifest>(manifest.as_bytes())
-        .expect_err("the ordinary type refuses a pin")
-        .to_string();
-    assert!(ordinary.contains("unknown field `cid`"), "{ordinary}");
+    // The ordinary manifest type parses the pin and exposes the same cid.
+    let ordinary: CapsuleManifest =
+        serde_json::from_slice(manifest.as_bytes()).expect("the ordinary type parses a pin");
+    let requirement = ordinary
+        .requires
+        .first()
+        .expect("the ordinary type exposes the pin");
+    assert_eq!(
+        (
+            ordinary.requires.len(),
+            requirement.name.as_str(),
+            &requirement.kind,
+            requirement.cid.as_deref(),
+        ),
+        (
+            1,
+            "example-content",
+            &RequirementKind::Capsule,
+            Some(CONTENT_SAMPLE_LAB_CID),
+        )
+    );
 
     let bundle = bundle_with(&manifest);
     let checked = checked_bundle(bundle.path()).expect("a pinned bundle is named");
