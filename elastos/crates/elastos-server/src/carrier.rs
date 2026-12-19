@@ -2780,8 +2780,14 @@ where
             }
         }
         "capsule_bundle_fetch" => {
-            bundle_transfer::serve_published_bundle(send, data_dir, &msg.data).await?;
-            context.hooks.finish(send, false).await?;
+            let _slot = bundle_transfer::serve_published_bundle(
+                send,
+                data_dir,
+                &transport.sending_runtime_did,
+                &msg.data,
+            )
+            .await?;
+            context.hooks.finish(send, true).await?;
         }
         "provider_invoke" => {
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
@@ -27032,7 +27038,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct BundleFetchHooks;
+    struct BundleFetchHooks(bool);
 
     #[async_trait::async_trait]
     impl
@@ -27048,6 +27054,7 @@ pub(crate) mod tests {
             file_ack: bool,
         ) -> Result<()> {
             assert!(file_ack, "bundle acknowledgement must have a deadline");
+            assert_eq!(bundle_transfer::serving("fixture"), self.0);
             Ok(send.shutdown().await?)
         }
         async fn invoke(
@@ -27073,10 +27080,10 @@ pub(crate) mod tests {
         }
     }
 
-    async fn bundle_fetch_reply(data_dir: &Path, cid: &str) -> Vec<u8> {
-        let hooks = BundleFetchHooks;
+    async fn bundle_fetch_reply(data_dir: &Path, cid: &str, published: bool) -> Vec<u8> {
+        let hooks = BundleFetchHooks(published);
         let transport = CarrierTransportObservation {
-            sending_runtime_did: String::new(),
+            sending_runtime_did: "fixture".into(),
             did_messages: None,
         };
         let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -27135,7 +27142,7 @@ pub(crate) mod tests {
         .unwrap();
         record_published_bundle(home.path(), &cid).unwrap();
 
-        let published = bundle_fetch_reply(home.path(), &cid).await;
+        let published = bundle_fetch_reply(home.path(), &cid, true).await;
         let published_text = String::from_utf8_lossy(&published);
         assert!(
             !published_text.contains("unknown op"),
@@ -27162,10 +27169,10 @@ pub(crate) mod tests {
             b"other",
         )
         .unwrap();
-        let refused = bundle_fetch_reply(home.path(), &unpublished).await;
+        let refused = bundle_fetch_reply(home.path(), &unpublished, false).await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
-                &bundle_fetch_reply(home.path(), "invalid").await
+                &bundle_fetch_reply(home.path(), "invalid", false).await
             )
             .unwrap(),
             serde_json::json!({"ok":false, "error":"invalid_cid"})

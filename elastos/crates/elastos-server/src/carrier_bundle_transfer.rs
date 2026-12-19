@@ -1,18 +1,30 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Read as _;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Mutex;
 
-use anyhow::{bail, Context, Result};
-use elastos_bundle_identity::{checked_bundle_within, Budget, LabCid};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use anyhow::{bail, ensure, Context, Result};
+use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 
+use super::file_transfer::IDLE_TIMEOUT;
 use crate::bundle_admission::{BUNDLE_WALK_BUDGET, MAX_SIGNATURE_FILE_BYTES};
 
 const STORE_SCHEMA: &str = "elastos.marketplace.published-capsules/v1";
+const STORE: &str = "marketplace-published-capsules.json";
+const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_PUBLISHED: usize = 64;
 const STAGING_BUDGET: Budget = Budget {
     max_entries: 4_096,
     ..BUNDLE_WALK_BUDGET
 };
+// Portable paths need no JSON escapes. Allow framing, size digits and one detached signature.
+const HEADER_LIMIT: usize =
+    128 + (STAGING_BUDGET.max_entries + 1) * (STAGING_BUDGET.max_path_bytes + 64);
 
 pub(super) struct PublishedCapsuleStore {
     cids: Vec<String>,
@@ -20,13 +32,14 @@ pub(super) struct PublishedCapsuleStore {
 
 impl PublishedCapsuleStore {
     pub(super) fn load(data_dir: &Path) -> Result<Self> {
-        let bytes = match std::fs::read(data_dir.join("marketplace-published-capsules.json")) {
-            Ok(bytes) => bytes,
+        let file = match open_local(&data_dir.join(STORE), false) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self { cids: Vec::new() });
             }
             Err(error) => return Err(error).context("published capsule store"),
         };
+        let bytes = read_limited(file, 16_384, "published capsule store")?;
         let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
         let Some(bundles) = parsed["bundles"]
             .as_array()
@@ -42,20 +55,35 @@ impl PublishedCapsuleStore {
             let Some(cid) = row["cid"].as_str() else {
                 bail!("published capsule store is not usable");
             };
+            ensure!(
+                cid.parse::<LabCid>().is_ok(),
+                "published capsule store contains an invalid CID"
+            );
             cids.push(cid.to_string());
         }
         Ok(Self { cids })
     }
 
     pub(crate) fn record(data_dir: &Path, cid: &LabCid) -> Result<()> {
-        walk_slot(data_dir, cid)?;
-        let sig = data_dir
-            .join("marketplace-published")
-            .join(format!("{cid}.sig.json"));
-        read_signature(&sig)?;
+        use crate::auth_state_files::{home_mutex, HomeMutexes};
+        static LOCKS: HomeMutexes = HomeMutexes::new();
+        snapshot(data_dir, cid)?;
+        // Order: Home mutex, then its file lock (2 s). Only the index update is serialized.
+        let _guard = home_mutex(&LOCKS, data_dir)
+            .lock()
+            .map_err(|_| anyhow::anyhow!("published capsule writer unavailable"))?;
+        let file = open_local(&data_dir.join(STORE).with_extension("json.lock"), true)
+            .context("published capsule lock is not usable")?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "published capsule lock is not usable"
+        );
+        let _lock =
+            crate::host_lock::FileLock::exclusive_within(file, std::time::Duration::from_secs(2))
+                .context("published capsule store is busy")?;
         let mut store = Self::load(data_dir)?;
         let printed = cid.to_string();
-        if !store.cids.iter().any(|held| held == &printed) {
+        if !store.cids.contains(&printed) {
             if store.cids.len() >= MAX_PUBLISHED {
                 bail!("published capsule store is full");
             }
@@ -65,28 +93,135 @@ impl PublishedCapsuleStore {
     }
 }
 
+fn open_local(path: &Path, lock: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(lock).create(lock);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // Open reparse points themselves. While a directory is open, deny rename/delete.
+        let file = options
+            .custom_flags(0x00200000 | 0x02000000)
+            .share_mode(3)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("published path is a reparse point"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    options.open(path)
+}
+
+fn read_limited(file: File, limit: u64, label: &str) -> Result<Vec<u8>> {
+    ensure!(file.metadata()?.is_file(), "{label} must be a regular file");
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "{label} is too large");
+    Ok(bytes)
+}
+
+fn snapshot(data_dir: &Path, cid: &LabCid) -> Result<(CheckedBundle, Vec<u8>)> {
+    let root = data_dir.join("marketplace-published");
+    let handle = open_local(&root, false).context("published folder is not usable")?;
+    ensure!(
+        handle.metadata()?.is_dir(),
+        "published folder is not a directory"
+    );
+    // The identity walker accepts a path. Keep both child lookups anchored to this open folder.
+    #[cfg(target_os = "linux")]
+    let root = {
+        use std::os::fd::AsRawFd;
+        std::path::PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+    };
+    #[cfg(target_os = "macos")]
+    let root = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = handle.metadata()?;
+        std::path::PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()))
+    };
+    let sig = open_local(&root.join(format!("{cid}.sig.json")), false)
+        .context("published signature is not usable")?;
+    let signature = read_limited(sig, MAX_SIGNATURE_FILE_BYTES, "published signature")?;
+    let bundle = checked_bundle_within(&root.join(cid.to_string()), STAGING_BUDGET)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    ensure!(
+        bundle.cid() == *cid,
+        "published slot does not match its CID"
+    );
+    ensure!(
+        bundle.entries().iter().all(|e| safe_rel_path(&e.path)),
+        "published bundle path is not allowed"
+    );
+    Ok((bundle, signature))
+}
+
+// One transfer per authenticated sender and four checked snapshots per process.
+// The worker owns the permit even when its awaiting request is cancelled.
+static ACTIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+#[cfg(test)]
+pub(super) fn serving(peer: &str) -> bool {
+    ACTIVE.lock().unwrap().contains(peer)
+}
+
+pub(super) struct ServeSlot(&'static Mutex<BTreeSet<String>>, String);
+
+impl ServeSlot {
+    fn acquire(pool: &'static Mutex<BTreeSet<String>>, peer: &str) -> Option<Self> {
+        let mut active = pool.lock().ok()?;
+        (active.len() < 4 && active.insert(peer.to_owned())).then(|| Self(pool, peer.to_owned()))
+    }
+}
+impl Drop for ServeSlot {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
 pub(super) async fn serve_published_bundle<S: AsyncWrite + Unpin>(
     send: &mut S,
     data_dir: &Path,
+    peer: &str,
     request: &serde_json::Value,
-) -> Result<()> {
-    let asked = request
-        .get("cid")
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    let Ok(cid) = LabCid::from_str(asked) else {
+) -> Result<Option<ServeSlot>> {
+    let Ok(cid) = LabCid::from_str(request["cid"].as_str().unwrap_or("")) else {
         return refuse(send, "invalid_cid").await;
     };
-    let listed = PublishedCapsuleStore::load(data_dir)
-        .ok()
-        .is_some_and(|store| store.cids.iter().any(|held| held == &cid.to_string()));
-    if !listed {
+    let Some(slot) = ServeSlot::acquire(&ACTIVE, peer) else {
+        return refuse(send, "publisher_busy").await;
+    };
+    let data = data_dir.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let store = PublishedCapsuleStore::load(&data).ok()?;
+        if !store.cids.contains(&cid.to_string()) {
+            return None;
+        }
+        Some((slot, snapshot(&data, &cid).ok()?))
+    })
+    .await?;
+    let Some((slot, (bundle, signature))) = prepared else {
         return refuse(send, "not_published").await;
-    }
-    match collect_published(data_dir, &cid) {
-        Ok(files) => write_bundle(send, &cid, &files).await,
-        Err(_) => refuse(send, "not_published").await,
-    }
+    };
+    let sig_name = format!("{cid}.sig.json");
+    let mut files: Vec<_> = bundle
+        .entries()
+        .iter()
+        .map(|e| (e.path.as_str(), e.content.as_slice()))
+        .collect();
+    files.push((&sig_name, &signature));
+    files.sort_unstable_by_key(|(path, _)| *path);
+    write_bundle(send, &cid, &files).await?;
+    Ok(Some(slot))
 }
 
 pub(super) async fn fetch_from_peer(
@@ -94,137 +229,187 @@ pub(super) async fn fetch_from_peer(
     cid: &str,
 ) -> Result<tempfile::TempDir> {
     let asked = LabCid::from_str(cid).map_err(|error| anyhow::anyhow!("{error}"))?;
-    let (mut send, mut recv) =
-        tokio::time::timeout(super::file_transfer::IDLE_TIMEOUT, conn.open_bi())
-            .await
-            .context("published bundle stream deadline")??;
+    let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, conn.open_bi())
+        .await
+        .context("published bundle stream deadline")??;
     let mut request = serde_json::to_vec(&serde_json::json!({
         "op": "capsule_bundle_fetch",
         "cid": asked.to_string(),
     }))?;
     request.push(b'\n');
-    tokio::time::timeout(super::file_transfer::IDLE_TIMEOUT, send.write_all(&request))
+    tokio::time::timeout(IDLE_TIMEOUT, send.write_all(&request))
         .await
         .context("published bundle request deadline")??;
     send.finish()?;
     receive_published_bundle(&mut recv, &asked).await
 }
 
-async fn receive_published_bundle<R: AsyncRead + Unpin>(
-    recv: &mut R,
-    asked: &LabCid,
-) -> Result<tempfile::TempDir> {
-    let header = read_header(recv).await?;
-    if header["ok"] != true {
-        bail!("{}", header["error"].as_str().unwrap_or("not_published"));
+#[derive(Debug, serde::Deserialize)]
+struct Header {
+    ok: bool,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    cid: String,
+    #[serde(default)]
+    files: Vec<Part>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Part {
+    path: String,
+    size: u64,
+}
+
+fn validate_manifest(header: &Header, asked: &LabCid, sig_name: &str) -> Result<()> {
+    if !header.ok {
+        bail!(
+            "{}",
+            match header.error.as_str() {
+                "publisher_busy" => "publisher_busy",
+                "invalid_cid" => "invalid_cid",
+                "not_published" => "not_published",
+                _ => "published bundle request was refused",
+            }
+        );
     }
-    let files = header["files"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("published bundle header is not usable"))?;
-    if header["cid"] != asked.to_string()
+    let files = &header.files;
+    if header.cid != asked.to_string()
         || files.is_empty()
         || files.len() > STAGING_BUDGET.max_entries + 1
     {
         bail!("published bundle header is not usable");
     }
+    let mut paths = HashSet::new();
+    let mut folders = HashSet::new();
+    let mut total = 0_u64;
+    for Part { path, size } in files {
+        ensure!(safe_rel_path(path), "published bundle path is not allowed");
+        ensure!(
+            paths.insert(path.as_str()),
+            "published bundle paths conflict"
+        );
+        if path == sig_name {
+            ensure!(
+                *size <= MAX_SIGNATURE_FILE_BYTES,
+                "published signature exceeds its cap"
+            );
+        } else {
+            total = total.saturating_add(*size);
+            ensure!(
+                total <= STAGING_BUDGET.max_total_bytes,
+                "published bundle exceeds the staging budget"
+            );
+            for (i, _) in path.match_indices('/') {
+                folders.insert(&path[..i]);
+            }
+        }
+        ensure!(
+            paths.len() + folders.len() <= STAGING_BUDGET.max_entries + 1,
+            "published bundle exceeds the staging budget"
+        );
+    }
+    ensure!(
+        paths.is_disjoint(&folders),
+        "published bundle paths conflict"
+    );
+    ensure!(
+        paths.contains(sig_name),
+        "published bundle signature is missing"
+    );
+    ensure!(paths.len() > 1, "published bundle has no files");
+    Ok(())
+}
+
+async fn receive_published_bundle<R: AsyncRead + Unpin>(
+    recv: &mut R,
+    asked: &LabCid,
+) -> Result<tempfile::TempDir> {
+    let mut recv = BufReader::new(recv);
+    let header = read_header(&mut recv).await?;
+    let sig_name = format!("{asked}.sig.json");
+    validate_manifest(&header, asked, &sig_name)?;
     let temp = tempfile::tempdir()?;
     let bundle_dir = temp.path().join("bundle");
-    std::fs::create_dir_all(&bundle_dir)?;
-    let sig_name = format!("{asked}.sig.json");
-    let mut total = 0_u64;
-    let mut saw_sig = false;
-    for file in files {
-        let path = file["path"].as_str().unwrap_or("");
-        let size = file["size"].as_u64().unwrap_or(u64::MAX);
-        if !safe_rel_path(path) {
-            bail!("published bundle path is not allowed");
-        }
-        total = total.saturating_add(size);
-        if total > STAGING_BUDGET.max_total_bytes + MAX_SIGNATURE_FILE_BYTES {
-            bail!("published bundle exceeds the staging budget");
-        }
+    let mut chunk = vec![0; CHUNK_SIZE];
+    for Part { path, mut size } in header.files {
         let dest = if path == sig_name {
-            if size > MAX_SIGNATURE_FILE_BYTES {
-                bail!("published signature exceeds its cap");
-            }
-            saw_sig = true;
             temp.path().join(&sig_name)
         } else {
             let dest = bundle_dir.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+            tokio::fs::create_dir_all(
+                dest.parent()
+                    .context("published bundle parent is missing")?,
+            )
+            .await?;
             dest
         };
-        let mut bytes = vec![0_u8; size as usize];
-        if idle_io(recv.read_exact(&mut bytes)).await.is_err() {
-            bail!("published bundle was truncated");
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .await?;
+        while size > 0 {
+            let n = size.min(chunk.len() as u64) as usize;
+            let n = idle_io(recv.read(&mut chunk[..n])).await?;
+            ensure!(n != 0, "published bundle was truncated");
+            file.write_all(&chunk[..n]).await?;
+            size -= n as u64;
         }
-        std::fs::write(&dest, bytes)?;
-    }
-    if !saw_sig {
-        bail!("published bundle signature is missing");
+        file.flush().await?;
     }
     let mut extra = [0_u8; 1];
     if idle_io(recv.read(&mut extra)).await? != 0 {
         bail!("published bundle has extra bytes");
     }
-    let walked = checked_bundle_within(&bundle_dir, STAGING_BUDGET)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    if walked.cid() != *asked {
-        bail!("fetched bundle CID mismatch");
-    }
-    Ok(temp)
-}
-
-fn walk_slot(data_dir: &Path, cid: &LabCid) -> Result<elastos_bundle_identity::CheckedBundle> {
-    let slot = data_dir.join("marketplace-published").join(cid.to_string());
-    if std::fs::symlink_metadata(&slot)?.file_type().is_symlink() {
-        bail!("published path is a symlink");
-    }
-    let bundle =
-        checked_bundle_within(&slot, STAGING_BUDGET).map_err(|error| anyhow::anyhow!("{error}"))?;
-    if bundle.cid() != *cid {
-        bail!("published slot does not match its CID");
-    }
-    Ok(bundle)
-}
-
-fn collect_published(data_dir: &Path, cid: &LabCid) -> Result<Vec<(String, Vec<u8>)>> {
-    let bundle = walk_slot(data_dir, cid)?;
-    let mut files: Vec<(String, Vec<u8>)> = bundle
-        .entries()
-        .iter()
-        .map(|entry| (entry.path.clone(), entry.content.clone()))
-        .collect();
-    let sig = data_dir
-        .join("marketplace-published")
-        .join(format!("{cid}.sig.json"));
-    files.push((format!("{cid}.sig.json"), read_signature(&sig)?));
-    Ok(files)
-}
-
-fn read_signature(path: &Path) -> Result<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SIGNATURE_FILE_BYTES {
-        bail!("published signature is not usable");
-    }
-    Ok(std::fs::read(path)?)
+    let asked = *asked;
+    tokio::task::spawn_blocking(move || {
+        let walked = checked_bundle_within(&bundle_dir, STAGING_BUDGET)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        if walked.cid() != asked {
+            bail!("fetched bundle CID mismatch");
+        }
+        Ok(temp)
+    })
+    .await?
 }
 
 fn safe_rel_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    path.len() <= STAGING_BUDGET.max_path_bytes
+        && path.split('/').count() <= STAGING_BUDGET.max_depth
+        && !path
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"\|?*"#.contains(c))
+        && path.split('/').all(|part| {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            !part.is_empty()
+                && part.len() <= 255
+                && !part.ends_with([' ', '.'])
+                && !matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                && !stem
+                    .strip_prefix("COM")
+                    .or_else(|| stem.strip_prefix("LPT"))
+                    .is_some_and(|digit| {
+                        matches!(
+                            digit,
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                        )
+                    })
+        })
 }
 
 async fn write_bundle<S: AsyncWrite + Unpin>(
     send: &mut S,
     cid: &LabCid,
-    files: &[(String, Vec<u8>)],
+    files: &[(&str, &[u8])],
 ) -> Result<()> {
     let listed: Vec<serde_json::Value> = files
         .iter()
@@ -236,14 +421,17 @@ async fn write_bundle<S: AsyncWrite + Unpin>(
     )
     .await?;
     for (_, bytes) in files {
-        idle_io(send.write_all(bytes)).await?;
+        for chunk in bytes.chunks(CHUNK_SIZE) {
+            idle_io(send.write_all(chunk)).await?;
+        }
     }
     idle_io(send.flush()).await
 }
 
-async fn refuse<S: AsyncWrite + Unpin>(send: &mut S, error: &str) -> Result<()> {
+async fn refuse<S: AsyncWrite + Unpin>(send: &mut S, error: &str) -> Result<Option<ServeSlot>> {
     write_json(send, &serde_json::json!({ "ok": false, "error": error })).await?;
-    idle_io(send.flush()).await
+    idle_io(send.flush()).await?;
+    Ok(None)
 }
 
 async fn write_json<S: AsyncWrite + Unpin>(send: &mut S, value: &serde_json::Value) -> Result<()> {
@@ -252,50 +440,43 @@ async fn write_json<S: AsyncWrite + Unpin>(send: &mut S, value: &serde_json::Val
     idle_io(send.write_all(&line)).await
 }
 
-async fn read_header<R: AsyncRead + Unpin>(recv: &mut R) -> Result<serde_json::Value> {
+async fn read_header<R: AsyncBufRead + Unpin>(recv: &mut R) -> Result<Header> {
     let mut line = Vec::new();
-    loop {
-        let mut byte = [0_u8; 1];
-        idle_io(recv.read_exact(&mut byte)).await?;
-        if byte[0] == b'\n' {
-            break;
-        }
-        line.push(byte[0]);
-        if line.len() > 64 * 1024 {
-            bail!("published bundle header is too large");
-        }
-    }
-    Ok(serde_json::from_slice(&line)?)
+    tokio::time::timeout(
+        IDLE_TIMEOUT,
+        recv.take(HEADER_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line),
+    )
+    .await
+    .context("published bundle header deadline")??;
+    ensure!(
+        line.len() <= HEADER_LIMIT,
+        "published bundle header is too large"
+    );
+    ensure!(
+        line.last() == Some(&b'\n'),
+        "published bundle header was truncated"
+    );
+    serde_json::from_slice(&line).context("published bundle header is not usable")
 }
 
 fn write_store(data_dir: &Path, store: &PublishedCapsuleStore) -> Result<()> {
-    let path = data_dir.join("marketplace-published-capsules.json");
+    let path = data_dir.join(STORE);
     let bundles: Vec<serde_json::Value> = store
         .cids
         .iter()
         .map(|cid| serde_json::json!({ "cid": cid }))
         .collect();
     let body = serde_json::json!({ "schema": STORE_SCHEMA, "bundles": bundles });
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&body)?)?;
-    set_private(&tmp)?;
-    std::fs::rename(&tmp, &path)?;
-    set_private(&path)
-}
-
-fn set_private(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
+    serde_json::to_writer_pretty(&mut tmp, &body)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
     Ok(())
 }
 
 async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>>) -> Result<T> {
-    tokio::time::timeout(super::file_transfer::IDLE_TIMEOUT, future)
+    tokio::time::timeout(IDLE_TIMEOUT, future)
         .await
         .context("published bundle idle deadline")?
         .map_err(Into::into)
@@ -320,15 +501,52 @@ mod tests {
     #[test]
     fn portable_bundle_paths() {
         for path in [
-            "C:/file", "c:file", "x/a:b", "d\\a", "/file", "", "a//b", "a/.", "../b", "a/../b",
-            "[::1]", "x\0y", "foo/.. ", "CON.txt", "a?b", "x/",
+            "C:/file",
+            "c:file",
+            "x/a:b",
+            "d\\a",
+            "/file",
+            "",
+            "a//b",
+            "a/.",
+            "../b",
+            "a/../b",
+            "[::1]",
+            "x\0y",
+            "foo/.. ",
+            "CON.txt",
+            "a?b",
+            "x/",
+            "a.",
+            "b ",
+            "lPt9.txt",
+            "coM¹",
+            "NUL .json",
+            "a|b",
+            "aux",
+            "d/PrN",
+            "a<",
+            "a*",
+            "a\n",
+            &"x".repeat(256),
         ] {
             assert!(!safe_rel_path(path), "{path:?}");
         }
-        for path in ["ABC/Files", "MiXeD/camelCase", "my files/#😀.txt"] {
+        for path in [
+            "ABC/Files",
+            "MiXeD/camelCase",
+            "my files/#😀.txt",
+            "COM10",
+            "auxiliary",
+            &"x".repeat(255),
+            &("a/".repeat(15) + "b"),
+        ] {
             assert!(safe_rel_path(path), "{path:?}");
         }
         assert!(!safe_rel_path(&"x".repeat(1025)));
+        let prefix = ("a".repeat(200) + "/").repeat(5);
+        assert!(safe_rel_path(&(prefix.clone() + &"b".repeat(19))));
+        assert!(!safe_rel_path(&(prefix + &"b".repeat(20))));
         assert!(!safe_rel_path(&("a/".repeat(16) + "b")));
     }
 
@@ -352,8 +570,17 @@ mod tests {
                 json!([file,{"path":"x/y","size":0},sig]),
                 "published bundle paths conflict",
             ),
+            (
+                json!([{"path":"x/y","size":0},file,sig]),
+                "published bundle paths conflict",
+            ),
+            (
+                json!([file,{"path":"other","size":67108864},sig]),
+                "published bundle exceeds the staging budget",
+            ),
             (json!([file, sig, sig]), "published bundle paths conflict"),
             (json!([file]), "published bundle signature is missing"),
+            (json!([sig]), "published bundle has no files"),
             (
                 json!([{"path":"x","size":67108865},sig]),
                 "published bundle exceeds the staging budget",
@@ -466,5 +693,367 @@ mod tests {
             PublishedCapsuleStore::load(root).err().unwrap().to_string(),
             "published capsule store is too large"
         );
+    }
+
+    #[test]
+    fn store_checks_cids_and_preserves_the_previous_file() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cid = slot(root, "test", b"x");
+        let store = root.join("marketplace-published-capsules.json");
+        let old = json!({"schema":STORE_SCHEMA,"bundles":[{"cid":"bad"}]}).to_string();
+        fs::write(&store, &old).unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &cid)
+                .unwrap_err()
+                .to_string(),
+            "published capsule store contains an invalid CID"
+        );
+        assert_eq!(fs::read_to_string(&store).unwrap(), old);
+        let row = json!({"cid":cid.to_string()});
+        fs::write(
+            &store,
+            json!({"schema":STORE_SCHEMA,"bundles":vec![row;65]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::load(root).err().unwrap().to_string(),
+            "published capsule store is not usable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_uses_private_files_and_a_regular_lock() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cid = slot(root, "test", b"x");
+        let store = root.join("marketplace-published-capsules.json");
+        let lock = store.with_extension("json.lock");
+        let other = root.join("other");
+        fs::write(&other, b"safe").unwrap();
+        symlink(&other, &lock).unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &cid)
+                .unwrap_err()
+                .to_string(),
+            "published capsule lock is not usable"
+        );
+        assert!(!store.exists());
+        fs::remove_file(lock).unwrap();
+        symlink(&other, store.with_extension("json.tmp")).unwrap();
+        PublishedCapsuleStore::record(root, &cid).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"safe");
+        assert_eq!(
+            fs::metadata(store).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn receiver_checks_entry_count_and_directory_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let cid = slot(home.path(), "test", b"x");
+        let mut files: Vec<_> = (0..4096)
+            .map(|i| json!({"path":format!("dir/{i}"),"size":0}))
+            .collect();
+        files.push(json!({"path":format!("{cid}.sig.json"),"size":0}));
+        for message in [
+            "published bundle exceeds the staging budget",
+            "published bundle header is not usable",
+        ] {
+            let line = format!(
+                "{}\n",
+                json!({"ok":true,"cid":cid.to_string(),"files":files})
+            );
+            assert_eq!(
+                receive_published_bundle(&mut line.as_bytes(), &cid)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+            files.push(json!({"path":"extra","size":0}));
+        }
+    }
+
+    #[tokio::test]
+    async fn receiver_rejects_truncation_extra_bytes_and_tampering() {
+        let home = tempfile::tempdir().unwrap();
+        let mut payload = vec![42; CHUNK_SIZE];
+        payload.extend_from_slice(b"abc");
+        let cid = slot(home.path(), "test", &payload);
+        PublishedCapsuleStore::record(home.path(), &cid).unwrap();
+        let mut wire = Vec::new();
+        serve_published_bundle(
+            &mut wire,
+            home.path(),
+            "receipt",
+            &json!({"cid":cid.to_string()}),
+        )
+        .await
+        .unwrap();
+        let temp = receive_published_bundle(&mut wire.as_slice(), &cid)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(temp.path().join("bundle/index.html")).unwrap(),
+            payload
+        );
+        let mut extra = wire.clone();
+        extra.push(0);
+        let mut changed = wire.clone();
+        let offset = wire.windows(3).rposition(|v| v == b"abc").unwrap();
+        assert_eq!(&wire[offset..offset + 3], b"abc");
+        changed[offset] = b'd';
+        for (mut bytes, message) in [
+            (&wire[..wire.len() - 1], "published bundle was truncated"),
+            (&extra[..], "published bundle has extra bytes"),
+            (&changed[..], "fetched bundle CID mismatch"),
+        ] {
+            assert_eq!(
+                receive_published_bundle(&mut bytes, &cid)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+        let header: serde_json::Value =
+            serde_json::from_slice(wire.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(header["files"][0]["path"], format!("{cid}.sig.json"));
+        assert_eq!(header["files"][1]["path"], "capsule.json");
+        assert_eq!(header["files"][2]["path"], "index.html");
+    }
+
+    #[tokio::test]
+    async fn publisher_refuses_a_second_transfer_until_acknowledgement() {
+        let home = tempfile::tempdir().unwrap();
+        let cid = slot(home.path(), "test", b"abc");
+        PublishedCapsuleStore::record(home.path(), &cid).unwrap();
+        let request = json!({"cid":cid.to_string()});
+        let mut wire = Vec::new();
+        {
+            let _pending =
+                serve_published_bundle(&mut tokio::io::sink(), home.path(), "waiting", &request)
+                    .await
+                    .unwrap();
+            serve_published_bundle(&mut wire, home.path(), "waiting", &request)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&wire).unwrap(),
+                json!({"ok":false,"error":"publisher_busy"})
+            );
+        }
+        wire.clear();
+        serve_published_bundle(&mut wire, home.path(), "waiting", &request)
+            .await
+            .unwrap();
+        assert!(wire.ends_with(b"abc"));
+    }
+
+    #[tokio::test]
+    async fn published_bundle_round_trip_over_loopback() {
+        use super::super::{
+            record_published_bundle, start_carrier_node_with_network,
+            tests::shutdown_test_carrier_node, CarrierClient, CarrierNetworkPolicy,
+            CarrierNodeNetwork,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let payload = vec![42; 65537];
+        let cid = slot(home.path(), "test", &payload).to_string();
+        record_published_bundle(home.path(), &cid).unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[71; 32]);
+        let node = start_carrier_node_with_network(
+            &sk,
+            &did,
+            home.path().into(),
+            None,
+            CarrierNetworkPolicy {
+                network: CarrierNodeNetwork::Isolated,
+                relay: None,
+                certificate: None,
+                lan_discovery: false,
+            },
+            Some(([127, 0, 0, 1], 0).into()),
+            &[],
+        )
+        .await
+        .unwrap();
+        let address = iroh::EndpointAddr::new(node.endpoint.id())
+            .with_ip_addr(node.endpoint.bound_sockets()[0]);
+        let client = CarrierClient::connect_endpoint_addr_bound(
+            address,
+            5,
+            Some(([127, 0, 0, 1], 0).into()),
+        )
+        .await
+        .unwrap();
+        let result = client.fetch_published_bundle_to_tempdir(&cid).await;
+        client.close().await;
+        shutdown_test_carrier_node(node).await;
+        let temp = result.unwrap();
+        assert_eq!(
+            fs::read(temp.path().join("bundle/index.html")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(temp.path().join(format!("{cid}.sig.json"))).unwrap(),
+            b"sig"
+        );
+    }
+
+    #[test]
+    fn four_distinct_senders_fill_the_publisher() {
+        static POOL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let held =
+            ["one", "two", "three", "four"].map(|peer| ServeSlot::acquire(&POOL, peer).unwrap());
+        assert!(ServeSlot::acquire(&POOL, "five").is_none());
+        drop(held);
+        assert!(ServeSlot::acquire(&POOL, "five").is_some());
+    }
+
+    #[tokio::test]
+    async fn receiver_enforces_header_framing() {
+        let mut line = b"{\"ok\":true}".to_vec();
+        line.resize(HEADER_LIMIT - 1, b' ');
+        line.push(b'\n');
+        assert!(read_header(&mut line.as_slice()).await.is_ok());
+        line.insert(1, b' ');
+        for (mut bytes, expected) in [
+            (&line[..], "published bundle header is too large"),
+            (&b"{}"[..], "published bundle header was truncated"),
+            (&b"{\n"[..], "published bundle header is not usable"),
+        ] {
+            assert_eq!(
+                read_header(&mut bytes).await.unwrap_err().to_string(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receiver_distinguishes_stalled_body_from_truncation() {
+        let home = tempfile::tempdir().unwrap();
+        let cid = slot(home.path(), "test", b"abc");
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let files = json!([{"path":"x","size":1},{"path":format!("{cid}.sig.json"),"size":1}]);
+        write_json(
+            &mut tx,
+            &json!({"ok":true,"cid":cid.to_string(),"files":files}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            receive_published_bundle(&mut rx, &cid)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "published bundle idle deadline"
+        );
+    }
+
+    #[test]
+    fn publication_limits_signature_and_store_before_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cid = slot(root, "test", b"abc");
+        let sig = root
+            .join("marketplace-published")
+            .join(format!("{cid}.sig.json"));
+        fs::write(&sig, vec![0; 4097]).unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &cid)
+                .unwrap_err()
+                .to_string(),
+            "published signature is too large"
+        );
+        assert!(!root.join(STORE).exists());
+        fs::write(&sig, vec![0; 4096]).unwrap();
+        let rows: Vec<_> = (0..64)
+            .map(|i| json!({"cid":write_published_fixture(root,&format!("other{i}"),b"x")}))
+            .collect();
+        let full = json!({"schema":STORE_SCHEMA,"bundles":rows}).to_string();
+        fs::write(root.join(STORE), &full).unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &cid)
+                .unwrap_err()
+                .to_string(),
+            "published capsule store is full"
+        );
+        assert_eq!(fs::read_to_string(root.join(STORE)).unwrap(), full);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_checks_handles_and_portable_names() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cid = slot(root, "test", b"x");
+        fs::create_dir(root.join(STORE)).unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::load(root).err().unwrap().to_string(),
+            "published capsule store must be a regular file"
+        );
+        let folder = root.join("marketplace-published");
+        let slot = folder.join(cid.to_string());
+        fs::write(slot.join("CoN.txt"), b"x").unwrap();
+        let changed = checked_bundle_within(&slot, STAGING_BUDGET).unwrap().cid();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &cid)
+                .unwrap_err()
+                .to_string(),
+            "published slot does not match its CID"
+        );
+        fs::rename(slot, folder.join(changed.to_string())).unwrap();
+        let sig = folder.join(format!("{changed}.sig.json"));
+        fs::create_dir(&sig).unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &changed)
+                .unwrap_err()
+                .to_string(),
+            "published signature must be a regular file"
+        );
+        fs::remove_dir(&sig).unwrap();
+        fs::write(sig, b"sig").unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::record(root, &changed)
+                .unwrap_err()
+                .to_string(),
+            "published bundle path is not allowed"
+        );
+    }
+
+    #[tokio::test]
+    async fn receiver_checks_claims_and_known_refusals() {
+        let home = tempfile::tempdir().unwrap();
+        let cid = slot(home.path(), "test", b"a");
+        for (header, message) in [
+            (
+                json!({"ok":true,"cid":"other","files":[{"path":"x","size":1}]}),
+                "published bundle header is not usable",
+            ),
+            (
+                json!({"ok":false,"error":"publisher_busy"}),
+                "publisher_busy",
+            ),
+            (json!({"ok":false,"error":"invalid_cid"}), "invalid_cid"),
+            (json!({"ok":false,"error":"not_published"}), "not_published"),
+            (
+                json!({"ok":false,"error":"untrusted detail"}),
+                "published bundle request was refused",
+            ),
+        ] {
+            let line = format!("{header}\n");
+            assert_eq!(
+                receive_published_bundle(&mut line.as_bytes(), &cid)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
     }
 }
