@@ -27,7 +27,7 @@ def is_standard_app_bundle(manifest: dict) -> bool:
     )
 
 
-def regular_file_size(path: pathlib.Path, capsule_root: pathlib.Path, label: str) -> int:
+def regular_file_size(path: pathlib.Path, confine_root: pathlib.Path, label: str) -> int:
     try:
         meta = path.lstat()
     except FileNotFoundError as err:
@@ -37,7 +37,7 @@ def regular_file_size(path: pathlib.Path, capsule_root: pathlib.Path, label: str
     if not stat.S_ISREG(meta.st_mode):
         raise SystemExit(f"{label}: standard app bundle file {path.name} must be a regular file")
     resolved = path.resolve()
-    root = capsule_root.resolve()
+    root = confine_root.resolve()
     if resolved != root and not str(resolved).startswith(str(root) + os.sep):
         raise SystemExit(
             f"{label}: standard app bundle file {path.name} must stay in its capsule"
@@ -49,30 +49,40 @@ def bundle_total(
     capsule_dir: pathlib.Path,
     manifest: dict,
     entrypoint: pathlib.Path | None = None,
+    out_dir: pathlib.Path | None = None,
 ) -> int:
     capsule_dir = capsule_dir.resolve()
-    parts = [capsule_dir / "capsule.json"]
+    label = str(capsule_dir)
+    total = regular_file_size(capsule_dir / "capsule.json", capsule_dir, label)
     entry = entrypoint if entrypoint is not None else capsule_dir / manifest["entrypoint"]
-    parts.append(entry)
+    if entrypoint is not None:
+        entry_root = out_dir if out_dir is not None else entrypoint.parent
+    else:
+        entry_root = capsule_dir
+    total += regular_file_size(entry, entry_root, label)
     icon = manifest.get("icon")
+    if icon is not None and not isinstance(icon, str):
+        raise SystemExit(f"{label}: standard app bundle icon must be a string path")
     if isinstance(icon, str):
         for size in (32, 64, 128, 256):
-            parts.append(capsule_dir / icon / f"icon-{size}.png")
-    label = str(capsule_dir)
-    return sum(regular_file_size(path, capsule_dir, label) for path in parts)
+            total += regular_file_size(
+                capsule_dir / icon / f"icon-{size}.png", capsule_dir, label
+            )
+    return total
 
 
 def check_capsule(
     capsule_dir: pathlib.Path,
     root: pathlib.Path,
     entrypoint: pathlib.Path | None = None,
+    out_dir: pathlib.Path | None = None,
 ) -> None:
     manifest_path = capsule_dir / "capsule.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not is_standard_app_bundle(manifest):
         return
     mib, limit = load_budget(root)
-    total = bundle_total(capsule_dir, manifest, entrypoint)
+    total = bundle_total(capsule_dir, manifest, entrypoint, out_dir)
     if total > limit:
         raise SystemExit(
             f"{manifest_path}: standard app bundle is {total} bytes; "
@@ -81,14 +91,16 @@ def check_capsule(
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) not in (3, 4):
+    if len(argv) not in (3, 4, 5):
         raise SystemExit(
-            "usage: standard_app_bundle_budget.py <capsule-dir> <repo-root> [entrypoint]"
+            "usage: standard_app_bundle_budget.py <capsule-dir> <repo-root> "
+            "[entrypoint [out-dir]]"
         )
     capsule_dir = pathlib.Path(argv[1])
     root = pathlib.Path(argv[2])
-    entrypoint = pathlib.Path(argv[3]) if len(argv) == 4 else None
-    check_capsule(capsule_dir, root, entrypoint)
+    entrypoint = pathlib.Path(argv[3]) if len(argv) >= 4 else None
+    out_dir = pathlib.Path(argv[4]) if len(argv) == 5 else None
+    check_capsule(capsule_dir, root, entrypoint, out_dir)
     return 0
 
 

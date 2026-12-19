@@ -138,6 +138,6 @@ PY
 
 # PERF-1: Bus v2 app/viewer bundles must stay within standard_app_bundle_mib.
 # Source-home and release builds documents through this script, not capsule build.
+# Entrypoint may live under COMPONENT_CAPSULE_OUT_DIR; confine it there, not CAPSULE_DIR.
 python3 "$ROOT/scripts/standard_app_bundle_budget.py" \
-    "$CAPSULE_DIR" "$ROOT" "$OUT_DIR/$ENTRYPOINT"
-
+    "$CAPSULE_DIR" "$ROOT" "$OUT_DIR/$ENTRYPOINT" "$OUT_DIR"

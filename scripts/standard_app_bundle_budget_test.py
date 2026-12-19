@@ -80,6 +80,24 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         entry.write_bytes(b"ok")
         budget.check_capsule(self.capsule, self.root, entry)
 
+    def test_build_component_capsule_accepts_out_of_tree_entrypoint(self) -> None:
+        out_dir = self.root / "component-out"
+        out_dir.mkdir()
+        entry = out_dir / "documents.component.wasm"
+        entry.write_bytes(b"ok")
+        budget.check_capsule(self.capsule, self.root, entry, out_dir)
+
+    def test_build_component_capsule_refuses_non_string_icon(self) -> None:
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["icon"] = ["icons"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        entry = self.capsule / "documents.component.wasm"
+        entry.write_bytes(b"ok")
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(self.capsule, self.root, entry)
+        self.assertIn("icon must be a string", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
