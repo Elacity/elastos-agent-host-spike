@@ -213,21 +213,27 @@ pub fn resolve_verified_provider_binary(
     Ok(checked_native_provider(&path))
 }
 
-/// The gateway owns the model journal and the warm engine. A managed child
-/// shares the gateway `bin/` through `ELASTOS_CAPSULE_BIN_DIR` and copies the
-/// parent `components.json`, so it can resolve `model-provider`. After the
-/// signed binary became the authority, a missing child `capsule.json` no
-/// longer blocks that start. Leave the provider unselected here so Stop still
-/// sees one Runtime-owned engine.
-fn leave_model_provider_to_gateway(name: &str) -> bool {
-    name == "model-provider" && crate::host_lock::is_subordinate_managed_runtime()
+/// Pinning made a missing on-disk `capsule.json` silent. A managed child
+/// still has no such file, and used to fail `model-provider` admission
+/// there. Keep that start blocked when the child's file cannot be read, so
+/// Stop still sees one Runtime-owned engine. A child that already has a
+/// readable file keeps the previous start path. The gateway still selects
+/// the provider when its own file is missing.
+/// Deleting this guard fails
+/// `subordinate_runtime_leaves_model_provider_start_to_the_gateway`.
+fn leave_unread_model_provider_to_gateway(data_dir: &Path, name: &str) -> bool {
+    if name != "model-provider" || !crate::host_lock::is_subordinate_managed_runtime() {
+        return false;
+    }
+    let path = data_dir.join("capsules").join(name).join("capsule.json");
+    elastos_common::capsule_manifest_file::read(&path).is_err()
 }
 
 pub fn resolve_verified_native_provider_binary_with_data_dir(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    if leave_model_provider_to_gateway(name) {
+    if leave_unread_model_provider_to_gateway(data_dir, name) {
         return Ok(None);
     }
     let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
@@ -1399,8 +1405,9 @@ ns['main']()
 
     #[cfg(unix)]
     /// Pinning model-provider authority in the signed binary lets a managed
-    /// child admit the provider. The child must still leave the start to the
-    /// gateway, or the installed Stop journey sees two engines.
+    /// child admit the provider when its on-disk capsule.json is missing.
+    /// The child still leaves that start to the gateway. A child that already
+    /// has a readable capsule.json keeps the previous start path.
     #[test]
     fn subordinate_runtime_leaves_model_provider_start_to_the_gateway() {
         if !run_isolated(
@@ -1408,14 +1415,15 @@ ns['main']()
         ) {
             return;
         }
-        struct RestoreSubordinate(Option<std::ffi::OsString>);
-        impl Drop for RestoreSubordinate {
+        struct RestoreEnv {
+            key: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
             fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => {
-                        std::env::set_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", value)
-                    }
-                    None => std::env::remove_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST"),
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
                 }
             }
         }
@@ -1453,9 +1461,16 @@ ns['main']()
         )
         .unwrap();
 
-        let _restore =
-            RestoreSubordinate(std::env::var_os("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST"));
+        let _restore_subordinate = RestoreEnv {
+            key: "ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST",
+            previous: std::env::var_os("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST"),
+        };
+        let _restore_bin_dir = RestoreEnv {
+            key: "ELASTOS_CAPSULE_BIN_DIR",
+            previous: std::env::var_os("ELASTOS_CAPSULE_BIN_DIR"),
+        };
         std::env::remove_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST");
+        std::env::remove_var("ELASTOS_CAPSULE_BIN_DIR");
         let owner =
             resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
                 .unwrap();
@@ -1500,6 +1515,34 @@ ns['main']()
         assert!(
             child_localhost.is_some(),
             "the child still selects localhost-provider"
+        );
+
+        let path = data_dir.join("capsules/model-provider/capsule.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, raw.as_bytes()).unwrap();
+        let child_with_manifest =
+            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
+                .unwrap();
+        assert!(
+            child_with_manifest.is_some(),
+            "a managed child with a readable capsule.json keeps the previous start path"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+        let child_symlink =
+            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
+                .unwrap();
+        assert!(
+            child_symlink.is_none(),
+            "a managed child with an unreadable capsule.json leaves model-provider to the gateway"
+        );
+        let mixed =
+            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "Model-Provider")
+                .unwrap();
+        assert!(
+            mixed.is_none(),
+            "the child skip matches the exact provider name"
         );
     }
 
