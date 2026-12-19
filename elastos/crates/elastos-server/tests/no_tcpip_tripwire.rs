@@ -242,19 +242,24 @@ fn admission_inventory() -> Vec<Vec<String>> {
             "1.0.0",
             &["types", "runtime", "identity", "capabilities", "providers"],
         ),
-        expected_bus_imports(
-            "2.0.0",
-            &[
-                "types",
-                "runtime",
-                "identity",
-                "capabilities",
-                "providers",
-                "clock",
-                "random",
-                "ui",
-            ],
-        ),
+        {
+            let mut v2 = expected_bus_imports(
+                "2.0.0",
+                &[
+                    "types",
+                    "runtime",
+                    "identity",
+                    "capabilities",
+                    "providers",
+                    "clock",
+                    "random",
+                    "ui",
+                ],
+            );
+            v2.push("elastos:messaging/types@0.1.0".to_string());
+            v2.push("elastos:messaging/inbox@0.1.0".to_string());
+            v2
+        },
         expected_core_builtins(),
         expected_core_markers(),
     ];
@@ -264,7 +269,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 8, 42, 15];
+    let counts = [5, 10, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);

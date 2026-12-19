@@ -16,6 +16,8 @@ const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:messaging/types@0.1.0",
+    "elastos:messaging/inbox@0.1.0",
 ];
 
 /// The one interface a product-capsule-v2 capsule must export.
@@ -123,6 +125,31 @@ mod tests {
     #[test]
     fn validate_bus_v2_accepts_the_committed_bus_v2_fixture() {
         validate_bus_v2(&bus_v2_fixture()).expect("the committed v2 fixture must validate");
+    }
+
+    fn messaging_inbox_component() -> Vec<u8> {
+        wat::parse_str(
+            r#"(component
+              (import "elastos:messaging/inbox@0.1.0" (instance))
+              (core module $m
+                (func (export "run") (result i32)
+                  i32.const 0))
+              (core instance $i (instantiate $m))
+              (type $reply (result))
+              (type $run (func (result $reply)))
+              (func $run (type $run) (canon lift (core func $i "run")))
+              (instance $lifecycle (export "run" (func $run)))
+              (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle))
+            )"#,
+        )
+        .expect("messaging inbox WAT must parse")
+    }
+
+    #[test]
+    fn validate_bus_v2_accepts_messaging_inbox_import() {
+        validate_bus_v2(&messaging_inbox_component()).unwrap_or_else(|err| {
+            panic!("encoder must admit the messaging inbox import, got: {err}");
+        });
     }
 
     #[test]

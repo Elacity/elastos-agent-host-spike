@@ -211,10 +211,47 @@ export function checkBusWit() {
     for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
   }
 
+  const messagingWitPath = resolve(
+    repoRoot,
+    "elastos/wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit",
+  );
+  const proofMessagingWitPath = resolve(
+    repoRoot,
+    "examples/bus2-proof/wit/deps/elastos-messaging-0.1.0/package.wit",
+  );
+  const messagingWit = readFileSync(messagingWitPath, "utf8");
+  assert.equal(
+    messagingWit,
+    readFileSync(proofMessagingWitPath, "utf8"),
+    "messaging WIT copies must match",
+  );
+  includes(messagingWit, "package elastos:messaging@0.1.0;");
+  includes(
+    messagingWit,
+    "send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;",
+  );
+  includes(
+    messagingWit,
+    "next-event: async func() -> result<inbox-event, messaging-error>;",
+  );
+  includes(messagingWit, "type person = string;");
+  for (const reserved of ["voicecall", "videocall", "email", "streaming"]) {
+    includes(messagingWit, reserved, `messaging WIT must reserve ${reserved}`);
+  }
+  assert.ok(
+    !messagingWit.includes("elastos:carrier"),
+    "messaging WIT must not name a low-level call package",
+  );
+  assert.ok(!/\btarget-did\b/.test(messagingWit), "messaging WIT must address a person");
+
   // Guests import the seven world interfaces plus the types interface for the
-  // shared record and variant definitions, so all eight names form the authority
-  // table. The componentize tool and the runtime validator must both carry it.
-  const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
+  // shared record and variant definitions, and the messaging service package.
+  // The componentize tool and the runtime validator must both carry that table.
+  const expectedV2Table = [
+    ...[...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`),
+    "elastos:messaging/types@0.1.0",
+    "elastos:messaging/inbox@0.1.0",
+  ].sort();
   // The componentize binary and `elastos build-capsule` both include this module.
   // The allowlist lives here, so the gate has to read this file.
   const encoderSource = readFileSync(
@@ -277,6 +314,7 @@ export function checkBusWit() {
   for (const forbidden of forbiddenAuthorityPatterns) {
     assert.ok(!forbidden.test(wit), `WIT must not expose ${forbidden}`);
     assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
+    assert.ok(!forbidden.test(messagingWit), `messaging WIT must not expose ${forbidden}`);
   }
 
   console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);

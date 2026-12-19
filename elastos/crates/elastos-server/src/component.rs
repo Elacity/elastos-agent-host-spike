@@ -24,6 +24,8 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:messaging/types@0.1.0",
+    "elastos:messaging/inbox@0.1.0",
 ];
 
 /// Exact core builtins for the generated Bus v2 async guest, by module and name.
@@ -1216,6 +1218,29 @@ mod tests {
     }
 
     #[test]
+    fn v2_admits_messaging_inbox_import() {
+        let bytes = wat_imports(&[
+            "elastos:bus/types@2.0.0",
+            "elastos:messaging/types@0.1.0",
+            "elastos:messaging/inbox@0.1.0",
+        ]);
+        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap_or_else(
+            |err| {
+                panic!("Bus v2 must admit the messaging inbox import, got: {err}");
+            },
+        );
+        let err = validate_component_imports_for_contract(
+            &wat_imports(&["elastos:carrier/call@0.1.0"]),
+            ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("elastos:carrier/call@0.1.0"),
+            "guests must not import the low-level call, got: {err}"
+        );
+    }
+
+    #[test]
     fn v2_refuses_the_removed_credentials_interface() {
         let err = validate_component_imports_for_contract(
             &wat_imports(&["elastos:bus/credentials@2.0.0"]),
@@ -1245,6 +1270,8 @@ mod tests {
             "elastos:bus/clock@2.0.0",
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
+            "elastos:messaging/types@0.1.0",
+            "elastos:messaging/inbox@0.1.0",
         ];
         assert_eq!(ALLOWED_BUS_V2_IMPORTS, v2_imports);
         validate_component_imports_for_contract(&wat_imports(v2_imports), ELASTOS_BUS_V2_CONTRACT)

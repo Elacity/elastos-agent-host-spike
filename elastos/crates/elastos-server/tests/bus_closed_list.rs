@@ -624,6 +624,8 @@ fn layer_1_interfaces_and_operations_closed() {
         .map(|name| format!("elastos:bus/{name}@2.0.0"))
         .collect();
     admitted.insert("elastos:bus/types@2.0.0".to_owned());
+    admitted.insert("elastos:messaging/types@0.1.0".to_owned());
+    admitted.insert("elastos:messaging/inbox@0.1.0".to_owned());
     assert_eq!(quoted(enclosed(&source, open, "[", "]")), admitted);
 }
 
