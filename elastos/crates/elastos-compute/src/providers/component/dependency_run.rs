@@ -1182,6 +1182,194 @@ mod tests {
         assert_eq!(parser_stores(), 1);
     }
 
+    async fn run_guest(declarations: &str, body: &str) -> Result<Vec<u8>, ParserRunError> {
+        let wasm = wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") 1)
+                {declarations}
+                (func (export "parse") (param i32 i32 i32 i32) (result i32)
+                  {body}))"#
+        ))
+        .expect("parser wat");
+        let (root, did) = sign_module(&[(PARSER_NAME, &wasm)]);
+        run_archive_parser(open_run(
+            root,
+            did,
+            vec![(PARSER_NAME.to_owned(), wasm)],
+            b"Z".to_vec(),
+            64,
+        ))
+        .await
+    }
+
+    async fn expect_limit_trap(declarations: &str, body: &str, cause: &str) {
+        let error = run_guest(declarations, body)
+            .await
+            .expect_err("store limit");
+        let ParserRunError::Trap(text) = error else {
+            panic!("expected a parser trap, got {error}");
+        };
+        assert_eq!(text.lines().next(), Some(cause));
+        assert_eq!(parser_compile_slot().available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn parser_memory_growth_counts_all_memories_and_host_regions() {
+        let _guard = begin().await;
+        // One initial page, one host page and 254 private pages fill the store.
+        let grow = "(drop (memory.grow (i32.const 1))) (i32.const 0)";
+        expect_limit_trap(
+            "(memory 254)",
+            grow,
+            "parser memory growth exceeds the 16 MiB store limit",
+        )
+        .await;
+        expect_limit_trap(
+            "",
+            "(drop (memory.grow (i32.const 255))) (i32.const 0)",
+            "parser memory growth exceeds the 16 MiB store limit",
+        )
+        .await;
+        assert_eq!(parser_instantiations(), 2);
+        assert_eq!(run_guest("(memory 253)", grow).await.unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn parser_table_growth_shares_the_last_page_with_memory() {
+        let _guard = begin().await;
+        let slots = WASM_PAGE / size_of::<usize>();
+        // The second memory leaves one page for two tables, including their minima.
+        let declarations = format!(
+            "(memory 253) (table 1 funcref) (table {} funcref)",
+            slots - 2
+        );
+        let grow =
+            |n: usize| format!("(drop (table.grow (ref.null func) (i32.const {n}))) (i32.const 0)");
+        expect_limit_trap(
+            &declarations,
+            &grow(2),
+            "parser table growth exceeds the 16 MiB store limit",
+        )
+        .await;
+        assert_eq!(parser_instantiations(), 1);
+        assert_eq!(run_guest(&declarations, &grow(1)).await.unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn parser_store_retains_memory_and_table_counts() {
+        let _guard = begin().await;
+        let body = "(i32.const 0)";
+        expect_limit_trap(
+            &"(memory 0)".repeat(4),
+            body,
+            "resource limit exceeded: memory count too high at 5",
+        )
+        .await;
+        expect_limit_trap(
+            &"(table 0 funcref)".repeat(33),
+            body,
+            "resource limit exceeded: table count too high at 33",
+        )
+        .await;
+        assert_eq!(parser_instantiations(), 0);
+        let declarations = "(memory 0)".repeat(3) + &"(table 0 funcref)".repeat(32);
+        assert_eq!(run_guest(&declarations, body).await.unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn parser_declared_growth_limits_still_trap() {
+        let _guard = begin().await;
+        expect_limit_trap(
+            "(memory 1 1)",
+            "(drop (memory.grow 1 (i32.const 1))) (i32.const 0)",
+            "Memory maximum size exceeded",
+        )
+        .await;
+        expect_limit_trap(
+            "(table 1 1 funcref)",
+            "(drop (table.grow (ref.null func) (i32.const 1))) (i32.const 0)",
+            "Table maximum size exceeded",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn parser_initial_allocations_and_placement_share_the_store_limit() {
+        let _guard = begin().await;
+        expect_limit_trap(
+            "(memory 256)",
+            "(i32.const 0)",
+            "parser memory growth exceeds the 16 MiB store limit",
+        )
+        .await;
+        assert_eq!(parser_instantiations(), 0);
+        let error = run_guest("(memory 254) (table 1 funcref)", "(i32.const 0)")
+            .await
+            .expect_err("no room for host buffers");
+        assert!(matches!(error, ParserRunError::Placement));
+        assert_eq!(error.to_string(), "parser memory refused");
+        assert_eq!(parser_instantiations(), 1);
+        assert_eq!(parser_compile_slot().available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn parser_result_lengths_outside_the_output_region_are_refused() {
+        let _guard = begin().await;
+        for written in [-2, 65, i32::MAX] {
+            let error = run_guest("", &format!("(i32.const {written})"))
+                .await
+                .expect_err("invalid parser result length");
+            assert!(
+                matches!(error, ParserRunError::ResultRefused),
+                "{written}: {error}"
+            );
+            assert_eq!(error.to_string(), "parser result refused");
+            assert_eq!(parser_compile_slot().available_permits(), 1);
+        }
+        assert_eq!(run_guest("", "(i32.const 0)").await.unwrap(), b"");
+        assert_eq!(run_guest("", "(local.get 3)").await.unwrap(), [0; 64]);
+    }
+
+    #[test]
+    fn parser_deadline_interrupts_with_fuel_left() {
+        let engine = parser_engine().unwrap();
+        let wasm = wat::parse_str(r#"(module (func (export "probe")))"#).unwrap();
+        let module = Module::from_binary(&engine, &wasm).unwrap();
+        let started = std::time::Instant::now();
+        let mut store = Store::new(
+            &engine,
+            ParserLimits {
+                limits: parser_limits(),
+            },
+        );
+        store.set_epoch_deadline(PARSER_EPOCH_TICKS);
+        store.epoch_deadline_trap();
+        store.set_fuel(PARSER_FUEL).unwrap();
+        let instance = Instance::new(&mut store, &module, &[]).unwrap();
+        let probe = instance
+            .get_typed_func::<(), ()>(&mut store, "probe")
+            .unwrap();
+        probe
+            .call(&mut store, ())
+            .expect("deadline starts in the future");
+        // The store has a 1 s deadline. Allow up to 500 ten-ms sleeps (5 s)
+        // for scheduler delay. Tiny calls avoid a CPU-speed race against fuel.
+        for _ in 0..500 {
+            std::thread::sleep(DEADLINE_TICK);
+            if let Err(error) = probe.call(&mut store, ()) {
+                assert_eq!(
+                    error.downcast_ref::<wasmtime::Trap>(),
+                    Some(&wasmtime::Trap::Interrupt)
+                );
+                assert!(store.get_fuel().unwrap() > 0);
+                // The shared ticker can be partway through its first tick.
+                assert!(started.elapsed() >= DEADLINE_TICK * 99);
+                return;
+            }
+        }
+        panic!("the parser ticker did not interrupt the store");
+    }
+
     #[tokio::test]
     async fn a_short_output_region_is_refused_without_a_listing() {
         let _guard = begin().await;
