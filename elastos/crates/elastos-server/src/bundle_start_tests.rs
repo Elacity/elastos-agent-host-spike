@@ -11990,6 +11990,70 @@ async fn home_launch_refuses_ambiguous_app_name() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The three digests Home compares before it reuses a managed runtime.
+/// Empty digests fail that check: Home deletes the coordinates, signals the
+/// child, and never sends the launch.
+#[cfg(unix)]
+fn home_runtime_reuse_fingerprint(data_dir: &Path) -> anyhow::Result<(String, String, String)> {
+    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
+    let signed_sha = admitted.signed_checksum().ok().map(|checksum| {
+        checksum
+            .strip_prefix("sha256:")
+            .unwrap_or(checksum)
+            .to_string()
+    });
+    let binary_sha256 = crate::runtime_control::reuse_binary_sha256(signed_sha.as_deref())?;
+    let (_, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let (_, policy_sha256) = crate::runtime_control::managed_runtime_policy(
+        data_dir,
+        crate::runtime_control::managed_home_allow_resources(),
+        &signer_did,
+    )?;
+    Ok((
+        binary_sha256,
+        policy_sha256,
+        crate::runtime_control::managed_runtime_dependency_sha256(),
+    ))
+}
+
+#[cfg(unix)]
+async fn wait_for_child_runtime(api_url: &str, attach_secret: &str) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()?;
+    let health = format!("{api_url}/api/health");
+    let attach = format!("{api_url}/api/auth/attach");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let version_matches = match client.get(&health).send().await {
+            Ok(response) if response.status().is_success() => response
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .is_some_and(|body| body["version"] == env!("ELASTOS_VERSION")),
+            _ => false,
+        };
+        let attached = client
+            .post(&attach)
+            .json(&serde_json::json!({
+                "secret": attach_secret,
+                "scope": "client",
+            }))
+            .send()
+            .await
+            .ok()
+            .is_some_and(|response| response.status().is_success());
+        if version_matches && attached {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "managed Runtime did not accept health and attach"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launches_installed_app_over_managed_runtime_http() -> anyhow::Result<()> {
@@ -11997,24 +12061,27 @@ async fn home_launches_installed_app_over_managed_runtime_http() -> anyhow::Resu
         HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
     };
     use crate::runtime_control::{
-        home_runtime_coord_path, write_runtime_coords, RuntimeCoords, RUNTIME_KIND_MANAGED_HOME,
+        home_runtime_coord_path, read_runtime_coords, write_runtime_coords, RuntimeCoords,
+        RUNTIME_KIND_MANAGED_HOME,
     };
-    use std::time::Duration;
     const CHILD: &str = "ELASTOS_TEST_NOTES_RUNTIME";
+    const STOP: &str = "managed-runtime-http-proof.stop";
     let publisher = key(157);
     if std::env::var_os(CHILD).is_some() {
         let parent =
             PathBuf::from(std::env::var_os(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let bridge = RealBridge::trusting(&[&publisher]).await;
+        let (binary_sha256, policy_sha256, dependency_sha256) =
+            home_runtime_reuse_fingerprint(&parent)?;
         let coords = RuntimeCoords {
             api_url: format!("http://{}", listener.local_addr()?),
             attach_secret: crate::auth::random_secret_hex(),
             pid: std::process::id(),
             runtime_kind: RUNTIME_KIND_MANAGED_HOME.into(),
-            binary_sha256: String::new(),
-            policy_sha256: String::new(),
-            dependency_sha256: String::new(),
+            binary_sha256,
+            policy_sha256,
+            dependency_sha256,
             generation: String::new(),
             process_start: String::new(),
             home_url: String::new(),
@@ -12030,17 +12097,24 @@ async fn home_launches_installed_app_over_managed_runtime_http() -> anyhow::Resu
             Some(bridge.data()),
             Some(coords.attach_secret.clone()),
         );
-        // Own startup while Home waits for the child's health and attach checks.
-        let marker = parent.join("managed-runtime-start.lock");
-        fs::File::create_new(&marker)?;
+        // A production start lock would make Home a waiter and skip the
+        // fingerprint check. This file only tells the child to exit.
+        let stop = parent.join(STOP);
+        fs::File::create_new(&stop)?;
+        let api_url = coords.api_url.clone();
+        let attach_secret = coords.attach_secret.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    while stop.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+        });
+        wait_for_child_runtime(&api_url, &attach_secret).await?;
         write_runtime_coords(&home_runtime_coord_path(&parent), &coords)?;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while marker.exists() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await?;
+        server.await??;
         return Ok(());
     }
 
@@ -12065,27 +12139,57 @@ async fn home_launches_installed_app_over_managed_runtime_http() -> anyhow::Resu
         .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, did)
         .kill_on_drop(true)
         .spawn()?;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let child_pid = child.id().unwrap_or(0);
+    tokio::time::timeout(Duration::from_secs(120), async {
         while !home_runtime_coord_path(&data).exists() {
             anyhow::ensure!(child.try_wait()?.is_none(), "Runtime exited before startup");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        anyhow::ensure!(
+            !data.join("managed-runtime-start.lock").exists(),
+            "the production start lock would skip the fingerprint check"
+        );
         let (status, body) = launch_notes(&router, &data).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["launch_status"], "launched", "{body}");
         let id = body["capsule_id"].as_str().unwrap();
+        let live = read_runtime_coords(&home_runtime_coord_path(&data))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Home dropped the Runtime before the HTTP launch"))?;
+        anyhow::ensure!(
+            live.pid == child_pid,
+            "Home replaced the Runtime before the HTTP launch"
+        );
+        let (binary_sha256, policy_sha256, dependency_sha256) =
+            home_runtime_reuse_fingerprint(&data)?;
+        anyhow::ensure!(
+            live.binary_sha256 == binary_sha256,
+            "binary fingerprint stored {} expected {binary_sha256}",
+            live.binary_sha256
+        );
+        anyhow::ensure!(
+            live.policy_sha256 == policy_sha256,
+            "policy fingerprint stored {} expected {policy_sha256}",
+            live.policy_sha256
+        );
+        anyhow::ensure!(
+            live.dependency_sha256 == dependency_sha256,
+            "dependency fingerprint stored {} expected {dependency_sha256}",
+            live.dependency_sha256
+        );
         let stopped =
             crate::api::gateway::record_home_revocations(&data, &[withdrawal(&publisher, &cid)])
                 .await?;
         assert_eq!(stopped, [id]);
-        fs::remove_file(data.join("managed-runtime-start.lock"))?;
+        fs::remove_file(data.join(STOP))?;
         anyhow::ensure!(
             child.wait().await?.success(),
             "Runtime did not exit cleanly"
         );
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await
+    .map_err(|_| anyhow::anyhow!("managed Runtime launch timed out"))??;
     let (status, body) = launch_notes(&router, &data).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "bundle_revoked", "{body}");
