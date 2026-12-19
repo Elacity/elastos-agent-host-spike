@@ -605,7 +605,7 @@ impl std::fmt::Display for ComponentBridgeBuyRefusal {
         match self {
             Self::Market(refusal) => refusal.fmt(formatter),
             Self::ContentOff => formatter.write_str(
-                "Protected content is turned off on this Home. Turn it on in Home settings to buy protected items.",
+                "Protected content is turned off on this Home. Ask the Home operator to turn it on to buy protected items.",
             ),
         }
     }

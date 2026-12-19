@@ -3294,7 +3294,15 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         | "invalid_localhost_path"
         | "append_not_allowed"
         | "operation_not_allowed"
-        | "invalid_content" => elastos::bus::types::BusError::Invalid(message),
+        | "invalid_content"
+        | "asset_mismatch" => elastos::bus::types::BusError::Invalid(message),
+        // Marketplace custody and the manifest ceiling refuse the call. The
+        // guest keeps the sentence only when the bridge calls it a denial.
+        // `v2_json_invoke_maps_unavailable_and_principal_context_required`
+        // fails if either mapping is deleted.
+        "custody_elsewhere" | "manifest_capability_denied" => {
+            elastos::bus::types::BusError::Denied(message)
+        }
         _ => elastos::bus::types::BusError::Internal(message),
     }
 }
@@ -3348,6 +3356,9 @@ struct PendingInvoke {
     /// The bridge line, the host's copy of that line, and the caller's
     /// `params`, until the result replaces them.
     hold: super::bus2_stream::ReadHold,
+    /// Catalog, interfaces, and buy keep the 1 MiB JSON result cap. APP-1
+    /// provider invokes keep the shared 16 MiB read budget.
+    catalog_json: bool,
 }
 
 struct PreparedInvoke {
@@ -3823,6 +3834,10 @@ impl ComponentState {
             bridge: self.open_bridge(line),
             grant,
             hold,
+            catalog_json: is_catalog_or_marketplace_json_invoke(
+                &request.resource,
+                &request.operation,
+            ),
         })
     }
 
@@ -3832,7 +3847,12 @@ impl ComponentState {
         raw: HostAnswer,
     ) -> V2Result<PreparedInvoke> {
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
-        let PendingInvoke { grant, hold, .. } = pending;
+        let PendingInvoke {
+            grant,
+            hold,
+            catalog_json,
+            ..
+        } = pending;
         let finished = (|| {
             if self.book_closed() {
                 return Err(V2BusError::Denied(BOOK_CLOSED.into()));
@@ -3850,6 +3870,15 @@ impl ComponentState {
             }
             let bytes = serde_json::to_vec(&result)
                 .map_err(|_| V2BusError::Internal("provider result is not JSON".into()))?;
+            // Deleting this cap lets a catalog result larger than 1 MiB
+            // through. `v2_json_invoke_refuses_a_result_over_the_cap` fails.
+            if catalog_json && bytes.len() > V2_INVOKE_BODY_MAX {
+                return Err(V2BusError::Invalid(format!(
+                    "JSON invoke result is {} bytes, over the cap of {}",
+                    bytes.len(),
+                    V2_INVOKE_BODY_MAX
+                )));
+            }
             let hold = settle_invoke_hold(&self.reads, hold, bytes.len())?;
             let found = result
                 .get("status")
@@ -4397,6 +4426,17 @@ fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> boo
         )
 }
 
+/// The three unit 6a operations. Exact names only: mixed case, a query, a
+/// fragment, or a different operation stays on the shared APP-1 path.
+fn is_catalog_or_marketplace_json_invoke(resource: &str, operation: &str) -> bool {
+    matches!(
+        (resource, operation),
+        ("elastos://catalog/list", "list")
+            | ("elastos://catalog/interfaces", "interfaces")
+            | ("elastos://marketplace/buy", "buy")
+    )
+}
+
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     if operation == "submit_agent_plan" && resource == "elastos://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
@@ -4408,12 +4448,7 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
             }
         }
     }
-    if matches!(
-        (resource, operation),
-        ("elastos://catalog/list", "list")
-            | ("elastos://catalog/interfaces", "interfaces")
-            | ("elastos://marketplace/buy", "buy")
-    ) {
+    if is_catalog_or_marketplace_json_invoke(resource, operation) {
         return V2_CATALOG_HOST_DEADLINE;
     }
     V2_HOST_DEADLINE
@@ -4681,6 +4716,17 @@ async fn invoke_provider(
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
         return Err(err);
+    }
+    // Catalog, interfaces, and buy take params only. Deleting this refusal
+    // lets those three operations drain a body stream.
+    // `v2_json_invoke_refuses_a_body` fails if this line is deleted.
+    if body.is_some()
+        && is_catalog_or_marketplace_json_invoke(&request.resource, &request.operation)
+    {
+        if let Some(mut body) = body {
+            let _ = accessor.with(|mut access| body.close(&mut access));
+        }
+        return Err(V2BusError::Invalid("a JSON invoke takes no body".into()));
     }
     let pending = match body {
         Some(body) => {
@@ -8431,6 +8477,41 @@ mod tests {
             provider_host_deadline("elastos://catalog/list", "interfaces"),
             V2_HOST_DEADLINE
         );
+        assert!(is_catalog_or_marketplace_json_invoke(
+            "elastos://catalog/list",
+            "list"
+        ));
+        assert!(is_catalog_or_marketplace_json_invoke(
+            "elastos://catalog/interfaces",
+            "interfaces"
+        ));
+        assert!(is_catalog_or_marketplace_json_invoke(
+            "elastos://marketplace/buy",
+            "buy"
+        ));
+        for (resource, operation) in [
+            ("elastos://Catalog/list", "list"),
+            ("elastos://CATALOG/list", "list"),
+            ("elastos://catalog/List", "list"),
+            ("elastos://catalog/lists", "list"),
+            ("elastos://catalogList", "list"),
+            ("elastos://catalog/list?x=1", "list"),
+            ("elastos://catalog/list#frag", "list"),
+            ("elastos://catalog/list/", "list"),
+            ("elastos://catalog/.", "list"),
+            ("elastos://catalog/..", "list"),
+            ("", "list"),
+            ("elastos://catalog/list", ""),
+            ("elastos://catalog/list", "List"),
+            ("elastos://marketplace/Buy", "buy"),
+            ("elastos://marketplace/buys", "buy"),
+            ("elastos://[::1]/catalog/list", "list"),
+        ] {
+            assert!(
+                !is_catalog_or_marketplace_json_invoke(resource, operation),
+                "{resource} {operation}"
+            );
+        }
     }
 
     /// A live Bus v2 guest invokes `elastos://catalog/list`. The host must
@@ -8647,6 +8728,174 @@ mod tests {
             invoke_code("capability_denied", "denied by manifest"),
             V2BusError::Denied(ref m) if m == "denied by manifest"
         ));
+        // Deleting the Denied mapping turns these two into Internal.
+        assert!(matches!(
+            invoke_code("custody_elsewhere", "Add the pool in Custody."),
+            V2BusError::Denied(ref m) if m == "Add the pool in Custody."
+        ));
+        assert!(matches!(
+            invoke_code("manifest_capability_denied", "denied by manifest"),
+            V2BusError::Denied(ref m) if m == "denied by manifest"
+        ));
+        // Deleting the Invalid mapping turns this into Internal.
+        assert!(matches!(
+            invoke_code("asset_mismatch", "the folder does not match the item"),
+            V2BusError::Invalid(ref m) if m == "the folder does not match the item"
+        ));
+    }
+
+    fn catalog_result_of_len(len: usize) -> serde_json::Value {
+        let empty = serde_json::json!({"status": "ok", "data": ""});
+        let overhead = serde_json::to_vec(&empty)
+            .expect("empty catalog result")
+            .len();
+        assert!(len >= overhead, "catalog result needs {overhead} bytes");
+        serde_json::json!({"status": "ok", "data": "x".repeat(len - overhead)})
+    }
+
+    /// Deleting the result cap lets a bridge answer larger than 1 MiB.
+    #[test]
+    fn v2_json_invoke_refuses_a_result_over_the_cap() {
+        let over = catalog_result_of_len(V2_INVOKE_BODY_MAX + 1);
+        assert_eq!(
+            serde_json::to_vec(&over).expect("over-cap result").len(),
+            V2_INVOKE_BODY_MAX + 1
+        );
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_, _, _| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": over.clone(),
+                        "audit": "catalog-over",
+                        "use_spent": true
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        state.grants.lock().expect("grant book").hold_limited(
+            "grant-token",
+            "elastos://catalog/list",
+            "read",
+            Some(1),
+            None,
+        );
+        match finish_catalog_invoke(&mut state, &catalog_list_request()) {
+            Ok(_) => panic!("result over the cap must refuse"),
+            Err(err) => assert!(
+                matches!(err, V2BusError::Invalid(ref message) if message.contains("JSON invoke result is")),
+                "{err:?}"
+            ),
+        }
+        assert!(
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .blocks_read("grant-token"),
+            "an over-cap result after a runtime spend still marks the grant spent"
+        );
+    }
+
+    /// APP-1 provider invokes keep the shared 16 MiB read budget. A result
+    /// one byte over 1 MiB still reaches the guest.
+    #[test]
+    fn v2_provider_invoke_keeps_a_result_over_one_mib() {
+        let over = catalog_result_of_len(V2_INVOKE_BODY_MAX + 1);
+        let (mut state, request) = granted_invoke("elastos://object/stat");
+        state.hostcall = Some(Arc::new(move |_, _, _| {
+            Ok(serde_json::json!({
+                "id": 1,
+                "response": {
+                    "type": "resource_result",
+                    "result": over.clone(),
+                    "audit": "object-over"
+                }
+            })
+            .to_string())
+        }));
+        let value = invoke_body_object(&request.params).expect("params object");
+        let pending = state
+            .begin_provider_invoke(&request, value)
+            .expect("object invoke starts");
+        let raw = sync_bridge(&pending.bridge);
+        let prepared = state
+            .finish_provider_invoke(pending, raw)
+            .expect("APP-1 keeps a result over 1 MiB");
+        assert!(prepared.bytes.len() > V2_INVOKE_BODY_MAX);
+    }
+
+    /// A catalog result of exactly 1 MiB still reaches the guest.
+    #[test]
+    fn v2_json_invoke_accepts_a_result_at_the_cap() {
+        let at_cap = catalog_result_of_len(V2_INVOKE_BODY_MAX);
+        assert_eq!(
+            serde_json::to_vec(&at_cap).expect("cap-sized result").len(),
+            V2_INVOKE_BODY_MAX
+        );
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_, _, _| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": at_cap.clone(),
+                        "audit": "catalog-cap"
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        state.grants.lock().expect("grant book").hold(
+            "grant-token",
+            "elastos://catalog/list",
+            "read",
+        );
+        let prepared = finish_catalog_invoke(&mut state, &catalog_list_request())
+            .expect("a 1 MiB catalog result stays under the cap");
+        assert_eq!(prepared.bytes.len(), V2_INVOKE_BODY_MAX);
+    }
+
+    /// Deleting the body refusal lets a catalog, interfaces, or buy invoke
+    /// carry a stream. An APP-1 object write with a body still reaches the
+    /// bridge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_json_invoke_refuses_a_body() {
+        for (resource, operation) in [
+            ("elastos://catalog/list", "list"),
+            ("elastos://catalog/interfaces", "interfaces"),
+            ("elastos://marketplace/buy", "buy"),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let provider = ComponentProvider::new();
+            provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+                seen.lock().expect("calls").push(line.to_string());
+                Ok(provider_invoke_ok())
+            }));
+            let handle =
+                load_v2_fixture(&provider, provider_invoke_guest(resource, operation)).await;
+            provider
+                .testing_hold_grant(&handle.id, "grant-token", resource, operation)
+                .await;
+            provider.start(&handle).await.unwrap();
+            let ending = invoke_ending(&provider, &handle).await;
+            assert!(
+                ending.contains("Invalid(\"a JSON invoke takes no body\")"),
+                "{resource} {operation}: {ending}"
+            );
+            let bridge = calls.lock().expect("calls").clone();
+            assert!(
+                bridge.is_empty(),
+                "{resource} {operation} reached the bridge: {bridge:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9584,6 +9833,7 @@ mod tests {
             },
             grant: grant.into(),
             hold: crate::providers::bus2_stream::ReadHold::empty(),
+            catalog_json: false,
         }
     }
 
@@ -12295,6 +12545,7 @@ mod tests {
             "append_not_allowed",
             "operation_not_allowed",
             "invalid_content",
+            "asset_mismatch",
         ] {
             assert!(
                 matches!(invoke_with(code), elastos::bus::types::BusError::Invalid(_)),
@@ -12321,6 +12572,12 @@ mod tests {
             invoke_with("capability_denied"),
             elastos::bus::types::BusError::Denied(_)
         ));
+        for code in ["custody_elsewhere", "manifest_capability_denied"] {
+            assert!(
+                matches!(invoke_with(code), elastos::bus::types::BusError::Denied(_)),
+                "{code}"
+            );
+        }
         assert!(
             matches!(
                 invoke_with("principal_context_required"),

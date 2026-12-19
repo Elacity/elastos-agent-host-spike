@@ -598,7 +598,7 @@ mod component_bridge {
         assert_eq!(refused["code"], "unavailable", "{refused}");
         assert_eq!(
             refused["message"],
-            "Protected content is turned off on this Home. Turn it on in Home settings to buy protected items.",
+            "Protected content is turned off on this Home. Ask the Home operator to turn it on to buy protected items.",
             "{refused}"
         );
         assert_ne!(
@@ -887,6 +887,7 @@ mod plan_b_custody_route {
 
     /// A fixture pool's descriptor (v3, WCI-operated: #388 A2), and the key
     /// envelope of an item its epoch keeps.
+    #[cfg(unix)]
     fn pool_item() -> (SignedPoolDescriptorAnyV1, KeyEnvelopeIdentityV1) {
         let bundle = pool_bundle(xwing, NOW);
         let descriptor = pool_descriptor_with(
@@ -905,7 +906,9 @@ mod plan_b_custody_route {
         (descriptor, key_envelope)
     }
 
-    /// A Home with no custody pool of its own and no known pool.
+    /// A Home with no custody pool of its own and no known pool. Unix only:
+    /// the owner-only directory helpers it calls are Unix only.
+    #[cfg(unix)]
     fn empty_home() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
         let data_dir = dir.path().join("home");
@@ -913,6 +916,7 @@ mod plan_b_custody_route {
         (dir, data_dir)
     }
 
+    #[cfg(unix)]
     async fn add_known_pool(data_dir: &std::path::Path, descriptor: &SignedPoolDescriptorAnyV1) {
         let address = crate::custody_pool_descriptor::encode_pool_address(
             &PoolAddressV2::new(
@@ -932,6 +936,7 @@ mod plan_b_custody_route {
     /// What the listing and the buy guard read for `key_envelope` on this
     /// Home, through the one cached route check. The registry has no
     /// provider at all, so nothing here can reach Carrier.
+    #[cfg(unix)]
     fn custody_of(
         data_dir: &std::path::Path,
         key_envelope: &KeyEnvelopeIdentityV1,
@@ -963,6 +968,7 @@ mod plan_b_custody_route {
         &source[start..start + end]
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn buy_guard_allows_item_of_a_known_pool() {
         let (_dir, data_dir) = empty_home();
@@ -1034,6 +1040,7 @@ mod plan_b_custody_route {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn listing_resolves_from_cached_sources_only() {
         let (_dir, data_dir) = empty_home();
