@@ -2,7 +2,8 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -331,6 +332,38 @@ function dataFixture() {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
     }
+    for (const path of ["elastos/wit/elastos-bus-v1.wit", "elastos/wit-bus-v2/elastos-bus-v2.wit"]) {
+      mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
+      copyFileSync(resolve(root, path), resolve(fixture, path));
+    }
+    const budgetSource = resolve(root, "elastos/perf-budgets.json");
+    const budgetDest = resolve(fixture, "elastos/perf-budgets.json");
+    mkdirSync(dirname(budgetDest), { recursive: true });
+    if (existsSync(budgetSource)) {
+      copyFileSync(budgetSource, budgetDest);
+    } else {
+      // Supply canonical budget fixture data when running failing-first tests on
+      // a parent checkout that does not yet have elastos/perf-budgets.json.
+      writeFileSync(
+        budgetDest,
+        JSON.stringify({
+          capsule_cold_start_ms: 500,
+          confined_worker_rss_overhead_mib: 24,
+          standard_app_bundle_mib: 2,
+          home_idle_ram_mib: 250,
+        }, null, 2) + "\n",
+      );
+    }
+    for (const path of paths) {
+      const value = json(path);
+      if (value.execution === "component" && value.entrypoint) {
+        const source = resolve(root, dirname(path), value.entrypoint);
+        const dest = resolve(fixture, dirname(path), value.entrypoint);
+        mkdirSync(dirname(dest), { recursive: true });
+        if (existsSync(source)) copyFileSync(source, dest);
+        else writeFileSync(dest, "");
+      }
+    }
     for (const name of ['_shared', 'wallet-metamask/browser', 'wallet-unisat/browser', 'wallet-walletconnect/browser', 'home/browser']) {
       for (const asset of walletViewAssets) {
         if (name === 'home/browser' && ['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset)) continue;
@@ -345,6 +378,595 @@ function dataFixture() {
     throw error;
   }
 }
+
+test("product data refuses a Bus v2 standard app bundle over 2 MiB", () => {
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    writeFileSync(wasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a cumulative Bus v2 standard app bundle over 2 MiB", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    assert.equal(manifest.role, "viewer");
+    const wasm = resolve(capsuleDir, manifest.entrypoint);
+    mkdirSync(dirname(wasm), { recursive: true });
+    const limit = 2 * 1024 * 1024;
+    const manifestBytes = readFileSync(manifestPath).length;
+    const iconBytes = [32, 64, 128, 256].reduce(
+      (sum, size) => sum + readFileSync(resolve(capsuleDir, manifest.icon, `icon-${size}.png`)).length,
+      0,
+    );
+    const componentBytes = limit - manifestBytes - iconBytes + 1;
+    assert.ok(componentBytes > 0);
+    assert.ok(componentBytes < limit);
+    assert.ok(manifestBytes + componentBytes + iconBytes > limit);
+    writeFileSync(wasm, Buffer.alloc(componentBytes));
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a symlinked standard app bundle entrypoint", () => {
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (existsSync(wasm)) unlinkSync(wasm);
+    const target = resolve(fixture, "capsules/documents/outside.wasm");
+    writeFileSync(target, Buffer.alloc(16));
+    symlinkSync(target, wasm);
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a dangling standard app bundle entrypoint symlink", () => {
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (existsSync(wasm)) unlinkSync(wasm);
+    symlinkSync(resolve(fixture, "capsules/documents/missing.wasm"), wasm);
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data accepts an exact 2 MiB Bus v2 standard app bundle", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const wasm = resolve(capsuleDir, manifest.entrypoint);
+    const limit = 2 * 1024 * 1024;
+    const manifestBytes = readFileSync(manifestPath).length;
+    const iconBytes = [32, 64, 128, 256].reduce(
+      (sum, size) => sum + readFileSync(resolve(capsuleDir, manifest.icon, `icon-${size}.png`)).length,
+      0,
+    );
+    writeFileSync(wasm, Buffer.alloc(limit - manifestBytes - iconBytes));
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a Bus v2 role=app standard app bundle over 2 MiB and accepts exact 2 MiB", () => {
+  const fixture = dataFixture();
+  try {
+    const docsDir = resolve(fixture, "capsules/documents");
+    const appDir = resolve(fixture, "capsules/demo-app");
+    mkdirSync(resolve(appDir, "icons"), { recursive: true });
+    const manifest = JSON.parse(readFileSync(resolve(docsDir, "capsule.json"), "utf8"));
+    manifest.name = "demo-app";
+    manifest.role = "app";
+    manifest.entrypoint = "demo.component.wasm";
+    const manifestPath = resolve(appDir, "capsule.json");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    for (const size of [32, 64, 128, 256]) {
+      copyFileSync(resolve(docsDir, "icons", `icon-${size}.png`), resolve(appDir, "icons", `icon-${size}.png`));
+    }
+    const limit = 2 * 1024 * 1024;
+    const manifestBytes = readFileSync(manifestPath).length;
+    const iconBytes = [32, 64, 128, 256].reduce(
+      (sum, size) => sum + readFileSync(resolve(appDir, "icons", `icon-${size}.png`)).length,
+      0,
+    );
+    const wasm = resolve(appDir, manifest.entrypoint);
+    writeFileSync(wasm, Buffer.alloc(limit - manifestBytes - iconBytes));
+    let result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+
+    writeFileSync(wasm, Buffer.alloc(limit - manifestBytes - iconBytes + 1));
+    result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses invalid, zero, boolean, missing, or non-object perf-budgets.json", () => {
+  const fixture = dataFixture();
+  try {
+    const budgetPath = resolve(fixture, "elastos/perf-budgets.json");
+    for (const payload of [
+      "{",
+      "null",
+      "[]",
+      "{}",
+      JSON.stringify({ standard_app_bundle_mib: 0 }),
+      JSON.stringify({ standard_app_bundle_mib: -1 }),
+      JSON.stringify({ standard_app_bundle_mib: true }),
+      JSON.stringify({ standard_app_bundle_mib: 2.5 }),
+      JSON.stringify({ standard_app_bundle_mib: "2" }),
+      JSON.stringify({ standard_app_bundle_mib: 1e308 }),
+    ]) {
+      writeFileSync(budgetPath, payload);
+      const result = spawnSync(
+        process.execPath,
+        [resolve(root, "scripts/check-product-data.mjs"), fixture],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(result.status, 0, `expected failure for ${payload}`);
+      assert.match(result.stderr, /standard_app_bundle_mib|perf-budgets\.json/);
+    }
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: -1 }));
+    const negative = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(negative.status, 0);
+    assert.match(negative.stderr, /positive safe integer/);
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: Number.MAX_SAFE_INTEGER }));
+    const overflowing = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(overflowing.status, 0);
+    assert.match(overflowing.stderr, /overflows a byte budget/);
+
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: 65 }));
+    const aboveWalkCap = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(aboveWalkCap.status, 0);
+    assert.match(aboveWalkCap.stderr, /exceeds bundle walk byte budget/);
+
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: 64 }));
+    const atWalkCap = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.equal(atWalkCap.status, 0, atWalkCap.stderr);
+
+    unlinkSync(budgetPath);
+    const missing = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /perf-budgets\.json/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses dangling or escaping parent symlinks, in-capsule directory symlinks, and dot segments", () => {
+  const fixture = dataFixture();
+  const outside = mkdtempSync(join(tmpdir(), "product-data-outside-"));
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const original = resolve(capsuleDir, "documents.component.wasm");
+    if (existsSync(original)) unlinkSync(original);
+
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.entrypoint = "nested/documents.component.wasm";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const runCheck = () => spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+
+    // Dangling parent symlink must fail closed rather than looking like ENOENT.
+    const nested = resolve(capsuleDir, "nested");
+    symlinkSync(resolve(capsuleDir, "missing-dir"), nested);
+    let result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // Escaping parent symlink to an empty outside folder must also fail closed.
+    unlinkSync(nested);
+    symlinkSync(outside, nested);
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // In-capsule directory symlink for entrypoint must fail closed.
+    unlinkSync(nested);
+    const realNested = resolve(capsuleDir, "real_nested");
+    mkdirSync(realNested, { recursive: true });
+    writeFileSync(resolve(realNested, "documents.component.wasm"), Buffer.alloc(16));
+    symlinkSync(realNested, nested);
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // Real nested directory with valid component passes, and absent leaf in real dir passes.
+    unlinkSync(nested);
+    renameSync(realNested, nested);
+    result = runCheck();
+    assert.equal(result.status, 0, result.stderr);
+    unlinkSync(resolve(nested, "documents.component.wasm"));
+    result = runCheck();
+    assert.equal(result.status, 0, result.stderr);
+
+    // Missing parent directory must fail closed rather than skipping the check.
+    rmSync(nested, { recursive: true });
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /missing standard app bundle file/);
+
+    // Restore real nested dir and verify in-capsule directory symlink for icons fails closed
+    // even when the component entrypoint is absent.
+    mkdirSync(nested, { recursive: true });
+    const realIcons = resolve(capsuleDir, "real_icons");
+    renameSync(resolve(capsuleDir, "icons"), realIcons);
+    symlinkSync(realIcons, resolve(capsuleDir, "icons"));
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // Restore icons and verify dot segment in entrypoint is refused.
+    unlinkSync(resolve(capsuleDir, "icons"));
+    renameSync(realIcons, resolve(capsuleDir, "icons"));
+    manifest.entrypoint = "./documents.component.wasm";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not contain empty, '\.' or '\.\.' segments/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data measures available bundle bytes when Wasm is absent and enforces --require-built-components", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const wasm = resolve(capsuleDir, "documents.component.wasm");
+    if (existsSync(wasm)) unlinkSync(wasm);
+
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = (...args) => spawnSync(process.execPath, [lint, ...args], { encoding: "utf8" });
+
+    // Clean-checkout mode passes within budget and explicitly reports unbuilt standard apps.
+    let result = run(fixture);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).unbuilt_standard_apps, ["documents"]);
+
+    // Acceptance mode fails closed when the built component entrypoint is absent.
+    result = run("--require-built-components", fixture);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /missing standard app bundle file/);
+
+    // Unknown CLI option fails closed.
+    result = run("--unknown-flag", fixture);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /unknown option/);
+
+    // Even without Wasm, icons alone exceeding 2 MiB must fail closed.
+    const icon32Path = resolve(capsuleDir, "icons/icon-32.png");
+    const originalIcon32 = readFileSync(icon32Path);
+    writeFileSync(icon32Path, Buffer.concat([originalIcon32, Buffer.alloc(2 * 1024 * 1024)]));
+    result = run(fixture);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+
+    // Restore valid icon and provide built Wasm: acceptance mode now passes with none unbuilt.
+    writeFileSync(icon32Path, originalIcon32);
+    writeFileSync(wasm, Buffer.alloc(16));
+    result = run(fixture, "--require-built-components");
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).unbuilt_standard_apps, []);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data inspects standard app bundle icons and enforces budget before reading PNG contents", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const icon32Path = resolve(capsuleDir, "icons/icon-32.png");
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(
+      process.execPath,
+      [lint, fixture],
+      { encoding: "utf8", timeout: 5000 },
+    );
+
+    // Within-budget invalid PNG still fails PNG signature validation.
+    writeFileSync(icon32Path, Buffer.alloc(32));
+    let result = run();
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.signal, null, result.stderr);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /32px PNG signature/);
+
+    // An oversized non-PNG icon must fail on the bundle byte budget before PNG
+    // validation reads it into memory.
+    writeFileSync(icon32Path, Buffer.alloc(2 * 1024 * 1024 + 1));
+    result = run();
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.signal, null, result.stderr);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+    assert.doesNotMatch(result.stderr, /PNG signature/);
+
+    // A FIFO icon must be refused as a non-regular file before readFileSync
+    // can block on it.
+    if (process.platform !== "win32") {
+      unlinkSync(icon32Path);
+      execFileSync("mkfifo", [icon32Path]);
+      result = run();
+      assert.equal(result.error, undefined, result.error?.message);
+      assert.equal(result.signal, null, result.stderr);
+      assert.notEqual(result.status, 0, result.stderr);
+      assert.match(result.stderr, /must be a regular file/);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses incomplete component metadata and preserves valid non-standard exemptions", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = (...args) => spawnSync(process.execPath, [lint, ...args], { encoding: "utf8" });
+    const docsDir = resolve(fixture, "capsules/documents");
+    const docsManifestPath = resolve(docsDir, "capsule.json");
+    const originalDocsManifest = JSON.parse(readFileSync(docsManifestPath, "utf8"));
+    const docsWasm = resolve(docsDir, originalDocsManifest.entrypoint);
+    writeFileSync(docsWasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+
+    const incompleteCases = [
+      ["missing bus_contract", (m) => { delete m.bus_contract; }, /component bus_contract/],
+      ["missing execution", (m) => { delete m.execution; }, /component execution/],
+      ["missing runtime_abi", (m) => { delete m.runtime_abi; }, /component ABI/],
+      ["missing wit_world_sha256", (m) => { delete m.wit_world_sha256; }, /component wit_world_sha256/],
+      ["unknown bus_contract", (m) => { m.bus_contract = "elastos:bus@2.0"; }, /component bus_contract/],
+      ["wrong component type", (m) => { m.type = "microvm"; }, /component type/],
+      ["content role on component", (m) => { m.role = "content"; }, /component role/],
+      ["all component fields stripped", (m) => {
+        delete m.bus_contract;
+        delete m.execution;
+        delete m.runtime_abi;
+        delete m.wit_world_sha256;
+      }, /component execution/],
+    ];
+
+    for (const [label, mutate, expected] of incompleteCases) {
+      const mutated = clone(originalDocsManifest);
+      mutate(mutated);
+      writeFileSync(docsManifestPath, JSON.stringify(mutated, null, 2));
+      for (const extraArgs of [[], ["--require-built-components"]]) {
+        const result = run(...extraArgs, fixture);
+        assert.notEqual(result.status, 0, `${label} (${extraArgs.join(" ")}) must fail`);
+        assert.match(result.stderr, expected, `${label}: ${result.stderr}`);
+      }
+    }
+
+    // Restore valid small documents bundle, then verify valid exemptions remain allowed over 2 MiB.
+    writeFileSync(docsManifestPath, JSON.stringify(originalDocsManifest, null, 2));
+    writeFileSync(docsWasm, Buffer.alloc(16));
+
+    const shellDir = resolve(fixture, "capsules/demo-shell");
+    mkdirSync(shellDir, { recursive: true });
+    const shellManifest = clone(originalDocsManifest);
+    shellManifest.name = "demo-shell";
+    shellManifest.role = "shell";
+    shellManifest.entrypoint = "demo-shell.component.wasm";
+    delete shellManifest.icon;
+    delete shellManifest.window_policy;
+    writeFileSync(resolve(shellDir, "capsule.json"), JSON.stringify(shellManifest, null, 2));
+    writeFileSync(resolve(shellDir, shellManifest.entrypoint), Buffer.alloc(2 * 1024 * 1024 + 1));
+
+    const busV1Dir = resolve(fixture, "capsules/demo-bus-v1");
+    mkdirSync(busV1Dir, { recursive: true });
+    const busV1Manifest = clone(originalDocsManifest);
+    busV1Manifest.name = "demo-bus-v1";
+    busV1Manifest.role = "app";
+    busV1Manifest.bus_contract = "elastos:bus@v1";
+    busV1Manifest.wit_world_sha256 = createHash("sha256")
+      .update(readFileSync(resolve(root, "elastos/wit/elastos-bus-v1.wit")))
+      .digest("hex");
+    busV1Manifest.entrypoint = "demo-bus-v1.component.wasm";
+    delete busV1Manifest.icon;
+    writeFileSync(resolve(busV1Dir, "capsule.json"), JSON.stringify(busV1Manifest, null, 2));
+    writeFileSync(resolve(busV1Dir, busV1Manifest.entrypoint), Buffer.alloc(2 * 1024 * 1024 + 1));
+
+    for (const extraArgs of [[], ["--require-built-components"]]) {
+      const result = run(...extraArgs, fixture);
+      assert.equal(result.status, 0, `${extraArgs.join(" ")}: ${result.stderr}`);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a Bus contract whose wit_world_sha256 belongs to the other Bus", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = (...args) => spawnSync(process.execPath, [lint, ...args], { encoding: "utf8" });
+    const docsManifestPath = resolve(fixture, "capsules/documents/capsule.json");
+    const originalDocsManifest = JSON.parse(readFileSync(docsManifestPath, "utf8"));
+    const mutated = clone(originalDocsManifest);
+    mutated.bus_contract = "elastos:bus@v1";
+    writeFileSync(docsManifestPath, JSON.stringify(mutated, null, 2));
+    for (const extraArgs of [[], ["--require-built-components"]]) {
+      const result = run(...extraArgs, fixture);
+      assert.notEqual(result.status, 0, `${extraArgs.join(" ")} must refuse a Bus v1 contract with a Bus v2 WIT hash`);
+      assert.match(result.stderr, /wit_world_sha256/);
+      assert.match(result.stderr, /elastos:bus@v1/);
+    }
+
+    writeFileSync(docsManifestPath, JSON.stringify(originalDocsManifest, null, 2));
+    const mixed = clone(originalDocsManifest);
+    mixed.wit_world_sha256 = originalDocsManifest.wit_world_sha256.toUpperCase();
+    writeFileSync(docsManifestPath, JSON.stringify(mixed, null, 2));
+    const mixedResult = run(fixture);
+    assert.notEqual(mixedResult.status, 0, mixedResult.stderr);
+    assert.match(mixedResult.stderr, /wit_world_sha256/);
+
+    writeFileSync(docsManifestPath, JSON.stringify(originalDocsManifest, null, 2));
+    const valid = run(fixture);
+    assert.equal(valid.status, 0, valid.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data keeps SyntaxError for malformed capsule JSON", () => {
+  const fixture = dataFixture();
+  try {
+    writeFileSync(resolve(fixture, "capsules/assistant/capsule.json"), "{");
+    assert.throws(() => checkProductData(fixture), SyntaxError);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses rounded, fractional, exponent, and non-finite perf-budget numbers", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(process.execPath, [lint, fixture], { encoding: "utf8" });
+    const budgetPath = resolve(fixture, "elastos/perf-budgets.json");
+    const originalBudget = readFileSync(budgetPath, "utf8");
+    for (const payload of [
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2.9999999999999999999,"home_idle_ram_mib":250}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2.0,"home_idle_ram_mib":250}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2e0,"home_idle_ram_mib":250}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":NaN}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":Infinity}',
+    ]) {
+      writeFileSync(budgetPath, payload);
+      const result = run();
+      assert.notEqual(result.status, 0, `expected failure for ${payload}`);
+      if (payload.includes("NaN") || payload.includes("Infinity")) {
+        assert.match(result.stderr, /cannot read JSON/);
+      } else {
+        assert.match(result.stderr, /JSON numbers must be integers/);
+      }
+    }
+    writeFileSync(budgetPath, originalBudget);
+    const valid = run();
+    assert.equal(valid.status, 0, valid.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses duplicate JSON keys in perf-budgets.json and capsule.json", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(process.execPath, [lint, fixture], { encoding: "utf8" });
+    const budgetPath = resolve(fixture, "elastos/perf-budgets.json");
+    const originalBudget = readFileSync(budgetPath, "utf8");
+
+    for (const [payload, expected] of [
+      ['{"standard_app_bundle_mib":2,"standard_app_bundle_mib":64}', /duplicate JSON key "standard_app_bundle_mib"/],
+      ['{"standard_app_bundle_mib":2,"standard_app_bundle_\\u006dib":64}', /duplicate JSON key "standard_app_bundle_mib"/],
+      ['{"home_idle_ram_mib":250,"home_idle_ram_mib":500,"standard_app_bundle_mib":2}', /duplicate JSON key "home_idle_ram_mib"/],
+      ['{"nested":{"a":1,"a":2},"standard_app_bundle_mib":2}', /duplicate JSON key "a"/],
+    ]) {
+      writeFileSync(budgetPath, payload);
+      const result = run();
+      assert.notEqual(result.status, 0, `expected failure for ${payload}`);
+      assert.match(result.stderr, expected);
+    }
+
+    writeFileSync(budgetPath, originalBudget);
+    const docsManifestPath = resolve(fixture, "capsules/documents/capsule.json");
+    const originalManifest = readFileSync(docsManifestPath, "utf8");
+    const duplicatedManifest = originalManifest.replace(
+      '"bus_contract": "elastos:bus@2.0.0",',
+      '"bus_contract": "elastos:bus@2.0.0",\n  "bus_contract": "elastos:bus@v1",',
+    );
+    assert.notEqual(duplicatedManifest, originalManifest);
+    writeFileSync(docsManifestPath, duplicatedManifest);
+    const result = run();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /duplicate JSON key "bus_contract"/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 test("CLI exits unsuccessfully on a broken manifest and missing declared icon fixture", () => {
   const fixture = dataFixture();

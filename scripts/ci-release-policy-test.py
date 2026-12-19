@@ -2327,7 +2327,8 @@ class ReleasePolicyTests(unittest.TestCase):
             capsule.mkdir()
             (capsule / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
             wit = WORKFLOW.parents[2] / "elastos/wit/elastos-bus-v1.wit"
-            (capsule / "capsule.json").write_text(json.dumps({"runtime_abi": "elastos.component/v1",
+            (capsule / "capsule.json").write_text(json.dumps({"role": "app", "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
                 "bus_contract": "elastos:bus@v1", "execution": "component", "entrypoint": "fixture.component.wasm",
                 "wit_world_sha256": hashlib.sha256(wit.read_bytes()).hexdigest()}))
             cargo = root / "fake-cargo"

@@ -16,6 +16,8 @@ product_data() {
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
+  node scripts/run-node-tests.mjs scripts/check-product-data.test.mjs
+  python3 -I scripts/standard_app_bundle_budget_test.py
   python3 -I scripts/check-generic-runtime-inventory.py
   node scripts/check-elastos-bus-wit.mjs
   node scripts/check-capsule-templates.mjs

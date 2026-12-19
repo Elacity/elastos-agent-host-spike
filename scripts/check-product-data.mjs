@@ -2,7 +2,8 @@
 
 // Validate shipped data. Runtime and UI behaviour belongs in executable tests.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -101,6 +102,26 @@ export function validateCapsule(manifest, label = manifest?.name) {
     same(manifest.name, "shell", `${label}: native host name`);
     same(manifest.entrypoint, "shell", `${label}: native host entrypoint`);
     assert(manifest.microvm === undefined && manifest.bus_contract === undefined && manifest.wit_world_sha256 === undefined && !(manifest.projections?.length), `${label}: incompatible native host execution metadata`);
+  }
+  if (manifest.execution === "component"
+      || manifest.runtime_abi === "elastos.component/v1"
+      || (manifest.bus_contract !== undefined && manifest.bus_contract !== "elastos.runtime-projection/v1")
+      || manifest.wit_world_sha256 !== undefined
+      || manifest.entrypoint.endsWith(".component.wasm")) {
+    same(manifest.type, "wasm", `${label}: component type`);
+    assert(["shell", "app", "viewer", "provider"].includes(manifest.role), `${label}: component role`);
+    same(manifest.execution, "component", `${label}: component execution`);
+    same(manifest.runtime_abi, "elastos.component/v1", `${label}: component ABI`);
+    assert(
+      ["elastos:bus@v1", "elastos:bus@2.0.0"].includes(manifest.bus_contract),
+      `${label}: component bus_contract`,
+    );
+    assert(
+      typeof manifest.wit_world_sha256 === "string" && /^[0-9a-f]{64}$/.test(manifest.wit_world_sha256),
+      `${label}: component wit_world_sha256`,
+    );
+    assert(manifest.microvm === undefined, `${label}: incompatible component execution metadata`);
+    assert(manifest.entrypoint.endsWith(".component.wasm"), `${label}: component entrypoint`);
   }
   if (manifest.interfaces !== undefined) {
     const interfaces = requireList(manifest.interfaces, `${label}: interfaces`);
@@ -384,26 +405,316 @@ export function validateConnectionDisclosures(repoRoot = root) {
   assert.equal(findings.length,0,findings.join('\n'));
 }
 
-export function checkProductData(repoRoot = root) {
+const BYTES_PER_MIB = 1024 * 1024;
+const BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB;
+
+const BUS_WIT_FILES = {
+  "elastos:bus@v1": "elastos/wit/elastos-bus-v1.wit",
+  "elastos:bus@2.0.0": "elastos/wit-bus-v2/elastos-bus-v2.wit",
+};
+
+function parseJsonStrict(source, label, { integersOnly = false } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(source);
+  } catch (error) {
+    throw new SyntaxError(`${label}: cannot read JSON: ${error.message}`);
+  }
+  let index = 0;
+  const len = source.length;
+  const skipWs = () => {
+    while (index < len) {
+      const code = source.charCodeAt(index);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) index += 1;
+      else break;
+    }
+  };
+  const readString = () => {
+    const start = index;
+    index += 1;
+    while (index < len) {
+      const code = source.charCodeAt(index);
+      if (code === 0x5c) index += 2;
+      else if (code === 0x22) {
+        index += 1;
+        return JSON.parse(source.slice(start, index));
+      } else {
+        index += 1;
+      }
+    }
+    assert.fail(`${label}: unterminated JSON string`);
+  };
+  const skipPrimitive = () => {
+    const start = index;
+    while (index < len) {
+      const code = source.charCodeAt(index);
+      if (
+        code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+        || code === 0x2c || code === 0x5d || code === 0x7d
+      ) break;
+      index += 1;
+    }
+    if (!integersOnly) return;
+    const token = source.slice(start, index);
+    if (token.length > 0 && (token[0] === "-" || (token[0] >= "0" && token[0] <= "9"))) {
+      assert(
+        /^-?(0|[1-9][0-9]*)$/.test(token),
+        `${label}: JSON numbers must be integers`,
+      );
+    }
+  };
+  const frames = [];
+  const startValue = () => {
+    skipWs();
+    const ch = source[index];
+    if (ch === "{") {
+      index += 1;
+      skipWs();
+      if (source[index] === "}") {
+        index += 1;
+        return;
+      }
+      frames.push({ kind: "object", seen: new Set(), expectKey: true });
+    } else if (ch === "[") {
+      index += 1;
+      skipWs();
+      if (source[index] === "]") {
+        index += 1;
+        return;
+      }
+      frames.push({ kind: "array", first: true });
+    } else if (ch === '"') {
+      readString();
+    } else {
+      skipPrimitive();
+    }
+  };
+  startValue();
+  while (frames.length > 0) {
+    const top = frames[frames.length - 1];
+    skipWs();
+    if (top.kind === "object") {
+      if (top.expectKey) {
+        const key = readString();
+        assert(!top.seen.has(key), `${label}: duplicate JSON key ${JSON.stringify(key)}`);
+        top.seen.add(key);
+        skipWs();
+        assert.equal(source[index], ":", `${label}: expected ':' in JSON object`);
+        index += 1;
+        top.expectKey = false;
+        startValue();
+      } else if (source[index] === ",") {
+        index += 1;
+        top.expectKey = true;
+      } else {
+        assert.equal(source[index], "}", `${label}: expected '}' in JSON object`);
+        index += 1;
+        frames.pop();
+      }
+    } else if (top.first) {
+      top.first = false;
+      startValue();
+    } else if (source[index] === ",") {
+      index += 1;
+      startValue();
+    } else {
+      assert.equal(source[index], "]", `${label}: expected ']' in JSON array`);
+      index += 1;
+      frames.pop();
+    }
+  }
+  return parsed;
+}
+
+function loadStandardAppBundleBudget(repoRoot) {
+  const path = "elastos/perf-budgets.json";
+  let source;
+  try {
+    source = readFileSync(resolve(repoRoot, path), "utf8");
+  } catch (error) {
+    assert.fail(`${path}: cannot read perf-budgets.json: ${error.message}`);
+  }
+  const budgets = parseJsonStrict(source, path, { integersOnly: true });
+  assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
+  const mib = budgets.standard_app_bundle_mib;
+  assert(
+    Number.isSafeInteger(mib) && mib > 0,
+    `${path}: standard_app_bundle_mib must be a positive safe integer`,
+  );
+  const bytes = mib * BYTES_PER_MIB;
+  assert(
+    Number.isSafeInteger(bytes),
+    `${path}: standard_app_bundle_mib overflows a byte budget`,
+  );
+  assert(
+    bytes <= BUNDLE_WALK_MAX_TOTAL_BYTES,
+    `${path}: standard_app_bundle_mib (${mib} MiB) exceeds bundle walk byte budget (${BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)`,
+  );
+  return { mib, bytes };
+}
+
+function verifyComponentWitHash(repoRoot, manifest, label) {
+  if (!(
+    manifest.execution === "component"
+    || manifest.runtime_abi === "elastos.component/v1"
+    || (manifest.bus_contract !== undefined && manifest.bus_contract !== "elastos.runtime-projection/v1")
+    || manifest.wit_world_sha256 !== undefined
+    || (typeof manifest.entrypoint === "string" && manifest.entrypoint.endsWith(".component.wasm"))
+  )) {
+    return;
+  }
+  const witRel = BUS_WIT_FILES[manifest.bus_contract];
+  assert(witRel, `${label}: component bus_contract`);
+  let witBytes;
+  try {
+    witBytes = readFileSync(resolve(repoRoot, witRel));
+  } catch (error) {
+    assert.fail(`${label}: cannot read ${witRel}: ${error.message}`);
+  }
+  const expected = createHash("sha256").update(witBytes).digest("hex");
+  assert.equal(
+    manifest.wit_world_sha256,
+    expected,
+    `${label}: wit_world_sha256 ${JSON.stringify(manifest.wit_world_sha256)} does not match ${expected} for ${manifest.bus_contract}`,
+  );
+}
+
+function isBusV2StandardAppBundle(manifest) {
+  // Checked-in documents is role "viewer"; new scaffolds are role "app".
+  // Both share this Bus v2 component shape and the PERF-1 bundle budget.
+  return (manifest.role === "app" || manifest.role === "viewer")
+    && manifest.execution === "component"
+    && manifest.bus_contract === "elastos:bus@2.0.0";
+}
+
+function relativePathParts(raw, field, label, { trim = false } = {}) {
+  assert(typeof raw === "string", `${label}: standard app bundle ${field} must be a string path`);
+  const value = trim ? raw.trim() : raw;
+  assert(value.trim().length > 0, `${label}: standard app bundle ${field} must not be empty`);
+  assert(
+    !isAbsolute(value) && !win32.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.includes("\0"),
+    `${label}: standard app bundle ${field} must be a relative path`,
+  );
+  const parts = value.split(/[\\/]/);
+  assert(
+    parts.every((part) => part !== "" && part !== "." && part !== ".."),
+    `${label}: standard app bundle ${field} must not contain empty, '.' or '..' segments`,
+  );
+  return parts;
+}
+
+function inspectStandardAppBundleFile(
+  repoRoot,
+  capsuleDir,
+  relative,
+  field,
+  { allowMissingLeaf = false, trim = false } = {},
+) {
+  const capsuleRoot = realpathSync(resolve(repoRoot, capsuleDir));
+  const parts = relativePathParts(relative, field, capsuleDir, { trim });
+  let cursor = capsuleRoot;
+  let leafStat = null;
+  for (let index = 0; index < parts.length; index += 1) {
+    cursor = resolve(cursor, parts[index]);
+    const isLeaf = index === parts.length - 1;
+    let stat;
+    try {
+      stat = lstatSync(cursor);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        if (allowMissingLeaf && isLeaf) return null;
+        assert.fail(`${capsuleDir}: missing standard app bundle file ${relative}`);
+      }
+      assert.fail(`${capsuleDir}: cannot stat ${relative}: ${error.message}`);
+    }
+    assert(!stat.isSymbolicLink(), `${capsuleDir}: standard app bundle file ${relative} must not be a symlink`);
+    if (isLeaf) {
+      assert(stat.isFile(), `${capsuleDir}: standard app bundle file ${relative} must be a regular file`);
+      leafStat = stat;
+    } else {
+      assert(stat.isDirectory(), `${capsuleDir}: standard app bundle path ${relative} has a non-directory parent`);
+    }
+  }
+  assert(
+    realpathSync(cursor).startsWith(capsuleRoot + sep),
+    `${capsuleDir}: standard app bundle file ${relative} must stay in its capsule`,
+  );
+  return leafStat;
+}
+
+function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
+  let total = inspectStandardAppBundleFile(repoRoot, capsuleDir, "capsule.json", "manifest").size;
+  if (entryStat !== null) {
+    total += entryStat.size;
+  }
+  let iconRoot = null;
+  if (manifest.icon !== undefined) {
+    const iconParts = relativePathParts(manifest.icon, "icon", capsuleDir, { trim: true });
+    const iconDir = iconParts.join("/");
+    for (const size of [32, 64, 128, 256]) {
+      total += inspectStandardAppBundleFile(
+        repoRoot,
+        capsuleDir,
+        `${iconDir}/icon-${size}.png`,
+        "icon",
+      ).size;
+    }
+    iconRoot = resolve(realpathSync(resolve(repoRoot, capsuleDir)), ...iconParts);
+  }
+  return { total, iconRoot };
+}
+
+export function checkProductData(repoRoot = root, { requireBuiltComponents = false } = {}) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
-  const json = (path) => JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  const json = (path) => parseJsonStrict(readFileSync(resolve(repoRoot, path), "utf8"), path);
+  const budget = loadStandardAppBundleBudget(repoRoot);
   const manifests = {};
   const manifestPaths = [];
+  const unbuiltStandardApps = [];
   for (const base of ["capsules", "elastos/capsules"]) {
     for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
       const path = `${base}/${name}/capsule.json`;
       if (!existsSync(resolve(repoRoot, path))) continue;
       const manifest = json(path);
       validateCapsule(manifest, path);
+      verifyComponentWitHash(repoRoot, manifest, path);
       assert(!manifests[manifest.name], `${path}: duplicate capsule name`);
       manifests[manifest.name] = manifest;
       manifestPaths.push(path);
       if (manifest.execution === "web-projection") assert(existsSync(resolve(repoRoot, dirname(path), manifest.entrypoint)), `${path}: missing entrypoint`);
+      let verifiedIconRoot = null;
+      if (isBusV2StandardAppBundle(manifest)) {
+        const capsuleDir = dirname(path);
+        // Inspect declared bundle files (regular-file/no-symlink checks) and
+        // enforce the byte budget before PNG validation reads icon contents, so
+        // a FIFO cannot block and an oversized icon cannot exhaust memory.
+        // Checked-in trees omit gitignored *.wasm; pass --require-built-components
+        // for acceptance after building. Even without a built leaf, missing parent
+        // directories, symlinks, and available manifest/icon bytes are enforced.
+        const entryStat = inspectStandardAppBundleFile(
+          repoRoot,
+          capsuleDir,
+          manifest.entrypoint,
+          "entrypoint",
+          { allowMissingLeaf: !requireBuiltComponents },
+        );
+        if (entryStat === null) unbuiltStandardApps.push(manifest.name);
+        const { total, iconRoot } = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
+        verifiedIconRoot = iconRoot;
+        assert(
+          Number.isSafeInteger(total),
+          `${path}: standard app bundle size overflows byte accounting`,
+        );
+        assert(
+          total <= budget.bytes,
+          `${path}: standard app bundle is ${total} bytes; the limit is ${budget.bytes} bytes (${budget.mib} MiB)`,
+        );
+      }
       if (manifest.icon !== undefined) {
         present(manifest.icon, `${path}: icon path`);
         const capsuleRoot = realpathSync(resolve(repoRoot, dirname(path)));
-        const iconRoot = resolve(capsuleRoot, manifest.icon);
+        const iconRoot = verifiedIconRoot ?? resolve(capsuleRoot, manifest.icon);
         assert(iconRoot.startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
         for (const size of [32, 64, 128, 256]) {
           const icon = resolve(iconRoot, `icon-${size}.png`);
@@ -436,12 +747,35 @@ export function checkProductData(repoRoot = root) {
     same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `Home PWA ${size}px PNG signature`);
     same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `Home PWA ${size}px dimensions`);
   }
-  return { capsules: manifestPaths.length, profiles: Object.keys(components.profiles).length, method_contracts: methodContracts.length };
+  return {
+    capsules: manifestPaths.length,
+    profiles: Object.keys(components.profiles).length,
+    method_contracts: methodContracts.length,
+    unbuilt_standard_apps: unbuiltStandardApps,
+  };
+}
+
+function parseCliArgs(argv) {
+  let repoRoot;
+  let requireBuiltComponents = false;
+  for (const arg of argv) {
+    if (arg === "--require-built-components") {
+      requireBuiltComponents = true;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option: ${arg}`);
+    } else if (repoRoot === undefined) {
+      repoRoot = arg;
+    } else {
+      throw new Error(`unexpected argument: ${arg}`);
+    }
+  }
+  return { repoRoot, requireBuiltComponents };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    console.log(JSON.stringify({ ok: true, ...checkProductData(process.argv[2]) }));
+    const { repoRoot, requireBuiltComponents } = parseCliArgs(process.argv.slice(2));
+    console.log(JSON.stringify({ ok: true, ...checkProductData(repoRoot, { requireBuiltComponents }) }));
   } catch (error) {
     console.error(`[product-data] ${error.message}`);
     process.exitCode = 1;

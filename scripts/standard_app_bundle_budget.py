@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Refuse Bus v2 app/viewer capsule bundles over the PERF-1 standard_app_bundle_mib budget."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+
+
+BYTES_PER_MIB = 1024 * 1024
+BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB
+MAX_U64 = (1 << 64) - 1
+VALID_ROLES = ("shell", "app", "viewer", "provider", "content")
+VALID_COMPONENT_ROLES = ("shell", "app", "viewer", "provider")
+VALID_BUS_CONTRACTS = ("elastos:bus@v1", "elastos:bus@2.0.0")
+PROJECTION_CONTRACT = "elastos.runtime-projection/v1"
+VALID_EXECUTIONS = (
+    "web-projection",
+    "component",
+    "native-provider",
+    "native-host",
+    "microvm",
+    "data",
+)
+VALID_RUNTIME_ABIS = (
+    PROJECTION_CONTRACT,
+    "elastos.component/v1",
+    "elastos.provider-stdio/v1",
+    "elastos.carrier-library/v1",
+    "native-host",
+    "microvm-linux",
+    "data",
+)
+BUS_WIT_FILES = {
+    "elastos:bus@v1": ("elastos", "wit", "elastos-bus-v1.wit"),
+    "elastos:bus@2.0.0": ("elastos", "wit-bus-v2", "elastos-bus-v2.wit"),
+}
+
+
+def parse_json_object_strict(text: str, label: str) -> dict:
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise SystemExit(f"{label}: duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    def reject_constants(name: str) -> object:
+        raise SystemExit(f"{label}: invalid JSON constant {name}")
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_constants,
+        )
+    except json.JSONDecodeError as err:
+        raise SystemExit(f"{label}: cannot parse JSON: {err}") from err
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"{label}: must be a JSON object")
+    return parsed
+
+
+def reject_non_integer_numbers(value: object, label: str) -> None:
+    if isinstance(value, dict):
+        for nested in value.values():
+            reject_non_integer_numbers(nested, label)
+        return
+    if isinstance(value, list):
+        for nested in value:
+            reject_non_integer_numbers(nested, label)
+        return
+    if type(value) is float:
+        raise SystemExit(f"{label}: JSON numbers must be integers")
+
+
+def load_budget(root: pathlib.Path) -> tuple[int, int]:
+    path = root / "elastos" / "perf-budgets.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        raise SystemExit(f"{path}: cannot read perf-budgets.json: {err}") from err
+    budgets = parse_json_object_strict(text, str(path))
+    reject_non_integer_numbers(budgets, str(path))
+    mib = budgets.get("standard_app_bundle_mib")
+    if type(mib) is not int or mib <= 0:
+        raise SystemExit(f"{path}: standard_app_bundle_mib must be a positive integer")
+    if mib > MAX_U64 // BYTES_PER_MIB:
+        raise SystemExit(f"{path}: standard_app_bundle_mib overflows a byte budget")
+    bytes_limit = mib * BYTES_PER_MIB
+    if bytes_limit > BUNDLE_WALK_MAX_TOTAL_BYTES:
+        raise SystemExit(
+            f"{path}: standard_app_bundle_mib ({mib} MiB) exceeds bundle walk byte budget "
+            f"({BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)"
+        )
+    return mib, bytes_limit
+
+
+def validate_manifest_metadata(manifest: dict, label: str) -> None:
+    role = manifest.get("role")
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise SystemExit(f"{label}: unknown or missing capsule role {role!r}")
+
+    execution = manifest.get("execution")
+    if execution is not None and (
+        not isinstance(execution, str) or execution not in VALID_EXECUTIONS
+    ):
+        raise SystemExit(f"{label}: unknown capsule execution {execution!r}")
+
+    runtime_abi = manifest.get("runtime_abi")
+    if runtime_abi is not None and (
+        not isinstance(runtime_abi, str) or runtime_abi not in VALID_RUNTIME_ABIS
+    ):
+        raise SystemExit(f"{label}: unknown capsule runtime_abi {runtime_abi!r}")
+
+    bus_contract = manifest.get("bus_contract")
+    if bus_contract is not None and (
+        not isinstance(bus_contract, str)
+        or bus_contract not in (*VALID_BUS_CONTRACTS, PROJECTION_CONTRACT)
+    ):
+        raise SystemExit(f"{label}: unknown capsule bus_contract {bus_contract!r}")
+
+    wit_world_sha256 = manifest.get("wit_world_sha256")
+    entrypoint = manifest.get("entrypoint")
+    is_projection = (
+        manifest.get("type") == "web-projection"
+        or execution == "web-projection"
+        or runtime_abi == PROJECTION_CONTRACT
+        or bus_contract == PROJECTION_CONTRACT
+    )
+    is_component_like = (
+        execution == "component"
+        or runtime_abi == "elastos.component/v1"
+        or (bus_contract is not None and not is_projection)
+        or wit_world_sha256 is not None
+        or (isinstance(entrypoint, str) and entrypoint.endswith(".component.wasm"))
+    )
+    if is_component_like:
+        if manifest.get("type") != "wasm":
+            raise SystemExit(f"{label}: component capsule must declare type='wasm'")
+        if role not in VALID_COMPONENT_ROLES:
+            raise SystemExit(f"{label}: component capsule role {role!r} is not allowed")
+        if execution != "component":
+            raise SystemExit(f"{label}: component capsule must declare execution='component'")
+        if runtime_abi != "elastos.component/v1":
+            raise SystemExit(
+                f"{label}: component capsule must declare runtime_abi='elastos.component/v1'"
+            )
+        if bus_contract not in VALID_BUS_CONTRACTS:
+            raise SystemExit(
+                f"{label}: component capsule must declare bus_contract in {VALID_BUS_CONTRACTS!r}"
+            )
+        if (
+            not isinstance(wit_world_sha256, str)
+            or len(wit_world_sha256) != 64
+            or not all(ch in "0123456789abcdef" for ch in wit_world_sha256)
+        ):
+            raise SystemExit(
+                f"{label}: component capsule must declare a 64-character lowercase hex wit_world_sha256"
+            )
+        if manifest.get("microvm") is not None:
+            raise SystemExit(f"{label}: component capsule cannot declare microvm metadata")
+        if not isinstance(entrypoint, str) or not entrypoint.endswith(".component.wasm"):
+            raise SystemExit(
+                f"{label}: component capsule must declare a .component.wasm entrypoint"
+            )
+
+
+def verify_component_wit_hash(manifest: dict, root: pathlib.Path, label: str) -> None:
+    bus_contract = manifest.get("bus_contract")
+    wit_world_sha256 = manifest.get("wit_world_sha256")
+    entrypoint = manifest.get("entrypoint")
+    is_component_like = (
+        manifest.get("execution") == "component"
+        or manifest.get("runtime_abi") == "elastos.component/v1"
+        or (bus_contract is not None and bus_contract != PROJECTION_CONTRACT)
+        or wit_world_sha256 is not None
+        or (isinstance(entrypoint, str) and entrypoint.endswith(".component.wasm"))
+    )
+    if not is_component_like:
+        return
+    wit_parts = BUS_WIT_FILES.get(bus_contract) if isinstance(bus_contract, str) else None
+    if wit_parts is None:
+        raise SystemExit(f"{label}: component capsule must declare bus_contract in {VALID_BUS_CONTRACTS!r}")
+    wit_path = root.joinpath(*wit_parts)
+    try:
+        wit_bytes = wit_path.read_bytes()
+    except OSError as err:
+        raise SystemExit(f"{label}: cannot read {wit_path}: {err}") from err
+    expected = hashlib.sha256(wit_bytes).hexdigest()
+    if wit_world_sha256 != expected:
+        raise SystemExit(
+            f"{label}: wit_world_sha256 {wit_world_sha256!r} does not match {expected} for {bus_contract}"
+        )
+
+
+def is_standard_app_bundle(manifest: dict) -> bool:
+    return (
+        manifest.get("role") in ("app", "viewer")
+        and manifest.get("execution") == "component"
+        and manifest.get("bus_contract") == "elastos:bus@2.0.0"
+    )
+
+
+def safe_relative_parts(
+    raw: object, field_name: str, label: str, *, trim: bool = False
+) -> list[str]:
+    if not isinstance(raw, str):
+        raise SystemExit(f"{label}: standard app bundle {field_name} must be a string path")
+    value = raw.strip() if trim else raw
+    if not value or not value.strip():
+        raise SystemExit(f"{label}: standard app bundle {field_name} must not be empty")
+    if "\0" in value:
+        raise SystemExit(f"{label}: standard app bundle {field_name} contains a NUL byte")
+    if (
+        value.startswith("/")
+        or value.startswith("\\")
+        or (len(value) >= 2 and value[1] == ":" and value[0].isalpha())
+    ):
+        raise SystemExit(f"{label}: standard app bundle {field_name} must be a relative path")
+    parts = value.replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SystemExit(
+            f"{label}: standard app bundle {field_name} must not contain empty, '.' or '..' segments"
+        )
+    return parts
+
+
+def relative_parts_under(
+    path: pathlib.Path, confine_root: pathlib.Path, label: str
+) -> list[str]:
+    if ".." in path.parts:
+        try:
+            rel_direct = path.relative_to(confine_root)
+        except ValueError as err:
+            raise SystemExit(
+                f"{label}: standard app bundle file {path.name} must stay in its capsule"
+            ) from err
+        if ".." in rel_direct.parts:
+            raise SystemExit(
+                f"{label}: standard app bundle file {path.name} must stay in its capsule"
+            )
+        return safe_relative_parts(rel_direct.as_posix(), "entrypoint", label)
+    root_abs = pathlib.Path(os.path.abspath(confine_root))
+    root_resolved = confine_root.resolve()
+    path_abs = pathlib.Path(os.path.abspath(path))
+    rel: pathlib.Path | None = None
+    for base in (root_abs, root_resolved):
+        try:
+            rel = path_abs.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None:
+        raise SystemExit(
+            f"{label}: standard app bundle file {path.name} must stay in its capsule"
+        )
+    return safe_relative_parts(rel.as_posix(), "entrypoint", label)
+
+
+def regular_file_size_parts(
+    confine_root: pathlib.Path, parts: list[str], label: str
+) -> int:
+    root = confine_root.resolve()
+    cursor = root
+    rel_display = "/".join(parts)
+    meta = None
+    for index, part in enumerate(parts):
+        cursor = cursor / part
+        is_leaf = index == len(parts) - 1
+        try:
+            meta = cursor.lstat()
+        except FileNotFoundError as err:
+            raise SystemExit(
+                f"{label}: missing standard app bundle file {rel_display}"
+            ) from err
+        except OSError as err:
+            raise SystemExit(
+                f"{label}: cannot inspect standard app bundle file {rel_display}: {err}"
+            ) from err
+        if stat.S_ISLNK(meta.st_mode):
+            raise SystemExit(
+                f"{label}: standard app bundle file {rel_display} must not be a symlink"
+            )
+        if is_leaf:
+            if not stat.S_ISREG(meta.st_mode):
+                raise SystemExit(
+                    f"{label}: standard app bundle file {rel_display} must be a regular file"
+                )
+        elif not stat.S_ISDIR(meta.st_mode):
+            raise SystemExit(
+                f"{label}: standard app bundle path {rel_display} has a non-directory parent"
+            )
+    resolved = cursor.resolve()
+    if resolved != root and not str(resolved).startswith(str(root) + os.sep):
+        raise SystemExit(
+            f"{label}: standard app bundle file {rel_display} must stay in its capsule"
+        )
+    assert meta is not None
+    return meta.st_size
+
+
+def bundle_total(
+    capsule_dir: pathlib.Path,
+    manifest: dict,
+    entrypoint: pathlib.Path | None = None,
+    out_dir: pathlib.Path | None = None,
+) -> int:
+    label = str(capsule_dir.resolve())
+    total = regular_file_size_parts(capsule_dir, ["capsule.json"], label)
+    entry_root = out_dir if out_dir is not None else capsule_dir
+    if entrypoint is not None:
+        entry_parts = relative_parts_under(entrypoint, entry_root, label)
+    else:
+        entry_parts = safe_relative_parts(manifest.get("entrypoint"), "entrypoint", label)
+    total += regular_file_size_parts(entry_root, entry_parts, label)
+    icon = manifest.get("icon")
+    if icon is not None:
+        icon_parts = safe_relative_parts(icon, "icon", label, trim=True)
+        for size in (32, 64, 128, 256):
+            total += regular_file_size_parts(
+                capsule_dir, [*icon_parts, f"icon-{size}.png"], label
+            )
+    return total
+
+
+def check_capsule(
+    capsule_dir: pathlib.Path,
+    root: pathlib.Path,
+    entrypoint: pathlib.Path | None = None,
+    out_dir: pathlib.Path | None = None,
+) -> None:
+    manifest_path = capsule_dir / "capsule.json"
+    label = str(capsule_dir.resolve())
+    regular_file_size_parts(capsule_dir, ["capsule.json"], label)
+    try:
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        raise SystemExit(f"{manifest_path}: cannot read capsule.json: {err}") from err
+    manifest = parse_json_object_strict(manifest_text, str(manifest_path))
+    validate_manifest_metadata(manifest, str(manifest_path))
+    verify_component_wit_hash(manifest, root, str(manifest_path))
+    if not is_standard_app_bundle(manifest):
+        return
+    mib, limit = load_budget(root)
+    total = bundle_total(capsule_dir, manifest, entrypoint, out_dir)
+    if total > limit:
+        raise SystemExit(
+            f"{manifest_path}: standard app bundle is {total} bytes; "
+            f"the limit is {limit} bytes ({mib} MiB)"
+        )
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in (3, 4, 5):
+        raise SystemExit(
+            "usage: standard_app_bundle_budget.py <capsule-dir> <repo-root> "
+            "[entrypoint [out-dir]]"
+        )
+    capsule_dir = pathlib.Path(argv[1])
+    root = pathlib.Path(argv[2])
+    entrypoint = pathlib.Path(argv[3]) if len(argv) >= 4 else None
+    out_dir = pathlib.Path(argv[4]) if len(argv) == 5 else None
+    check_capsule(capsule_dir, root, entrypoint, out_dir)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
