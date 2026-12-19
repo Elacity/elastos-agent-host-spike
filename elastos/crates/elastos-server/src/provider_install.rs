@@ -2858,7 +2858,7 @@ mod startup_wiring_tests {
             !micro[setup..shutdown].contains("return "),
             "microvm serve returns before it shuts approved providers down"
         );
-        let web = source_fn(include_str!("main.rs"), "async fn serve_web_capsule");
+        let web = source_fn(include_str!("main.rs"), "async fn serve_web_capsule(");
         let setup = web
             .find("setup_server_infrastructure")
             .expect("web capsule starts providers");
