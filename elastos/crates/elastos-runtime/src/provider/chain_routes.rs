@@ -17,6 +17,7 @@ fn normalized(url: &str) -> &str {
 // Runtime replacements survive issuer refreshes and shadow both pins and operator URLs.
 #[derive(Clone, Default)]
 pub(super) struct ChainRouteState {
+    pub(super) refused: bool,
     full: bool,
     replaced: BTreeMap<String, (String, String)>,
     overrides: BTreeMap<&'static str, String>,

@@ -18,6 +18,7 @@ use base64::Engine as _;
 use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
 
 pub const STAGED_CONTENT_PUBLISH_OP: &str = "runtime_publish_staged_content";
+pub(super) const CHAIN_ROUTES_REFUSED: &str = "www_chain_routes_refused";
 
 fn private_storage_operation(op: &str) -> bool {
     matches!(
@@ -1239,7 +1240,7 @@ impl ProviderRegistry {
                 key
             )));
         }
-        self.unregister_provider_target(&key).await
+        self.unregister_provider_target(&key, None).await
     }
 
     /// Unregister and settle a Runtime-only provider target.
@@ -1254,10 +1255,14 @@ impl ProviderRegistry {
                 key
             )));
         }
-        self.unregister_provider_target(&key).await
+        self.unregister_provider_target(&key, None).await
     }
 
-    async fn unregister_provider_target(&self, name: &str) -> Result<(), ProviderError> {
+    async fn unregister_provider_target(
+        &self,
+        name: &str,
+        expected: Option<&Arc<dyn Provider>>,
+    ) -> Result<(), ProviderError> {
         let key = name.to_lowercase();
         let _model_slot = if key == "model" {
             Some(self.model_slot.write().await)
@@ -1269,6 +1274,13 @@ impl ProviderRegistry {
             let Some(entry) = sub_providers.get_mut(&key) else {
                 return Ok(());
             };
+            // A late refresh can retire only the registration that took its Init.
+            if let Some(expected) = expected {
+                if !matches!(entry, SubProviderRegistration::Ready { provider, .. } if Arc::ptr_eq(provider, expected))
+                {
+                    return Ok(());
+                }
+            }
             match entry {
                 SubProviderRegistration::Ready {
                     provider,
@@ -1667,7 +1679,13 @@ impl ProviderRegistry {
         let response =
             tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, provider.send_raw(&request))
                 .await
-                .map_err(|_| ProviderError::Provider("chain configuration timed out".into()))??;
+                .map_err(|_| ProviderError::Provider("chain configuration timed out".into()))?;
+        if matches!(&response, Err(ProviderError::Provider(code)) if code == CHAIN_ROUTES_REFUSED) {
+            let _ = self
+                .unregister_provider_target("chain", Some(&provider))
+                .await;
+        }
+        let response = response?;
         if response["status"] != "ok" {
             return Err(ProviderError::Provider(format!(
                 "chain configuration refused: {}",
@@ -4495,6 +4513,24 @@ mod tests {
             matches!(&refused, Err(ProviderError::Provider(detail)) if detail.contains("invalid_config")),
             "{refused:?}"
         );
+        assert!(registry.get_sub_provider("chain").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn chain_late_refusal_preserves_the_replacement() {
+        let registry = ProviderRegistry::new();
+        let old: Arc<dyn Provider> = Arc::new(MockProvider::new());
+        let replacement = Arc::new(PrivateIpfsMock::default());
+        registry
+            .register_sub_provider("chain", replacement.clone())
+            .await
+            .unwrap();
+        registry
+            .unregister_provider_target("chain", Some(&old))
+            .await
+            .unwrap();
+        assert!(!replacement.stopped.load(Ordering::Acquire));
+        assert!(registry.get_sub_provider("chain").await.is_some());
     }
 
     #[tokio::test]

@@ -2909,9 +2909,12 @@ impl ProviderBridge {
             // Serialize first so the op can be named in the trace even when
             // the request is an untyped JSON value.
             let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let request: serde_json::Value =
+            drop(request);
+            let mut parsed: serde_json::Value =
                 serde_json::from_str(&json).map_err(BridgeError::Serde)?;
-            let op = request["op"].as_str().unwrap_or("?").to_owned();
+            let op = parsed["op"].as_str().unwrap_or("?").to_owned();
+            let config = (routes.is_some() && op == "init").then(|| parsed["config"].take());
+            drop(parsed);
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
             // rounds legitimately run long) and holds this bridge's I/O
@@ -2978,6 +2981,14 @@ impl ProviderBridge {
                 );
             }
             let result: Result<String, BridgeError> = async {
+                let refused = || BridgeError::Refused(super::registry::CHAIN_ROUTES_REFUSED.into());
+                // Lock order: pipe, then route state. Release the latter before any await.
+                // Check here so requests already queued behind a refused Init also stop.
+                if op != "shutdown" && routes.as_ref().is_some_and(|state| {
+                    state.lock().unwrap_or_else(|p| p.into_inner()).refused
+                }) {
+                    return Err(refused());
+                }
                 let dispatch_guard = match fence {
                     Some(fence) => Some(fence.enter().await.map_err(BridgeError::DispatchRefused)?),
                     None => None,
@@ -3012,15 +3023,14 @@ impl ProviderBridge {
                 if n == 0 {
                     return Err(BridgeError::ProcessExited);
                 }
-                if let (Some(routes), "init") = (routes, op.as_str()) {
-                    let config = &request["config"];
+                if let (Some(routes), Some(config)) = (routes, config.as_ref()) {
                     let extra = config.get("extra").unwrap_or(config);
                     let reply = serde_json::from_str(&line).map_err(BridgeError::Serde)?;
-                    routes
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .accept(config, &extra["operator_settings"], &reply)
-                        .ok_or_else(|| BridgeError::Refused("www_chain_routes_refused".into()))?;
+                    let mut routes = routes.lock().unwrap_or_else(|p| p.into_inner());
+                    if routes.accept(config, &extra["operator_settings"], &reply).is_none() {
+                        routes.refused = true;
+                        return Err(refused());
+                    }
                 }
                 Ok(line)
             }
@@ -3575,6 +3585,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_chain_request_is_released_before_dispatch() {
+        #[derive(Serialize)]
+        struct Write {
+            op: &'static str,
+            #[serde(skip)]
+            _owner: Arc<()>,
+        }
+        let request = Write {
+            op: "write",
+            _owner: Arc::new(()),
+        };
+        let owner = Arc::downgrade(&request._owner);
+        let fence = super::super::dispatch::DispatchFence::new(move || {
+            assert!(owner.upgrade().is_none());
+            Ok(())
+        });
+        let bridge = reply_bridge(&json!({"status":"ok"}));
+        bridge
+            .send_json_line(request, None, Some(fence))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn non_chain_init_keeps_its_own_networks_and_routes() {
         let data = json!({"provider":"chain","routes":{"Local: Home":"🌍"}});
         let reply = json!({"status":"ok","data":data});
@@ -3650,6 +3684,38 @@ mod tests {
     init_case!(chain_init_routes_reject_old_pin, ESC, "https://api.elastos.io/esc", b =>
         b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
     const BASE: &str = "https://base.example.test";
+    #[tokio::test]
+    async fn chain_refused_refresh_blocks_the_pipe_until_shutdown() {
+        let (bridge, child) = route_bridge("base-mainnet", BASE);
+        let init = |url| json!({"op":"init","config":{"operator_settings":{"BASE_RPC_URL":url}}});
+        assert_eq!(bridge.send_raw(&init(BASE)).await.unwrap()["status"], "ok");
+        for request in [init(OUTSIDE), init(BASE), json!({"op":"balance"})] {
+            let result = bridge.send_raw(&request).await;
+            assert!(matches!(result, Err(BridgeError::Refused(s)) if s == ERROR));
+        }
+        let typed = bridge.accept_following_init(Default::default()).await;
+        assert!(matches!(typed, Err(BridgeError::Refused(s)) if s == ERROR));
+        bridge.shutdown().await.unwrap();
+        assert_eq!(child.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chain_refused_refresh_retires_the_registered_provider() {
+        let (bridge, child) = route_bridge(ESC, OUTSIDE);
+        let registry = super::super::ProviderRegistry::new();
+        let chain = CapsuleProvider::with_scheme(Arc::new(bridge), "chain");
+        registry
+            .register_sub_provider("chain", Arc::new(chain))
+            .await
+            .unwrap();
+        let result = registry
+            .refresh_chain_configuration(&Default::default())
+            .await;
+        assert!(matches!(result, Err(ProviderError::Provider(s)) if s == ERROR));
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        assert_eq!(child.await.unwrap().len(), 1);
+    }
+
     init_case!(chain_flat_init_routes_use_operator_settings, "base-mainnet", BASE, b =>
         b.send_raw(&json!({"op":"init","config":{"operator_settings":{"BASE_RPC_URL":BASE}}})), Ok(r) if r["status"] == "ok");
 
