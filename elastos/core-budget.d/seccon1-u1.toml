@@ -1,0 +1,2 @@
+delta = 31
+reason = "SEC-CON-1 unit 1 hardens confined engine and model-provider processes with chdir to / and RLIMIT_CORE 0 (Linux pre-exec and macOS watcher payload)"
