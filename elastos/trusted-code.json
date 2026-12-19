@@ -120,6 +120,7 @@
     "elastos/crates/elastos-server/src/api/routes.rs",
     "elastos/crates/elastos-server/src/api/browser_capsules.rs",
     "elastos/crates/elastos-server/src/api/gateway_model_service.rs",
+    "elastos/crates/elastos-server/src/carrier_www.rs",
     "elastos/crates/elastos-server/src/api/model_provider_egress.rs",
     "elastos/crates/elastos-server/src/api/model_provider_egress_decision.rs",
     "elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs",
