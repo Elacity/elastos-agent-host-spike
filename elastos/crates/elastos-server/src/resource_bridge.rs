@@ -5006,7 +5006,7 @@ pub async fn handle_remote_request_with_audit_dir(
             } else if dispatch.scheme == "assistant" {
                 Some(resource_error_response(
                     "principal_context_required",
-                    "Open Assistant on the Runtime that stores your workspace.",
+                    "Open Assistant on the Home that stores your workspace.",
                 ))
             } else if dispatch.scheme == "model" && dispatch.operation != "offers_list" {
                 // The HTTP route refuses runs too, as plain text; answer here

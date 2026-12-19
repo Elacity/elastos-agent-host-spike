@@ -841,7 +841,8 @@ fn declared_versus_mapped_open() {
     // connect, get_ticket, and remember_peer are crate-private and unmapped.
     // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
     // with their schemes; `object/download_owned_copy` is new and mapped-only.
-    assert_eq!(mapped_only.len(), 45);
+    // The local Assistant bridge owns get and put without a provider manifest.
+    assert_eq!(mapped_only.len(), 47);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -876,7 +877,8 @@ fn file_operations_first() {
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
     // operations.
     assert_eq!(file.len(), 62);
-    assert_eq!(all.len() - file.len(), 94);
+    // Assistant get and put operate on the caller's workspace, outside WebSpace.
+    assert_eq!(all.len() - file.len(), 96);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -890,7 +892,8 @@ fn third_party_operation_open() {
     let first_party = manifests();
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
-    let internal = ["launch", "content", "inspect", "peer"];
+    let internal = ["assistant", "launch", "content", "inspect", "peer"];
+    assert!(!first_party.contains_key("assistant"));
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1129,10 +1132,11 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Today's 16. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
-/// `rights` 4 shared the nine-operation `read_only_provider_action` helper
-/// with smaller builders; v2.0.2 retired those four schemes from both the
-/// action map and the builder, so those 24 pairs are gone.) `did` 6
+/// Of the 18 pairs, `assistant/get` and `assistant/put` use the local workspace
+/// bridge directly. The generic builder cannot dispatch either operation.
+/// Retiring `drm` (7), `key` (7), `decrypt` (6) and `rights` (4) previously
+/// reduced the gap from 40 to 16. Those schemes shared the nine-operation
+/// `read_only_provider_action` helper with smaller builders. `did` 6
 /// are operations in `execute_op_required_action` that `did_resource` does
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
@@ -1165,6 +1169,7 @@ fn mapped_but_not_dispatchable_today() {
         );
     }
     let expected: BTreeMap<String, BTreeSet<String>> = [
+        ("assistant", ["get", "put"].as_slice()),
         ("browser-engine", ["readiness"].as_slice()),
         (
             "did",
@@ -1194,7 +1199,7 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 156);
-    assert_eq!(total, 16);
+    assert_eq!(pairs(&table).len(), 158);
+    assert_eq!(total, 18);
     assert_eq!(gap, expected);
 }

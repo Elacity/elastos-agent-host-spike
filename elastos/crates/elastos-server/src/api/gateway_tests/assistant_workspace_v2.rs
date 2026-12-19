@@ -460,6 +460,10 @@ mod component {
             .await
             .unwrap();
             assert_eq!(reply["response"]["code"], "principal_context_required");
+            assert_eq!(
+                reply["response"]["message"],
+                "Open Assistant on the Home that stores your workspace."
+            );
         }
         assert!(!fixture.location(NEW_OBJECT).1.exists());
     }

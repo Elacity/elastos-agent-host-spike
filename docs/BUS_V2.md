@@ -87,6 +87,8 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
+| mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
 | mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
