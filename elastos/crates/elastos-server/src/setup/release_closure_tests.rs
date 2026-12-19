@@ -3992,15 +3992,27 @@ pub(crate) fn install_browser_admission_fixture(
 ) {
     let (home, admission, _) =
         signed_closure_fixture(&[(name.to_owned(), archive.clone())], &[], &[]);
+    let row = place_signed_route_fixture(&home.data, &admission, name, &archive);
+    (home, row)
+}
+
+// Use the signed archive and its receipts directly. The normal installer
+// checks dependencies itself, before the route under test gets to run.
+fn place_signed_route_fixture(
+    data: &Path,
+    admission: &crate::capsule_record::Admission,
+    name: &str,
+    archive: &[u8],
+) -> crate::capsule_record::AdmittedRow {
     let pins = admission.pins.as_ref().unwrap();
     let row = pins.resolve(name, false).unwrap();
-    let (_temp, folder) = crate::release_closure::unpack(&archive, &row).unwrap();
+    let (_temp, folder) = crate::release_closure::unpack(archive, &row).unwrap();
     write_recorded_receipts(&row, &folder, Some(pins)).unwrap();
-    let destination = home.data.join(row.info().install_path.as_ref().unwrap());
+    let destination = data.join(row.info().install_path.as_ref().unwrap());
     atomic_copy_dir(&folder, &destination).unwrap();
-    let path = crate::release_closure::archive_path(&home.data, &row).unwrap();
-    atomic_write_file(&path, &archive).unwrap();
-    (home, row)
+    let path = crate::release_closure::archive_path(data, &row).unwrap();
+    atomic_write_file(&path, archive).unwrap();
+    row
 }
 
 async fn cached_browser(data: &Path) {
@@ -4469,6 +4481,13 @@ pub(crate) async fn install_row(
 /// the content capsule.
 #[cfg(unix)]
 pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::tests::Fixture {
+    signed_gba_home(|_| None).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn signed_gba_home(
+    viewer_pin: impl FnOnce(String) -> Option<String>,
+) -> crate::installed_release::tests::Fixture {
     let provider = pack_manifest(
         &closure_manifest("object-provider", &[]),
         &[("payload.bin", b"object-provider")],
@@ -4485,7 +4504,7 @@ pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::t
         "requires": [{"name": "object-provider", "kind": "capsule"}]
     });
     let viewer_archive = pack_manifest(&viewer, &[("index.html", b"<!doctype html>")]);
-    let content = serde_json::json!({
+    let mut content = serde_json::json!({
         "schema": "elastos.capsule/v1",
         "name": "gba-nonogram",
         "version": "0.1.0",
@@ -4497,6 +4516,11 @@ pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::t
         "entrypoint": "nonogram.gba",
         "viewer": "gba-emulator"
     });
+    if let Some(cid) = viewer_pin(bundle_cid_of(&viewer_archive)) {
+        content["requires"] = serde_json::json!([{
+            "name": "gba-emulator", "kind": "capsule", "cid": cid
+        }]);
+    }
     let content_archive = pack_manifest(&content, &[("nonogram.gba", b"rom")]);
     let (home, admission, _) = signed_closure_fixture(
         &[
@@ -4509,7 +4533,11 @@ pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::t
     );
     install_row(&home, &admission, "object-provider", &provider, true).await;
     install_row(&home, &admission, "gba-emulator", &viewer_archive, true).await;
-    install_row(&home, &admission, "gba-nonogram", &content_archive, true).await;
+    if content.get("requires").is_some() {
+        place_signed_route_fixture(&home.data, &admission, "gba-nonogram", &content_archive);
+    } else {
+        install_row(&home, &admission, "gba-nonogram", &content_archive, true).await;
+    }
     home
 }
 
@@ -5744,6 +5772,7 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             manifest.requires.push(elastos_common::CapsuleRequirement {
                 name: "dep".into(),
                 kind: elastos_common::RequirementKind::Capsule,
+                cid: None,
             });
         } else {
             elastos_runtime::signature::sign_capsule(
@@ -6081,6 +6110,145 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             }
         }
     }
+}
+
+/// An oversized signed component keeps its pin in the archive bytes. The
+/// manifest the launch compares is the ordinary one, with the pin taken off,
+/// and a grantless API launch stops before that component starts.
+#[tokio::test]
+async fn a_pinned_archive_component_strips_the_pin_and_refuses_a_grantless_launch() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let dep = pack_manifest(
+        &closure_manifest("dep", &[]),
+        &[("payload.bin", b"dependency")],
+    );
+    let pin = bundle_cid_of(&dep);
+    let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+        &crate::runtime::tests::component_manifest_json("large-component"),
+    )
+    .unwrap();
+    manifest.requires.push(elastos_common::CapsuleRequirement {
+        name: "dep".into(),
+        kind: elastos_common::RequirementKind::Capsule,
+        cid: Some(pin),
+    });
+    let wasm = crate::runtime::tests::quiet_component();
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
+    elastos_runtime::signature::sign_capsule(
+        &key,
+        &mut manifest,
+        &elastos_runtime::signature::hash_content(&wasm),
+    )
+    .unwrap();
+    let sizes = [33 * 1024 * 1024, 33 * 1024 * 1024];
+    let payloads: Vec<Vec<u8>> = sizes.iter().map(|size| vec![b'x'; *size]).collect();
+    let archive = pack_manifest(
+        &serde_json::to_value(&manifest).unwrap(),
+        &[
+            (manifest.entrypoint.as_str(), wasm.as_slice()),
+            ("large-a", payloads[0].as_slice()),
+            ("large-b", payloads[1].as_slice()),
+        ],
+    );
+    let archive_cid = catalog_head_cid(&archive).unwrap();
+    let (home, admission, _) = signed_closure_with_paths(
+        &[
+            ("large-component".into(), archive.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+        Some([93; 32]),
+        &[],
+        &[("large-component", &archive_cid)],
+        ClosureExtras {
+            archive_cids: &[("large-component", &archive_cid)],
+            ..ClosureExtras::default()
+        },
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let row = install_row(&home, &admission, "large-component", &archive, true).await;
+    let dest = home.data.join("capsules/large-component");
+    let record = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .record(&row)
+        .unwrap()
+        .clone();
+    let verified = crate::release_closure::verify_installed_archive_component(
+        &home.data, &dest, &row, &record,
+    )
+    .unwrap();
+    assert!(
+        crate::agent_admission::manifest_has_pins(&verified.manifest_bytes),
+        "the archive bytes keep the pin"
+    );
+    let ordinary = crate::bundle_admission::ordinary_manifest(&verified.manifest_bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(&verified.manifest).unwrap(),
+        serde_json::to_value(&ordinary).unwrap(),
+        "the launch manifest must match the ordinary manifest the signature check parses"
+    );
+    assert!(verified
+        .manifest
+        .requires
+        .iter()
+        .all(|req| req.cid.is_none()));
+    assert!(verified.manifest.signature.is_some());
+
+    let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        std::sync::Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                .await
+                .unwrap(),
+        ),
+        Vec::new(),
+        Some(std::sync::Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    ));
+    runtime
+        .configure_capsule_admission(
+            &home.data,
+            &[hex::encode(key.verifying_key().to_bytes())],
+            false,
+        )
+        .await
+        .unwrap();
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::post,
+        Extension, Router,
+    };
+    use tower::ServiceExt;
+    let api = Router::new()
+        .route("/api/capsules", post(crate::api::routes::launch_capsule))
+        .layer(Extension(runtime))
+        .layer(Extension(Some(home.data.clone())))
+        .layer(Extension(std::sync::Arc::new(
+            elastos_runtime::primitives::audit::AuditLog::new(),
+        )));
+    let response = api
+        .oneshot(
+            Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"path": dest}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("launch_name_not_walked: pinned requirements need a launch grant"),
+        "{body}"
+    );
 }
 
 /// The normal apply must finish the same support that the new binary repairs,

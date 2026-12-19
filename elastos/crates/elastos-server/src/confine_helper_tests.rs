@@ -1168,7 +1168,9 @@ async fn musl_release_helpers_start_under_the_fence() {
     if std::env::var_os("ELASTOS_MUSL_HELPER_FENCE").is_none() {
         return;
     }
+    eprintln!("musl helper fence: waiting for test admission");
     let heavy = crate::test_support::enter_heavy_test().await;
+    use self::exchange_ok as exchange;
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     use std::io::Write as _;
@@ -1198,16 +1200,6 @@ async fn musl_release_helpers_start_under_the_fence() {
         .unwrap()
     }
 
-    async fn exchange(
-        bridge: &elastos_runtime::provider::ProviderBridge,
-        request: serde_json::Value,
-    ) -> serde_json::Value {
-        bridge
-            .send_raw(&request)
-            .await
-            .unwrap_or_else(|err| panic!("{request}: {err}"))
-    }
-
     let localhost_bin = binary("ELASTOS_MUSL_LOCALHOST");
     let object_bin = binary("ELASTOS_MUSL_OBJECT");
     let chain_bin = binary("ELASTOS_MUSL_CHAIN");
@@ -1221,6 +1213,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::write(data.join("ElastOS/musl-note.txt"), b"musl-localhost").unwrap();
+    eprintln!("musl helper fence: localhost");
     let localhost = spawn_confined_for_test(
         &heavy,
         std::slice::from_ref(&home),
@@ -1347,6 +1340,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         !data.join("ElastOS/System").exists(),
         "the object proof starts with no ElastOS/System directory"
     );
+    eprintln!("musl helper fence: object");
     let object = spawn_confined_for_test(
         &heavy,
         std::slice::from_ref(&home),
@@ -1475,6 +1469,11 @@ async fn musl_release_helpers_start_under_the_fence() {
     let _ = renamed_uri;
     bridge.shutdown().await.unwrap();
 
+    eprintln!("musl helper fence: chain");
+    // The DNS probe cannot exercise HTTP backoff. Force a 429 on loopback
+    // even on hosts without a loopback nameserver.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = format!("http://{}/rpc", listener.local_addr().unwrap());
     let chain = spawn_confined_for_test(
         &heavy,
         std::slice::from_ref(&home),
@@ -1495,6 +1494,16 @@ async fn musl_release_helpers_start_under_the_fence() {
                     "mainnet": false,
                     "explorer_url": null,
                     "rpc_url": "https://musl-fence.invalid/rpc"
+                }, {
+                    "id": "retry-probe",
+                    "display_name": "Retry Probe",
+                    "kind": "evm_json_rpc",
+                    "chain_id": 1,
+                    "native_symbol": "ETH",
+                    "provider": "probe",
+                    "mainnet": false,
+                    "explorer_url": null,
+                    "rpc_url": rpc
                 }]
             }),
             ..Default::default()
@@ -1507,6 +1516,44 @@ async fn musl_release_helpers_start_under_the_fence() {
         listed["status"], "ok",
         "musl chain networks after start: {listed}"
     );
+    {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::time::{Duration, Instant};
+
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let app = Router::new().route(
+            "/rpc",
+            post(move || async move {
+                let mut times = seen.lock().unwrap();
+                times.push(Instant::now());
+                if times.len() == 1 {
+                    (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::Value::Null))
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x10"})),
+                    )
+                }
+            }),
+        );
+        eprintln!("musl helper fence: chain HTTP 429 retry");
+        let request = serde_json::json!({"op": "block_number", "network": "retry-probe"});
+        let reply = tokio::select! {
+            result = axum::serve(listener, app) => panic!("retry fixture stopped: {result:?}"),
+            reply = exchange(chain.bridge(), request) => reply,
+        };
+        assert_eq!(
+            reply["data"]["block_number"], 16,
+            "musl chain retry: {reply}"
+        );
+        let times = attempts.lock().unwrap();
+        assert_eq!(times.len(), 2, "expected one rate-limited retry");
+        assert!(
+            times[1] - times[0] >= Duration::from_millis(250),
+            "chain skipped the backoff"
+        );
+    }
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let loopback_nameserver = resolv.lines().any(|line| {
         let mut parts = line.split_whitespace();
@@ -1518,6 +1565,7 @@ async fn musl_release_helpers_start_under_the_fence() {
             "musl fence: this machine has no loopback nameserver, so the chain DNS leg is not run"
         );
     } else {
+        eprintln!("musl helper fence: chain DNS");
         let lookup = exchange(
             chain.bridge(),
             serde_json::json!({"op": "status", "network": "dns-probe"}),
@@ -1537,6 +1585,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         );
     }
     chain.bridge().shutdown().await.unwrap();
+    eprintln!("musl helper fence: object recovery kit");
     recovery_kit_round_trip(&heavy, &object_bin).await;
     eprintln!("musl helper fence: started");
 }
@@ -1653,10 +1702,17 @@ async fn exchange_ok(
     bridge: &elastos_runtime::provider::ProviderBridge,
     request: serde_json::Value,
 ) -> serde_json::Value {
-    bridge
-        .send_raw(&request)
-        .await
-        .unwrap_or_else(|err| panic!("{request}: {err}"))
+    use std::time::Duration;
+    let op = request["op"].as_str().unwrap_or("unknown");
+    match tokio::time::timeout(Duration::from_secs(45), bridge.send_raw(&request)).await {
+        Ok(reply) => reply.unwrap_or_else(|err| panic!("fenced helper {op} failed: {err}")),
+        Err(_) => {
+            // Cancelling send_raw leaves a task draining the pipe. Shut the
+            // helper down before unwinding, while the test runtime is alive.
+            let cleanup = tokio::time::timeout(Duration::from_secs(20), bridge.shutdown()).await;
+            panic!("fenced helper {op} timed out after 45s, shutdown: {cleanup:?}");
+        }
+    }
 }
 
 #[cfg(any(

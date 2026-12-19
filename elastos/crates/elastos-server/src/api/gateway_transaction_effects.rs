@@ -15,6 +15,7 @@ use sha3::Keccak256;
 use tokio::sync::Mutex;
 
 use super::*;
+use anyhow::{ensure, Context as _};
 
 const TRANSACTION_EFFECT_STORE_SCHEMA: &str = "elastos.runtime.transaction-effect-store/v1";
 
@@ -2492,6 +2493,157 @@ fn validate_extended_transaction_intent_authority(
         anyhow::bail!("transaction intent extended authority mismatch");
     }
     Ok(())
+}
+
+pub(super) struct CheckedTxReview {
+    pub(super) view: Value,
+    // Commits to the full pending snapshot, including the launch and account proof.
+    pub(super) binding: String,
+    effect: RuntimeTransactionEffect,
+}
+
+pub(super) async fn checked_tx_review(
+    state: &GatewayState,
+    auth: &RuntimeWalletAuthority,
+    id: &str,
+) -> anyhow::Result<CheckedTxReview> {
+    use WalletProviderOperationV2::ListApprovals;
+    let c = auth.verified_context();
+    let error = |(_, e): (_, String)| anyhow::anyhow!(e);
+    let store = load_transaction_effect_store(state, c.principal_id()).map_err(error)?;
+    // Store validation rejects duplicate approval IDs.
+    let mut effects = store.effects.into_iter();
+    let found = effects.find(|e| e.approval_request_id == id);
+    let e = found.context("Missing effect")?;
+    let r = e.approval_snapshot.as_ref().context("Missing snapshot")?;
+    let p = &e.intent;
+    validate_extended_transaction_intent_authority(&e)?;
+    validate_approval_snapshot(&e, auth, r).map_err(error)?;
+    let chain = p["chain_id"].as_u64().context("Missing chain")?;
+    let from = p["from"].as_str().context("Missing signer")?;
+    let op = transaction_approval_operation(&e);
+    let hash = format!("0x{:x}", Sha256::digest(serde_json::to_vec(p)?));
+    let original = &e.authority;
+    ensure!(
+        e.state == TransactionEffectState::ApprovalPending
+            && e.chain_namespace == format!("eip155:{chain}")
+            && from.eq_ignore_ascii_case(&e.address)
+            && original.session_id == c.session_id()
+            && original.grant_id == c.grant_id()
+            && c.proof_binding_id().is_some()
+            && original.proof_binding_id.as_deref() == c.proof_binding_id()
+            && p["effect_id"] == e.effect_id
+            && r["payload_hash"] == hash
+            && r["connector_id"] == WALLET_METAMASK_CAPSULE_ID
+            && r["status"] == "pending"
+            && matches!(r["proof_type"].as_str(), Some("siwe" | "siwe_erc1271"))
+            && r["proof_binding_id"].is_string()
+            && wallet_operation_request_sha256(auth, id, op)? == e.wallet_request_sha256,
+        "Transaction changed"
+    );
+    let binding = hex::encode(Sha256::digest(serde_json::to_vec(r)?));
+    let pending = ListApprovals {
+        include_resolved: false,
+    };
+    let list = runtime_wallet_data(state, auth, pending).await?;
+    let rows = list["approval_requests"].as_array().context("No list")?;
+    let matches = rows.iter().filter(|v| v["request_id"] == id);
+    if !matches.eq([r]) {
+        // Only the connector can retire a verified consent when Wallet changes the record.
+        if c.actor() == WALLET_METAMASK_CAPSULE_ID {
+            take_tx_consent(consent_key(&state.data_dir, auth, id), &binding);
+        }
+        anyhow::bail!("Approval changed");
+    }
+
+    check_tx_account(state, auth, &e, r).await?;
+    let tx = checked_tx_fields(p, chain, None)?;
+    let view = json!({"request_id":id,"payload_hash":hash,"expires_at":e.approval_expires_at,
+        "requesting_app":original.actor,"transaction":tx});
+    Ok(CheckedTxReview {
+        view,
+        binding,
+        effect: e,
+    })
+}
+
+impl CheckedTxReview {
+    pub(super) async fn verify_handoff(
+        self,
+        state: &GatewayState,
+        auth: &RuntimeWalletAuthority,
+        reply: &Value,
+    ) -> anyhow::Result<()> {
+        // A purchase poll may already have saved the approved row. Compare the
+        // reply to the pending snapshot that authorized this specific handoff.
+        let e = &self.effect;
+        let approved = &reply["approval_request"];
+        validate_approval_snapshot(e, auth, approved)
+            .map_err(|(_, error)| anyhow::anyhow!(error))?;
+        let h = &reply["handoff"];
+        let chain = e.intent["chain_id"].as_u64().context("Missing chain")?;
+        ensure!(
+            approved["status"] == "approved"
+                && h["intent"] == "transaction_intent"
+                && h["signer"] == approved["address"]
+                && h["payload_hash"] == self.view["payload_hash"]
+                && h["transaction"]["chainId"] == format!("0x{chain:x}"),
+            "Handoff changed"
+        );
+        check_tx_account(state, auth, e, approved).await?;
+        checked_tx_fields(&e.intent, chain, Some(&h["transaction"]))?;
+        Ok(())
+    }
+}
+
+async fn check_tx_account(
+    state: &GatewayState,
+    auth: &RuntimeWalletAuthority,
+    e: &RuntimeTransactionEffect,
+    r: &Value,
+) -> anyhow::Result<()> {
+    use WalletProviderOperationV2::ListAccounts;
+    let live = ListAccounts {
+        include_revoked: false,
+    };
+    let list = runtime_wallet_data(state, auth, live).await?;
+    let links = list["accounts"].as_array().context("No accounts")?;
+    let mut linked = links.iter().filter(|a| a["account_id"] == e.account_id);
+    let a = linked.next().context("Missing account")?;
+    let namespace = a["chain_namespace"].as_str().context("Missing chain")?;
+    let owner = ["principal_id", "address", "connector_id"];
+    let proof = ["proof_binding_id", "proof_type"];
+    ensure!(
+        linked.next().is_none()
+            && a["revoked_at"].is_null()
+            && namespace.starts_with("eip155:")
+            && owner.into_iter().chain(proof).all(|k| a[k] == r[k])
+            && e.approval_expires_at > now_ts(),
+        "Account or approval changed"
+    );
+    Ok(())
+}
+
+fn checked_tx_fields(p: &Value, chain: u64, handoff: Option<&Value>) -> anyhow::Result<Value> {
+    let mut tx = json!({"chain_id":chain});
+    let gas = [("gas", "gas_limit"), ("gasPrice", "gas_price")];
+    let direct = ["from", "to", "data", "nonce", "value"];
+    for (key, field) in gas.into_iter().chain(direct.map(|k| (k, k))) {
+        let decode = match key {
+            "from" | "to" | "data" => exact_payload_bytes,
+            _ => exact_payload_quantity,
+        };
+        let bytes = decode(p, field)?;
+        if matches!(key, "from" | "to") {
+            ensure!(bytes.len() == 20, "Invalid address");
+        }
+        if let Some(transaction) = handoff {
+            let sent = decode(transaction, key)?;
+            ensure!(bytes == sent, "Changed {key}");
+        }
+        tx[field] = p[field].clone();
+    }
+    Ok(tx)
 }
 
 fn validate_signed_evm_transaction_authority(

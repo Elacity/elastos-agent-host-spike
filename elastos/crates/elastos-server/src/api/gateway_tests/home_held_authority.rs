@@ -373,6 +373,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_browser_internet.rs",
+        "granted_fixture",
+        "capability_manager.grant",
+        1,
+        mark("delegated", "internet execute capability", "browser", "The joined launch fixture grants internet access to the test principal"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_browser_internet.rs",
         "summary",
         "require_runtime_wallet_authority",
         1,
@@ -698,6 +705,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
+        "verify_frame_principal",
+        "require_carried_home_launch_token",
+        1,
+        mark("home-own", "carried Home token", "Home frame", "Runtime derives the frame principal from the verified Home token"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_token.rs",
         "verify_home_launch_token_value",
         "HomeLaunchTokenContext::resolved",
         1,
@@ -747,14 +761,14 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_wallet_connector.rs",
-        "require_home_wallet_connector_authority",
+        "require_paired_wallet_authority",
         "require_carried_home_launch_token",
         1,
         mark("delegated", "connector app token", "connector", "The connector checks the carried token of the connector app"),
     ),
     row(
         "elastos-server/src/api/gateway_home_wallet_connector.rs",
-        "require_home_wallet_connector_authority",
+        "require_paired_wallet_authority",
         "require_home_runtime_wallet_authority",
         1,
         mark("delegated", "Home wallet token", "Home", "The connector checks the Home launch token"),
@@ -814,6 +828,20 @@ fn rows() -> Vec<HeldRow> {
         "RuntimeCreateBinding {",
         1,
         mark("delegated", "caller grant", "calling app", "The model proxy builds a create binding from the caller's grant"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_tests/browser_vm_joined_launch.rs",
+        "app_token",
+        "issue_home_launch_token_for_auth_grant",
+        1,
+        mark("delegated", "browser launch token", "person", "The joined launch fixture mints a Browser token from the test principal's session grant"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_tests/browser_vm_joined_launch.rs",
+        "joined_gateway_launch_requests_async",
+        "require_runtime_wallet_authority",
+        1,
+        mark("delegated", "browser launch token", "browser", "The joined launch fixture requires the Browser launch token to open a page"),
     ),
     row(
         "elastos-server/src/api/gateway_transaction_effects.rs",
