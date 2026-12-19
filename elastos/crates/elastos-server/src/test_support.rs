@@ -78,9 +78,24 @@ pub(crate) fn assert_prepared_spawn(source: &str, function: &str) {
         .expect("production function")
         .1;
     let body = body.split_once("\n}").expect("function end").0;
-    if body.contains(".verify_at_spawn()")
-        && (body.contains("helper_plan::start") || body.contains("confined_browser_local_exit("))
-    {
+    if function == "spawn_browser_local_exit" {
+        assert!(
+            body.contains("confined_browser_local_exit(executable, config, &relay_path)?")
+                && !body.contains(".verify_at_spawn()"),
+            "Runtime must own the checked helper start"
+        );
+        let confined = source
+            .split_once("fn confined_browser_local_exit(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            confined.contains("helper_plan::start(&plan, executable)")
+                && !confined.contains(".verify_at_spawn()"),
+            "Runtime must own helper verification"
+        );
         return;
     }
     assert!(
@@ -98,18 +113,27 @@ mod prepared_spawn_scan_tests {
     use super::assert_prepared_spawn;
 
     #[test]
-    fn prepared_spawn_scan_accepts_helper_plan_start() {
-        let source = "fn spawn_browser_local_exit() {\n    executable.verify_at_spawn();\n    confined_browser_local_exit();\n}\n";
-        assert_prepared_spawn(source, "spawn_browser_local_exit");
-        let confined = "fn confined_browser_local_exit() {\n    executable.verify_at_spawn();\n    helper_plan::start();\n}\n";
-        assert_prepared_spawn(confined, "confined_browser_local_exit");
-    }
-
-    #[test]
-    #[should_panic(expected = "must start the prepared executable")]
-    fn prepared_spawn_scan_rejects_a_body_without_the_start_words() {
-        let source = "fn spawn_browser_local_exit() {\n    executable.verify_at_spawn();\n}\n";
-        assert_prepared_spawn(source, "spawn_browser_local_exit");
+    fn prepared_spawn_scan_requires_each_helper_handoff_and_single_verification() {
+        let source = "fn spawn_browser_local_exit() { confined_browser_local_exit(executable, config, &relay_path)?;\n}\nfn confined_browser_local_exit() { helper_plan::start(&plan, executable);\n}";
+        let check = |text: &str| assert_prepared_spawn(text, "spawn_browser_local_exit");
+        check(source);
+        for needle in [
+            "confined_browser_local_exit(executable",
+            "helper_plan::start(&plan",
+        ] {
+            for replacement in ["missing", "executable.verify_at_spawn(); "] {
+                let replacement = if replacement == "missing" {
+                    replacement.to_owned()
+                } else {
+                    format!("{replacement}{needle}")
+                };
+                let changed = source.replace(needle, &replacement);
+                assert!(
+                    std::panic::catch_unwind(|| check(&changed)).is_err(),
+                    "{changed}"
+                );
+            }
+        }
     }
 }
 

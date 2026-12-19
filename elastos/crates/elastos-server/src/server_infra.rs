@@ -7,9 +7,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
-use std::process::Command;
-#[cfg(test)]
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2265,17 +2263,13 @@ async fn setup_server_infrastructure_impl(
                 );
             } else {
                 let executable = checked_native_provider_with_data_dir(&data_dir, &path);
-                match spawn_browser_local_exit(&executable, &local_exit_config) {
-                    Ok((child, held)) => {
+                match spawn_browser_local_exit(&executable, &local_exit_config, &data_dir) {
+                    Ok(child) => {
                         if name == "browser-local-exit" {
                             browser_exit_running = true;
                         }
                         tracing::info!("{name} helper from {}", path.display());
-                        managed_host_processes.push(api::server::HostHelperProcess {
-                            name,
-                            child,
-                            executable: Some(held),
-                        });
+                        managed_host_processes.push(api::server::HostHelperProcess { name, child });
                     }
                     Err(e) => tracing::warn!("Failed to spawn {name}: {}", e),
                 }
@@ -2686,26 +2680,52 @@ async fn setup_server_infrastructure_impl(
     })
 }
 
-/// Starts a local Exit helper (`browser-local-exit`, and WalletConnect's
-/// `walletconnect-local-exit`, which runs the same binary) from its checked
-/// executable. The signed digest is checked again here, immediately before
-/// the start, and the child runs the bytes that check read; nothing opens
-/// the installed path again after a separate verify. The returned prepared
-/// executable is held beside the child until the child is reaped.
+#[cfg(unix)]
+fn prepare_local_exit_directory(data: &Path, relay: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let platform = elastos_server::setup::detect_platform();
+    let generated = ["exit-relay", "wc-relay"]
+        .iter()
+        .any(|role| elastos_server::setup::runtime_socket_path(data, &platform, role) == relay);
+    let dir = relay
+        .parent()
+        .context("browser-local-exit relay_ipc_path has no directory")?;
+    if generated {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).context("cannot create the local Exit relay directory")
+            }
+        }
+    }
+    let meta =
+        fs::symlink_metadata(dir).context("cannot inspect the local Exit relay directory")?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
+        "local Exit needs a private relay directory owned by the current user with mode 0700"
+    );
+    Ok(())
+}
+
+/// Runtime verifies the executable at launch and holds the checked bytes until reap.
 fn spawn_browser_local_exit(
     executable: &provider::CheckedExecutable,
     config: &serde_json::Value,
-) -> anyhow::Result<(api::server::HostHelperChild, provider::PreparedExecutable)> {
+    data_dir: &Path,
+) -> anyhow::Result<api::server::HostHelperChild> {
     let relay_path = browser_local_exit_relay_path(config)?;
-    let prepared = executable
-        .verify_at_spawn()
-        .map_err(|reason| anyhow::anyhow!("browser-local-exit start refused: {reason}"))?;
+    #[cfg(unix)]
+    prepare_local_exit_directory(data_dir, &relay_path)?;
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    #[cfg(unix)]
     if config
         .get("replace_existing_socket")
         .and_then(|value| value.as_bool())
         == Some(true)
     {
-        remove_existing_browser_local_exit_socket(&relay_path)?;
+        check_existing_browser_local_exit_socket(&relay_path)?;
     }
     // `stdin` is the helper's parent-liveness channel, not a data channel: we
     // hold the write end open for as long as this process lives, so the helper
@@ -2720,7 +2740,7 @@ fn spawn_browser_local_exit(
             anyhow::bail!("browser-local-exit exited during startup with {status}");
         }
         match browser_local_exit_socket_ready(&relay_path) {
-            Ok(true) => return Ok((child, prepared)),
+            Ok(true) => return Ok(child),
             Ok(false) => {}
             Err(err) => {
                 let _ = child.kill();
@@ -2743,10 +2763,7 @@ fn confined_browser_local_exit(
     #[cfg(not(unix))]
     {
         let _ = (executable, config, relay_path);
-        anyhow::bail!(
-            "{}",
-            elastos_runtime::provider::bridge::refuse_helper_start()
-        );
+        anyhow::bail!("{}", provider::helper_plan::WINDOWS_HELPER_REFUSAL);
     }
     #[cfg(unix)]
     {
@@ -2809,8 +2826,9 @@ fn browser_local_exit_socket_ready(path: &Path) -> anyhow::Result<bool> {
         .into());
     }
 
+    // A stale socket can remain until the verified helper replaces it.
     #[cfg(unix)]
-    Ok(true)
+    Ok(browser_local_exit_socket_has_listener(path))
 }
 
 fn browser_local_exit_relay_path(config: &serde_json::Value) -> anyhow::Result<PathBuf> {
@@ -2836,7 +2854,8 @@ fn browser_local_exit_relay_path(config: &serde_json::Value) -> anyhow::Result<P
     Ok(path)
 }
 
-fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> {
+#[cfg(unix)]
+fn check_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2849,7 +2868,6 @@ fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> 
         }
     };
 
-    #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         if !metadata.file_type().is_socket() {
@@ -2859,14 +2877,6 @@ fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> 
             );
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        anyhow::bail!(
-            "browser-local-exit replace_existing_socket is only supported for Unix socket paths"
-        );
-    }
-
     // Unlinking a socket a live helper is still listening on does not stop that
     // helper — it keeps serving an unreachable, unlinked socket forever. Doing it
     // blindly on every launch is how helpers piled up one per launch, all bound to
@@ -2887,17 +2897,8 @@ fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> 
         }
     }
 
-    #[cfg(unix)]
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        // The incumbent reaped itself and removed its own socket.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(anyhow::anyhow!(
-            "failed to remove existing browser-local-exit relay socket {}: {}",
-            path.display(),
-            err
-        )),
-    }
+    // Only the verified helper can replace the stale socket, after confinement.
+    Ok(())
 }
 
 /// Whether anything is still accepting on `path`, distinguishing a live helper
@@ -3118,11 +3119,13 @@ async fn invoke_content_repair_worker(
 }
 
 fn exit_provider_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    provider_config_from_env_or_file(
+    let mut config = provider_config_from_env_or_file(
         data_dir,
         "ELASTOS_EXIT_PROVIDER_CONFIG",
         "exit-provider.json",
-    )
+    )?;
+    elastos_server::setup::upgrade_local_exit_paths(data_dir, &mut config);
+    Some(config)
 }
 
 fn browser_engine_adapter_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
@@ -3134,11 +3137,13 @@ fn browser_engine_adapter_config_from_env(data_dir: &std::path::Path) -> Option<
 }
 
 fn browser_local_exit_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    provider_config_from_env_or_file(
+    let mut config = provider_config_from_env_or_file(
         data_dir,
         "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
         "browser-local-exit.json",
-    )
+    )?;
+    elastos_server::setup::upgrade_local_exit_paths(data_dir, &mut config);
+    Some(config)
 }
 
 fn provider_config_from_env_or_file(
@@ -14801,7 +14806,7 @@ fn main() {
         let relay_path = dir.path().join("relay.sock");
         std::fs::write(&relay_path, b"not a socket").unwrap();
 
-        let err = remove_existing_browser_local_exit_socket(&relay_path).unwrap_err();
+        let err = check_existing_browser_local_exit_socket(&relay_path).unwrap_err();
         assert!(
             err.to_string().contains("not a Unix socket")
                 || err
@@ -14820,7 +14825,7 @@ fn main() {
 
     #[cfg(unix)]
     #[test]
-    fn browser_local_exit_replace_existing_socket_removes_a_socket_with_no_listener() {
+    fn browser_local_exit_leaves_stale_socket_for_the_verified_helper() {
         let relay_path = bindable_relay_path("stale");
         let _ = std::fs::remove_file(&relay_path);
         let listener = std::os::unix::net::UnixListener::bind(&relay_path).unwrap();
@@ -14829,8 +14834,10 @@ fn main() {
         drop(listener);
         assert!(relay_path.exists());
 
-        remove_existing_browser_local_exit_socket(&relay_path).unwrap();
-        assert!(!relay_path.exists(), "stale relay socket must be reclaimed");
+        check_existing_browser_local_exit_socket(&relay_path).unwrap();
+        assert!(relay_path.exists());
+        assert!(!browser_local_exit_socket_ready(&relay_path).unwrap());
+        std::fs::remove_file(relay_path).unwrap();
     }
 
     #[cfg(unix)]
@@ -14842,7 +14849,7 @@ fn main() {
 
         // Silently unlinking here is what stranded helpers one per launch: the
         // incumbent keeps serving an unlinked socket that nothing can reach again.
-        let err = remove_existing_browser_local_exit_socket(&relay_path).unwrap_err();
+        let err = check_existing_browser_local_exit_socket(&relay_path).unwrap_err();
         assert!(
             err.to_string().contains("still served by a live helper"),
             "unexpected error: {err}"
@@ -16835,8 +16842,8 @@ fn main() {
 mod checked_bytes_swap_tests {
     use super::*;
 
-    #[test]
-    fn swapped_program_refuses_before_spawn() {
+    #[tokio::test]
+    async fn swapped_program_refuses_before_spawn() {
         crate::test_support::assert_prepared_spawn(
             include_str!("server_infra.rs"),
             "spawn_browser_local_exit",
@@ -16855,13 +16862,34 @@ mod checked_bytes_swap_tests {
             0o700,
         );
         std::fs::rename(replacement, &path).unwrap();
-        let config = serde_json::json!({"relay_ipc_path": temp.path().join("relay.sock")});
-        let error = spawn_browser_local_exit(&checked, &config).unwrap_err();
+        let run = temp.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let relay = run.join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        let config = serde_json::json!({"relay_ipc_path":relay,"replace_existing_socket":true});
+        let error = spawn_browser_local_exit(&checked, &config, temp.path()).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("differs from verified release checksum"),
-            "{error:#}"
+            relay.exists(),
+            "a rejected executable must leave the socket alone"
+        );
+        let expected = if cfg!(all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )) {
+            "provider executable differs from verified release checksum"
+        } else {
+            "helper start refused: this operating system has no confinement, so the helper binary does not start"
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("browser-local-exit start refused: {expected}")
         );
         assert!(!marker.exists(), "replaced executable started");
     }
@@ -16883,8 +16911,36 @@ mod browser_local_exit_confine_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Compiles against the parent signature. While the helper starts
-    /// unconfined, the fixture reads identity/device.key and the marker appears.
+    #[test]
+    fn generated_local_exit_directories_are_private_and_refuse_substitution() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let platform = elastos_server::setup::detect_platform();
+        for role in ["exit-relay", "wc-relay"] {
+            let relay = elastos_server::setup::runtime_socket_path(data, &platform, role);
+            let dir = relay.parent().unwrap();
+            prepare_local_exit_directory(data, &relay).unwrap();
+            prepare_local_exit_directory(data, &relay).unwrap();
+            let meta = fs::symlink_metadata(dir).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o777, 0o700);
+            assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+            let refuse = || {
+                assert_eq!(prepare_local_exit_directory(data, &relay).unwrap_err().to_string(),
+                "local Exit needs a private relay directory owned by the current user with mode 0700")
+            };
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            refuse();
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o755);
+            fs::remove_dir(dir).unwrap();
+            symlink(data, dir).unwrap();
+            refuse();
+            fs::remove_file(dir).unwrap();
+        }
+    }
+
+    /// The probe can bind only after the key read fails with a permission error.
     #[tokio::test]
     async fn browser_local_exit_denies_device_key_while_relay_ready() {
         let temp = tempfile::tempdir().unwrap();
@@ -16897,8 +16953,8 @@ mod browser_local_exit_confine_tests {
         std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(identity.join("device.key"), b"canary-secret").unwrap();
-        let marker = data.join("marker");
         let relay = run.join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&relay).unwrap());
         assert!(
             relay.as_os_str().len() < 104,
             "relay path is too long for a Unix socket: {}",
@@ -16909,6 +16965,7 @@ mod browser_local_exit_confine_tests {
         std::fs::write(
             &source,
             r#"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16940,16 +16997,8 @@ int main(void) {
     *slash = 0;
     char path[500];
     snprintf(path, sizeof path, "%s/identity/device.key", root);
-    int opened = open(path, O_RDONLY);
-    if (opened >= 0) {
-        close(opened);
-        snprintf(path, sizeof path, "%s/marker", root);
-        opened = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-        if (opened >= 0) {
-            write(opened, "x", 1);
-            close(opened);
-        }
-    }
+    if (open(path, O_RDONLY) >= 0) return 9;
+    if (errno != EACCES && errno != EPERM) return 10;
     unlink(relay);
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock < 0) return 6;
@@ -16958,11 +17007,9 @@ int main(void) {
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, relay, sizeof addr.sun_path - 1);
     if (bind(sock, (struct sockaddr *)&addr, sizeof addr) != 0) return 7;
-    if (listen(sock, 1) != 0) return 8;
-    for (;;) {
-        struct timespec wait = {1, 0};
-        nanosleep(&wait, 0);
-    }
+    if (listen(sock, 4) != 0) return 8;
+    char byte;
+    return read(STDIN_FILENO, &byte, 1) == 0 ? 0 : 11;
 }
 "#,
         )
@@ -16982,14 +17029,11 @@ int main(void) {
         let checked = crate::test_support::fixture_executable(&probe);
         let config = serde_json::json!({
             "relay_ipc_path": relay,
+            "replace_existing_socket": true,
             "allowed_hosts": ["*"],
         });
-        let (mut child, _held) =
-            spawn_browser_local_exit(&checked, &config).expect("helper must start");
-        assert!(
-            !marker.exists(),
-            "identity/device.key must stay unread under HelperPlan"
-        );
+        let mut child = spawn_browser_local_exit(&checked, &config, &data)
+            .expect("helper must deny the key before it can replace the stale relay");
         assert!(
             browser_local_exit_socket_ready(&relay).unwrap(),
             "relay socket must become ready"

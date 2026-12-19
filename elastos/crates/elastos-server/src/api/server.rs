@@ -108,10 +108,6 @@ pub struct ServerConfig {
 pub struct HostHelperProcess {
     pub name: &'static str,
     pub child: HostHelperChild,
-    /// The checked executable the helper started from. It is held until
-    /// `drop` has reaped the child, so the verified bytes outlive the process
-    /// (on macOS the private copy is removed only after the reap).
-    pub executable: Option<elastos_runtime::provider::PreparedExecutable>,
 }
 
 pub enum HostHelperChild {

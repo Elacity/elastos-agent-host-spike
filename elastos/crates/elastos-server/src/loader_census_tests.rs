@@ -1575,13 +1575,18 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         // digest is checked again at spawn and the child runs those bytes.
         (
             "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            "let executable = checked_native_provider_with_data_dir(&data_dir, &path); match spawn_browser_local_exit(&executable, &local_exit_config, &data_dir)",
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
-            ".verify_at_spawn()",
+            "confined_browser_local_exit(executable, config, &relay_path)?",
         ),
         (
             "elastos-server/src/server_infra.rs",
             "confined_browser_local_exit",
-            "helper_plan::start",
+            "helper_plan::start(&plan, executable)",
         ),
         (
             "elastos-server/src/server_infra.rs",

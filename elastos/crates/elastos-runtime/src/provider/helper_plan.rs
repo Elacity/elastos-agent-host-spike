@@ -266,6 +266,12 @@ impl HelperPlan {
 ))]
 impl HelperPlan {
     pub(super) fn admit(&self, data_dir: &Path) -> Result<AdmittedHelper, String> {
+        #[cfg(target_os = "linux")]
+        if self.network == NetworkPolicy::LoopbackOnly {
+            return Err(
+                "helper start refused: Linux cannot restrict this helper to localhost".into(),
+            );
+        }
         let data = std::fs::canonicalize(data_dir).map_err(|error| error.to_string())?;
         let mut grants = Vec::new();
         for path in &self.read_write {
@@ -669,6 +675,7 @@ mod tests {
             &source,
             r#"
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -676,7 +683,12 @@ mod tests {
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+static void *echo(void *arg) { return arg; }
 int main(void) {
+    pthread_t thread;
+    void *result = NULL;
+    if (pthread_create(&thread, NULL, echo, &thread) != 0) return 18;
+    if (pthread_join(thread, &result) != 0 || result != &thread) return 19;
     const char *key = getenv("HELPER_KEY");
     const char *rw = getenv("HELPER_RW");
     const char *sock = getenv("HELPER_SOCK");
@@ -712,6 +724,7 @@ int main(void) {
         .unwrap();
         let compiled = std::process::Command::new("cc")
             .arg(&source)
+            .arg("-pthread")
             .arg("-o")
             .arg(&executable)
             .output()
@@ -1240,6 +1253,18 @@ int main(void) {{
             assert!(libc::WIFEXITED(code), "helper wait {code}");
             assert_eq!(libc::WEXITSTATUS(code), 0, "helper exit {code}");
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_linux_loopback_refuses_before_launch() {
+        let temp = owned_temp();
+        let mut plan = empty_plan();
+        plan.network = NetworkPolicy::LoopbackOnly;
+        let reason = "helper start refused: Linux cannot restrict this helper to localhost";
+        assert_eq!(plan.check(temp.path()).unwrap_err(), reason);
+        let executable = pin(Path::new("/bin/true"), temp.path());
+        assert_eq!(start(&plan, &executable).err().as_deref(), Some(reason));
     }
 
     #[cfg(target_os = "linux")]

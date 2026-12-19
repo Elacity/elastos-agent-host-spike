@@ -286,19 +286,20 @@ pub(super) fn helper_program(
         "execve execveat read write close openat newfstatat fstat mmap mprotect munmap futex \
          rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group set_tid_address \
          getcwd getrandom getpid geteuid fcntl poll ppoll unlink unlinkat clock_gettime nanosleep \
-         gettid sched_yield set_robust_list statx readlinkat writev readv lseek clone prctl \
-         arch_prctl rseq getdents64 pread64 pwrite64 pipe2 sendmmsg brk open stat lstat \
+         gettid sched_yield set_robust_list statx readlinkat writev readv lseek prctl \
+         arch_prctl rseq getdents64 pread64 pwrite64 pipe2 sendmmsg brk stat lstat \
          bind listen accept accept4 connect uname sysinfo faccessat openat2 flock \
          epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 prlimit64 socketpair \
          mkdir mkdirat rename renameat fsync ftruncate dup2",
     );
-    if network != super::helper_plan::NetworkPolicy::None {
+    let outbound = network == super::helper_plan::NetworkPolicy::Outbound;
+    if outbound {
         names.push_str(" sendto recvfrom recvmsg setsockopt getsockopt shutdown");
     }
     // Unix sockets stay available for the helper relay. IP sockets need a
-    // network policy other than None. AF_NETLINK is glibc address lookup.
+    // grant for outbound traffic. AF_NETLINK is glibc address lookup.
     if let Some(nr) = helper_number("socket", arch) {
-        if network == super::helper_plan::NetworkPolicy::None {
+        if !outbound {
             code.extend([
                 jump(0x15, nr, 0, 4),
                 stmt(0x20, 16),
@@ -308,7 +309,7 @@ pub(super) fn helper_program(
             ]);
         } else {
             code.extend([
-                jump(0x15, nr, 0, 8),
+                jump(0x15, nr, 0, 7),
                 stmt(0x20, 16),
                 jump(0x15, 1, 3, 0),
                 jump(0x15, 2, 2, 0),
@@ -319,6 +320,16 @@ pub(super) fn helper_program(
             ]);
         }
     }
+    // glibc retries with clone only on ENOSYS. Permit thread creation only.
+    code.extend([
+        jump(0x15, number("clone3", arch).unwrap(), 0, 1),
+        stmt(6, 0x0005_0026),
+        jump(0x15, number("clone", arch).unwrap(), 0, 4),
+        stmt(0x20, 16),
+        jump(0x45, 0x10000, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
     for name in names.split_whitespace() {
         if let Some(nr) = helper_number(name, arch) {
             code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
@@ -630,6 +641,50 @@ fn musl_open_rule(arch: AuditArch) -> Vec<Instruction> {
 mod tests {
     use super::*;
     use super::super::rights::admit_committed;
+
+    #[test]
+    fn helper_filter_keeps_default_deny_and_checks_socket_domains() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let check = |name, arg| interpret(&code, number(name, arch).unwrap(), [arg,0,0,0,0,0], audit);
+                assert_eq!(check("kill", 0), DENY, "{arch:?} {policy:?}");
+                assert_eq!(check("read", 0), ALLOW);
+                assert_eq!(check("socket", 1), ALLOW);
+                for domain in [2, 10, 16] {
+                    assert_eq!(check("socket", domain), if policy == Outbound { ALLOW } else { DENY });
+                }
+                assert_eq!(check("socket", 17), DENY);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_clone3_returns_enosys_for_pthread_fallback() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            for policy in [None, Outbound, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let check = |name, arg| interpret(&code, number(name, arch).unwrap(), [arg,0,0,0,0,0], audit);
+                assert_eq!(check("clone3", 0), 0x0005_0026);
+                assert_eq!(check("clone", 0x3d_0f00), ALLOW);
+                assert_eq!(check("clone", 0x11), DENY);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_applies_musl_open_flags_for_every_policy() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for policy in [None, Outbound, LoopbackOnly] {
+            let code = helper_program(policy, AuditArch::X86_64);
+            let open = |flags| interpret(&code, 2, [0,flags,0,0,0,0], 0xc000_003e);
+            assert_eq!(open(0), ALLOW);
+            assert_eq!(open(0x0020_0000), DENY);
+            assert_eq!(open(0x0040_0000), DENY);
+        }
+    }
 
     #[test]
     fn s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill() {

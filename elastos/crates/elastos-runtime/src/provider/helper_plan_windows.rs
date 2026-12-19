@@ -2,7 +2,8 @@
 use super::checked_executable::CheckedExecutable;
 use std::path::{Path, PathBuf};
 
-const WINDOWS_HELPER_REFUSAL: &str = "helper start refused: no confined helper launcher on Windows";
+pub const WINDOWS_HELPER_REFUSAL: &str =
+    "helper start refused: no confined helper launcher on Windows";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkPolicy {
@@ -20,8 +21,6 @@ pub struct HelperPlan {
     pub env: Vec<(String, String)>,
     pub tty: bool,
 }
-
-pub(super) struct AdmittedHelper;
 
 impl HelperPlan {
     pub fn check(&self, data_dir: &Path) -> Result<(), String> {

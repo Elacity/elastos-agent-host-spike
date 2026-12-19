@@ -613,7 +613,6 @@ mod trusted_gateway_tests {
                 .spawn()
                 .unwrap()
                 .into(),
-            executable: None,
         };
         let helper_pid = helper.child.id();
         let child_root = root.clone();
@@ -681,7 +680,6 @@ mod trusted_gateway_tests {
                 .spawn()
                 .unwrap()
                 .into(),
-            executable: None,
         };
         let helper_pid = helper.child.id();
         let server = tokio::spawn(async move {
@@ -728,7 +726,6 @@ mod trusted_gateway_tests {
                     .spawn()
                     .unwrap()
                     .into(),
-                executable: None,
             };
             let response = reqwest::Client::builder()
                 .no_proxy()

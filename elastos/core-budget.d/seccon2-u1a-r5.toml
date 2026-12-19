@@ -1,0 +1,2 @@
+delta = 13
+reason = "SEC-CON-2 unit 1 confines Linux helper socket domains and thread creation, requests the pthread fallback, and refuses unenforceable localhost-only starts."

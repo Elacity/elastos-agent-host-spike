@@ -4797,14 +4797,16 @@ pub(in crate::api::gateway) fn home_services_refresh_exit_config(
     registry: &elastos_runtime::provider::ProviderRegistry,
     config: &serde_json::Value,
 ) -> anyhow::Result<()> {
+    let mut config = config.clone();
+    crate::setup::upgrade_local_exit_paths(data_dir, &mut config);
     let walletconnect = crate::setup::walletconnect::local_exit(data_dir, platform);
     let browser_running = walletconnect.is_some()
         && tokio::runtime::Handle::current().block_on(
-            crate::setup::walletconnect::browser_helper_running(config, platform),
+            crate::setup::walletconnect::browser_helper_running(&config, platform),
         );
     let config = crate::setup::walletconnect::runtime_exit_config(
         data_dir,
-        config.clone(),
+        config,
         walletconnect.as_ref().map(|(_, provider)| provider),
         browser_running,
     )?;
