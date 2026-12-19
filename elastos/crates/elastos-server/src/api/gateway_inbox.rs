@@ -934,6 +934,7 @@ async fn dispatch_inbox_action(
             },
         )
         .await?;
+        clear_tx_consent(data_dir, authority, request_id);
         let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
         append_wallet_approval_audit(
             data_dir,

@@ -2271,6 +2271,7 @@ mod tests {
                 .map(|requirement| elastos_common::CapsuleRequirement {
                     name: (*requirement).to_string(),
                     kind: RequirementKind::Capsule,
+                    cid: None,
                 })
                 .collect(),
             provides: None,

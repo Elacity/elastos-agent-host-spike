@@ -160,6 +160,7 @@ enum BrowserOpenFailureBody {
 enum BrowserOpenFailureCode {
     RequestRejected,
     InternetGrantRequired,
+    ExitOff,
     RuntimeError,
     ProviderError,
     ProfileTransferRequired,
@@ -172,6 +173,7 @@ impl BrowserOpenFailureCode {
     fn as_str(self) -> &'static str {
         match self {
             Self::RequestRejected => "request_rejected",
+            Self::ExitOff => "browser_exit_off",
             Self::InternetGrantRequired => "browser_internet_grant_required",
             Self::RuntimeError => "runtime_error",
             Self::ProviderError => "provider_error",
@@ -289,11 +291,37 @@ impl BrowserOpenFailure {
         )
     }
 
+    fn permission(state: &GatewayState, input: &BrowserOpenRequest, error: anyhow::Error) -> Self {
+        // An initial permission request still needs the grant prompt.
+        if gateway_browser_internet::revoked(&state.data_dir)
+            && input
+                .remote_exit_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            if let Err(exit) = crate::carrier::BrowserExitPermit::admit(&state.data_dir) {
+                return Self::runtime(StatusCode::FORBIDDEN, exit.to_string());
+            }
+        }
+        Self::message(
+            StatusCode::FORBIDDEN,
+            BrowserOpenFailureCode::InternetGrantRequired,
+            "Browser needs permission to use this computer's internet connection. Review the request in Inbox.",
+            error,
+        )
+    }
+
     fn runtime(status: StatusCode, diagnostic: impl Into<String>) -> Self {
         let diagnostic = diagnostic.into();
         // Preserve Runtime admission guidance as fixed public copy. Even an
         // unexpected engine diagnostic here can only select a fixed message.
         let message = match diagnostic.as_str() {
+            "Browser Exit is off" => return Self::message(
+                status,
+                BrowserOpenFailureCode::ExitOff,
+                "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off.",
+                anyhow::anyhow!(diagnostic),
+            ),
             "Browser lifecycle already owns a different open intent" =>
                 "Browser lifecycle already owns a different open intent",
             "Browser instance already owns an active or in-flight open" =>
@@ -671,7 +699,7 @@ pub(super) async fn browser_app_open(
     if let Err(error) =
         gateway_browser_internet::effect_for_authority(&state, &authority, true).await
     {
-        return gateway_browser_internet::refusal(error);
+        return BrowserOpenFailure::permission(&state, &input, error).into_response();
     }
     let context = authority.home_launch_context();
     let home_token = home_launch_token_header(&headers);
@@ -848,10 +876,9 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     request_origin: Option<String>,
     platform: &str,
 ) -> Result<serde_json::Value, BrowserOpenFailure> {
-    let internet = gateway_browser_internet::effect_for_authority(state, &authority, true).await
-        .map_err(|error| BrowserOpenFailure::message(StatusCode::FORBIDDEN,
-            BrowserOpenFailureCode::InternetGrantRequired,
-            "Browser needs permission to use this computer's internet connection. Review the request in Inbox.", error))?;
+    let internet = gateway_browser_internet::effect_for_authority(state, &authority, true)
+        .await
+        .map_err(|error| BrowserOpenFailure::permission(state, &input, error))?;
     let BrowserOpenRequest {
         url: requested_url,
         reason,
@@ -1067,6 +1094,20 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         release_browser_launch(&launch_reservation).await;
         return Err(BrowserOpenFailure::runtime(status, message));
     }
+    let local_exit = if remote_exit_id.is_none() {
+        match crate::carrier::BrowserExitPermit::admit(&state.data_dir) {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                release_browser_launch(&launch_reservation).await;
+                return Err(BrowserOpenFailure::runtime(
+                    StatusCode::FORBIDDEN,
+                    error.to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     mark_browser_launch_preparing_image(&launch_reservation).await;
     let stream_request = serde_json::json!({
         "op": "stream",
@@ -1079,6 +1120,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     let stream_session = match internet
         .fence
         .scope(browser_reserve_stream_session(
+            state,
             registry.as_ref(),
             &stream_request,
         ))
@@ -1101,8 +1143,9 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         }
     };
     let stream_cleanup = browser_stream_cleanup(&stream_session);
-    let stream_session = match browser_attach_runtime_stream_path(
+    let stream_session = match attach_browser_stream_with_permit(
         &state.data_dir,
+        local_exit,
         stream_session,
         state.carrier_endpoint.as_ref(),
         internet.clone(),

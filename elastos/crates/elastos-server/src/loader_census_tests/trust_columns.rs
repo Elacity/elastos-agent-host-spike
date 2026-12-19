@@ -301,6 +301,17 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/api/browser_capsules.rs",
+            function: "serve_browser_capsule_asset",
+            call: "browser capsule admission",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature or explicit source Home dev mode",
+            verified_when: "at-every-read",
+            evidence: "admission.read_asset(asset_path)".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/api/gateway_home_runtime.rs",
             function: "ensure_home_target_package",
             call: "Home install",
@@ -342,6 +353,28 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"hostname\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/viewer_gateway.rs",
+            function: "viewer_content",
+            call: "browser capsule admission",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature or explicit source Home dev mode",
+            verified_when: "at-every-read",
+            evidence: "admission.read_asset(asset_path)".into(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/viewer_gateway.rs",
+            function: "admit_bound_content_capsule",
+            call: "browser capsule admission",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature or explicit source Home dev mode",
+            verified_when: "at-every-read",
+            evidence: "admit_browser_capsule_folder(data_dir, &capsule)".into(),
             os_path: "",
         },
         TrustColumn {
@@ -2340,10 +2373,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
     // Retiring the helper removes one command and two signed starts.
-    assert_eq!(columns.len(), 138);
+    // Viewer storage admits a bound content capsule with the same closure
+    // as viewer content, before the bytes are read or written.
+    assert_eq!(columns.len(), 141);
+    assert_eq!(
+        roots.get("release-signature or explicit source Home dev mode"),
+        Some(&3)
+    );
+    assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&68));
+    assert_eq!(classes.get("n/a"), Some(&71));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));

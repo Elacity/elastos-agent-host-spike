@@ -647,6 +647,10 @@ impl Supervisor {
             "launch_name_not_walked: requested '{name}', walked '{}'",
             manifest.name
         );
+        anyhow::ensure!(
+            !manifest.has_pinned_requirements(),
+            "pinned requirements need signed bundle admission"
+        );
         Ok(manifest)
     }
 
@@ -1973,6 +1977,16 @@ mod tests {
                     bytes.clone(),
                 )
                 .await;
+            // This fixture exercises source-Home Carrier materialization, not release signing.
+            use std::io::Write as _;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(data.join("config.toml"))
+                    .unwrap(),
+                "dev_mode = true"
+            )
+            .unwrap();
             info.extract_path = Some("chat-room".into());
             info.install_path = Some("capsules/chat-room".into());
             if mismatch {
@@ -2881,9 +2895,7 @@ mod tests {
         );
     }
 
-    /// The supervisor's ordinary manifest loader rejects a CID-pinned requirement.
-    /// The serde text is
-    /// under the context line, so the whole chain is read (`{:#}`).
+    /// A name-only supervisor launch cannot verify a pinned dependency.
     #[tokio::test]
     async fn the_supervisor_manifest_loader_rejects_a_pinned_requirement() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
@@ -2918,7 +2930,7 @@ mod tests {
             .await
             .unwrap_err();
         let chain = format!("{error:#}");
-        let expected = "parsing capsule.json for 'pinned-fixture': unknown field `cid`";
+        let expected = "pinned requirements need signed bundle admission";
         assert!(chain.starts_with(expected), "{chain}");
         assert!(supervisor.running.read().await.is_empty());
     }

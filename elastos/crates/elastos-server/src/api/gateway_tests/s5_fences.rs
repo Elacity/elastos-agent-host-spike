@@ -539,6 +539,11 @@ async fn route_14_assistant_workspace_refuses_an_agent_launch_and_two_people_get
     let home = two_person_home().await;
     let state = test_state(home.dir.path());
     make_web_projection(home.dir.path(), "assistant");
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        home.dir.path(),
+        &["assistant"],
+    );
     let app = gateway_router(state.clone());
     let token_p = launched_token(&home, &state, 0, "assistant").await;
     let token_q = launched_token(&home, &state, 1, "assistant").await;
@@ -656,6 +661,11 @@ async fn route_15_assistant_workspace_v2_refuses_an_agent_launch_and_two_people_
     let home = two_person_home().await;
     let state = test_state(home.dir.path());
     make_web_projection(home.dir.path(), "assistant");
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        home.dir.path(),
+        &["assistant"],
+    );
     let app = gateway_router(state.clone());
     let token_p = launched_token(&home, &state, 0, "assistant").await;
     let token_q = launched_token(&home, &state, 1, "assistant").await;
@@ -777,6 +787,11 @@ async fn route_16_home_state_refuses_an_agent_launch_and_two_people_get_two_loca
     let home = two_person_home().await;
     let state = test_state(home.dir.path());
     make_web_projection(home.dir.path(), "home-gui");
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        home.dir.path(),
+        &["home-gui"],
+    );
     let app = gateway_router(state.clone());
     let token_p = launched_token(&home, &state, 0, "home-gui").await;
     let token_q = launched_token(&home, &state, 1, "home-gui").await;
