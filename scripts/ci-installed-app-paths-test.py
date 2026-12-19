@@ -1272,6 +1272,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.pid = runtime_pid
                 self.error = None
                 self.group = run_home / "cgroup"
+                self.home_group = self.group / "home"
                 self.binding = {"MainPID": str(helper_pid)}
 
             def start(self):
@@ -1285,9 +1286,17 @@ class IdleRamJourneyTest(unittest.TestCase):
                 return {"checked_bytes": 40, "rss_bytes": 50}
             return {"checked_bytes": 10, "rss_bytes": 10}
 
+        seen_groups = []
         fake_measure = dict(measure)
         fake_measure["sample_process"] = sample_process
-        fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 80, "peak_bytes": 80}
+
+        def read_cgroup(group):
+            seen_groups.append(Path(group))
+            if Path(group).name != "home":
+                return {"current_bytes": 130, "peak_bytes": 130}
+            return {"current_bytes": 80, "peak_bytes": 80}
+
+        fake_measure["read_cgroup_memory"] = read_cgroup
         real_collect = measure["collect_sample"]
 
         def capture_collect(owned, read_pid, cgroup_bytes=None):
@@ -1318,7 +1327,63 @@ class IdleRamJourneyTest(unittest.TestCase):
             for patch in patches:
                 stack.enter_context(patch)
             self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
-        self.assertEqual(seen, [30, 30, 30])
+        self.assertEqual(seen, [80, 80, 80])
+        self.assertEqual([path.name for path in seen_groups], ["home", "home", "home"])
+
+    def test_idle_ram_cgroup_isolation_moves_helper_and_home_to_leaves(self):
+        group = self.root / "cgroup"
+        group.mkdir()
+        (group / "cgroup.procs").write_text("99\n100\n101\n", encoding="utf-8")
+        writes = []
+        owner = self.journey.FiniteRuntime.__new__(self.journey.FiniteRuntime)
+        owner.group = group
+        owner.pid = 100
+        owner.binding = {"ControlGroup": "/system.slice/elastos-ci-model-fixture.service", "MainPID": "99"}
+        owner.home_group = None
+        owner.helper_group = None
+        owner.command = mock.Mock(side_effect=AssertionError("isolation used sudo mkdir"))
+
+        def membership(pid, *_args):
+            for name in ("home", "helper"):
+                procs = group / name / "cgroup.procs"
+                if procs.is_file() and str(pid) in procs.read_text(encoding="utf-8").split():
+                    return owner.binding["ControlGroup"] + "/" + name
+            if str(pid) in (group / "cgroup.procs").read_text(encoding="utf-8").split():
+                return owner.binding["ControlGroup"]
+            raise RuntimeError("finite journey requires visible cgroup v2 membership")
+
+        def write_cgroup(path, text):
+            path = Path(path)
+            writes.append((path.name if path.name != "cgroup.procs" else path.parent.name, str(text).strip()))
+            if path.name == "cgroup.subtree_control":
+                leftover = (group / "cgroup.procs").read_text(encoding="utf-8").split()
+                self.assertEqual(leftover, [], "controllers enabled while the unit still held processes")
+                for leaf in ("home", "helper"):
+                    (group / leaf / "memory.current").write_text("80\n", encoding="utf-8")
+                path.write_text(str(text).strip() + "\n", encoding="utf-8")
+                return
+            pid = str(text).strip()
+            parent = [value for value in (group / "cgroup.procs").read_text(encoding="utf-8").split() if value != pid]
+            (group / "cgroup.procs").write_text(("\n".join(parent) + ("\n" if parent else "")), encoding="utf-8")
+            leaf = path.parent
+            leaf.mkdir(exist_ok=True)
+            current = leaf.joinpath("cgroup.procs")
+            existing = current.read_text(encoding="utf-8").split() if current.exists() else []
+            existing.append(pid)
+            current.write_text("\n".join(existing) + "\n", encoding="utf-8")
+
+        owner._write_cgroup = write_cgroup
+        with mock.patch.object(self.journey, "cgroup_membership", side_effect=membership):
+            owner._isolate_home_cgroup()
+        self.assertEqual((group / "cgroup.procs").read_text(encoding="utf-8").split(), [])
+        self.assertEqual((group / "helper" / "cgroup.procs").read_text(encoding="utf-8").split(), ["99"])
+        self.assertEqual(sorted((group / "home" / "cgroup.procs").read_text(encoding="utf-8").split()), ["100", "101"])
+        self.assertEqual(owner.home_group, group / "home")
+        self.assertTrue(any(name == "cgroup.subtree_control" for name, _value in writes))
+        self.assertEqual(owner._census_pids(), [100, 101, 99])
+        self.assertTrue(owner._owned_cgroup(owner.binding["ControlGroup"] + "/home"))
+        self.assertTrue(owner._owned_cgroup(owner.binding["ControlGroup"] + "/helper"))
+        self.assertFalse(owner._owned_cgroup(owner.binding["ControlGroup"]))
 
     def test_idle_ram_uses_a_fresh_directory_and_cleans_it_up(self):
         measure = self.journey.perf_module()
@@ -1368,6 +1433,77 @@ class IdleRamJourneyTest(unittest.TestCase):
         receipt = json.loads((evidence / "perf-idle-ram.json").read_text(encoding="utf-8"))
         self.assertFalse(receipt["pass"])
         self.assertNotIn("fresh Home", receipt["cause"])
+
+    def test_stop_owned_browser_processes_refuses_survivors(self):
+        uid = os.geteuid()
+        row = {"ppid": 1, "uid": uid, "start": "t0", "command": "chromium"}
+        known = {999999: row}
+        with mock.patch.object(self.journey, "_browser_process_rows", return_value={999999: row}):
+            with mock.patch.object(self.journey.os, "kill", side_effect=PermissionError()):
+                with mock.patch.object(self.journey.time, "sleep"):
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.stop_owned_browser_processes(known, wait_s=0)
+        self.assertEqual(str(caught.exception), "the browser process is still running")
+
+    def test_passkey_registration_failure_still_refuses_a_live_browser(self):
+        home = self.root / "passkey-fail-home"
+        home.mkdir()
+        profile = home / "idle-browser-profile"
+        profile.mkdir()
+        remaining = {"pid": True}
+
+        def fake_popen(*_args, **_kwargs):
+            proc = mock.Mock()
+            proc.pid = 424242
+            proc.poll.return_value = 1
+            proc.wait.return_value = 1
+            return proc
+
+        def remember(known, **_kwargs):
+            return {7: {"command": "chromium"}} if remaining["pid"] else {}
+
+        with mock.patch.object(self.journey.subprocess, "Popen", side_effect=fake_popen):
+            with mock.patch.object(self.journey, "stop_process_group"):
+                with mock.patch.object(self.journey, "stop_owned_browser_processes"):
+                    with mock.patch.object(self.journey, "_remember_owned_browser_processes", side_effect=remember):
+                        with mock.patch.object(self.journey.time, "sleep"):
+                            with self.assertRaises(RuntimeError) as caught:
+                                self.journey.register_configured_home(
+                                    home, "localhost:1", dict(os.environ), profile)
+        self.assertEqual(str(caught.exception), "the browser process is still running")
+
+    def test_idle_failure_receipt_drops_private_exception_text(self):
+        leaked = self.journey._idle_failure_cause(
+            RuntimeError("installed binary SuperSecretToken is a debug build"))
+        self.assertEqual(leaked, "idle memory journey failed")
+        self.assertNotIn("SuperSecretToken", leaked)
+        kept = self.journey._idle_failure_cause(
+            RuntimeError("owned process memory sample is missing"))
+        self.assertEqual(kept, "owned process memory sample is missing")
+        named = self.journey._idle_failure_cause(
+            RuntimeError("installed provider did not start: model-provider"))
+        self.assertEqual(named, "installed provider did not start: model-provider")
+        private_name = self.journey._idle_failure_cause(
+            RuntimeError("installed provider did not start: SuperSecretToken-provider"))
+        self.assertEqual(private_name, "idle memory journey failed")
+
+    def test_perf_idle_ram_cli_dispatches_the_journey(self):
+        home = self.root / "cli-home"
+        data = self.root / "cli-data"
+        evidence = self.root / "cli-evidence"
+        home.mkdir()
+        data.mkdir()
+        evidence.mkdir()
+        script = REPO / "scripts/ci-installed-journeys.py"
+        result = subprocess.run(
+            [sys.executable, str(script), str(home), str(data), str(evidence), "--perf-idle-ram"],
+            capture_output=True, text=True, check=False, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        receipt = evidence / "perf-idle-ram.json"
+        self.assertTrue(receipt.is_file(), result.stderr)
+        published = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertIn("cause", published)
 
 
 if __name__ == "__main__":

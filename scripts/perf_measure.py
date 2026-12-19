@@ -366,9 +366,30 @@ def runtime_sha256(runtime_path, receipt, limit=MAX_BINARY_BYTES):
     return actual
 
 
+SAFE_BINARY_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
 def _release_binary_name(name):
     """elastos, shell, and the native provider binaries the release gate checks."""
     return name in ("elastos", "shell") or name.endswith(("-provider", "-adapter", "-exit"))
+
+
+def _public_binary_name(name):
+    """A receipt or error may name a binary only when the name is a public role."""
+    return isinstance(name, str) and SAFE_BINARY_NAME.fullmatch(name) is not None and _release_binary_name(name)
+
+
+def _missing_release_binaries(names):
+    public = [name for name in names if _public_binary_name(name)]
+    if public and len(public) == len(names):
+        return "installed release binary is missing: " + ", ".join(public)
+    return "installed release binary is missing"
+
+
+def _binary_provenance_error(name, suffix):
+    if _public_binary_name(name):
+        return f"installed binary {name} {suffix}"
+    return f"installed binary {suffix}"
 
 
 def _read_build_provenance(root):
@@ -435,7 +456,7 @@ def assert_release_binaries(data, required_binaries=None):
         required.update(required_binaries)
     missing = sorted(name for name in required if name not in binaries)
     if missing:
-        raise MeasurementError("installed release binary is missing: " + ", ".join(missing))
+        raise MeasurementError(_missing_release_binaries(missing))
     digests = {}
     for name, path in sorted(binaries.items()):
         digests[name] = _file_sha256(path)
@@ -443,17 +464,17 @@ def assert_release_binaries(data, required_binaries=None):
     for name, actual in sorted(digests.items()):
         entry = provenance.get(name)
         if not isinstance(entry, dict):
-            raise MeasurementError(f"installed binary {name} has no build provenance")
+            raise MeasurementError(_binary_provenance_error(name, "has no build provenance"))
         expected = entry.get("sha256")
         if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected) or expected != actual:
-            raise MeasurementError(f"installed binary {name} does not match its build provenance")
+            raise MeasurementError(_binary_provenance_error(name, "does not match its build provenance"))
         profile = entry.get("cargo_profile")
         if profile == "dev":
-            raise MeasurementError(f"installed binary {name} is a debug build")
+            raise MeasurementError(_binary_provenance_error(name, "is a debug build"))
         if profile != "release":
-            raise MeasurementError(f"installed binary {name} is not a release build")
+            raise MeasurementError(_binary_provenance_error(name, "is not a release build"))
         if entry.get("release_settings") != "shipped" or entry.get("profile_overrides") != []:
-            raise MeasurementError(f"installed binary {name} did not use shipped release settings")
+            raise MeasurementError(_binary_provenance_error(name, "did not use shipped release settings"))
     missing_recorded = []
     for name in provenance:
         if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
@@ -461,8 +482,8 @@ def assert_release_binaries(data, required_binaries=None):
         if name not in digests:
             missing_recorded.append(name)
     if missing_recorded:
-        raise MeasurementError("installed release binary is missing: " + ", ".join(sorted(missing_recorded)))
+        raise MeasurementError(_missing_release_binaries(sorted(missing_recorded)))
     extra_recorded = sorted(name for name in digests if name not in provenance)
     if extra_recorded:
-        raise MeasurementError("installed binary " + extra_recorded[0] + " has no build provenance")
+        raise MeasurementError(_binary_provenance_error(extra_recorded[0], "has no build provenance"))
     _check_installation_receipt_conflict(root, digests["elastos"])

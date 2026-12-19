@@ -1710,7 +1710,7 @@ if [[ -n "${ELASTOS_BROWSER_VM_CONTROL_SOCKET:-}" || -n "${ELASTOS_BROWSER_VM_CO
     install_browser_source_home_config
 fi
 stamp_source_home_build_provenance() {
-    python3 - "${DATA_DIR}" "$(source_home_runtime_bin)" "${SOURCE_HOME_BINARY_NAMES_JSON}" "${ROOT:-}" <<'PY'
+    python3 - "${DATA_DIR}" "$(source_home_runtime_bin)" "${SOURCE_HOME_BINARY_NAMES_JSON}" "${ROOT:-}" "$(pwd)" <<'PY'
 import hashlib
 import json
 import os
@@ -1728,6 +1728,7 @@ data_dir = pathlib.Path(sys.argv[1])
 runtime_bin = pathlib.Path(sys.argv[2])
 binary_names = json.loads(sys.argv[3])
 source_root = pathlib.Path(sys.argv[4]).resolve() if len(sys.argv) > 4 and sys.argv[4] else None
+invoke_dir = pathlib.Path(sys.argv[5]).resolve() if len(sys.argv) > 5 and sys.argv[5] else pathlib.Path.cwd()
 MAX_CARGO_CONFIG_BYTES = 1024 * 1024
 
 
@@ -1827,6 +1828,39 @@ def scan_toml_overrides(text):
         if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
             return None, index
         return chr(code), index + 1 + width
+
+    def decode_double_quoted_escapes(text):
+        chars = []
+        index = 0
+        quote = None
+        length = len(text)
+        while index < length:
+            ch = text[index]
+            if quote == '"':
+                if ch == "\\":
+                    decoded, index = decode_basic_escape(text, index + 1)
+                    if decoded is None:
+                        return None
+                    chars.append(decoded)
+                    continue
+                chars.append(ch)
+                if ch == '"':
+                    quote = None
+                index += 1
+                continue
+            if quote == "'":
+                chars.append(ch)
+                if ch == "'":
+                    quote = None
+                index += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+            chars.append(ch)
+            index += 1
+        if quote is not None:
+            return None
+        return "".join(chars)
 
     def split_toml_path(value):
         segments = []
@@ -1955,7 +1989,10 @@ def scan_toml_overrides(text):
         key_parts = split_toml_path(key_part.strip())
         if key_parts is None:
             return ["cargo-config:unreadable"]
-        flag_path(section + key_parts, val_part.strip())
+        decoded_val = decode_double_quoted_escapes(val_part.strip())
+        if decoded_val is None:
+            return ["cargo-config:unreadable"]
+        flag_path(section + key_parts, decoded_val)
     return found
 
 
@@ -1968,10 +2005,18 @@ def cargo_config_overrides():
     elif os.environ.get("HOME", "").strip():
         base = pathlib.Path(os.environ["HOME"]) / ".cargo"
         candidates.extend((base / "config.toml", base / "config"))
+    walk_dirs = []
+    if invoke_dir is not None:
+        walk_dirs.extend((invoke_dir, *invoke_dir.parents))
     if source_root is not None:
-        walk_dirs = [source_root / "elastos", source_root, *source_root.parents]
-        for directory in walk_dirs:
-            candidates.extend((directory / ".cargo" / "config.toml", directory / ".cargo" / "config"))
+        walk_dirs.extend((source_root / "elastos", source_root, *source_root.parents))
+    seen_dirs = set()
+    for directory in walk_dirs:
+        key = str(directory)
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        candidates.extend((directory / ".cargo" / "config.toml", directory / ".cargo" / "config"))
     overrides = []
     seen = set()
     for path in candidates:

@@ -876,6 +876,134 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": runtime_sha}}), runtime_sha)
         self.assertTrue(provider.is_file())
 
+    def test_setup_source_home_refuses_escaped_inline_profile_and_invocation_config(self):
+        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
+        start = setup.index("stamp_source_home_build_provenance() {")
+        end = setup.index("\ninstall_collaboration_startup_config", start)
+        function = setup[start:end]
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (self.root / "receipts").mkdir()
+        runtime = self._release_file("elastos", b"runtime-bytes")
+        self._release_file("shell", b"shell-bytes")
+        self._release_file("did-provider", b"did-bytes")
+        cargo_home = self.root / "cargo-home"
+        cargo_home.mkdir()
+        stamp_home = self.root / "stamp-home"
+        stamp_home.mkdir()
+        fake_repo = self.root / "repo"
+        fake_repo.mkdir()
+        invoke = self.root / "invoke-dir"
+        invoke.mkdir()
+        (invoke / ".cargo").mkdir()
+        shadow = self.root / "no-tomllib"
+        shadow.mkdir()
+        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
+
+        def run_stamp(cwd=None):
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith((
+                    "CARGO_PROFILE_RELEASE_",
+                    "CARGO_TARGET_",
+                    "CARGO_BUILD_",
+                    "CARGO_UNSTABLE_",
+                    "SETUP_SOURCE_HOME_",
+                ))
+                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
+            }
+            env["CARGO_HOME"] = str(cargo_home)
+            env["HOME"] = str(stamp_home)
+            env["PYTHONPATH"] = str(shadow)
+            body = "\n".join((
+                "set -euo pipefail",
+                f'ROOT="{fake_repo}"',
+                f'DATA_DIR="{self.root}"',
+                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
+                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
+                function,
+                "stamp_source_home_build_provenance",
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                env=env, capture_output=True, text=True, check=False, timeout=15, cwd=cwd)
+
+        cargo_cfg = cargo_home / "config.toml"
+        for bad_toml, needle in (
+            ('profile = { "rele\\u0061se" = { opt-level = 0 } }\n', "cargo-config:profile.release"),
+            ('profile = { "rele\\u0061se" = { debug-assertions = true } }\n', "cargo-config:profile.release"),
+            ('build = { "rust\\u0066lags" = ["-C", "opt-level=0"] }\n', "cargo-config:build.rustflags"),
+            ('target.x86_64-unknown-linux-gnu = { "rust\\u0066lags" = ["-C"] }\n',
+             "cargo-config:target.rustflags"),
+        ):
+            with self.subTest(bad_toml=bad_toml):
+                cargo_cfg.write_text(bad_toml, encoding="utf-8")
+                stamped = run_stamp()
+                self.assertEqual(stamped.returncode, 0, stamped.stderr)
+                provenance = json.loads(
+                    (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+                overrides = provenance["binaries"]["elastos"]["profile_overrides"]
+                self.assertTrue(
+                    needle in overrides or "cargo-config:unreadable" in overrides,
+                    overrides)
+                self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
+                with self.assertRaises(measure.MeasurementError) as caught:
+                    measure.assert_release_binaries(self.root)
+                self.assertIn("shipped release settings", str(caught.exception))
+        cargo_cfg.write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
+        invoke_cfg = invoke / ".cargo" / "config.toml"
+        invoke_cfg.write_text("[profile.release]\nopt-level = 0\n", encoding="utf-8")
+        stamped = run_stamp(cwd=str(invoke))
+        self.assertEqual(stamped.returncode, 0, stamped.stderr)
+        provenance = json.loads(
+            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+        overrides = provenance["binaries"]["elastos"]["profile_overrides"]
+        self.assertTrue(
+            "cargo-config:profile.release" in overrides or "cargo-config:unreadable" in overrides,
+            overrides)
+        self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
+        invoke_cfg.write_text('[build]\nbuild-dir = "ok"\n', encoding="utf-8")
+        self.assertEqual(run_stamp(cwd=str(invoke)).returncode, 0)
+        measure.assert_release_binaries(self.root)
+
+    def test_release_gate_keeps_private_binary_names_out_of_errors(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self._release_file("elastos", b"release-bytes")
+        self._provenance_receipt()
+        secret = self._release_file("SuperSecretToken-provider", b"secret-bytes")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertNotIn("SuperSecretToken", str(caught.exception))
+        self.assertIn("provenance", str(caught.exception))
+        self.assertTrue(secret.is_file())
+        secret.unlink()
+        for private_name in (
+            "TOKEN-provider",
+            "foo.bar-provider",
+            "-provider",
+        ):
+            with self.subTest(private_name=private_name):
+                path = bindir / private_name
+                path.write_bytes(b"secret-bytes")
+                path.chmod(0o700)
+                with self.assertRaises(measure.MeasurementError) as caught:
+                    measure.assert_release_binaries(self.root)
+                self.assertNotIn(private_name, str(caught.exception))
+                path.unlink()
+        for ignored_name in ("TOKEN-PROVIDER", "token provider", "token-provider?", "elastos.bak"):
+            with self.subTest(ignored_name=ignored_name):
+                path = bindir / ignored_name
+                path.write_bytes(b"secret-bytes")
+                path.chmod(0o700)
+                measure.assert_release_binaries(self.root)
+                path.unlink()
+        public = self._release_file("model-provider", b"provider-bytes")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, required_binaries=("elastos", "model-provider"))
+        self.assertIn("model-provider", str(caught.exception))
+        self.assertTrue(public.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

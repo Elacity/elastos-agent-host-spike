@@ -449,11 +449,16 @@ EXIT_STATUS_UNKNOWN = ExitStatusUnknown()
 
 class FiniteRuntime:
     """Outside observer for one identity-bound transient CI service."""
-    def __init__(self, home, data, address, environment, gib, platform=sys.platform):
+    def __init__(self, home, data, address, environment, gib, platform=sys.platform, isolate_home=False):
         self.outside_group = finite_memory_preflight(platform)
         if gib not in (1, 4) or os.getuid() == 0:
             raise RuntimeError("finite journey requires runner UID and a 1 or 4 GiB budget")
         self.home, self.data, self.gib = home, data, gib
+        self.isolate_home = bool(isolate_home)
+        self.home_group = None
+        self.home_cgroup = None
+        self.helper_group = None
+        self.helper_cgroup = None
         self.budget = gib * 1024 ** 3
         self.unit = f"elastos-ci-model-{os.getpid()}-{secrets.token_hex(8)}.service"
         self.control = home / "finite-control"
@@ -495,14 +500,18 @@ class FiniteRuntime:
 
     def start(self):
         self.launch_requested = True
-        self.command("systemd-run", "--quiet", "--unit=" + self.unit, "--uid=" + str(os.getuid()),
-                     "--gid=" + str(os.getgid()), "--property=Type=exec", "--property=MemoryAccounting=yes",
-                     "--property=MemoryMax=" + str(self.budget), "--property=MemorySwapMax=0",
-                     "--property=TasksMax=512", "--property=KillMode=control-group", "--property=TimeoutStopSec=30",
-                     "--property=RemainAfterExit=yes",
-                     "--property=WorkingDirectory=" + str(Path.cwd()),
-                     str(Path(sys.executable).resolve()), str(Path(__file__).resolve()),
-                     "--runtime-unit-helper", str(self.control))
+        launch = ["systemd-run", "--quiet", "--unit=" + self.unit, "--uid=" + str(os.getuid()),
+                  "--gid=" + str(os.getgid()), "--property=Type=exec", "--property=MemoryAccounting=yes",
+                  "--property=MemoryMax=" + str(self.budget), "--property=MemorySwapMax=0",
+                  "--property=TasksMax=512", "--property=KillMode=control-group", "--property=TimeoutStopSec=30",
+                  "--property=RemainAfterExit=yes",
+                  "--property=WorkingDirectory=" + str(Path.cwd())]
+        if getattr(self, "isolate_home", False):
+            # Delegation lets this unit become an inner node with leaf children.
+            launch.append("--property=Delegate=yes")
+        launch.extend((str(Path(sys.executable).resolve()), str(Path(__file__).resolve()),
+                       "--runtime-unit-helper", str(self.control)))
+        self.command(*launch)
         self.binding = self.show()
         if (not re.fullmatch("[0-9a-f]{32}", self.binding.get("InvocationID", "")) or self.binding.get("ActiveState") != "active"
                 or self.binding.get("ControlGroup") != "/system.slice/" + self.unit):
@@ -516,6 +525,8 @@ class FiniteRuntime:
         if not same_process(identity, self.runtime) or identity["parent"] != int(self.binding["MainPID"]):
             raise RuntimeError("finite journey actual Runtime identity differs")
         self.pid = identity["pid"]
+        if getattr(self, "isolate_home", False):
+            self._isolate_home_cgroup()
         for name in ("memory.max", "memory.swap.max", "pids.max", "memory.current", "memory.peak", "memory.events", "cgroup.events"):
             self.metric_fds[name] = os.open(self.group / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
@@ -535,6 +546,108 @@ class FiniteRuntime:
         self.thread = threading.Thread(target=self.observe, daemon=True)
         self.thread.start()
         return self
+
+    def _write_cgroup(self, path, text):
+        payload = text if str(text).endswith("\n") else str(text) + "\n"
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.write(descriptor, payload.encode("utf-8"))
+            finally:
+                os.close(descriptor)
+            return
+        except OSError:
+            pass
+        result = subprocess.run(
+            ["sudo", "-n", "tee", str(path)], input=payload, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
+        if result.returncode != 0:
+            raise RuntimeError("idle memory cgroup isolation failed")
+
+    def _cgroup_pids(self, directory):
+        pids = [int(value) for value in bounded_text(directory / "cgroup.procs", 8192).split()]
+        if len(pids) > 512 or len(set(pids)) != len(pids):
+            raise RuntimeError("finite journey process census differs")
+        return pids
+
+    def _census_pids(self):
+        pids = self._cgroup_pids(self.group)
+        home_group = getattr(self, "home_group", None)
+        helper_group = getattr(self, "helper_group", None)
+        if home_group is not None:
+            if pids:
+                raise RuntimeError("idle memory cgroup isolation failed")
+            nested = self._cgroup_pids(home_group)
+            helper = int(self.binding["MainPID"])
+            if helper in nested:
+                raise RuntimeError("idle memory cgroup isolation failed")
+            pids.extend(nested)
+            if helper_group is not None:
+                helper_pids = self._cgroup_pids(helper_group)
+                if helper_pids != [helper]:
+                    raise RuntimeError("idle memory cgroup isolation failed")
+                pids.extend(helper_pids)
+        if not pids or len(pids) > 512 or len(set(pids)) != len(pids):
+            raise RuntimeError("finite journey process census differs")
+        return pids
+
+    def _owned_cgroup(self, membership):
+        expected = self.binding["ControlGroup"]
+        home = getattr(self, "home_cgroup", None)
+        helper = getattr(self, "helper_cgroup", None)
+        if home:
+            if membership == home or membership.startswith(home + "/"):
+                return True
+            return bool(helper) and (membership == helper or membership.startswith(helper + "/"))
+        return membership == expected
+
+    def _ensure_nested_cgroup(self, nested):
+        try:
+            nested.mkdir()
+        except FileExistsError:
+            if nested.is_symlink() or not nested.is_dir():
+                raise RuntimeError("idle memory cgroup isolation failed")
+        except OSError:
+            self.command("mkdir", str(nested))
+            if nested.is_symlink() or not nested.is_dir():
+                raise RuntimeError("idle memory cgroup isolation failed")
+
+    def _isolate_home_cgroup(self):
+        """Move helper and Home into leaf cgroups, then measure Home only.
+
+        cgroup v2 refuses subtree controllers while the parent still holds
+        processes. Limit: two move passes, then refuse.
+        """
+        helper = int(self.binding["MainPID"])
+        home_dir = self.group / "home"
+        helper_dir = self.group / "helper"
+        self._ensure_nested_cgroup(home_dir)
+        self._ensure_nested_cgroup(helper_dir)
+        for _attempt in range(2):
+            for pid in self._cgroup_pids(self.group):
+                target = helper_dir if pid == helper else home_dir
+                self._write_cgroup(target / "cgroup.procs", str(pid))
+            if not self._cgroup_pids(self.group):
+                break
+        if self._cgroup_pids(self.group):
+            raise RuntimeError("idle memory cgroup isolation failed")
+        # Controllers are enabled only after the unit cgroup is empty.
+        self._write_cgroup(self.group / "cgroup.subtree_control", "+memory")
+        self.home_group = home_dir
+        self.helper_group = helper_dir
+        self.home_cgroup = self.binding["ControlGroup"] + "/home"
+        self.helper_cgroup = self.binding["ControlGroup"] + "/helper"
+        nested_pids = self._cgroup_pids(home_dir)
+        helper_pids = self._cgroup_pids(helper_dir)
+        if helper not in helper_pids or helper in nested_pids or self.pid not in nested_pids:
+            raise RuntimeError("idle memory cgroup isolation failed")
+        if cgroup_membership(helper) != self.helper_cgroup:
+            raise RuntimeError("idle memory cgroup isolation failed")
+        if cgroup_membership(self.pid) != self.home_cgroup:
+            raise RuntimeError("idle memory cgroup isolation failed")
+        current = bounded_text(home_dir / "memory.current", 128).strip()
+        if not current.isdecimal():
+            raise RuntimeError("cgroup memory sample is unreadable")
 
     def metric(self, name):
         fd = self.metric_fds[name]
@@ -582,9 +695,7 @@ class FiniteRuntime:
                   "role": retained.get("role"), "exe_sha256": retained.get("exe_sha256"),
                   "expected_cgroup": self.binding["ControlGroup"]}
         try:
-            pids = [int(value) for value in bounded_text(self.group / "cgroup.procs", 8192).split()]
-            if len(pids) > 512:
-                raise RuntimeError("finite journey process census exceeds its bound")
+            pids = self._census_pids()
             detail["expected_cgroup_procs"] = pids
         except (OSError, RuntimeError, ValueError) as error:
             detail["expected_cgroup_procs_error"] = PUBLIC_ERROR_TYPES.get(type(error), "redacted")
@@ -643,9 +754,7 @@ class FiniteRuntime:
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
                 or self.metric("pids.max") != "512"):
             raise RuntimeError("finite journey kernel limits changed")
-        pids = [int(value) for value in bounded_text(self.group / "cgroup.procs", 8192).split()]
-        if not pids or len(pids) > 512 or len(set(pids)) != len(pids):
-            raise RuntimeError("finite journey process census differs")
+        pids = self._census_pids()
         for pid in list(self.outside):
             try:
                 membership = cgroup_membership(pid)
@@ -723,7 +832,7 @@ class FiniteRuntime:
                 if pidfd_exited(self.fds[pid]):
                     continue
                 raise RuntimeError("finite journey live child observation is unavailable")
-            if membership != self.binding["ControlGroup"]:
+            if not self._owned_cgroup(membership):
                 raise RuntimeError("finite journey child escaped its finite unit")
             if "--internal-local-llama-guard" in command:
                 raise RuntimeError("finite journey observed retired guard process")
@@ -3250,6 +3359,8 @@ def stop_owned_browser_processes(known, *, marker=None, wait_s=None):
             remaining = _remember_owned_browser_processes(known, marker=marker)
         if not remaining:
             return
+    if remaining:
+        raise RuntimeError("the browser process is still running")
 
 
 def stop_process_group(proc, wait_s=None):
@@ -3292,6 +3403,7 @@ def register_configured_home(home, browse, environment, profile):
     env = dict(environment, PERF_PLAYWRIGHT_PACKAGE=str(package))
     proc = None
     owned_browser = {}
+    registration_error = None
     try:
         with (home / "idle-passkey.private.log").open("wb") as handle:
             proc = subprocess.Popen(
@@ -3308,6 +3420,8 @@ def register_configured_home(home, browse, environment, profile):
                 time.sleep(0.1)
         if returncode != 0:
             raise RuntimeError("passkey registration failed")
+    except Exception as error:
+        registration_error = error
     finally:
         if proc is not None:
             try:
@@ -3317,6 +3431,9 @@ def register_configured_home(home, browse, environment, profile):
         stop_process_group(proc)
         try:
             stop_owned_browser_processes(owned_browser, marker=marker)
+        except RuntimeError as error:
+            if registration_error is None:
+                registration_error = error
         finally:
             script.unlink(missing_ok=True)
     deadline = time.monotonic() + BROWSER_EXIT_WAIT_S
@@ -3324,6 +3441,8 @@ def register_configured_home(home, browse, environment, profile):
         time.sleep(0.2)
     if _remember_owned_browser_processes(owned_browser, marker=marker):
         raise RuntimeError("the browser process is still running")
+    if registration_error is not None:
+        raise registration_error
     return owned_browser, marker
 
 
@@ -3348,14 +3467,91 @@ def _write_json_atomic(path, payload):
         raise
 
 
+IDLE_PUBLIC_CAUSES = frozenset({
+    "idle memory journey failed",
+    "idle memory journey needs an installed Home",
+    "idle memory journey candidate is unreadable",
+    "idle memory journey requires a fresh Home",
+    "idle memory journey is unavailable on this operating system",
+    "idle memory journey is unavailable on this platform",
+    "idle memory journey lost its process accounting",
+    "idle memory journey did not stop cleanly",
+    "idle memory evidence path is a directory",
+    "performance budget is unreadable",
+    "performance budget file is unreadable",
+    "performance budget does not match this candidate",
+    "performance budget has no home idle memory limit",
+    "installation receipt is unreadable",
+    "installation receipt does not match this candidate",
+    "installation receipt names no platform",
+    "installation receipt conflicts with build provenance",
+    "installation receipt conflicts with release build provenance",
+    "installation receipt names no binary",
+    "owned process list is empty",
+    "owned process list is missing the runtime",
+    "owned process memory sample is missing",
+    "the browser process is still running",
+    "the browser process could not be checked",
+    "passkey registration failed",
+    "cgroup memory sample is unreadable",
+    "cgroup memory sample is unexpected",
+    "idle memory cgroup isolation failed",
+    "idle memory sample is not a byte count",
+    "idle memory sample is incomplete",
+    "idle memory sample names no platform",
+    "process memory map is unreadable",
+    "process memory sample is missing",
+    "process memory status is unreadable",
+    "process memory sample is unavailable",
+    "physical footprint sample is truncated",
+    "physical footprint sample failed",
+    "physical footprint sample is empty",
+    "physical footprint sample is unavailable",
+    "resident memory sample failed",
+    "resident memory sample is empty",
+    "installed binary is unreadable",
+    "installed binary does not match its receipt",
+    "build provenance receipt is unreadable",
+    "build provenance receipt is invalid",
+    "installed release binary is missing",
+    "installed binary has no build provenance",
+    "installed binary does not match its build provenance",
+    "installed binary is a debug build",
+    "installed binary is not a release build",
+    "installed binary did not use shipped release settings",
+    "installed binary is not a regular file",
+})
+IDLE_PUBLIC_PREFIXES = (
+    "installed provider is missing: ",
+    "installed provider did not start: ",
+    "installed release binary is missing: ",
+)
+IDLE_PUBLIC_BINARIES = frozenset({
+    "elastos", "shell", *IDLE_PROVIDERS, IDLE_BROWSER_PROVIDER,
+})
+IDLE_BUDGET_CAUSE = re.compile(r"^idle memory is over the [0-9]+ MiB home budget$")
+IDLE_PLATFORM_CAUSE = re.compile(
+    r"^installation receipt platform [a-z0-9][a-z0-9-]{0,31} does not match host [a-z0-9][a-z0-9-]{0,31}$")
+
+
+def _validated_idle_names(text):
+    names = [part.strip() for part in text.split(",") if part.strip()]
+    return bool(names) and all(name in IDLE_PUBLIC_BINARIES for name in names)
+
+
 def _idle_failure_cause(error):
     if isinstance(error, (RuntimeError, AssertionError)):
         text = str(error).strip()
         marker = "; evidence:"
         if marker in text:
             text = text.split(marker, 1)[0].strip()
-        if text and "/" not in text and "\\" not in text and len(text) <= 200:
+        if text in IDLE_PUBLIC_CAUSES:
             return text
+        if IDLE_BUDGET_CAUSE.fullmatch(text) or IDLE_PLATFORM_CAUSE.fullmatch(text):
+            return text
+        for prefix in IDLE_PUBLIC_PREFIXES:
+            if text.startswith(prefix) and _validated_idle_names(text[len(prefix):]):
+                return text
     return "idle memory journey failed"
 
 
@@ -3415,7 +3611,7 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
         environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
         if sys.platform == "linux":
-            finite = FiniteRuntime(home, data, address, environment, 4)
+            finite = FiniteRuntime(home, data, address, environment, 4, isolate_home=True)
             child = finite.start()
         elif sys.platform == "darwin":
             log = (home / "idle-runtime.private.log").open("wb")
@@ -3441,19 +3637,14 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                 raise RuntimeError("owned process list is missing the runtime")
             cgroup_bytes = None
             if finite is not None:
-                cgroup = measure["read_cgroup_memory"](finite.group)
+                # Helper stays in its own leaf. Home is measured in the nested group.
+                measured = getattr(finite, "home_group", None)
+                if measured is None:
+                    raise RuntimeError("idle memory cgroup isolation failed")
+                cgroup = measure["read_cgroup_memory"](measured)
                 if cgroup is None:
                     raise RuntimeError("cgroup memory sample is unreadable")
-                binding = getattr(finite, "binding", None)
-                helper_text = binding.get("MainPID") if isinstance(binding, dict) else None
-                if not isinstance(helper_text, str) or not helper_text.isdigit() or int(helper_text) <= 1:
-                    raise RuntimeError("cgroup memory sample is unreadable")
-                helper = measure["sample_process"](int(helper_text))
-                helper_rss = helper.get("rss_bytes") if isinstance(helper, dict) else None
-                if type(helper_rss) is not int or helper_rss < 0 or helper_rss > cgroup["current_bytes"]:
-                    raise RuntimeError("cgroup memory sample is unreadable")
-                # Plan: exclude the observer. The systemd helper shares this cgroup.
-                cgroup_bytes = cgroup["current_bytes"] - helper_rss
+                cgroup_bytes = cgroup["current_bytes"]
             samples.append(measure["collect_sample"](owned, measure["sample_process"], cgroup_bytes))
         receipt = measure["judge_samples"](
             samples, candidate=candidate, platform=platform, binary_sha256=binary,
