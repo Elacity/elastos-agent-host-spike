@@ -195,27 +195,20 @@ for (const code of ["resize_shared_display", "resize_unavailable"]) {
 }
 
 test("geometry child commands keep the event loop free and enforce output and time bounds", async t => {
-  const calls = t.mock.method(childProcess, "execFile");
-  syncBuiltinESMExports();
+  const calls = t.mock.method(childProcess, "execFile"); syncBuiltinESMExports();
   t.after(() => { calls.mock.restore(); syncBuiltinESMExports(); });
-  // Use single POSIX executables, with no shell or Node startup inside 2.5 s.
   assert.equal(await browserGeometryCommand("printf", ["done"]), "done");
   await assert.rejects(browserGeometryCommand("printf", ["x".repeat(32769)]), /geometry command failed: stdout maxBuffer/);
-  // A missing kill yields successful exit at 10 s and fails assert.rejects.
-  // 2.5 s command < 30 s hang guard < 60 s runner. Measure monotonic time.
+  // 2.5 s kill < 10 s natural exit < 30 s hang guard < 60 s runner.
   const started = performance.now();
   let ticked = false;
   const result = browserGeometryCommand("sleep", ["10"]);
-  setImmediate(() => { ticked = true; });
-  await assert.rejects(result, /sleep geometry command failed/);
-  assert.equal(ticked, true);
+  setTimeout(() => { ticked = true; }, 10);
+  await assert.rejects(result, /sleep geometry command failed/); assert.equal(ticked, true);
   const [success, overflow, slow] = calls.mock.calls;
-  assert.notEqual(success.arguments[0], process.execPath, "geometry success must fit without Node startup");
-  assert.equal(overflow.arguments[2].maxBuffer, 32768);
-  assert.equal(slow.arguments[2].timeout, 2500);
-  assert.equal(slow.result.signalCode, "SIGKILL");
-  const elapsed = performance.now() - started;
-  assert.ok(elapsed < STATE_WAIT_MS, `geometry hang kill took ${elapsed} ms`);
+  assert.deepEqual([success.arguments[0], overflow.arguments[2].maxBuffer, slow.arguments[2].timeout, slow.result.signalCode],
+    ["printf", 32768, 2500, "SIGKILL"]);
+  assert.ok(performance.now() - started < STATE_WAIT_MS, "geometry hang kill took too long");
 });
 
 test("unsupported resize returns a typed input result that keeps Runtime page lifecycle active", async () => {

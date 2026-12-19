@@ -8,6 +8,11 @@ import {windowFixture, observeWindowErrors, walletWindowLifetime} from './wallet
 import {scriptedPhoneWallet} from './walletconnect-phone-wallet.mjs';
 import {importProductSmokePlaywright, productSmokeLaunchOptions} from '../product-smoke-browser.mjs';
 const captures=new Map();
+// The link response can redraw the control before the next click.
+export const linkedClick=(idle,click,state)=>async action=>{
+ if(action!=='add-account')return click(action);
+ await idle();await click(action);await state(action);
+};
 export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={}) {
  const fixture=await windowFixture();
  const apiGates=new Map(),gateReleases=[];
@@ -83,7 +88,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  const wallet=page.frameLocator('#accounts');await wallet.locator('.wallet-shell').waitFor();
  if(!holdWalletRead)try{await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();}catch(error){throw new Error('Wallet boot: '+await wallet.locator('main').innerText()+'; reads='+JSON.stringify(walletReads)+'; failed='+JSON.stringify(walletFailures),{cause:error});}
  async function state(name){try{await frame.locator(`[data-state="${name}"]`).waitFor();}catch(error){throw new Error(`Expected ${name}: ${await frame.locator('main').innerText()}`,{cause:error});}}
- const click=action=>frame.locator(`[data-action="${action}"]`).click();
+ const click=linkedClick(idle,action=>frame.locator(`[data-action="${action}"]`).click(),state);
  async function link(){await state('internet-ready');await click('connect');await state('qr-shown');await pair();await state('linked');}
  async function pair(wallet=peer){await page.evaluate(()=>window.copied='');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await wallet.pair(await page.evaluate(()=>window.copied));}
  async function refresh(){await frame.evaluate(()=>window.dispatchEvent(new Event('focus')));}
@@ -121,7 +126,8 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  async function idle(){await frame.waitForFunction(()=>{
   const life=window.__walletFixtureLifetime;
   if(life.pending||life.fetches||life.bodies||life.providers.some(p=>p.signer.client.engine.relayMessageCache?.length||p.signer.client.engine.requestQueue?.queue?.length)){window.__linkedIdleSince=undefined;return false;}
-  window.__linkedIdleSince??=performance.now();return performance.now()-window.__linkedIdleSince>=500;
+  window.__linkedIdleSince??=performance.now();if(performance.now()-window.__linkedIdleSince<500)return false;
+  window.__linkedIdleSince=undefined;return true;
  });}
  async function reopenWallet(){const navigated=page.waitForEvent('framenavigated',f=>f.url().includes('/apps/wallet/'));await page.getByRole('button',{name:'Reload Wallet',exact:true}).click();await navigated;await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();}
  if(sourceRef?.startsWith('0db7'))await page.evaluate(()=>{const button=document.createElement('button');button.textContent='Reload Wallet';button.style='position:absolute;top:0;right:0';button.onclick=()=>{const wallet=document.querySelector('#accounts');wallet.src=wallet.src;};document.body.append(button);});

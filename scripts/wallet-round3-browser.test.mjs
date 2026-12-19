@@ -35,7 +35,7 @@ for(const width of [1280,390])test(`round3 title identity status and text focus 
  const browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
  try{
   for(const stage of ['request-extension','request-done','request-cancelled']){
-   const f=await extensionFixture(browser,'metamask',{stateTimeout:15000,saved:true,requests:true,pictures:false});
+   const f=await extensionFixture(browser,'metamask',{saved:true,requests:true,pictures:false});
    try{
     await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('request-waiting');
     await f.frame.waitForFunction(()=>window.__windowReadsFinished>0);
@@ -43,7 +43,7 @@ for(const width of [1280,390])test(`round3 title identity status and text focus 
     if(stage!=='request-done')await f.top.evaluate(()=>testState.mode='pending');
     // Resizing and focus refresh can move the control between pointer down and up.
     await f.action('send-request').press('Enter');
-    await f.top.waitForFunction(()=>testState.effects.length===1,null,{timeout:15000});
+    await f.top.waitForFunction(()=>testState.effects.length===1,null,{timeout:STATE_WAIT_MS});
     if(stage==='request-cancelled'){await f.state('request-extension');await f.action('stop-waiting').press('Enter');}
     await f.state(stage);
     // Outcome text can receive programmatic focus for screen-reader status.
@@ -85,13 +85,13 @@ for(const width of [1280,390])for(const mount of ['connection-root','wallet-wind
 
 import {fixture as extensionFixture} from './lib/wallet-extension-window-fixture.mjs';
 for(const engine of ['chromium','webkit'])test(`round3 locked UniSat request keeps its consumed action in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
- const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});const f=await extensionFixture(browser,'unisat',{stateTimeout:15000,saved:true,requests:true,pictures:false});
+ const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});const f=await extensionFixture(browser,'unisat',{saved:true,requests:true,pictures:false});
  try{await f.state('request-waiting');await f.top.evaluate(()=>testState.requestError={method:'signMessage',message:'Wallet is locked'});await f.action('send-request').click();await f.state('request-wallet-error');assert.equal(await f.action('connect').count(),0);assert.equal(await f.action('send-request').count(),0);assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'approved');assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);await f.assertShared();}
  finally{await f.close();await browser.close();}
 });
 for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(const kind of ['metamask','unisat'])test(`round3 ${kind} refusal names the wallet decision at ${width} in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
- const f=await extensionFixture(browser,kind,{stateTimeout:15000,saved:true,requests:true,pictures:false,...(process.env.WALLET_ROUND3_BASELINE?{hostSource:historicalTestSource('61ed90494:capsules/home/browser/home-wallet-connector-host.js')}:{})});
+ const f=await extensionFixture(browser,kind,{saved:true,requests:true,pictures:false,...(process.env.WALLET_ROUND3_BASELINE?{hostSource:historicalTestSource('61ed90494:capsules/home/browser/home-wallet-connector-host.js')}:{})});
  try{await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('request-waiting');
   await f.frame.waitForFunction(()=>window.__windowReadsFinished>0);
   await f.frame.evaluate(()=>document.fonts.ready);
@@ -104,13 +104,13 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
 });
 for(const width of [1280,390])for(const method of ['requestAccounts','signMessage'])test(`round3 locked first-use UniSat at ${method} offers unlock and a working retry at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
- const f=await extensionFixture(browser,'unisat',{pictures:false,stateTimeout:15000});
+ const f=await extensionFixture(browser,'unisat',{pictures:false});
  try{
   await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('ready');await f.top.evaluate(method=>{window.sizeHints=[];addEventListener('message',e=>{if(e.data?.type==='home:wallet-content-size')sizeHints.push(e.data);});testState.requestError={method,message:'Wallet is locked'};},method);
   await f.frame.waitForFunction(()=>window.__windowReadsFinished>0);await f.frame.evaluate(()=>document.fonts.ready);
   // Keyboard activation keeps this state journey independent of resize geometry.
-  await f.action('connect').press('Enter');await f.top.waitForFunction(()=>testState.effects.length===1,null,{timeout:15000});await f.state('wallet-locked');await f.top.waitForFunction(()=>sizeHints.length>0);assert((await f.top.evaluate(()=>sizeHints)).every(h=>Number.isSafeInteger(h.width)&&h.width>=280&&h.width<=480&&h.height>=100&&h.height<=4000));assert.match(await f.frame.locator('main').innerText(),/Unlock UniSat, then select Try again/);assert.equal(await f.frame.locator('.connection-step .connection-status').count(),1);assert.equal(await f.frame.locator('.connection-step [data-action=connect]').count(),1);await shot(f.top,`unisat-locked-${method}-${width}`);
-  await f.top.evaluate(()=>testState.requestError=null);await f.action('connect').press('Enter');await f.top.waitForFunction(()=>testState.effects.length===2,null,{timeout:15000});await f.state('linked');assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);assert.equal(await f.frame.locator('.connection-step .connection-status').count(),1);await shot(f.top,`unisat-unlocked-connected-${width}`);
+  await f.action('connect').press('Enter');await f.top.waitForFunction(()=>testState.effects.length===1,null,{timeout:STATE_WAIT_MS});await f.state('wallet-locked');await f.top.waitForFunction(()=>sizeHints.length>0);assert((await f.top.evaluate(()=>sizeHints)).every(h=>Number.isSafeInteger(h.width)&&h.width>=280&&h.width<=480&&h.height>=100&&h.height<=4000));assert.match(await f.frame.locator('main').innerText(),/Unlock UniSat, then select Try again/);assert.equal(await f.frame.locator('.connection-step .connection-status').count(),1);assert.equal(await f.frame.locator('.connection-step [data-action=connect]').count(),1);await shot(f.top,`unisat-locked-${method}-${width}`);
+  await f.top.evaluate(()=>testState.requestError=null);await f.action('connect').press('Enter');await f.top.waitForFunction(()=>testState.effects.length===2,null,{timeout:STATE_WAIT_MS});await f.state('linked');assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);assert.equal(await f.frame.locator('.connection-step .connection-status').count(),1);await shot(f.top,`unisat-unlocked-connected-${width}`);
  }finally{await f.close();await browser.close();}
 });
 

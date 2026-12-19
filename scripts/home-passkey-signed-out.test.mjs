@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
-import { STATE_WAIT_MS } from "./lib/browser-state-fixture.mjs";
+import { STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 import { runInNewContext } from "node:vm";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions, playwrightCoreDir } from "./product-smoke-browser.mjs";
 
@@ -55,12 +55,24 @@ test("a hidden signed-out frame can clear after five seconds without a paint", a
   });
 });
 
+// A hidden frame can commit before the handle arrives, then receive no more paints.
+const waitForMountedShell = frame => waitForBrowserState("mounted about:srcdoc", timeout =>
+  frame.waitForFunction(() => document.URL === "about:srcdoc", null, { timeout, polling: 100 }));
+test("signed-out Home observes the mounted document even after commit without a paint", async () => {
+  await waitForMountedShell({ waitForFunction(predicate, _, options) {
+    assert.deepEqual(options, { timeout: STATE_WAIT_MS, polling: 100 });
+    for (const URL of ["about:blank", "about:srcdoc"]) assert.equal(runInNewContext(predicate.toString(), { document: { URL } })(), URL === "about:srcdoc");
+  } });
+  await assert.rejects(waitForMountedShell({waitForFunction() { throw Object.assign(Error("missing"), {name:"TimeoutError"}); }}),
+    { code:"ERR_ASSERTION", message:`Timeout waiting for mounted about:srcdoc after ${STATE_WAIT_MS} ms: missing` });
+});
 // Report each 30 s check during the 240 s test before 120 s of inactivity.
 test("passkey smoke accepts empty signed-out documents and rejects a mounted shell in Chromium", { timeout: 240_000 }, async () => {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   try {
     console.log("Signed-out Home browser started");
     const page = await browser.newPage();
+    page.setDefaultTimeout(STATE_WAIT_MS);
     const errors = [], launches = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", async route => {
@@ -105,7 +117,7 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
     state = await homeState(page);
     await assert.rejects(() => assertSignedOutShell(page, state), /remained mounted/);
     const frame = await (await iframe.elementHandle()).contentFrame();
-    await frame.waitForURL("about:srcdoc", { waitUntil: "commit" });
+    await waitForMountedShell(frame);
     console.log("Signed-out Home committed the mounted document");
     await iframe.evaluate(element => element.removeAttribute("srcdoc"));
     state = await homeState(page);

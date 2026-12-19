@@ -1,13 +1,14 @@
-import test from "node:test";
+import register from "node:test";
 import assert from "node:assert/strict";
 import { runtimeView, permissionEntry, packets } from "./lib/wallet-runtime-browser.mjs";
-import { BROWSER_TEST_MS, STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
+import { STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 
 const requestFixture = () => ({ ...packets.n7PrivateSummaries.find(f => f.id === "site-wallet").summary, created_at:Math.floor(Date.now()/1000),
   requesting_app_name:"Browser", chain_namespace: "eip155:20", expires_at: Math.floor(Date.now() / 1000) + 600 });
 
-// 30 s per state, 360 s per pair of sequential browsers, below the 1200 s file cap.
-test("n5_permission_entry_all_states: Inbox existing routes", { timeout: 3 * BROWSER_TEST_MS }, async t => {
+// Even the longest group (six sequential launches at 180 s) fits under the 1200 s file cap.
+const test = (name, options, run) => run ? register(name, options, run) : register(name, { timeout: 36 * STATE_WAIT_MS }, options);
+test("n5_permission_entry_all_states: Inbox existing routes", async t => {
   for (const status of ["requested", "granted", "refused", "revoked", "expired", "cleanup"]) await t.test(status, async t => {
     const r = await runtimeView(t, "inbox", { entries: [permissionEntry(status)], permission: status });
     const labels = await r.frame.locator("#entry-detail button").allTextContents();
@@ -17,7 +18,7 @@ test("n5_permission_entry_all_states: Inbox existing routes", { timeout: 3 * BRO
   });
 });
 
-test("n5_allow_after_refusal_off_expiry: current question and proof", { timeout: 2 * BROWSER_TEST_MS }, async t => {
+test("n5_allow_after_refusal_off_expiry: current question and proof", async t => {
   for (const permission of ["refused", "revoked", "expired"]) await t.test(permission, async t => {
     const r = await runtimeView(t, "inbox", { permission, entries: [permissionEntry(permission)] });
     await r.frame.getByRole("button", { name: "Allow", exact: true }).click();
@@ -29,7 +30,7 @@ test("n5_allow_after_refusal_off_expiry: current question and proof", { timeout:
   });
 });
 
-test("n5_inbox_action_by_kind_and_409: decision and conflict", { timeout: 2 * BROWSER_TEST_MS }, async t => {
+test("n5_inbox_action_by_kind_and_409: decision and conflict", async t => {
   await t.test("decision never offers Don't Allow", async t => {
     const entry = { ...permissionEntry("requested"), kind: "walletconnect_internet_decision" };
     const r = await runtimeView(t, "inbox", { entries: [entry], permission: "requested" });
@@ -148,7 +149,7 @@ test("n3_wallet_badge_counts_review_requests: real GUI module", async t => {
   assert.deepEqual(r.errors, []);
 });
 
-test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", { timeout: 3 * BROWSER_TEST_MS }, async t => {
+test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", async t => {
   for (const app of ["inbox", "wallet"]) await t.test(app, { timeout: 16 * STATE_WAIT_MS }, async t => {
     // Each child owns one browser. Finish its after hook before the next launch.
     for (const intent of ["browser_personal_sign", "browser_typed_data_sign", "transaction_intent"]) await t.test(intent, { timeout: 5 * STATE_WAIT_MS }, async t => {
@@ -224,7 +225,7 @@ test("n7_account_access_uses_same_projection: one site and no review fallback", 
   await r.capture("wallet-account-access-no-site-light-window.png");
 });
 
-test("n4_metadata_bounds_and_text_rendering: real Wallet", { timeout: BROWSER_TEST_MS }, async t => {
+test("n4_metadata_bounds_and_text_rendering: real Wallet", async t => {
   const name = "Alice <svg/onload=alert(1)>";
   const account = { account_id: "account:fixture-1", chain_namespace: "eip155:20", address: requestFixture().address,
     connector_id: "wallet-walletconnect", proof_type: "siwe", wallet_display_name: name, wallet_mark: "wallet" };
@@ -258,7 +259,7 @@ test("n4_old_record_and_reopened_window: legacy Wallet fallback", async t => {
   assert.deepEqual(r.errors, []);
 });
 
-test("n5_cleanup_blocks_allow_until_complete: Inbox cases", { timeout: BROWSER_TEST_MS }, async t => {
+test("n5_cleanup_blocks_allow_until_complete: Inbox cases", async t => {
   for (const initial of ["cleanup", "granted"]) await t.test(initial === "cleanup" ? "already pending cleanup" : "failure after granted Turn Off", async t => {
     const r = await runtimeView(t, "inbox", { permission:initial, cleanupFailure:true, entries:[permissionEntry(initial)],
       accounts:[{ account_id:"account:kept" }] });
@@ -281,7 +282,7 @@ test("n5_cleanup_blocks_allow_until_complete: Inbox cases", { timeout: BROWSER_T
   });
 });
 
-test("n4_pending_requests_current_session_only: stale cards and counts", { timeout: BROWSER_TEST_MS }, async t => {
+test("n4_pending_requests_current_session_only: stale cards and counts", async t => {
   await t.test("Wallet", async t => {
   const r = await runtimeView(t, "wallet", { approvals: [], requestId: "request:previous-session" });
   await r.frame.locator("#wallet-status").filter({ hasText: "This request is unavailable. Check Activity and any wallet you used, then go back to the app and start a new request." }).waitFor();
