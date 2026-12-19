@@ -276,9 +276,13 @@ impl HomeKeyVault {
 
     /// A Home with no passphrase yet opens its archive from the Home identity.
     /// The same key is written back when the owner later chooses a passphrase.
+    ///
+    /// Deferred startup stays queued. A protected read can already hold the
+    /// principal-root lock when it calls this open, and published-CID startup
+    /// takes that same lock. Unlock runs the queue after it drops the vault lock.
     pub(crate) fn ensure_first_run(dir: &Path) -> Result<Key> {
         let dir = dir.canonicalize()?;
-        let (key, pending) = {
+        let key = {
             let _guard = home_mutex(&LOCKS, &dir)
                 .lock()
                 .map_err(|_| HomeVaultPoisonedError)?;
@@ -288,9 +292,10 @@ impl HomeKeyVault {
             let (vault, directory) = crate::auth::recovery_archive_custody::open_first_run(&dir)?;
             let key = vault.archive.clone();
             drop(directory);
-            (key, commit_vault(dir.clone(), vault)?)
+            insert_vault(&dir, vault)?;
+            key
         };
-        run_deferred_startup(&dir, pending);
+        crate::library::notify_library_events();
         Ok(key)
     }
 
@@ -324,12 +329,17 @@ impl HomeKeyVault {
     }
 }
 
-fn commit_vault(dir: PathBuf, vault: HomeKeyVault) -> Result<Option<StartupActions>> {
-    let key = home_key(&dir);
+fn insert_vault(dir: &Path, vault: HomeKeyVault) -> Result<()> {
     VAULTS
         .lock()
         .map_err(|_| HomeVaultPoisonedError)?
-        .insert(key.clone(), Box::new(vault));
+        .insert(home_key(dir), Box::new(vault));
+    Ok(())
+}
+
+fn commit_vault(dir: PathBuf, vault: HomeKeyVault) -> Result<Option<StartupActions>> {
+    let key = home_key(&dir);
+    insert_vault(&dir, vault)?;
     Ok(DEFERRED
         .lock()
         .map_err(|_| HomeVaultPoisonedError)?
@@ -375,6 +385,7 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
 const DEFERRED_RAN: u8 = 2;
 #[cfg(test)]
 const VAULT_FREE: u8 = 4;
@@ -423,8 +434,42 @@ fn unlock_runs_deferred_startup_without_the_vault_lock() -> Result<()> {
 }
 
 #[cfg(test)]
+fn deferred_startup_is_queued(dir: &Path) -> bool {
+    DEFERRED
+        .lock()
+        .expect("deferred startup map")
+        .get(&home_key(dir))
+        .is_some_and(|actions| actions.contains_key(&StartupTask::PublishedCids))
+}
+
+/// A protected read holds the principal-root lock and then opens a first-run
+/// Home. Published-CID startup takes that same lock, so first-run open must
+/// leave the queued startup where it is.
+#[cfg(test)]
 #[test]
-fn ensure_first_run_runs_deferred_startup_without_the_vault_lock() -> Result<()> {
+fn ensure_first_run_leaves_deferred_startup_queued() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path().canonicalize()?;
+    elastos_identity::load_or_create_did(&dir)?;
+    let flag = arm_deferred_probe(&dir)?;
+    assert_eq!(flag.load(Ordering::SeqCst), 1);
+    let _held = crate::auth::PrincipalRootObjectMutation::acquire(&dir)?;
+    HomeKeyVault::ensure_first_run(&dir)?;
+    assert_eq!(flag.load(Ordering::SeqCst), 1);
+    assert!(deferred_startup_is_queued(&dir));
+    drop(_held);
+    HomeKeyVault::lock(&dir);
+    Ok(())
+}
+
+/// Unlock is the path that runs startup left queued by a first-run open.
+/// The vault lock is free and the scan lock is still held.
+#[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn unlock_runs_deferred_startup_left_queued_by_first_run() -> Result<()> {
     use std::sync::atomic::Ordering;
 
     let home = tempfile::tempdir()?;
@@ -432,7 +477,14 @@ fn ensure_first_run_runs_deferred_startup_without_the_vault_lock() -> Result<()>
     elastos_identity::load_or_create_did(&dir)?;
     let flag = arm_deferred_probe(&dir)?;
     HomeKeyVault::ensure_first_run(&dir)?;
-    assert_eq!(flag.load(Ordering::SeqCst), DEFERRED_RAN | VAULT_FREE);
+    assert_eq!(flag.load(Ordering::SeqCst), 1);
+    assert!(deferred_startup_is_queued(&dir));
+    HomeKeyVault::unlock_with_kek(&dir, Zeroizing::new("twelve chars".into()))?;
+    assert_eq!(
+        flag.load(Ordering::SeqCst),
+        DEFERRED_RAN | VAULT_FREE | SCAN_HELD
+    );
+    assert!(!deferred_startup_is_queued(&dir));
     HomeKeyVault::lock(&dir);
     Ok(())
 }

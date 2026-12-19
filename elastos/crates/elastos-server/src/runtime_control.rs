@@ -468,8 +468,17 @@ fn set_stdin_mode(configure: impl FnOnce(&mut libc::termios)) -> Option<SavedTer
 
 #[cfg(unix)]
 pub fn hide_stdin_echo() -> Option<TermiosGuard> {
-    set_stdin_mode(|mode| mode.c_lflag &= !(libc::ECHO | libc::ECHONL))
-        .map(|saved| TermiosGuard(Some(saved)))
+    let saved = read_stdin_termios()?;
+    if !arm_terminal_restore(saved) {
+        return None;
+    }
+    let mut hidden = saved;
+    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
+        disarm_terminal_restore();
+        return None;
+    }
+    Some(TermiosGuard(Some(SavedTermios(saved))))
 }
 
 #[cfg(unix)]
@@ -521,7 +530,116 @@ impl Drop for TermiosGuard {
     fn drop(&mut self) {
         if let Some(saved) = self.0.take() {
             restore_host_terminal(saved);
+            // A signal may already have restored the same mode and exited.
+            // Clearing the handler afterwards keeps a later Ctrl-C on the
+            // default action once the prompt has finished.
+            #[cfg(unix)]
+            disarm_terminal_restore();
         }
+    }
+}
+
+#[cfg(unix)]
+struct TerminalRestore {
+    saved: std::cell::UnsafeCell<libc::termios>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+// SAFETY: `saved` is written before `armed` is released, and the signal
+// handler reads it only after an acquire swap that clears `armed`. The
+// termios value is plain bytes. One passphrase prompt owns the slot.
+unsafe impl Sync for TerminalRestore {}
+
+#[cfg(unix)]
+static TERMINAL_RESTORE: TerminalRestore = TerminalRestore {
+    saved: std::cell::UnsafeCell::new(unsafe { std::mem::zeroed() }),
+    armed: std::sync::atomic::AtomicBool::new(false),
+};
+
+#[cfg(unix)]
+fn read_stdin_termios() -> Option<libc::termios> {
+    unsafe {
+        let mut original = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+            return None;
+        }
+        Some(original)
+    }
+}
+
+#[cfg(unix)]
+fn arm_terminal_restore(saved: libc::termios) -> bool {
+    unsafe {
+        if !TERMINAL_RESTORE
+            .armed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            *TERMINAL_RESTORE.saved.get() = saved;
+        }
+    }
+    if !install_terminal_restore(libc::SIGINT) {
+        return false;
+    }
+    if !install_terminal_restore(libc::SIGTERM) {
+        restore_default_signal(libc::SIGINT);
+        return false;
+    }
+    TERMINAL_RESTORE
+        .armed
+        .store(true, std::sync::atomic::Ordering::Release);
+    true
+}
+
+#[cfg(unix)]
+fn install_terminal_restore(signal: libc::c_int) -> bool {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = restore_terminal_on_signal as *const () as libc::sighandler_t;
+        action.sa_flags = 0;
+        if libc::sigemptyset(&mut action.sa_mask) != 0 {
+            return false;
+        }
+        libc::sigaction(signal, &action, std::ptr::null_mut()) == 0
+    }
+}
+
+#[cfg(unix)]
+fn disarm_terminal_restore() {
+    if !TERMINAL_RESTORE
+        .armed
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    restore_default_signal(libc::SIGINT);
+    restore_default_signal(libc::SIGTERM);
+}
+
+#[cfg(unix)]
+fn restore_default_signal(signal: libc::c_int) {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        let _ = libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(signal, &action, std::ptr::null_mut());
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn restore_terminal_on_signal(signal: libc::c_int) {
+    if TERMINAL_RESTORE
+        .armed
+        .swap(false, std::sync::atomic::Ordering::Acquire)
+    {
+        unsafe {
+            let saved = *TERMINAL_RESTORE.saved.get();
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &saved);
+        }
+    }
+    restore_default_signal(signal);
+    unsafe {
+        libc::raise(signal);
     }
 }
 
