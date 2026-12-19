@@ -451,9 +451,25 @@ fn scan_production_sources(
     sources: &BTreeMap<String, String>,
     needles: &[String],
 ) -> BTreeMap<String, Vec<String>> {
+    scan_production_sources_with(sources, needles, &Bindings::new())
+}
+
+/// Scan with every alias the census files declare, plus `seed` (manifest
+/// renames), so `pub use tokio::net as n;` in one file still resolves where
+/// another file writes `crate::a::n::TcpSocket`.
+fn scan_production_sources_with(
+    sources: &BTreeMap<String, String>,
+    needles: &[String],
+    seed: &Bindings,
+) -> BTreeMap<String, Vec<String>> {
+    let mut bindings = seed.clone();
+    for production in sources.values() {
+        collect_bindings(&code_only(production), &mut bindings);
+    }
+    let bindings = networking_bindings(&bindings, needles);
     let mut hits = BTreeMap::new();
     for (file, production) in sources {
-        let mut found = production_source_hits(production, needles);
+        let mut found = production_source_hits_with(production, needles, &bindings);
         allow_loopback_reqwest(file, production, &mut found);
         if !found.is_empty() {
             hits.insert(file.clone(), found);
@@ -494,11 +510,251 @@ fn is_approved_loopback_reqwest_site(code: &str) -> bool {
     let Some(fn_at) = code[..at].rfind("fn handle_remote_request_with_audit_dir") else {
         return false;
     };
-    if !code[fn_at..at].contains("LoopbackHttpBaseUrl::parse(") {
+    if normalized_statement_at(code, at).as_deref()
+        != Some(approved_loopback_client_statement().as_str())
+    {
         return false;
     }
-    normalized_statement_at(code, at).as_deref()
-        == Some(approved_loopback_client_statement().as_str())
+    let Some(open) = code[fn_at..at].find('{').map(|rel| fn_at + rel) else {
+        return false;
+    };
+    let Some(close) = closing_brace(code, open) else {
+        return false;
+    };
+    loopback_base_is_enforced(&code[open..=close], at - open)
+}
+
+/// The `}` that closes the `{` at `open`.
+fn closing_brace(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, byte) in code.bytes().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Positions where `name` stands alone as an identifier in `text`.
+fn token_positions(text: &str, name: &str) -> Vec<usize> {
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(|at| keyword_at(text, *at, name))
+        .collect()
+}
+
+/// The end of the statement that starts at or after `from`: its `;` at
+/// bracket depth zero, or the end of `text`.
+fn statement_end(text: &str, from: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, byte) in text.bytes().enumerate().skip(from) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// True when `arg` is exactly `base.join(..)`, with an optional `?`.
+fn is_base_join(arg: &str, base: &str) -> bool {
+    let call = format!("{base}.join(");
+    let Some(rest) = arg.strip_prefix(&call) else {
+        return false;
+    };
+    let mut depth = 1i32;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return matches!(&rest[i + 1..], "" | "?");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when `rhs` is `base.join(..)?`, or a `match base.join(..)` whose `Ok`
+/// arm yields the URL and whose `Err` arm returns.
+fn is_joined_url(rhs: &str, base: &str) -> bool {
+    if is_base_join(rhs, base) {
+        return true;
+    }
+    let Some(scrutinee) = rhs.strip_prefix("match") else {
+        return false;
+    };
+    let Some(arms_at) = scrutinee.find("{Ok(") else {
+        return false;
+    };
+    if !is_base_join(&scrutinee[..arms_at], base) {
+        return false;
+    }
+    let arms = &scrutinee[arms_at..];
+    let Some((ok_name, rest)) = arms["{Ok(".len()..].split_once(")=>") else {
+        return false;
+    };
+    let Some(err_arm) = rest.strip_prefix(&format!("{ok_name},Err(")) else {
+        return false;
+    };
+    err_arm.contains("return") && err_arm.matches("=>").count() == 1
+}
+
+/// The census keeps the property the loopback exception rests on: the one
+/// client sends only to URLs joined from the bound `LoopbackHttpBaseUrl`.
+/// The parse result must be bound and kept, every later binding of that name
+/// must come from it, and every client call must take `base.join(..)` or a
+/// URL bound from it. Accepting a discarded parse fails
+/// `census_pins_one_loopback_reqwest_client`.
+fn loopback_base_is_enforced(body: &str, client_at: usize) -> bool {
+    let parse = "LoopbackHttpBaseUrl::parse(";
+    if body.matches(parse).count() != 1 {
+        return false;
+    }
+    let Some(parse_at) = body.find(parse) else {
+        return false;
+    };
+    let start = body[..parse_at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+    let binding = body[start..parse_at].split_whitespace().collect::<Vec<_>>();
+    let base = match binding.as_slice() {
+        ["let", name, "="] if parse_at < client_at => *name,
+        _ => return false,
+    };
+    if base.starts_with('_') || parse_ident(base, 0).map(|(end, _)| end) != Some(base.len()) {
+        return false;
+    }
+    base_uses_are_derived(body, base) && client_calls_use_base(body, base, client_at)
+}
+
+/// Every place `base` appears reads the validated value or rebinds the name
+/// from it. Any other shape (a closure or tuple pattern, a function argument,
+/// an `Ok(base)` pattern on another value) fails closed.
+fn base_uses_are_derived(body: &str, base: &str) -> bool {
+    let parse = "LoopbackHttpBaseUrl::parse(";
+    token_positions(body, base).into_iter().all(|at| {
+        let before = body[..at].trim_end();
+        let after = body[at + base.len()..].trim_start();
+        if before.ends_with("let") && after.starts_with('=') && !after.starts_with("==") {
+            let rhs_at = at + base.len() + body[at + base.len()..].find('=').unwrap_or(0) + 1;
+            let rhs = squeezed(&body[rhs_at..statement_end(body, rhs_at)]);
+            return rhs.starts_with(parse)
+                || (!token_positions(&rhs, base).is_empty()
+                    && !rhs.contains("::parse(")
+                    && token_positions(&rhs, "Url").is_empty());
+        }
+        if before.ends_with("Ok(") && after.starts_with(')') {
+            let arrow = after[1..].trim_start().starts_with("=>");
+            let scrutinee = before.rfind("match").map(|m| squeezed(&before[m + 5..]));
+            return arrow && scrutinee.as_deref() == Some(&format!("{base}{{Ok(")[..]);
+        }
+        after.starts_with(".join(")
+            || after.starts_with('?')
+            || (before.ends_with('{') && after.starts_with('}'))
+            || (before.ends_with("=>") && (after.starts_with(',') || after.starts_with('}')))
+            || (before.ends_with("match") && after.starts_with('{'))
+    })
+}
+
+/// Every use of `client` after its binding is one request call whose URL is
+/// `base.join(..)` or a name bound only from it.
+fn client_calls_use_base(body: &str, base: &str, client_at: usize) -> bool {
+    let Some(binding_end) = body[client_at..].find(';').map(|rel| client_at + rel) else {
+        return false;
+    };
+    let calls: Vec<usize> = token_positions(body, "client")
+        .into_iter()
+        .filter(|at| *at > binding_end)
+        .collect();
+    !calls.is_empty()
+        && calls.into_iter().all(|at| {
+            let after = squeezed(&body[at + "client".len()..statement_end(body, at)]);
+            let Some(call) = [".get(", ".post(", ".put(", ".patch(", ".delete(", ".head("]
+                .iter()
+                .find_map(|method| after.strip_prefix(method))
+            else {
+                return false;
+            };
+            let Some(arg_end) = closing_paren(call) else {
+                return false;
+            };
+            let arg = &call[..arg_end];
+            is_base_join(arg, base) || url_is_bound_from_base(body, arg, base)
+        })
+}
+
+/// The index of the `)` that closes a call whose `(` was just consumed.
+fn closing_paren(text: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True when `name` is bound in `body` only by `let name = <base.join(..)>`
+/// and otherwise appears only as a method argument or inside that binding.
+fn url_is_bound_from_base(body: &str, name: &str, base: &str) -> bool {
+    if parse_ident(name, 0).map(|(end, _)| end) != Some(name.len()) {
+        return false;
+    }
+    let mut bindings = Vec::new();
+    for at in token_positions(body, name) {
+        if bindings.iter().any(|(start, end)| at > *start && at < *end) {
+            continue;
+        }
+        let before = body[..at].trim_end();
+        let after = body[at + name.len()..].trim_start();
+        if before.ends_with("let") && after.starts_with('=') && !after.starts_with("==") {
+            let rhs_at = at + name.len() + body[at + name.len()..].find('=').unwrap_or(0) + 1;
+            let end = statement_end(body, rhs_at);
+            if !is_joined_url(&squeezed(&body[rhs_at..end]), base) {
+                return false;
+            }
+            bindings.push((at, end));
+            continue;
+        }
+        // Only a method argument such as `.post(url)` reads the URL; a
+        // pattern such as `Some(url) =>` would rebind it and fails closed.
+        let method = before.strip_suffix('(').map(str::trim_end).unwrap_or("");
+        let receiver_dot = method.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if !(after.starts_with(')')
+            && receiver_dot.trim_end().ends_with('.')
+            && receiver_dot.len() < method.len())
+        {
+            return false;
+        }
+    }
+    !bindings.is_empty()
 }
 
 fn allow_loopback_reqwest(file: &str, production: &str, found: &mut Vec<String>) {
@@ -836,18 +1092,30 @@ fn no_tcp_tripwire_source_census() {
             .any(|file| file.ends_with("no_tcp_tripwire_tests.rs")),
         "tripwire test file must not be in the production set"
     );
-    let hits = scan_production_sources(&sources, &forbidden_source_needles());
-    assert!(
-        hits.is_empty(),
-        "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
-    );
-
     let workspace_path = crates
         .parent()
         .expect("workspace directory")
         .join("Cargo.toml");
     let workspace = fs::read_to_string(&workspace_path)
         .unwrap_or_else(|err| panic!("read {}: {err}", workspace_path.display()));
+    // A renamed dependency is an alias too: `t = { package = "tokio" }`
+    // makes `t::net` mean `tokio::net` in that crate's files.
+    let mut renames = Bindings::new();
+    for name in [
+        "elastos-server/Cargo.toml",
+        "elastos-compute/Cargo.toml",
+        "elastos-component-worker/Cargo.toml",
+    ] {
+        let path = crates.join(name);
+        let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {name}: {err}"));
+        manifest_rename_bindings(&text, Some(&workspace), &mut renames);
+    }
+    let hits = scan_production_sources_with(&sources, &forbidden_source_needles(), &renames);
+    assert!(
+        hits.is_empty(),
+        "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
+    );
+
     for name in [
         "elastos-compute/Cargo.toml",
         "elastos-component-worker/Cargo.toml",
@@ -1378,64 +1646,141 @@ fn census_pins_one_loopback_reqwest_client() {
         "resource_bridge.rs must keep the single approved loopback client expression in handle_remote_request_with_audit_dir"
     );
 
+    let client_line = concat!(
+        "    let client = crate::tls_provider::req",
+        "west_client();\n"
+    );
+    let site = |body: &str| {
+        format!("async fn handle_remote_request_with_audit_dir(api_url: &str) {{\n{body}}}\n")
+    };
+    let passes = |body: &str| is_approved_loopback_reqwest_site(&code_only(&site(body)));
+
     let direct_client = concat!(
-        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
-        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
+        "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
         "    let client = req",
         "west::Client::new();\n",
-        "}\n",
+        "    let _ = client.post(api_base.join(\"/x\")?);\n",
     );
     assert!(
-        !is_approved_loopback_reqwest_site(&code_only(direct_client)),
+        !passes(direct_client),
         "raw reqwest::Client::new() inside handle_remote_request_with_audit_dir must not pass"
     );
 
     let direct_get = concat!(
-        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
-        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
+        "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
         "    let _ = req",
         "west::get(\"http://example.invalid\").await;\n",
-        "}\n",
     );
     assert!(
-        !is_approved_loopback_reqwest_site(&code_only(direct_get)),
+        !passes(direct_get),
         "reqwest::get inside handle_remote_request_with_audit_dir must not pass"
     );
 
-    let without_loopback_parse = concat!(
-        "async fn handle_remote_request_with_audit_dir() {\n",
-        "    let client = crate::tls_provider::req",
-        "west_client();\n",
-        "}\n",
-    );
+    let without_loopback_parse =
+        format!("{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n");
     assert!(
-        !is_approved_loopback_reqwest_site(&code_only(without_loopback_parse)),
+        !passes(&without_loopback_parse),
         "client without LoopbackHttpBaseUrl::parse must not pass"
     );
 
-    let wrong_fn = concat!(
-        "async fn other_handler(api_url: &str) {\n",
-        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
-        "    let client = crate::tls_provider::req",
-        "west_client();\n",
-        "}\n",
+    let approved_body = format!(
+        concat!(
+            "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
+            "{}",
+            "    let url = match api_base.join(\"/api/provider\") {{\n",
+            "        Ok(url) => url,\n",
+            "        Err(err) => {{\n",
+            "            return Err(err);\n",
+            "        }}\n",
+            "    }};\n",
+            "    let _ = client\n",
+            "        .post(url)\n",
+            "        .send()\n",
+            "        .await;\n",
+            "    let _ = client.get(api_base.join(\"/api/capability\")?).send().await;\n",
+        ),
+        client_line
+    );
+    assert!(passes(&approved_body), "approved loopback client must pass");
+
+    let wrong_fn = code_only(
+        &site(&approved_body).replace("handle_remote_request_with_audit_dir", "other_handler"),
     );
     assert!(
-        !is_approved_loopback_reqwest_site(&code_only(wrong_fn)),
+        !is_approved_loopback_reqwest_site(&wrong_fn),
         "approved expression outside handle_remote_request_with_audit_dir must not pass"
     );
 
-    let approved = concat!(
-        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
-        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
-        "    let client = crate::tls_provider::req",
-        "west_client();\n",
-        "}\n",
-    );
-    assert!(
-        is_approved_loopback_reqwest_site(&code_only(approved)),
-        "approved loopback client expression must pass"
-    );
+    // The parse must be bound and enforced. Each case is a client that can
+    // reach a URL the validated base did not produce.
+    let parse = "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n";
+    let unenforced = [
+        (
+            "discarded parse result",
+            format!(
+                "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n{client_line}    let _ = client.get(\"http://example.invalid\");\n"
+            ),
+        ),
+        (
+            "discarded parse result with no request",
+            format!("    let _ = LoopbackHttpBaseUrl::parse(api_url);\n{client_line}"),
+        ),
+        (
+            "bound base never used",
+            format!("{parse}{client_line}    let _ = client.get(\"http://example.invalid\");\n"),
+        ),
+        (
+            "URL from another parser",
+            format!(
+                "{parse}{client_line}    let url = Url::parse(\"http://example.invalid\")?;\n    let _ = client.post(url);\n"
+            ),
+        ),
+        (
+            "base rebound to another value",
+            format!(
+                "{parse}    let api_base = Url::parse(\"http://example.invalid\")?;\n{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n"
+            ),
+        ),
+        (
+            "base rebound by a pattern",
+            format!(
+                "{parse}{client_line}    if let Some(api_base) = other {{\n        let _ = client.post(api_base.join(\"/x\")?);\n    }}\n"
+            ),
+        ),
+        (
+            "joined URL replaced by a pattern",
+            format!(
+                "{parse}{client_line}    let url = api_base.join(\"/x\")?;\n    if let Some(url) = other {{\n        let _ = client.post(url);\n    }}\n"
+            ),
+        ),
+        (
+            "joined URL joined again",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"/x\")?.join(\"http://example.invalid\")?);\n"
+            ),
+        ),
+        (
+            "client handed away",
+            format!(
+                "{parse}{client_line}    send_anywhere(&client);\n    let _ = client.post(api_base.join(\"/x\")?);\n"
+            ),
+        ),
+        (
+            "parse after the client",
+            format!(
+                "{client_line}{parse}    let _ = client.post(api_base.join(\"/x\")?);\n"
+            ),
+        ),
+        (
+            "mutable base",
+            format!(
+                "    let mut api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n"
+            ),
+        ),
+    ];
+    for (case, body) in unenforced {
+        assert!(!passes(&body), "{case} must not pass:\n{body}");
+    }
 }
 
 /// A `mod name;` line with a trailing comment is still a production child.
@@ -1904,9 +2249,20 @@ fn join_use_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<String>) -> Option<usize> {
+/// One name a `use` tree brings in: its full path, and the local name it
+/// binds (`None` for a glob or `as _`).
+struct UseItem {
+    path: String,
+    binding: Option<String>,
+    glob: bool,
+}
+
+fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<UseItem>) -> Option<usize> {
     let mut cursor = skip_ws(text, at);
     let bytes = text.as_bytes();
+    if prefix.is_empty() && text[cursor..].starts_with("::") {
+        cursor = skip_ws(text, cursor + 2);
+    }
     if bytes.get(cursor) == Some(&b'{') {
         cursor += 1;
         loop {
@@ -1928,7 +2284,11 @@ fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<String>) ->
     }
     if bytes.get(cursor) == Some(&b'*') {
         if !prefix.is_empty() {
-            out.push(prefix.to_string());
+            out.push(UseItem {
+                path: prefix.to_string(),
+                binding: None,
+                glob: true,
+            });
         }
         return Some(cursor + 1);
     }
@@ -1936,16 +2296,6 @@ fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<String>) ->
     let mut path = join_use_path(prefix, first);
     loop {
         cursor = skip_ws(text, cursor);
-        if text[cursor..].starts_with("as")
-            && text
-                .as_bytes()
-                .get(cursor + 2)
-                .is_none_or(|byte| !ident_byte(*byte))
-        {
-            cursor = skip_ws(text, cursor + 2);
-            cursor = parse_ident(text, cursor)?.0;
-            cursor = skip_ws(text, cursor);
-        }
         if text[cursor..].starts_with("::") {
             cursor = skip_ws(text, cursor + 2);
             if bytes.get(cursor) == Some(&b'{') || bytes.get(cursor) == Some(&b'*') {
@@ -1959,77 +2309,279 @@ fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<String>) ->
         if bytes.get(cursor) == Some(&b'{') {
             return parse_use_tree(text, cursor, &path, out);
         }
-        out.push(path);
+        // The local name: the alias after `as`, else the last segment. An
+        // alias must be kept, or `use tokio::net as n; n::TcpSocket` hides.
+        let mut binding = path.rsplit("::").next().map(str::to_string);
+        if text[cursor..].starts_with("as") && bytes.get(cursor + 2).is_none_or(|b| !ident_byte(*b))
+        {
+            let (next, alias) = parse_ident(text, skip_ws(text, cursor + 2))?;
+            binding = (alias != "_").then(|| alias.to_string());
+            cursor = next;
+        }
+        out.push(UseItem {
+            path,
+            binding,
+            glob: false,
+        });
         return Some(cursor);
     }
 }
 
-fn parse_use_statement(text: &str, use_at: usize) -> Option<(usize, Vec<String>)> {
+fn parse_use_statement(text: &str, use_at: usize) -> Option<(usize, Vec<UseItem>)> {
     let mut cursor = skip_ws(text, use_at + 3);
-    let mut paths = Vec::new();
-    cursor = parse_use_tree(text, cursor, "", &mut paths)?;
+    let mut items = Vec::new();
+    cursor = parse_use_tree(text, cursor, "", &mut items)?;
     cursor = skip_ws(text, cursor);
     if text.as_bytes().get(cursor) != Some(&b';') {
         return None;
     }
-    Some((cursor + 1, paths))
+    Some((cursor + 1, items))
 }
 
-fn use_keyword_at(text: &str, at: usize) -> bool {
-    if !text[at..].starts_with("use") {
+fn keyword_at(text: &str, at: usize, word: &str) -> bool {
+    if !text[at..].starts_with(word) {
         return false;
     }
     let bytes = text.as_bytes();
-    let before_ok = at == 0 || !ident_byte(bytes[at - 1]);
-    let after = at + 3;
+    let before_ok = at == 0 || (!ident_byte(bytes[at - 1]) && !text[..at].ends_with("r#"));
+    let after = at + word.len();
     let after_ok = after >= bytes.len() || !ident_byte(bytes[after]);
     before_ok && after_ok
 }
 
-fn use_statement_has_group(text: &str, use_at: usize) -> bool {
-    let rest = &text[use_at..];
-    let end = rest.find(';').unwrap_or(rest.len());
-    rest[..end].contains('{')
+/// Every name every `use` statement in `code` brings in. A `use` that this
+/// parser cannot read panics, so no import form can hide a path. Deleting the
+/// expansion fails `census_sees_grouped_tokio_and_libc_imports`; going back
+/// to skipping unread statements fails `census_panics_on_unparsed_use`.
+fn use_items(code: &str) -> Vec<UseItem> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(rel) = code[at..].find("use") {
+        let use_at = at + rel;
+        at = use_at + 3;
+        if !keyword_at(code, use_at, "use") {
+            continue;
+        }
+        // `impl Trait + use<'a>` captures lifetimes; it imports nothing.
+        if code.as_bytes().get(skip_ws(code, at)) == Some(&b'<') {
+            continue;
+        }
+        let (end, items) = parse_use_statement(code, use_at)
+            .unwrap_or_else(|| panic!("unparsed use tree at byte {use_at}"));
+        out.extend(items);
+        at = end;
+    }
+    out
 }
 
-/// Expand grouped `use` trees so `use tokio::net::{lookup_host}` still names
-/// `tokio::net::lookup_host`. Deleting this expansion fails
-/// `census_sees_grouped_tokio_and_libc_imports`.
-fn expand_use_paths(code: &str) -> String {
-    let mut out = String::new();
+/// `extern crate name as alias;` bindings in `code`.
+fn extern_crate_bindings(code: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     let mut at = 0;
-    while at < code.len() {
-        let Some(rel) = code[at..].find("use") else {
-            break;
-        };
-        let use_at = at + rel;
-        if use_keyword_at(code, use_at) {
-            match parse_use_statement(code, use_at) {
-                Some((end, paths)) => {
-                    for path in paths {
-                        out.push_str(&path);
-                        out.push('\n');
+    while let Some(rel) = code[at..].find("extern") {
+        let extern_at = at + rel;
+        at = extern_at + "extern".len();
+        let crate_at = skip_ws(code, at);
+        if !keyword_at(code, extern_at, "extern") || !keyword_at(code, crate_at, "crate") {
+            continue;
+        }
+        let (end, name) = parse_ident(code, skip_ws(code, crate_at + "crate".len()))
+            .unwrap_or_else(|| unparsed_extern_crate(extern_at));
+        let mut cursor = skip_ws(code, end);
+        let mut alias = name;
+        if keyword_at(code, cursor, "as") {
+            let (next, local) = parse_ident(code, skip_ws(code, cursor + 2))
+                .unwrap_or_else(|| unparsed_extern_crate(extern_at));
+            alias = local;
+            cursor = skip_ws(code, next);
+        }
+        if code.as_bytes().get(cursor) != Some(&b';') {
+            unparsed_extern_crate(extern_at);
+        }
+        let target = if name == "self" { "crate" } else { name };
+        out.push((alias.to_string(), target.to_string()));
+        at = cursor + 1;
+    }
+    out
+}
+
+fn unparsed_extern_crate(at: usize) -> ! {
+    panic!("unparsed extern crate at byte {at}")
+}
+
+/// Local names and the paths they stand for, from `use`, `extern crate`
+/// and Cargo dependency renames.
+type Bindings = BTreeMap<String, BTreeSet<String>>;
+
+fn collect_bindings(code: &str, bindings: &mut Bindings) {
+    for item in use_items(code) {
+        if let (false, Some(name)) = (item.glob, item.binding) {
+            bindings.entry(name).or_default().insert(item.path);
+        }
+    }
+    for (alias, target) in extern_crate_bindings(code) {
+        bindings.entry(alias).or_default().insert(target);
+    }
+}
+
+/// Production dependencies renamed in a manifest, as Rust names: a
+/// `net2 = { package = "tokio" }` entry makes `net2::net` mean `tokio::net`.
+fn manifest_rename_bindings(manifest: &str, workspace: Option<&str>, bindings: &mut Bindings) {
+    let value: toml::Value = toml::from_str(manifest).expect("Cargo.toml parses");
+    let workspace: Option<toml::Value> =
+        workspace.map(|text| toml::from_str(text).expect("workspace Cargo.toml parses"));
+    for dep in production_dependencies(&value, workspace.as_ref()) {
+        if dep.key != dep.package {
+            bindings
+                .entry(dep.key.replace('-', "_"))
+                .or_default()
+                .insert(dep.package.replace('-', "_"));
+        }
+    }
+}
+
+fn joined_path(head: &str, tail: &[&str]) -> String {
+    std::iter::once(head)
+        .chain(tail.iter().copied())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// The bindings that can name a forbidden path: their target, after alias
+/// chains such as `use tokio as t; use t::net as n;` are followed, is a
+/// prefix of a path needle. Every other binding is dropped, which keeps the
+/// rewrite below small.
+fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
+    let mut resolved = bindings.clone();
+    for _ in 0..4 {
+        let mut next = resolved.clone();
+        for targets in next.values_mut() {
+            let mut grown = targets.clone();
+            for target in targets.iter() {
+                let segments: Vec<&str> = target.split("::").collect();
+                for (k, segment) in segments.iter().enumerate() {
+                    for head in resolved.get(*segment).into_iter().flatten() {
+                        grown.insert(joined_path(head, &segments[k + 1..]));
                     }
-                    at = end;
-                    continue;
                 }
-                None if use_statement_has_group(code, use_at) => {
-                    panic!("unparsed use tree");
-                }
-                None => {}
+            }
+            *targets = grown;
+        }
+        if next == resolved {
+            break;
+        }
+        resolved = next;
+    }
+    let path_needles: Vec<&String> = needles.iter().filter(|n| n.contains("::")).collect();
+    resolved
+        .into_iter()
+        .filter_map(|(name, targets)| {
+            let kept: BTreeSet<String> = targets
+                .into_iter()
+                .filter(|target| {
+                    let module = format!("{target}::");
+                    path_needles.iter().any(|n| n.starts_with(&module))
+                })
+                .collect();
+            (!kept.is_empty()).then_some((name, kept))
+        })
+        .collect()
+}
+
+/// Every `a::b::c` path in `code`, with any space around `::` removed.
+fn code_paths(code: &str) -> Vec<Vec<&str>> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i > 0 && ident_byte(bytes[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let Some((mut end, first)) = parse_ident(code, i) else {
+            i += 1;
+            continue;
+        };
+        let mut segments = vec![first];
+        loop {
+            let after = skip_ws(code, end);
+            if !code[after..].starts_with("::") {
+                break;
+            }
+            let Some((next, name)) = parse_ident(code, skip_ws(code, after + 2)) else {
+                break;
+            };
+            segments.push(name);
+            end = next;
+        }
+        if segments.len() > 1 {
+            out.push(segments);
+        }
+        i = end;
+    }
+    out
+}
+
+/// `segments` joined, plus each rewrite of a networking binding in it.
+fn resolved_paths(segments: &[&str], bindings: &Bindings) -> Vec<String> {
+    let mut out = vec![segments.join("::")];
+    for (k, segment) in segments.iter().enumerate() {
+        for head in bindings.get(*segment).into_iter().flatten() {
+            out.push(joined_path(head, &segments[k + 1..]));
+        }
+    }
+    out
+}
+
+/// Paths the code names once aliases are followed, one per line. A glob
+/// import of a module that holds a path needle adds that needle.
+fn resolved_use_text(code: &str, bindings: &Bindings, needles: &[String]) -> String {
+    let items = use_items(code);
+    let mut paths: Vec<Vec<&str>> = code_paths(code);
+    paths.extend(items.iter().map(|item| item.path.split("::").collect()));
+    let mut out = String::new();
+    for segments in &paths {
+        for path in resolved_paths(segments, bindings) {
+            out.push_str(&path);
+            out.push('\n');
+        }
+    }
+    for item in items.iter().filter(|item| item.glob) {
+        let segments: Vec<&str> = item.path.split("::").collect();
+        for path in resolved_paths(&segments, bindings) {
+            let module = format!("{path}::");
+            for hit in needles.iter().filter(|n| n.starts_with(&module)) {
+                out.push_str(hit);
+                out.push('\n');
             }
         }
-        at = use_at + 3;
     }
     out
 }
 
 fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
+    let mut bindings = Bindings::new();
+    collect_bindings(&code_only(production), &mut bindings);
+    production_source_hits_with(
+        production,
+        needles,
+        &networking_bindings(&bindings, needles),
+    )
+}
+
+/// Source hits with the census-wide networking bindings, so an alias
+/// re-exported from one file still resolves in another. Deleting the alias
+/// rewrite fails `census_resolves_networking_aliases`.
+fn production_source_hits_with(
+    production: &str,
+    needles: &[String],
+    bindings: &Bindings,
+) -> Vec<String> {
     let code = code_only(production);
-    let expanded = expand_use_paths(&code);
+    let resolved = resolved_use_text(&code, bindings, needles);
     let mut rust_haystack = code;
     rust_haystack.push('\n');
-    rust_haystack.push_str(&expanded);
+    rust_haystack.push_str(&resolved);
     let literals = comments_keep_strings(production);
     let mut found = Vec::new();
     for needle in needles {
@@ -2048,4 +2600,237 @@ fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
 fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
     let production = without_test_items(raw);
     production_source_hits(&production, needles)
+}
+
+fn planted_tcp_child() -> &'static str {
+    concat!(
+        "pub fn dial() {\n",
+        "    let _ = std::net::Tcp",
+        "Stream::connect(\"127.0.0.1:1\");\n",
+        "}\n",
+    )
+}
+
+/// Every valid way to declare a file module enters the census: after an
+/// attribute on the same line, after another item, split over lines, inside
+/// an inline module, and through each `cfg_attr` path. The line walk this
+/// replaces skipped the first two, panicked on the third and read a decoy
+/// for the fourth.
+/// Failing-first: `production_sources_from_follows_every_mod_form`.
+#[test]
+fn production_sources_from_follows_every_mod_form() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        concat!(
+            "#[cfg(unix)] mod transport;\n",
+            "#[cfg(not(unix))] #[cfg(feature = \"x\")] pub(crate) mod other_side;\n",
+            "fn helper() {} mod late;\n",
+            "pub(crate)\nmod split\n;\n",
+            "pub mod outer {\n    pub mod inner;\n}\n",
+            "#[cfg_attr(unix, path = \"unix_imp.rs\")]\n",
+            "#[cfg_attr(windows, path = \"win_imp.rs\")]\n",
+            "mod imp;\n",
+        ),
+    )
+    .expect("write lib.rs");
+    fs::create_dir(dir.path().join("outer")).expect("outer folder");
+    let expected = [
+        "transport.rs",
+        "other_side.rs",
+        "late.rs",
+        "split.rs",
+        "outer/inner.rs",
+        "unix_imp.rs",
+        "win_imp.rs",
+        "imp.rs",
+    ];
+    for file in expected {
+        fs::write(dir.path().join(file), planted_tcp_child()).expect("write child");
+    }
+    // A decoy where a walk that ignores the inline module would look.
+    fs::write(dir.path().join("inner.rs"), "pub fn quiet() {}\n").expect("write decoy");
+
+    let sources = production_sources_from(dir.path(), vec![root]);
+    assert!(
+        !sources.contains_key("inner.rs"),
+        "a file module inside `mod outer` lives under outer/: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    for file in expected {
+        assert!(
+            sources.contains_key(file),
+            "{file} must enter production sources: {:?}",
+            sources.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            hits.get(file)
+                .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+            "planted socket in {file} must trip the census, got {hits:?}"
+        );
+    }
+}
+
+/// A `cfg_attr` path that names no file fails closed.
+#[test]
+#[should_panic(expected = "missing module")]
+fn production_sources_from_panics_on_missing_cfg_attr_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(&root, "#[cfg_attr(unix, path = \"gone.rs\")]\nmod imp;\n").expect("write lib.rs");
+    fs::write(dir.path().join("imp.rs"), "pub fn quiet() {}\n").expect("write imp.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// A module name the walk cannot read, such as one a macro supplies, fails
+/// closed. The line walk skipped it.
+/// Failing-first: `production_sources_from_panics_on_macro_generated_mod`.
+#[test]
+#[should_panic(expected = "unparsed module declaration")]
+fn production_sources_from_panics_on_macro_generated_mod() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "macro_rules! hidden {\n    ($name:ident) => {\n        mod $name;\n    };\n}\n",
+    )
+    .expect("write lib.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// A `#[path]` on an inline module moves its children; the walk does not
+/// model that, so it fails closed.
+#[test]
+#[should_panic(expected = "unparsed module declaration")]
+fn production_sources_from_panics_on_path_attribute_on_inline_mod() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "#[path = \"elsewhere\"]\nmod outer {\n    mod inner;\n}\n",
+    )
+    .expect("write lib.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// Aliases and spacing cannot hide a networking path: module aliases,
+/// crate aliases, chained aliases, `extern crate` renames, spaced `::`,
+/// globs, aliases re-exported from another file, and Cargo renames.
+/// Failing-first: `census_resolves_networking_aliases`.
+#[test]
+fn census_resolves_networking_aliases() {
+    let needles = forbidden_source_needles();
+    let tcp = needle(&["tokio", "::", "net", "::", "Tcp"]);
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+    let std_net = needle(&["std", "::", "net"]);
+    let socket = needle(&["Tcp", "Socket"]);
+    let cases = [
+        (
+            format!("use tokio::net as net2;\nfn f() {{ let _ = net2::{socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            format!("use tokio::net;\nfn f() {{ let _ = net::{socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            format!("use tokio::{{net as n}};\nfn f() {{ let _ = n::{socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            format!("use ::tokio::net as n;\nfn f() {{ let _ = n::{socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            "use tokio as t;\nfn f() { let _ = t::net::lookup_host(\"x\"); }\n".to_string(),
+            &lookup,
+        ),
+        (
+            format!(
+                "use tokio as t;\nuse t::net as n;\nfn f() {{ let _ = n::{socket}::new_v4(); }}\n"
+            ),
+            &tcp,
+        ),
+        (
+            format!(
+                "extern crate tokio as tk;\nfn f() {{ let _ = tk::net::{socket}::new_v4(); }}\n"
+            ),
+            &tcp,
+        ),
+        (
+            "fn f() { let _ = tokio :: net :: lookup_host(\"x\"); }\n".to_string(),
+            &lookup,
+        ),
+        (
+            format!("use tokio::net::*;\nfn f() {{ let _ = {socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            "use std as s;\nfn f() { let _ = s::net::Ipv4Addr::LOCALHOST; }\n".to_string(),
+            &std_net,
+        ),
+    ];
+    for (snippet, expected) in &cases {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.contains(expected),
+            "{expected} must trip on {snippet:?}, got {hits:?}"
+        );
+    }
+
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "a.rs".to_string(),
+        "pub use tokio::net as tnet;\n".to_string(),
+    );
+    sources.insert(
+        "b.rs".to_string(),
+        format!("fn f() {{ let _ = crate::a::tnet::{socket}::new_v4(); }}\n"),
+    );
+    let hits = scan_production_sources(&sources, &needles);
+    assert!(
+        hits.get("b.rs").is_some_and(|found| found.contains(&tcp)),
+        "an alias re-exported from a.rs must resolve in b.rs, got {hits:?}"
+    );
+
+    let manifest = format!(
+        "[package]\nname = \"x\"\n[dependencies]\nnet_io = {{ package = \"{}\", version = \"1\" }}\n",
+        needle(&["tok", "io"])
+    );
+    let mut renames = Bindings::new();
+    manifest_rename_bindings(&manifest, None, &mut renames);
+    let mut renamed = BTreeMap::new();
+    renamed.insert(
+        "c.rs".to_string(),
+        format!("fn f() {{ let _ = net_io::net::{socket}::new_v4(); }}\n"),
+    );
+    assert!(
+        scan_production_sources(&renamed, &needles).is_empty(),
+        "without the manifest the renamed crate is unknown"
+    );
+    let hits = scan_production_sources_with(&renamed, &needles, &renames);
+    assert!(
+        hits.get("c.rs").is_some_and(|found| found.contains(&tcp)),
+        "a Cargo rename of the networking crate must resolve, got {hits:?}"
+    );
+
+    for allowed in [
+        "use tokio::net as n;\nfn f() { let _ = n::UnixStream::connect(\"/tmp/x\"); }\n",
+        "use tokio::sync as s;\nfn f() { let _ = s::Mutex::new(()); }\n",
+        "use super::*;\nfn f() { let _ = helper(); }\n",
+    ] {
+        let hits = source_hits(allowed, &needles);
+        assert!(hits.is_empty(), "{allowed:?} must pass, got {hits:?}");
+    }
+}
+
+/// A `use` the parser cannot read fails closed instead of being skipped.
+/// Failing-first: `census_panics_on_unparsed_use`.
+#[test]
+#[should_panic(expected = "unparsed use tree")]
+fn census_panics_on_unparsed_use() {
+    let snippet = "macro_rules! m {\n    () => {\n        use $crate::net as n;\n    };\n}\n";
+    let _ = source_hits(snippet, &forbidden_source_needles());
 }

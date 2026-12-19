@@ -926,9 +926,25 @@ pub(super) fn production_sources_from(
     roots: Vec<PathBuf>,
 ) -> BTreeMap<String, String> {
     let base = fs::canonicalize(base).unwrap_or_else(|_| panic!("missing {}", base.display()));
-    let mut queue = roots;
+    let mut queue: Vec<(PathBuf, ModDir)> = roots
+        .into_iter()
+        .map(|root| {
+            let beside = matches!(
+                root.file_name().and_then(|name| name.to_str()),
+                Some("lib.rs" | "main.rs" | "mod.rs")
+            );
+            (
+                root,
+                if beside {
+                    ModDir::Beside
+                } else {
+                    ModDir::Either
+                },
+            )
+        })
+        .collect();
     let mut sources = BTreeMap::new();
-    while let Some(path) = queue.pop() {
+    while let Some((path, kind)) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
         let file = path
             .strip_prefix(&base)
@@ -943,7 +959,7 @@ pub(super) fn production_sources_from(
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
             .replace("\r\n", "\n");
         let text = without_test_items(&raw);
-        queue.extend(children(&path, &text));
+        queue.extend(children(&path, kind, &text));
         sources.insert(file, text);
     }
     sources
@@ -968,32 +984,309 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     production_sources_from(crates, roots)
 }
 
+/// Where the `mod name;` children of one source file live.
+#[derive(Clone, Copy)]
+enum ModDir {
+    /// `lib.rs`, `main.rs` and `mod.rs`: beside the file.
+    Beside,
+    /// Any other module file: in a folder named after the file.
+    Nested,
+    /// A root with another name, a `#[path]` target or an included file:
+    /// both folders are read and every file that exists is counted.
+    Either,
+}
+
 /// Every module file and included file one source names.
-fn children(path: &Path, text: &str) -> Vec<PathBuf> {
-    let dir = path.parent().expect("a parent directory");
-    let mut found = Vec::new();
+fn children(path: &Path, kind: ModDir, text: &str) -> Vec<(PathBuf, ModDir)> {
     // `code_only` keeps byte positions, so a `mod` or `include!` inside a
     // comment or string is ignored. Discovering modules on unmasked text
     // fails `production_sources_from_ignores_mod_decl_in_comment_or_string`.
     let code = code_only(text);
-    let mut path_attr: Option<String> = None;
-    for (line, code_line) in text.lines().zip(code.lines()) {
-        let trimmed_code = code_line.trim();
-        if trimmed_code.starts_with("#[path") {
-            path_attr = line.trim().strip_prefix("#[path").and_then(quoted);
-            continue;
+    let mut found = module_children(path, kind, text, &code);
+    found.extend(
+        include_children(path, text, &code)
+            .into_iter()
+            .map(|file| (file, ModDir::Either)),
+    );
+    found
+}
+
+/// Every file module `text` declares. `mod` is read as a keyword anywhere in
+/// code, so an attribute or another item on the same line, or a line break
+/// inside the declaration, cannot hide a file. A file module inside an inline
+/// module resolves under that module's folder, and `#[cfg_attr(.., path)]`
+/// alternatives are all read. A `mod` this walk cannot read panics. Going back
+/// to the line walk fails `production_sources_from_follows_every_mod_form`.
+fn module_children(path: &Path, kind: ModDir, text: &str, code: &str) -> Vec<(PathBuf, ModDir)> {
+    let bytes = code.as_bytes();
+    let mut found = Vec::new();
+    // One entry per open brace: the inline module it opens, if any.
+    let mut scopes: Vec<Option<String>> = Vec::new();
+    let mut opens_module = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => scopes.push(opens_module.take()),
+            b'}' => {
+                scopes.pop();
+            }
+            b'm' if keyword_at(code, i, "mod") => {
+                let name_at = skip_space(bytes, i + "mod".len());
+                let Some(name_end) = ident_end(bytes, name_at) else {
+                    unparsed_module(path, code, i);
+                };
+                let name = &code[name_at..name_end];
+                let after = skip_space(bytes, name_end);
+                let (path_attr, cfg_paths) = module_path_attributes(text, code, i);
+                match bytes.get(after) {
+                    Some(b'{') if path_attr.is_none() && cfg_paths.is_empty() => {
+                        opens_module = Some(name.to_string());
+                    }
+                    Some(b';') => {
+                        let inline: Vec<&str> =
+                            scopes.iter().flatten().map(String::as_str).collect();
+                        found.extend(resolve_module_files(
+                            path,
+                            kind,
+                            &inline,
+                            name,
+                            path_attr.as_deref(),
+                            &cfg_paths,
+                        ));
+                    }
+                    _ => unparsed_module(path, code, i),
+                }
+                i = after;
+                continue;
+            }
+            _ => {}
         }
-        if trimmed_code.is_empty() || trimmed_code.starts_with("#[") {
-            continue;
-        }
-        if let Some(name) = module_decl(trimmed_code) {
-            let resolved = resolve_module(path, name, path_attr.take().as_deref())
-                .unwrap_or_else(|| panic!("missing module {name} declared in {}", path.display()));
-            found.push(resolved);
-            continue;
-        }
-        path_attr = None;
+        i += 1;
     }
+    found
+}
+
+fn unparsed_module(path: &Path, code: &str, at: usize) -> ! {
+    let line = code[..at].matches('\n').count() + 1;
+    panic!("unparsed module declaration at {}:{line}", path.display())
+}
+
+/// True when `word` starts at `at` as a whole keyword, not part of a longer
+/// or raw (`r#`) identifier.
+fn keyword_at(code: &str, at: usize, word: &str) -> bool {
+    let bytes = code.as_bytes();
+    let end = at + word.len();
+    code[at..].starts_with(word)
+        && (at == 0 || (!is_ident_byte(bytes[at - 1]) && !code[..at].ends_with("r#")))
+        && bytes.get(end).is_none_or(|byte| !is_ident_byte(*byte))
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn skip_space(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    at
+}
+
+/// The end of the identifier that starts at `at`.
+fn ident_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let first = *bytes.get(at)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = at + 1;
+    while bytes.get(end).copied().is_some_and(is_ident_byte) {
+        end += 1;
+    }
+    Some(end)
+}
+
+/// The `#[path]` value and every `#[cfg_attr(.., path = ..)]` value on the
+/// item whose `mod` keyword is at `mod_at`. Visibility and every outer
+/// attribute before the keyword are read, on any line.
+fn module_path_attributes(text: &str, code: &str, mod_at: usize) -> (Option<String>, Vec<String>) {
+    let bytes = code.as_bytes();
+    let mut end = code[..mod_at].trim_end().len();
+    if code[..end].ends_with(')') {
+        if let Some(open) = matching_open(bytes, end - 1, b'(', b')') {
+            if code[..open].trim_end().ends_with("pub") {
+                end = code[..open].trim_end().len() - "pub".len();
+            }
+        }
+    } else if code[..end].ends_with("pub") && (end == 3 || !is_ident_byte(bytes[end - 4])) {
+        end -= "pub".len();
+    }
+    let mut path_attr = None;
+    let mut cfg_paths = Vec::new();
+    loop {
+        end = code[..end].trim_end().len();
+        if !code[..end].ends_with(']') {
+            break;
+        }
+        let Some(open) = matching_open(bytes, end - 1, b'[', b']') else {
+            break;
+        };
+        if open == 0 || bytes[open - 1] != b'#' {
+            break;
+        }
+        attribute_paths(
+            &text[open + 1..end - 1],
+            false,
+            &mut path_attr,
+            &mut cfg_paths,
+        );
+        end = open - 1;
+    }
+    (path_attr, cfg_paths)
+}
+
+/// The index of the opener that matches the closer at `close_at`.
+fn matching_open(bytes: &[u8], close_at: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = close_at + 1;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == close {
+            depth += 1;
+        } else if bytes[i] == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Record a `path = ".."` attribute, or each one inside `cfg_attr`.
+fn attribute_paths(
+    attr: &str,
+    conditional: bool,
+    path_attr: &mut Option<String>,
+    cfg_paths: &mut Vec<String>,
+) {
+    let attr = attr.trim();
+    if let Some(rest) = attr.strip_prefix("path") {
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            return;
+        };
+        let value = include_literal(value)
+            .unwrap_or_else(|| panic!("unresolved module path attribute: {attr}"));
+        if conditional {
+            cfg_paths.push(value);
+        } else {
+            *path_attr = Some(value);
+        }
+        return;
+    }
+    let Some(inner) = attr
+        .strip_prefix("cfg_attr")
+        .map(str::trim_start)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return;
+    };
+    for part in top_level_parts(inner).into_iter().skip(1) {
+        attribute_paths(part, true, path_attr, cfg_paths);
+    }
+}
+
+/// `text` split at commas outside brackets and string literals.
+fn top_level_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut begin = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' => in_string = !in_string,
+            '(' | '[' if !in_string => depth += 1,
+            ')' | ']' if !in_string => depth -= 1,
+            ',' if !in_string && depth == 0 => {
+                parts.push(&text[begin..i]);
+                begin = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[begin..]);
+    parts
+}
+
+/// Every file a `mod name;` declaration can load. A declared file that is
+/// not on disk panics, so a production module never drops out silently.
+fn resolve_module_files(
+    from: &Path,
+    kind: ModDir,
+    inline: &[&str],
+    name: &str,
+    path_attr: Option<&str>,
+    cfg_paths: &[String],
+) -> Vec<(PathBuf, ModDir)> {
+    let dir = from.parent().expect("a parent directory");
+    let stem = from.file_stem().expect("a file name");
+    let folders = match kind {
+        ModDir::Beside => vec![dir.to_path_buf()],
+        ModDir::Nested => vec![dir.join(stem)],
+        ModDir::Either => vec![dir.to_path_buf(), dir.join(stem)],
+    };
+    let folders: Vec<PathBuf> = folders
+        .into_iter()
+        .map(|folder| inline.iter().fold(folder, |acc, module| acc.join(module)))
+        .collect();
+    let mut out = Vec::new();
+    for relative in path_attr
+        .into_iter()
+        .chain(cfg_paths.iter().map(String::as_str))
+    {
+        // Outside an inline module a path is relative to the file's folder.
+        let bases = if inline.is_empty() {
+            vec![dir.to_path_buf()]
+        } else {
+            folders.clone()
+        };
+        let files: Vec<PathBuf> = bases
+            .iter()
+            .map(|base| base.join(relative))
+            .filter(|file| file.is_file())
+            .collect();
+        if files.is_empty() {
+            panic!(
+                "missing module {name} at {relative} declared in {}",
+                from.display()
+            );
+        }
+        out.extend(files.into_iter().map(|file| (file, ModDir::Either)));
+    }
+    if path_attr.is_none() {
+        let mut default = Vec::new();
+        for folder in &folders {
+            let flat = folder.join(format!("{name}.rs"));
+            if flat.is_file() {
+                default.push((flat, ModDir::Nested));
+            }
+            let nested = folder.join(name).join("mod.rs");
+            if nested.is_file() {
+                default.push((nested, ModDir::Beside));
+            }
+        }
+        if default.is_empty() && cfg_paths.is_empty() {
+            panic!("missing module {name} declared in {}", from.display());
+        }
+        out.extend(default);
+    }
+    out
+}
+
+/// Every file an `include!` in `code` names.
+fn include_children(path: &Path, text: &str, code: &str) -> Vec<PathBuf> {
+    let dir = path.parent().expect("a parent directory");
+    let mut found = Vec::new();
     // A computed production include fails closed. Brace and bracket
     // delimiters are valid Rust. Deleting this walk fails
     // `production_sources_from_follows_brace_and_bracket_include` and
@@ -1088,93 +1381,6 @@ fn include_literal(rest: &str) -> Option<String> {
         return None;
     }
     Some(body[..end].to_string())
-}
-
-/// The first string literal in `rest`.
-fn quoted(rest: &str) -> Option<String> {
-    let open = rest.find('"')?;
-    let close = rest[open + 1..].find('"')?;
-    Some(rest[open + 1..open + 1 + close].to_string())
-}
-
-/// True when `rest` after a module `;` is empty or only comments.
-fn module_decl_tail_is_clear(rest: &str) -> bool {
-    let mut rest = rest.trim_start();
-    loop {
-        if rest.is_empty() || rest.starts_with("//") {
-            return true;
-        }
-        if let Some(after) = rest.strip_prefix("/*") {
-            let Some(end) = after.find("*/") else {
-                return false;
-            };
-            rest = after[end + 2..].trim_start();
-            continue;
-        }
-        return false;
-    }
-}
-
-/// The module name on a line that declares a module file.
-///
-/// A trailing `//` or `/* */` comment after `;` is part of a valid declaration.
-/// An inline `mod name {` stays out of the file walk. Any other `mod` line
-/// fails closed so a production file cannot escape the census.
-fn module_decl(line: &str) -> Option<&str> {
-    let mut rest = line;
-    while let Some(after) = rest.strip_prefix("pub") {
-        let after = after.trim_start();
-        let after = match after.strip_prefix('(') {
-            Some(inside) => inside[inside.find(')')? + 1..].trim_start(),
-            None => after,
-        };
-        rest = after;
-    }
-    let rest = rest.strip_prefix("mod ")?;
-    let name = rest.trim_start();
-    let end = name
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(name.len());
-    if end == 0 {
-        panic!("unparsed module declaration: {line}");
-    }
-    let after = name[end..].trim_start();
-    if after.starts_with('{') {
-        return None;
-    }
-    let Some(after_semi) = after.strip_prefix(';') else {
-        panic!("unparsed module declaration: {line}");
-    };
-    if !module_decl_tail_is_clear(after_semi) {
-        panic!("unparsed module declaration: {line}");
-    }
-    Some(&name[..end])
-}
-
-/// The file a `mod name;` or `#[path]` declaration names.
-fn resolve_module(from: &Path, name: &str, path_attr: Option<&str>) -> Option<PathBuf> {
-    let dir = from.parent()?;
-    if let Some(attr) = path_attr {
-        let candidate = dir.join(attr);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let base = from.file_name()?.to_string_lossy();
-    let root = if base == "lib.rs" || base == "main.rs" || base == "mod.rs" {
-        dir.to_path_buf()
-    } else {
-        dir.join(base.trim_end_matches(".rs"))
-    };
-    let flat = root.join(format!("{name}.rs"));
-    if flat.is_file() {
-        return Some(flat);
-    }
-    let nested = root.join(name).join("mod.rs");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    None
 }
 
 /// `text` with every item that carries `#[cfg(test)]` or
