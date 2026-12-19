@@ -650,11 +650,11 @@ fn start_witness_child(
             &staged,
             std::os::fd::AsFd::as_fd(&weight),
         )),
-        root: os_entry::CheckedDirectory {
+        root: Some(os_entry::CheckedDirectory {
             path: bind,
             dev: meta.dev(),
             ino: meta.ino(),
-        },
+        }),
         provider: RuntimeProviderId::Model,
         admitted: rights::admit_engine(&authority).unwrap(),
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
@@ -1113,7 +1113,7 @@ async fn provider_probe(
     let spec = child::ChildSpec {
         model: Some(&plan),
         engine: None,
-        root: plan.root(),
+        root: Some(plan.root()),
         provider: RuntimeProviderId::Model,
         admitted: rights::check_rights_against_runtime_templates(
             RuntimeProviderId::Model,

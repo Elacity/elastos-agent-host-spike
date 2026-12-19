@@ -313,6 +313,7 @@ pub(super) fn start_generic_child(
             spec.executable.path(),
             spec.root,
             spec.stdio,
+            spec.helper.is_some(),
         )
         .map(|launched| super::child::Started {
             launched,
@@ -903,17 +904,17 @@ pub(super) fn refuse_unsupported_os(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &Path,
-    checked: CheckedDirectory<'_>,
+    checked: Option<CheckedDirectory<'_>>,
     stdio: ChildStdio,
+    helper: bool,
 ) -> Result<Launched, String> {
     require_grant(admitted)?;
     let _ = (
         provider,
         executable,
-        checked.path,
-        checked.dev,
-        checked.ino,
+        checked.as_ref().map(|root| (root.path, root.dev, root.ino)),
         stdio,
+        helper,
     );
     Err(UNSUPPORTED_OS.to_string())
 }
@@ -937,7 +938,14 @@ fn dispatch(
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
-    refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)
+    refuse_unsupported_os(
+        provider,
+        admitted,
+        executable.path(),
+        Some(checked),
+        stdio,
+        false,
+    )
 }
 
 #[cfg(any(
@@ -2306,8 +2314,9 @@ mod tests {
             RuntimeProviderId::Did,
             &admitted,
             &program,
-            checked_directory(dir.path()),
+            Some(checked_directory(dir.path())),
             stdio(),
+            false,
         )
         .unwrap_err();
         assert_eq!(
@@ -2350,17 +2359,19 @@ mod tests {
     #[test]
     fn unsupported_dispatch_only_calls_the_refusal() {
         let production = production_source();
-        let call = "refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)";
-        assert_eq!(production.matches(call).count(), 1);
-        let at = production.find(call).unwrap();
-        let head = production[..at].rfind("fn dispatch").unwrap();
+        let head = production
+            .find("_prepared: super::checked_executable::PreparedExecutable,")
+            .expect("unsupported dispatch");
         let open = production[head..].find('{').unwrap() + head;
         let close = production[open..].find('}').unwrap() + open;
         let body = production[open + 1..close]
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(body, call);
+        assert_eq!(
+            body,
+            "refuse_unsupported_os( provider, admitted, executable.path(), Some(checked), stdio, false, )"
+        );
     }
 
     #[test]
