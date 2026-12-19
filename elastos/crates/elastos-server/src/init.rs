@@ -180,7 +180,7 @@ fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result
     } else {
         r#""0.57.1""#
     };
-    let cargo_toml = format!(
+    let mut cargo_toml = format!(
         r#"[package]
 name = "{name}"
 version = "0.1.0"
@@ -199,6 +199,9 @@ opt-level = "s"
 lto = true
 "#
     );
+    if bus2 {
+        cargo_toml.push_str("codegen-units = 1\npanic = \"abort\"\nstrip = true\n");
+    }
     std::fs::write(dir.join("Cargo.toml"), cargo_toml)?;
 
     let lib_rs = r#"wit_bindgen::generate!({
@@ -482,6 +485,10 @@ mod tests {
         let generated: toml::Value =
             toml::from_str(&std::fs::read_to_string(temp.path().join("Cargo.toml")).unwrap())
                 .unwrap();
+        let release = &generated["profile"]["release"];
+        assert_eq!(release["codegen-units"].as_integer(), Some(1));
+        assert_eq!(release["panic"].as_str(), Some("abort"));
+        assert_eq!(release["strip"].as_bool(), Some(true));
         let fixture: toml::Value = toml::from_str(include_str!(
             "../../../tests/fixtures/components/bus-v2/Cargo.toml"
         ))

@@ -4658,7 +4658,15 @@ async fn passkey_register_complete_inner(
     let rp = super::handlers::identity::derive_rp(headers)?;
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
-    let claimant = owner_claim(headers)?.unwrap_or_default();
+    let guest_registration = guest_registration_client_claim(headers, &rp.origin)?;
+    let claimant = if guest_registration.is_some()
+        && headers.get(OWNER_CLAIM_HEADER).is_none()
+        && crate::auth::reads::verify_ready(&state.data_dir)?.owner_setup_completed()
+    {
+        zeroize::Zeroizing::new(String::new())
+    } else {
+        owner_claim(headers)?.unwrap_or_default()
+    };
     if let Some(name) = &input.profile_display_name {
         crate::collaboration_profile_authority::validate_profile_authority_update(
             &state.data_dir,
@@ -4700,8 +4708,7 @@ async fn passkey_register_complete_inner(
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     if let Some(intent) = &input.intent {
-        let claim = guest_registration_client_claim(headers, &rp.origin)?
-            .ok_or(crate::auth::OwnerEnrollmentDenied)?;
+        let claim = guest_registration.ok_or(crate::auth::OwnerEnrollmentDenied)?;
         let grant = crate::auth::complete_guest_registration(
             &state.data_dir,
             &mut manager,
@@ -6605,15 +6612,9 @@ mod tests {
                     .oneshot(request("/complete", &cookie, &ceremony, completion))
                     .await
                     .unwrap();
-                assert_eq!(replay.status(), StatusCode::OK);
-                let replay: serde_json::Value =
-                    serde_json::from_slice(&to_bytes(replay.into_body(), 65536).await.unwrap())
-                        .unwrap();
-                assert!(replay["session_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty()));
-                assert_eq!(first["session_id"], replay["session_id"]);
+                assert_eq!(replay.status(), StatusCode::FORBIDDEN);
                 let auth = crate::auth::load_auth_state(root.path()).unwrap();
+                assert_eq!(auth.sessions.len(), 1);
                 let principal = &auth.principals[0];
                 assert_eq!(
                     principal.passkey_added_from.as_deref(),
@@ -6653,7 +6654,7 @@ mod tests {
                 }
                 assert_eq!(
                     (auth.principals.len(), auth.sessions.len(), auth.audit.len()),
-                    (1, 1, if direct { 1 } else { 2 })
+                    (1, 1, if direct { 2 } else { 3 })
                 );
                 assert_eq!(
                     auth.principals[0].role,
@@ -6911,6 +6912,14 @@ mod tests {
         axum::Router::new()
             .route("/begin", axum::routing::post(passkey_register_begin))
             .route("/complete", axum::routing::post(passkey_register_complete))
+            .route(
+                "/authenticate/begin",
+                axum::routing::post(passkey_authenticate_begin),
+            )
+            .route(
+                "/authenticate/complete",
+                axum::routing::post(passkey_authenticate_complete),
+            )
             .with_state(state)
     }
 
@@ -7226,6 +7235,69 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn first_owner_http_accepts_owner_claim_with_stale_guest_cookie() {
+        let root = local_profile_fixture_root();
+        let app = guided_owner_test_router(test_gateway_state(root.path()));
+        let intent = json!({"purpose": "create", "public_name": "Alice"});
+        let stale = format!("elastos-guest-registration={}", "a".repeat(64));
+        let (status, cookie, begin) =
+            guided_owner_http(&app, "/begin", &stale, json!({"intent": intent})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.starts_with("elastos-owner-claim="));
+        let response = crate::auth::owner_attestation_for_test(
+            begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            "http://localhost:61180",
+        );
+        let (status, _, done) = guided_owner_http(
+            &app,
+            "/complete",
+            &format!("{stale}; {cookie}"),
+            json!({"ceremony_id": begin["ceremony_id"], "response": response, "intent": intent}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let owner = crate::auth::load_principal_for_proof_binding(
+            root.path(),
+            done["proof_binding_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(owner.role, crate::auth::RuntimePrincipalRole::Admin);
+    }
+
+    #[cfg(unix)]
+    async fn sign_in_saved_owner(app: &axum::Router, credential: &Value) -> Value {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let (status, _, begin) = guided_owner_http(app, "/authenticate/begin", "", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let client = json!({
+            "type": "webauthn.get", "challenge": begin["options"]["publicKey"]["challenge"],
+            "origin": "http://localhost:61180", "crossOrigin": false
+        })
+        .to_string();
+        let mut auth = Sha256::digest(b"localhost").to_vec();
+        auth.push(0x05);
+        auth.extend_from_slice(&1u32.to_be_bytes());
+        let mut signed = auth.clone();
+        signed.extend_from_slice(&Sha256::digest(client.as_bytes()));
+        // The owner attestation fixture uses the P-256 generator as its public key.
+        let mut key = [0u8; 32];
+        key[31] = 1;
+        let signature: Signature = SigningKey::from_bytes((&key).into()).unwrap().sign(&signed);
+        let input = json!({"ceremony_id": begin["ceremony_id"], "response": {
+            "id": credential, "rawId": credential, "type": "public-key", "response": {
+                "clientDataJson": URL_SAFE_NO_PAD.encode(client),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(auth),
+                "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes())
+            }
+        }});
+        let (status, _, done) = guided_owner_http(app, "/authenticate/complete", "", input).await;
+        assert_eq!(status, StatusCode::OK);
+        done
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn guided_owner_http_preserves_intent_and_exact_retry_after_restart() {
         for intent in [
             json!({"purpose": "create", "public_name": "Alice"}),
@@ -7316,14 +7388,35 @@ mod tests {
             drop(state);
             let state = test_gateway_state(root.path());
             let app = guided_owner_test_router(state.clone());
-            let (status, _, completed) =
+            let auth_before = std::fs::read(&auth_path).unwrap();
+            let key_path = root.path().join("ElastOS/System/Auth/recovery-archive.key");
+            let key_before = std::fs::read(&key_path).ok();
+            let (status, _, denied) =
                 guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
-            assert_eq!(status, StatusCode::OK, "{completed}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+            assert!(!denied.to_string().contains(root.path().to_str().unwrap()));
+            assert_eq!(std::fs::read(&auth_path).unwrap(), auth_before);
+            assert_eq!(std::fs::read(&key_path).ok(), key_before);
+            let saved = crate::auth::load_auth_state(root.path()).unwrap();
             let principal = crate::auth::load_principal_for_proof_binding(
                 root.path(),
-                completed["proof_binding_id"].as_str().unwrap(),
+                &saved.sessions[0].grant.proof_binding_id,
             )
             .unwrap();
+            assert_eq!((saved.principals.len(), saved.sessions.len()), (1, 1));
+            assert!(
+                crate::collaboration_profile_authority::load_profile_authority(
+                    root.path(),
+                    &principal.principal_id,
+                    &principal.localhost_root
+                )
+                .unwrap()
+                .is_none()
+            );
+            let signed_in = sign_in_saved_owner(&app, &completion["response"]["id"]).await;
+            assert_eq!(signed_in["principal_id"], principal.principal_id);
+            assert_ne!(signed_in["session_id"], saved.sessions[0].grant.session_id);
+            let signed_in_auth = std::fs::read(&auth_path).unwrap();
             let profile = crate::collaboration_profile_authority::load_profile_authority(
                 root.path(),
                 &principal.principal_id,
@@ -7345,8 +7438,8 @@ mod tests {
             let mut retry = completion;
             retry.as_object_mut().unwrap().remove("response");
             let (status, _, replay) = guided_owner_http(&app, "/complete", &cookie, retry).await;
-            assert_eq!(status, StatusCode::OK, "{replay}");
-            assert_eq!(replay["session_id"], completed["session_id"]);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{replay}");
+            assert_eq!(std::fs::read(&auth_path).unwrap(), signed_in_auth);
             assert_eq!(
                 crate::collaboration_profile_authority::load_profile_authority(
                     root.path(),
@@ -7370,9 +7463,36 @@ mod tests {
                         .credentials()
                         .len()
                 ),
-                (1, 1, 1)
+                (1, 2, 1)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_owner_recovery_http_begin_scrubs_the_code() {
+        let root = local_profile_fixture_root();
+        local_profile_owner_grant(root.path());
+        let code = crate::auth::arm_owner_recovery(
+            root.path(),
+            "http://localhost:61180",
+            "localhost",
+            300,
+        )
+        .unwrap();
+        crate::auth::setup_lifecycle::expire_owner_recovery_for_test(root.path());
+        let path = crate::auth::auth_state_path(root.path()).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("owner_recovery"));
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:61180"));
+        headers.insert("origin", HeaderValue::from_static("http://localhost:61180"));
+        headers.insert(OWNER_RECOVERY_HEADER, HeaderValue::from_str(&code).unwrap());
+        let response = owner_recovery_begin(State(test_gateway_state(root.path())), headers).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("owner_recovery"), "{file}");
     }
 
     #[cfg(unix)]
@@ -7496,6 +7616,9 @@ mod tests {
             );
             crate::auth::set_guest_registration_enabled(root.path(), true, crate::auth::now_ts())
                 .unwrap();
+            crate::auth::mutate_auth_state_for_test(root.path(), |state| {
+                state.owner_setup_completed_at = Some(1);
+            });
             let admin = crate::auth::load_auth_state(root.path())
                 .unwrap()
                 .principals[0]
@@ -7558,9 +7681,10 @@ mod tests {
                 credentials_before
             );
             // The server accepts completion, but the client loses the response.
-            let (status, _, _) =
-                guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
-            assert_eq!(status, StatusCode::OK);
+            let with_stale = format!("{cookie}; elastos-owner-claim={}", "ab".repeat(32));
+            let (status, _, completed) =
+                guided_owner_http(&app, "/complete", &with_stale, completion.clone()).await;
+            assert_eq!(status, StatusCode::OK, "stale owner claim: {completed}");
             let settled = crate::auth::load_auth_state(root.path()).unwrap();
             assert_eq!((settled.principals.len(), settled.sessions.len()), (2, 1));
             let guest = settled
@@ -7593,7 +7717,7 @@ mod tests {
             let app = guided_owner_test_router(state.clone());
             for _ in 0..2 {
                 let (status, _, replay) =
-                    guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
+                    guided_owner_http(&app, "/complete", &with_stale, completion.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{intent} retry failed: {replay}");
                 assert_eq!(replay["principal_id"], guest.principal_id);
                 assert_eq!(replay["session_id"], settled.sessions[0].grant.session_id);
