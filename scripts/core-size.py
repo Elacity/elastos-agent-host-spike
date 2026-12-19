@@ -9,7 +9,7 @@ lines hold only comments or lie inside a block comment. Blank lines are blank.
 
   core-size.py                   a short table
   core-size.py --json            {"total", "tests", "comments", "blank", "code"}
-  core-size.py --check           fail (exit 1) when code is above elastos/CORE-BUDGET, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
+  core-size.py --check           fail (exit 1) when code is above elastos/CORE-BUDGET plus elastos/core-budget.d, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
   core-size.py --report          print those verdicts without failing on them
   --base R                       with either, also show the change since the merge base of R and HEAD
 CORE_BUDGET_MODE=advisory turns a failed --check verdict into a ::warning:: annotation and a line in
@@ -33,6 +33,7 @@ except ImportError:  # before Python 3.11 the strict reader alone decides
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE, BUDGET = "elastos/crates/elastos-runtime", "elastos/CORE-BUDGET"
+DELTAS = "elastos/core-budget.d"
 ELASTOS, FMT_SKIP_BUDGET = "elastos", "elastos/FMT-SKIP-BUDGET"
 SLACK = 50  # the budget may sit at most this far above the code; further, the check fails
 MODES = ("enforce", "advisory")  # CORE_BUDGET_MODE: whether a failed budget verdict fails --check
@@ -492,6 +493,47 @@ def ref_files(root, ref):
             for path in filter(None, listed.split("\0"))}
 
 
+def read_deltas(root):
+    """Sum of positive deltas in elastos/core-budget.d. A missing directory adds nothing.
+
+    Each file is two fields, `delta` and `reason`. The reader accepts that form
+    on the Python that runs this check, including when tomllib is absent.
+    """
+    directory = root / DELTAS
+    if not directory.is_dir():
+        return 0
+    total = 0
+    for path in sorted(directory.glob("*.toml")):
+        total += parse_delta_file(path.read_text(encoding="utf-8"), path.relative_to(root).as_posix())
+    return total
+
+
+def parse_delta_file(text, name):
+    fields = {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise Refusal(f"{name}:{number}: expected key = value")
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key in fields or key not in {"delta", "reason"}:
+            raise Refusal(f"{name}:{number}: unexpected field")
+        fields[key] = (number, value)
+    if set(fields) != {"delta", "reason"}:
+        raise Refusal(f"{name}: delta and reason are required")
+    _, raw_delta = fields["delta"]
+    if not raw_delta.isdigit() or int(raw_delta) < 1:
+        raise Refusal(f"{name}: delta must be a positive integer")
+    _, raw_reason = fields["reason"]
+    if len(raw_reason) < 2 or raw_reason[0] != '"' or raw_reason[-1] != '"':
+        raise Refusal(f"{name}: reason must be a quoted string")
+    reason = raw_reason[1:-1]
+    if not reason.strip():
+        raise Refusal(f"{name}: reason must be non-empty")
+    return int(raw_delta)
+
+
 def read_budget(text, path=BUDGET):
     values = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if len(values) != 1 or not values[0].isdigit():
@@ -601,6 +643,8 @@ def check(root, totals, base):
     """Print the verdicts against the budgets and, with base, the change since base. Return the exit
     status and the failing verdict, or None when every budget passes."""
     code, budget = totals["code"], read_budget((root / BUDGET).read_text())
+    delta = read_deltas(root)
+    limit = budget + delta
     notes, point = [], None
     if base:
         try:
@@ -617,14 +661,18 @@ def check(root, totals, base):
         notes.append(f"{BUDGET}: " + ("absent at the base" if old is None else "unchanged" if old == budget
                                       else f"changed {old} -> {budget} ({budget - old:+d})") + ".")
     failures = []
-    if code > budget:
-        notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {BUDGET}. Move code out"
-                     f" of the core, or raise {BUDGET} in this change so reviewers see it.")
+    if code > limit:
+        extra = f" Recorded deltas add {delta}." if delta else ""
+        notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {BUDGET}.{extra} Move code out"
+                     f" of the core, or record the growth in {DELTAS} so reviewers see it.")
         failures.append(notes[-1])
-    elif budget - code > SLACK:  # a ratchet: room freed in the core cannot be spent again
-        notes.append(f"FAIL: core code is {code} lines, {budget - code} below the budget of {budget}:"
+    elif limit - code > SLACK:  # a ratchet: room freed in the core cannot be spent again
+        notes.append(f"FAIL: core code is {code} lines, {limit - code} below the budget of {limit}:"
                      f" lower {BUDGET} to {code} in this change.")
         failures.append(notes[-1])
+    elif delta:
+        notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {BUDGET}"
+                     f" plus recorded delta {delta}.")
     else:
         notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {BUDGET}.")
     fmt_failed, fmt_note = check_fmt_skip(root, point)

@@ -3108,36 +3108,36 @@ impl ProviderBridge {
         self.helper_owner.lock().await.take();
         if let Some(mut fork) = self.fork.lock().await.take() {
             let protocol_error = self.protocol_shutdown().await.err();
-            let status_error =
+            let (killed, status_error) =
                 match tokio::time::timeout(self.shutdown_timeout, fork.status_mut()).await {
                     Ok(status) => {
                         if status.is_ok() {
                             fork.mark_reaped();
                         }
-                        match status {
-                            Ok(0) => None,
-                            _ => Some(BridgeError::ProcessExited),
-                        }
+                        (
+                            false,
+                            match status {
+                                Ok(0) => None,
+                                _ => Some(BridgeError::ProcessExited),
+                            },
+                        )
                     }
                     Err(_) => {
                         fork.force_kill();
-                        match tokio::time::timeout(self.shutdown_timeout, fork.status_mut()).await {
-                            Ok(status) => {
-                                if status.is_ok() {
-                                    fork.mark_reaped();
-                                }
-                                Some(BridgeError::Timeout)
-                            }
-                            Err(_) => {
-                                // The signal has been sent and the reaper has not
-                                // collected the child. Wait for that collection
-                                // before returning, so the caller does not remove
-                                // the root while the child is still live.
-                                if fork.status_mut().await.is_ok() {
-                                    fork.mark_reaped();
-                                }
-                                Some(BridgeError::Timeout)
-                            }
+                        let collected =
+                            match tokio::time::timeout(self.shutdown_timeout, fork.status_mut())
+                                .await
+                            {
+                                Ok(status) => status.is_ok(),
+                                // The signal is sent. Wait until the reaper collects
+                                // the child before the caller removes its root.
+                                Err(_) => fork.status_mut().await.is_ok(),
+                            };
+                        if collected {
+                            fork.mark_reaped();
+                            (true, None)
+                        } else {
+                            (false, Some(BridgeError::Timeout))
                         }
                     }
                 };
@@ -3152,10 +3152,13 @@ impl ProviderBridge {
             self.executable_copy.lock().await.take();
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
-            return match (protocol_error, status_error) {
-                (Some(error), _) => Err(error),
-                (None, Some(error)) => Err(error),
-                (None, None) => Ok(()),
+            // A force-killed child that the reaper collected is stopped.
+            // A protocol error still fails when the child exits on its own.
+            return match (killed, protocol_error, status_error) {
+                (true, _, None) => Ok(()),
+                (_, Some(error), _) => Err(error),
+                (_, None, Some(error)) => Err(error),
+                (_, None, None) => Ok(()),
             };
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5517,8 +5520,10 @@ mod tests {
         let (mut bridge, provider, grandchild) = launch_macos_looping_provider(temp.path());
         let reap = ReapProviderTree::new(ProviderPid::new(provider), grandchild);
         bridge.tail.shutdown_timeout = std::time::Duration::from_millis(200);
-        let error = bridge.shutdown().await.unwrap_err();
-        assert!(matches!(error, BridgeError::Timeout), "{error}");
+        bridge
+            .shutdown()
+            .await
+            .expect("a reaped provider group is stopped");
         assert_pid_reaped(grandchild, "grandchild");
         assert_pid_reaped(provider, "provider");
         reap.release_reaped();

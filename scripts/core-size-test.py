@@ -437,6 +437,27 @@ class CheckTest(unittest.TestCase):
                 self.assertEqual(self.run_check()[0], 2, mode)
             self.assertIn("refused: elastos/crates/elastos-runtime/src/lib.rs:2: cfg_attr", errors.getvalue())
 
+    def test_recorded_delta_raises_the_allowance_without_changing_the_base(self):
+        self.write(12, budget=10)
+        self.assertEqual(self.run_check()[0], 1)
+        recorded = self.root / core_size.DELTAS
+        recorded.mkdir()
+        (recorded / "growth.toml").write_text('delta = 2\nreason = "A named core change."\n')
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        self.assertIn("plus recorded delta 2", output)
+        self.assertEqual((self.root / core_size.BUDGET).read_text().splitlines()[-1], "10")
+        (recorded / "growth.toml").write_text('delta = 0\nreason = "no growth"\n')
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("delta must be a positive integer", errors.getvalue())
+        (recorded / "growth.toml").write_text('delta = 2\nreason = "   "\n')
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("reason must be non-empty", errors.getvalue())
+
     def test_ratchet_fails_when_more_than_50_below(self):
         self.write(10, budget=61)
         status, output = self.run_check()
