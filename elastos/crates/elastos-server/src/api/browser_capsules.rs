@@ -875,13 +875,25 @@ mod tests {
         let digest = sha2::Sha256::digest(script.as_bytes());
         let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
         let exact = format!("'sha256-{encoded}'");
+        let stripped = script
+            .strip_prefix('\n')
+            .expect("cutover retry script starts with a newline");
+        assert_ne!(stripped.len(), script.len());
+        let stripped_digest = sha2::Sha256::digest(stripped.as_bytes());
+        let stripped_encoded = base64::engine::general_purpose::STANDARD.encode(stripped_digest);
+        let stripped_exact = format!("'sha256-{stripped_encoded}'");
         assert!(
             SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&exact),
+            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
+        );
+        assert!(
+            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&stripped_exact),
             "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
         );
         let policy =
             shell_content_security_policy(&test_request_headers(), "system", true, false).unwrap();
         assert!(policy.contains(&exact));
+        assert!(policy.contains(&stripped_exact));
         assert!(policy.contains(SYSTEM_CUTOVER_RETRY_SCRIPT_HASH));
         let asset =
             shell_content_security_policy(&test_request_headers(), "system", false, false).unwrap();

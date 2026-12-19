@@ -1075,6 +1075,7 @@ fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
 const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 
 /// A browser document waits this long for archive repair, then reads once.
+#[cfg(unix)]
 const BROWSER_ARCHIVE_REPAIR_WAIT: Duration = Duration::from_secs(45);
 
 /// After the journal is gone, the updater may still be dropping its lock.
@@ -1105,6 +1106,9 @@ struct SignedArchiveRepairRestart {
 struct CutoverBoot {
     // enter_browser_home resolves the data directory before scheduling repair.
     data: PathBuf,
+    /// Runtime whose update journal this boot is waiting on. A simulated boot
+    /// leaves this empty and is treated as a repair that is already writing.
+    binary: Option<PathBuf>,
     native_refused: bool,
 }
 
@@ -1171,6 +1175,34 @@ pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
         .is_some_and(|boot| boot.data == data)
 }
 
+/// Admission waits while this Home's repair boot is set, that boot has no
+/// update journal, and no restart-archive gate covers the write.
+///
+/// A scheduled repair stores its runtime. While that runtime's journal remains,
+/// repair is polling and Home must answer GET /home/. A restart-archive gate
+/// already lets readers share the write, so admission takes that read lock
+/// instead of this wait. The gate is read once, when the wait starts. A wait
+/// that has started still runs until the repair boot clears.
+#[cfg(unix)]
+pub(crate) fn signed_archive_repair_blocks_browser_admission(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    let journal_pending = {
+        let state = home_restart();
+        let Some(boot) = state.boot.as_ref().filter(|boot| boot.data == data) else {
+            return false;
+        };
+        boot.binary.as_ref().is_some_and(|binary| {
+            crate::install_transaction::InstallTransaction::has_pending_recovery(binary)
+        })
+    };
+    if journal_pending {
+        return false;
+    }
+    crate::release_closure::RestartArchives::cutover_gate(&data).is_none()
+}
+
 /// Block until archive repair finishes or [`BROWSER_ARCHIVE_REPAIR_WAIT`] ends.
 ///
 /// System's reload is one navigation. Returning "not found" for that navigation
@@ -1189,6 +1221,7 @@ pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
     let data = fs::canonicalize(data).expect("test home");
     home_restart().boot = Some(CutoverBoot {
         data,
+        binary: None,
         native_refused: false,
     });
 }
@@ -1272,6 +1305,7 @@ fn schedule_signed_archive_repair_after_cutover(
 ) {
     home_restart().boot = Some(CutoverBoot {
         data: data.clone(),
+        binary: Some(binary.clone()),
         native_refused: false,
     });
     tokio::spawn(async move {
@@ -3744,4 +3778,18 @@ fn release_hook_does_not_read_the_low_space_fault_env() {
     );
     let read = format!("std::env::var(\"{name}\")");
     assert_eq!(production.matches(read.as_str()).count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn browser_archive_repair_wait_is_unix_only() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    assert!(
+        production.contains("#[cfg(unix)]\nconst BROWSER_ARCHIVE_REPAIR_WAIT"),
+        "Unix browser admission is the only caller of the repair wait"
+    );
 }
