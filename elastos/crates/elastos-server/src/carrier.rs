@@ -82,7 +82,7 @@ mod peer_route;
 #[path = "carrier_relay.rs"]
 mod relay;
 #[path = "carrier_web_gateway_policy.rs"]
-mod web_gateway_policy;
+pub mod web_gateway_policy;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
 #[cfg(test)]
 use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
@@ -2272,7 +2272,8 @@ pub async fn start_carrier_node_with_registry_bound(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
-    web_gateway_policy::admit_configured_allowlist(&data_dir).await?;
+    // Startup checks local policy only. DNS belongs to the outbound dial.
+    web_gateway_policy::load_from_data_dir(&data_dir)?;
     let selected = relay::ClientSettings::configured()?;
     let network = if selected.relay.is_some() {
         CarrierNodeNetwork::Public
@@ -25125,6 +25126,35 @@ pub(crate) mod tests {
             &[],
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn web_gateway_offline_start_reaches_local_identity_check() {
+        // An invalid local DID stops this real startup path immediately before bind.
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[112; 32]);
+        let gateway = crate::crypto::encode_signing_key_did(&key);
+        let body = format!(
+            "[[carrier.web_gateway.allowlist]]\norigin = 'https://localhost'\ngateway_did = '{gateway}'\n"
+        );
+        std::fs::write(dir.path().join("config.toml"), &body).unwrap();
+        let error = start_carrier_node(&key, "invalid", dir.path().to_path_buf())
+            .await
+            .err()
+            .expect("local identity check must run before bind");
+        assert_eq!(
+            error.to_string(),
+            "Carrier DID must be one canonical Ed25519 did:key"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_gateway_startup_does_not_require_a_dialable_gateway() {
+        for origin in ["https://localhost", "https://offline.invalid"] {
+            let node = start_with_web_gateway_origin(origin).await.unwrap();
+            shutdown_test_carrier_node(node).await;
+        }
     }
 
     #[tokio::test]

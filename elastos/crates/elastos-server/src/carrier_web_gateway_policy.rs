@@ -35,19 +35,20 @@ struct RawEntry {
     peer_dids: Vec<String>,
 }
 
+/// A validated gateway origin with its identity and optional certificate pins.
 #[derive(Debug, Clone)]
-pub(super) struct AllowlistEntry {
-    pub origin: Url,
-    pub host: String,
-    pub port: u16,
-    pub gateway_did: String,
-    pub pins: Option<super::relay::RelayPins>,
-    pub peer_dids: Vec<String>,
+pub struct AllowlistEntry {
+    pub(super) origin: Url,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) gateway_did: String,
+    pub(super) pins: Option<super::relay::RelayPins>,
+    pub(super) peer_dids: Vec<String>,
 }
 
 /// Empty or missing `[carrier.web_gateway]` disables egress. A malformed
 /// allow-list fails closed so startup cannot ignore it.
-pub(super) fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
+pub fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, false)
 }
 
@@ -86,30 +87,36 @@ fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<A
 }
 
 fn validate_entry(raw: RawEntry, allow_loopback_fixture: bool) -> Result<AllowlistEntry> {
+    // URL parsing normalizes away empty credentials, dot paths and extra slashes.
+    // Check the original authority first, allowing just one optional root slash.
+    let (scheme, authority) = raw
+        .origin
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("{HTTPS_RULE}"))?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    anyhow::ensure!(
+        scheme.eq_ignore_ascii_case("https")
+            && !authority.contains(['/', '\\', '@'])
+            && !authority.ends_with(':')
+            && !raw
+                .origin
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control()),
+        "{HTTPS_RULE}"
+    );
     let origin = Url::parse(&raw.origin).map_err(|_| anyhow::anyhow!("{HTTPS_RULE}"))?;
-    anyhow::ensure!(origin.scheme() == "https", "{HTTPS_RULE}");
     anyhow::ensure!(
-        origin.username().is_empty() && origin.password().is_none(),
+        origin.query().is_none() && origin.fragment().is_none(),
         "{HTTPS_RULE}"
     );
-    anyhow::ensure!(
-        matches!(origin.path(), "" | "/")
-            && origin.query().is_none()
-            && origin.fragment().is_none(),
-        "{HTTPS_RULE}"
-    );
-    let host = origin
-        .host_str()
-        .filter(|host| !host.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("{HTTPS_RULE}"))?
-        .to_owned();
-    match origin.host() {
-        Some(url::Host::Domain(_)) => {}
-        Some(url::Host::Ipv4(ip)) if allow_loopback_fixture && ip.is_loopback() => {}
-        Some(url::Host::Ipv6(ip)) if allow_loopback_fixture && ip.is_loopback() => {}
-        Some(_) => anyhow::bail!("{HTTPS_RULE}"),
-        None => anyhow::bail!("{HTTPS_RULE}"),
-    }
+    let host = match origin.host() {
+        Some(url::Host::Domain(name)) if rustls::pki_types::DnsName::try_from(name).is_ok() => {
+            name.to_owned()
+        }
+        Some(url::Host::Ipv4(ip)) if allow_loopback_fixture && ip.is_loopback() => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) if allow_loopback_fixture && ip.is_loopback() => ip.to_string(),
+        _ => anyhow::bail!("{HTTPS_RULE}"),
+    };
     anyhow::ensure!(
         super::did_to_public_key(&raw.gateway_did).is_some(),
         "web gateway allow-list gateway_did must be one canonical Ed25519 did:key"
@@ -139,15 +146,8 @@ fn validate_entry(raw: RawEntry, allow_loopback_fixture: bool) -> Result<Allowli
     })
 }
 
-pub(super) async fn admit_configured_allowlist(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
-    let entries = load_from_data_dir(data_dir)?;
-    for entry in &entries {
-        let _client = build_pinned_gateway_client(entry, None).await?;
-    }
-    Ok(entries)
-}
-
-pub(super) async fn build_pinned_gateway_client(
+/// Resolve and check the destination immediately before dialing this entry's origin.
+pub async fn build_pinned_gateway_client(
     entry: &AllowlistEntry,
     test_ca_pem: Option<&str>,
 ) -> Result<reqwest::Client> {
@@ -165,23 +165,13 @@ pub(super) async fn build_pinned_gateway_client(
         "fixture CA certificates are reserved for tests"
     );
     let addresses = resolve_checked_addresses(entry, fixture).await?;
-    let mut config = tls_config(test_ca_pem)?;
-    if let Some(pins) = entry.pins {
-        let roots = roots_for(test_ca_pem)?;
-        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            crate::tls_provider::process_provider(),
-        )
-        .build()
-        .context("web gateway TLS verifier")?;
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(PinnedGatewayCert { inner, pins }));
-    }
+    let config = tls_config(entry.pins, test_ca_pem)?;
     let builder = match test_ca_pem {
         Some(pem) => crate::tls_provider::reqwest_client_builder_with_ca_pem(pem)?,
         None => crate::tls_provider::reqwest_client_builder(),
     };
+    #[cfg(test)]
+    let builder = tests::untrusted_defaults(builder);
     builder
         .use_preconfigured_tls(config)
         .no_proxy()
@@ -225,11 +215,27 @@ async fn resolve_checked_addresses(
     Ok(addresses)
 }
 
-fn tls_config(test_ca_pem: Option<&str>) -> Result<rustls::ClientConfig> {
-    Ok(crate::tls_provider::reqwest_client_config_for(
+fn tls_config(
+    pins: Option<super::relay::RelayPins>,
+    test_ca_pem: Option<&str>,
+) -> Result<rustls::ClientConfig> {
+    let roots = roots_for(test_ca_pem)?;
+    let mut config = crate::tls_provider::reqwest_client_config_for(
         crate::tls_provider::process_provider(),
-        roots_for(test_ca_pem)?,
-    ))
+        roots.clone(),
+    );
+    if let Some(pins) = pins {
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::tls_provider::process_provider(),
+        )
+        .build()
+        .context("web gateway TLS verifier")?;
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(PinnedGatewayCert { inner, pins }));
+    }
+    Ok(config)
 }
 
 fn roots_for(test_ca_pem: Option<&str>) -> Result<rustls::RootCertStore> {
@@ -350,6 +356,303 @@ mod tests {
             let error = load_from_data_dir(dir.path()).unwrap_err().to_string();
             assert!(error.contains("https://"), "{origin}: {error}");
         }
+    }
+
+    fn gateway(origin: &str) -> String {
+        format!(
+            "[[carrier.web_gateway.allowlist]]\norigin = {origin:?}\ngateway_did = {:?}\n",
+            sample_did(4)
+        )
+    }
+
+    #[test]
+    fn startup_admits_offline_gateways_without_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = gateway("https://localhost") + &gateway("https://offline.invalid");
+        write_config(dir.path(), &body);
+        let entries = load_from_data_dir(dir.path()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn only_bare_https_origins_are_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        for origin in [
+            "",
+            "https://",
+            "https://.",
+            "https://..",
+            "https://a..example",
+            "https://[::1]",
+            "https://[2001:db8::1]",
+            "https://gateway.example#",
+            "https://gateway.example?",
+            "https://gateway.example/.",
+            "https://gateway.example/..",
+            "https://gateway.example/path/../",
+            "https://gateway.example/%2e",
+            "https://gateway.example//",
+            "https://gateway.example\\",
+            "https:///gateway.example",
+            "https:gateway.example",
+            "https:gateway.example/path://other.example",
+            "https://@gateway.example",
+            "https://user@gateway.example",
+            "https://:password@gateway.example",
+            "https://gateway.example:bad",
+            "https://gateway.example:",
+            "https://gateway.example ",
+            "https://gate\tway.example",
+        ] {
+            write_config(dir.path(), &gateway(origin));
+            assert_eq!(
+                load_from_data_dir(dir.path()).unwrap_err().to_string(),
+                HTTPS_RULE,
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_limits_and_canonical_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::from("label = 'My Home: 🔑'\n");
+        for n in 0..16 {
+            body.push_str(&gateway(&format!("HTTPS://MyGateways{n}.Example:443/")));
+        }
+        write_config(dir.path(), &body);
+        let entries = load_from_data_dir(dir.path()).unwrap();
+        assert_eq!(entries.len(), 16);
+        assert_eq!(entries[0].origin.as_str(), "https://mygateways0.example/");
+        body.push_str(&gateway("https://other.example"));
+        write_config(dir.path(), &body);
+        assert_eq!(
+            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            "web gateway allow-list holds at most 16 entries"
+        );
+        let duplicate =
+            gateway("https://GATEWAY.EXAMPLE:443/") + &gateway("https://gateway.example");
+        write_config(dir.path(), &duplicate);
+        assert_eq!(
+            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            "web gateway allow-list repeats an origin"
+        );
+    }
+
+    #[test]
+    fn allowlist_rejects_unknown_keys_invalid_dids_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = gateway("https://gateway.example");
+        for (body, key) in [
+            (
+                "[carrier.web_gateway]\nallowLists = []".to_owned(),
+                "allowLists",
+            ),
+            (base.clone() + "gatewayDid = 'typo'", "gatewayDid"),
+            (base.clone() + "PEER_DIDS = []", "PEER_DIDS"),
+        ] {
+            write_config(dir.path(), &body);
+            let error = load_from_data_dir(dir.path()).unwrap_err().to_string();
+            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+        }
+        let pin = "aB".repeat(32);
+        let peer = sample_did(5);
+        let valid = format!("{base}peer_dids = [{peer:?}]\nspki_sha256_pins = '{pin}'\n");
+        write_config(dir.path(), &valid);
+        let entry = &load_from_data_dir(dir.path()).unwrap()[0];
+        assert_eq!(entry.gateway_did, sample_did(4));
+        assert_eq!(entry.peer_dids, std::slice::from_ref(&peer));
+        assert_eq!(
+            entry.pins,
+            Some(super::super::relay::RelayPins::parse(&pin).unwrap())
+        );
+        for (body, cause) in [
+            (
+                valid.replace(&sample_did(4), "did:key:bad"),
+                "gateway_did must be one canonical Ed25519 did:key",
+            ),
+            (
+                valid.replace(&peer, "did:key:bad"),
+                "peer_dids must be canonical Ed25519 did:key values",
+            ),
+            (valid.replace(&pin, "bad"), "spki_sha256_pins is invalid"),
+            (
+                valid.replace(&pin, &format!("{pin},{pin},{pin}")),
+                "spki_sha256_pins is invalid",
+            ),
+        ] {
+            write_config(dir.path(), &body);
+            assert_eq!(
+                load_from_data_dir(dir.path()).unwrap_err().to_string(),
+                format!("web gateway allow-list {cause}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_dial_rejects_localhost_without_fixture_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &gateway("https://localhost"));
+        let entry = &load_from_data_dir(dir.path()).unwrap()[0];
+        assert_eq!(
+            build_pinned_gateway_client(entry, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web gateway hostname resolved to a non-public address"
+        );
+    }
+
+    // Force both overrides to matter, without changing process-wide proxy or DNS settings.
+    pub(super) fn untrusted_defaults(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        builder
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .resolve("localhost", "127.0.0.2:1".parse().unwrap())
+    }
+
+    fn tls_fixture() -> (tokio_rustls::TlsAcceptor, String, String) {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use sha2::Digest as _;
+
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin = format!("{:x}", sha2::Sha256::digest(key_pair.public_key_der()));
+        let server =
+            rustls::ServerConfig::builder_with_provider(crate::tls_provider::process_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+                )
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        (acceptor, cert.pem(), pin)
+    }
+
+    #[tokio::test]
+    async fn gateway_hybrid_tls_requires_both_trust_and_pin() {
+        let (acceptor, pem, pin) = tls_fixture();
+        let (_, other, _) = tls_fixture();
+        let wrong = "00".repeat(32);
+        for (ca, digest) in [(&pem, &pin), (&pem, &wrong), (&other, &pin)] {
+            let pins = super::super::relay::RelayPins::parse(digest).unwrap();
+            let config = tls_config(Some(pins), Some(ca)).unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let (client, server) = tokio::io::duplex(8192);
+            let name = ServerName::try_from("localhost").unwrap();
+            let (result, accepted) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                tokio::join!(connector.connect(name, client), acceptor.accept(server))
+            })
+            .await
+            .unwrap();
+            // The two self-signed certificates have the same subject but different keys.
+            if ca != &pem {
+                assert!(matches!(
+                    result
+                        .unwrap_err()
+                        .get_ref()
+                        .unwrap()
+                        .downcast_ref::<rustls::Error>(),
+                    Some(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::BadSignature
+                    ))
+                ));
+            } else if digest != &pin {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "unexpected error: web gateway identity changed"
+                );
+            } else {
+                let tls = result.unwrap();
+                assert!(accepted.is_ok());
+                assert_eq!(
+                    tls.get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name(),
+                    rustls::NamedGroup::X25519MLKEM768
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_tls_pins_addresses_bypasses_proxy_and_returns_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let (acceptor, pem, pin) = tls_fixture();
+        for (digest, matches) in [(pin, true), ("00".repeat(32), false)] {
+            let body = format!("{}spki_sha256_pins = '{digest}'\n", gateway(&origin));
+            write_config(dir.path(), &body);
+            let entry = &load_from_data_dir(dir.path()).unwrap()[0];
+            let client = build_pinned_gateway_client(entry, Some(&pem))
+                .await
+                .unwrap();
+            let serve = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let result = acceptor.accept(socket).await;
+                if !matches {
+                    assert!(result.is_err(), "server accepted a mismatched pin");
+                    return;
+                }
+                let mut tls = result.unwrap();
+                let group = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name();
+                assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+                let mut method = [0; 5];
+                tls.read_exact(&mut method).await.unwrap();
+                assert_eq!(&method, b"POST ");
+                tls.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:0/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                tls.shutdown().await.unwrap();
+            };
+            // One connection per case. The outer 35 s deadline covers the client’s
+            // 30 s request timeout, including its 5 s connect timeout.
+            let (_, response) = tokio::time::timeout(Duration::from_secs(35), async {
+                tokio::join!(serve, client.post(entry.origin.clone()).send())
+            })
+            .await
+            .expect("gateway handshake or redirect stalled");
+            if matches {
+                assert_eq!(response.unwrap().status(), reqwest::StatusCode::FOUND);
+            } else {
+                let error = anyhow::Error::from(response.unwrap_err());
+                assert!(
+                    error
+                        .chain()
+                        .any(|e| e.to_string().contains("web gateway identity changed")),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_fixture_resolves_without_url_brackets() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &gateway("https://[::1]:8443"));
+        let entry = &load_from_data_dir_for_fixture(dir.path()).unwrap()[0];
+        assert_eq!(entry.host, "::1");
+        assert_eq!(
+            resolve_checked_addresses(entry, true).await.unwrap(),
+            ["[::1]:8443".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
