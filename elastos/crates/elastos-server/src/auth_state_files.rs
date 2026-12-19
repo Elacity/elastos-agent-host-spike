@@ -149,7 +149,8 @@ pub(crate) fn ensure_regular_auth_parent(_data_dir: &Path, _parent: &Path) -> an
 pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> anyhow::Result<File> {
     if elastos_identity::object_helper_process() && path.file_name().is_some_and(|n| n == "audit-chain-required.json.lock") {
         // Runtime holds this lock while it writes both records. Before Runtime
-        // makes it, the helper locks the Auth folder, which Runtime never locks.
+        // makes it, the helper locks the Auth folder and skips relocking it
+        // when reading the archive key.
         let mut options = OpenOptions::new();
         options.read(true).custom_flags(libc::O_NOFOLLOW);
         match options.open(path) {
@@ -246,7 +247,7 @@ fn restrict_open_file_mode(file: &File, mode: u32) -> anyhow::Result<()> {
         .context("failed to restrict secret file permissions")
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[rustfmt::skip]
 pub(crate) fn set_secret_file_permissions(path: &Path) -> anyhow::Result<()> {
     if elastos_identity::object_helper_process() && path.file_name().is_some_and(|n| n == "recovery-archive.key") { return Ok(()); }
@@ -446,9 +447,102 @@ fn object_helper_device_key_miss(path: &Path, err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
+pub(crate) fn open_auth_directory(path: &Path) -> anyhow::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("cannot open directory {}", path.display()))
+}
+
+#[cfg(unix)]
+pub(crate) fn check_secret_key_metadata(
+    m: &std::fs::Metadata,
+    uid: libc::uid_t,
+) -> anyhow::Result<u32> {
+    use anyhow::ensure;
+    use std::os::unix::fs::MetadataExt;
+    ensure!(
+        m.is_file() && m.nlink() == 1,
+        "the key must be a regular file with one link"
+    );
+    ensure!(m.uid() == uid, "another user owns the key file");
+    Ok(m.mode() & 0o7777)
+}
+
+#[cfg(unix)]
+fn secret_key_uid() -> anyhow::Result<libc::uid_t> {
+    #[cfg(target_os = "linux")]
+    if elastos_identity::object_helper_process() {
+        // The helper keeps its exec-time credentials. Read the kernel's
+        // auxiliary vector in memory. A missing entry differs from UID zero.
+        nix::errno::Errno::clear();
+        // SAFETY: AT_EUID selects an integer and takes no pointer arguments.
+        let uid = unsafe { libc::getauxval(libc::AT_EUID) };
+        anyhow::ensure!(nix::errno::Errno::last_raw() == 0, "missing helper user ID");
+        return Ok(uid.try_into()?);
+    }
+    Ok(nix::unistd::Uid::effective().as_raw())
+}
+
+#[cfg(unix)]
+pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
+    let remedy = || {
+        format!(
+            "Check ownership of {} and set permissions to 0600",
+            path.display()
+        )
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to read secret key. {}", remedy()))?;
+    let uid = secret_key_uid()?;
+    let inspect = || check_secret_key_metadata(&file.metadata()?, uid);
+    let mode = inspect().with_context(remedy)?;
+    if mode == 0o644
+        && path.ends_with("recovery-archive.key")
+        && !elastos_identity::object_helper_process()
+    {
+        set_open_secret_file_permissions(&file).with_context(remedy)?;
+        anyhow::ensure!(inspect().with_context(remedy)? == 0o600, "{}", remedy());
+        tracing::warn!("Runtime restored permissions 0600 on the recovery archive key");
+    } else {
+        anyhow::ensure!(mode == 0o600, "{}", remedy());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_retained_archive_key(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> {
+    use subtle::ConstantTimeEq;
+    let parent = open_auth_directory(path.parent().context("missing key directory")?)?;
+    let mut file = open_secret_key(path)?;
+    let m = nix::sys::stat::fstat(&file)?;
+    anyhow::ensure!(m.st_size == 32, "invalid recovery archive key length");
+    let mut bytes = zeroize::Zeroizing::new([0; 32]);
+    file.read_exact(&mut *bytes)?;
+    anyhow::ensure!(bool::from(expected.ct_eq(&*bytes)), "archive keys differ");
+    let name = path.file_name().context("missing key name")?;
+    let entry = nix::sys::stat::fstatat(&parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    anyhow::ensure!(
+        entry.st_dev == m.st_dev && entry.st_ino == m.st_ino,
+        "the recovery archive key file changed during the check"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        // General atomic writes can live directly under a linked Home.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(parent)?
+            .sync_all()?;
     }
     Ok(())
 }
@@ -494,6 +588,9 @@ pub(crate) fn write_secret_bytes_atomic(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| anyhow!("secret state path has no file name"))?;
+    // Reject a linked Auth folder before creating a file and sync that same directory.
+    #[cfg(unix)]
+    let parent = open_auth_directory(path.parent().context("missing secret state directory")?)?;
     let temp = path.with_file_name(format!(
         ".{file_name}.{}.{}.tmp",
         std::process::id(),
@@ -508,7 +605,8 @@ pub(crate) fn write_secret_bytes_atomic(
         set_open_secret_file_permissions(&file)?;
         #[cfg(not(unix))]
         set_secret_file_permissions(path)?;
-        sync_parent_directory(path)?;
+        #[cfg(unix)]
+        parent.sync_all()?;
         #[cfg(test)]
         run_auth_state_write_hook(path)?;
         let mut held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
@@ -586,6 +684,21 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn secret_writers_refuse_a_symlinked_auth_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let system = home.path().join("ElastOS/System");
+        fs::create_dir_all(&system).unwrap();
+        let auth = system.join("Auth");
+        std::os::unix::fs::symlink(target.path(), &auth).unwrap();
+        assert!(
+            super::write_secret_bytes_atomic(&auth.join("recovery-archive.key"), &[0; 32]).is_err()
+        );
+        assert!(super::write_secret_json_atomic(&auth.join("auth-state.json"), &()).is_err());
+        assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
     }
 
     fn descriptor_mode(file: &File) -> u32 {
