@@ -158,7 +158,7 @@ pub struct BridgeTail {
     /// the new helper here, on the bridge the caller already holds.
     chain_resolver: std::sync::Mutex<Option<Arc<super::chain_resolver::ChainResolver>>>,
     www_chain: Mutex<Option<tokio::net::UnixStream>>,
-    chain_routes: Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>,
+    chain_routes: Option<Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>>,
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_brokers: Mutex<BrokerTasks>,
@@ -1731,6 +1731,7 @@ impl ProviderBridge {
         .map_err(BridgeError::Refused)?;
         let mut bridge = Self::bridge_from_launch(launched)?;
         bridge.tail.www_chain = Mutex::new(server);
+        bridge.tail.chain_routes = (component_key == "chain-provider").then(Default::default);
         bridge.tail.worker = component_key == "elastos-component-worker";
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
@@ -2950,7 +2951,7 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
-        let routes = Arc::clone(&self.chain_routes);
+        let routes = self.chain_routes.clone();
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
         let request_span = tracing::Span::current();
@@ -3066,7 +3067,7 @@ impl ProviderBridge {
                 if n == 0 {
                     return Err(BridgeError::ProcessExited);
                 }
-                if op == "init" {
+                if let Some(routes) = routes.filter(|_| op == "init") {
                     let config = &request["config"];
                     let extra = config.get("extra").unwrap_or(config);
                     let reply = serde_json::from_str(&line).map_err(BridgeError::Serde)?;
@@ -3619,12 +3620,25 @@ mod tests {
         serde_json::from_value(json!({"extra":extra})).unwrap()
     }
 
-    fn route_bridge(id: &str, url: &str) -> (ProviderBridge, tokio::task::JoinHandle<Vec<Value>>) {
+    fn network_rows(id: &str, url: &str) -> Vec<Value> {
         use super::super::chain_routes::{route, CHAIN_ROUTE_DEFAULTS};
+        CHAIN_ROUTE_DEFAULTS
+            .map(|(n, k, pin)| route(n, k, if n == id { url } else { pin }))
+            .to_vec()
+    }
+
+    fn route_bridge(id: &str, url: &str) -> (ProviderBridge, tokio::task::JoinHandle<Vec<Value>>) {
+        scripted_chain(json!({"status":"ok","data":{"routes":network_rows(id, url)}}))
+    }
+
+    fn scripted_chain(reply: Value) -> (ProviderBridge, tokio::task::JoinHandle<Vec<Value>>) {
+        let (mut bridge, child) = scripted_bridge(reply);
+        bridge.tail.chain_routes = Some(Default::default());
+        (bridge, child)
+    }
+
+    fn scripted_bridge(reply: Value) -> (ProviderBridge, tokio::task::JoinHandle<Vec<Value>>) {
         use tokio::io::{split, BufReader};
-        let routes =
-            CHAIN_ROUTE_DEFAULTS.map(|(n, k, pin)| route(n, k, if n == id { url } else { pin }));
-        let reply = json!({"status": "ok", "data": {"routes": routes}});
         let (client, server) = tokio::io::duplex(8192);
         let (reader, writer) = split(client);
         let child = tokio::spawn(async move {
@@ -3677,8 +3691,59 @@ mod tests {
         assert_eq!(child.await.unwrap(), kept[..1]);
         assert!(matches!(result, Err(BridgeError::Refused(s)) if s == ERROR));
     }
-    init_case!(chain_init_routes_that_match_are_accepted, ESC, "https://primary.example.invalid", b =>
-        b.accept_following_init(second_config()), Ok(ProviderResponse::Ok { .. }));
+    #[tokio::test]
+    async fn chain_init_routes_that_match_are_accepted() {
+        let mut rows = network_rows(ESC, "https://primary.example.invalid");
+        let start = rows.len();
+        let policy =
+            json!({"kind":"policy","rights_method":"has_access_by_content_id","action":"view"});
+        for (source, hosts) in [
+            (json!({"kind":"market"}), ["market-a", "market-b"]),
+            (policy, ["rights-a", "rights-b"]),
+        ] {
+            for (index, host) in hosts.iter().enumerate() {
+                rows.push(
+                    json!({"network_id":ESC,"kind":"evm_json_rpc","source":source,
+                    "index":index,"url":format!("https://{host}.example.invalid")}),
+                );
+            }
+        }
+        assert_eq!(rows.len(), start + 4);
+        let (bridge, child) = scripted_chain(json!({"status":"ok","data":{"routes":rows}}));
+        bridge.accept_following_init(second_config()).await.unwrap();
+        for row in &rows[start..] {
+            let line = json!({"network_id":ESC, "source":row["source"], "index":row["index"],
+                "id":"a".repeat(32), "timeout_ms":1, "request":{"json_rpc":{}}});
+            let state = bridge.chain_routes.as_ref().unwrap().lock().unwrap();
+            let (_, route) = state
+                .parse_request_line(line.to_string().as_bytes(), &mut Default::default())
+                .unwrap();
+            assert_eq!(route.url, row["url"]);
+        }
+        bridge.shutdown().await.unwrap();
+        child.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_chain_init_can_omit_routes() {
+        let (bridge, child) = scripted_bridge(json!({"status":"ok"}));
+        bridge
+            .init_provider(Default::default(), INIT_TIMEOUT)
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        child.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_init_requires_routes_even_without_provider_name() {
+        let (bridge, child) = scripted_chain(json!({"status":"ok"}));
+        let result = bridge.accept_following_init(second_config()).await;
+        bridge.shutdown().await.unwrap();
+        child.await.unwrap();
+        assert!(matches!(result, Err(BridgeError::Refused(s)) if s == ERROR));
+    }
+
     init_case!(chain_init_routes_reject_old_pin, ESC, "https://api.elastos.io/esc", b =>
         b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
     const BASE: &str = "https://base.example.test";
@@ -3748,7 +3813,7 @@ fn main() {
     }
     let mut byte = [0];
     let mut stream = unsafe { std::fs::File::from_raw_fd(fd) };
-    let reply = r#"{"status":"ok"}"#;
+    let reply = r#"{"status":"ok","data":{"routes":[]}}"#;
     println!("{}", reply);
     stream.read_exact(&mut byte).unwrap();
     stream.write_all(&byte).unwrap();

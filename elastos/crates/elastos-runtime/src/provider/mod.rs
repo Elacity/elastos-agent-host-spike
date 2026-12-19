@@ -16,6 +16,11 @@ mod bridge_protocol;
 mod chain_resolver;
 #[cfg(unix)]
 mod chain_routes;
+#[cfg(unix)]
+pub use chain_routes::{
+    parse_retry_after_secs, write_reply_line, AcceptedRoute, ChainAccept, ChainRequest,
+    ChainRouteKind, ChainRouteState, ChainWireError, ChainWireReply, ChainWireRequest,
+};
 #[cfg(not(elastos_unsupported_os_check))]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg(any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64"))]

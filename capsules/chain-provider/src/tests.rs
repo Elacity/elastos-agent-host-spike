@@ -864,26 +864,30 @@ fn full_networks_init_rejects_every_protected_content_source_kind() {
 fn protected_content_network_public_responses_omit_private_topology_and_issuer() {
     let issuer = runtime_issuer_hex(0x42);
     let mut provider = ChainProvider::new();
-    let init = provider.handle(Request::Init {
-        config: json!({
-            "extra": {
-                "protected_content_runtime_issuer": issuer,
-                "protected_content_network": complete_protected_content_network("esc-mainnet")
-            }
-        }),
-    });
-    let networks = provider.handle(Request::Networks);
-
-    let mut init = json!(init);
+    let fixture = include_str!("../../../elastos/tests/fixtures/chain-second-init.json");
+    let extra: Value = serde_json::from_str(&fixture.replace("__ISSUER__", &issuer)).unwrap();
+    let mut init = json!(provider.handle(Request::Init {
+        config: json!({"extra":extra})
+    }));
+    let networks = json!(provider.handle(Request::Networks));
     let routes = init["data"]["routes"].as_array_mut().unwrap();
-    let esc = routes.iter_mut().find(|r| r["network_id"] == "esc-mainnet");
-    let primary = esc.unwrap()["url"].take();
-    assert_eq!(primary, "https://primary.example.invalid");
-    for value in [init, json!(networks)] {
+    let policy =
+        json!({"kind":"policy","rights_method":"has_access_by_content_id","action":"view"});
+    for (source, hosts) in [
+        (json!({"kind":"network"}), &["primary"][..]),
+        (json!({"kind":"market"}), &["market-a", "market-b"]),
+        (policy, &["rights-a", "rights-b"]),
+    ] {
+        for (index, host) in hosts.iter().enumerate() {
+            let expected = json!({"network_id":"esc-mainnet", "kind":"evm_json_rpc", "source":source,
+                "index":index, "url":format!("https://{host}.example.invalid")});
+            let pos = routes.iter().position(|row| row == &expected).unwrap();
+            routes.remove(pos);
+        }
+    }
+    for value in [init, networks] {
         assert_json_strings_do_not_contain(&value, &issuer);
-        assert_json_strings_do_not_contain(&value, "primary.example.invalid");
-        assert_json_strings_do_not_contain(&value, "rights-a.example.invalid");
-        assert_json_strings_do_not_contain(&value, "market-a.example.invalid");
+        assert_json_strings_do_not_contain(&value, ".example.invalid");
     }
 }
 

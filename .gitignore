@@ -1,6 +1,7 @@
 # Rust
 **/target/
 /target-capsules/
+/target-unsupported/
 # Shared intermediate build dir (root .cargo/config.toml build-dir)
 /target-build/
 **/*.rs.bk
