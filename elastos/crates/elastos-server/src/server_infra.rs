@@ -50,9 +50,9 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
     /// Runtime that starts approved providers and shuts them down with Home.
-    /// Home keeps it even when no third-party grant is stored yet, so the
-    /// first Inbox approval can start while Home is running. `elastos serve`
-    /// keeps its own Runtime and leaves this empty.
+    /// Always built on the gateway Home path (even with no grant file yet) so
+    /// the first Inbox approval can start while Home is running. `elastos
+    /// serve` keeps its own Runtime and leaves this empty.
     pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 

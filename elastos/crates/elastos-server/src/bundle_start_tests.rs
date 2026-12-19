@@ -6884,7 +6884,7 @@ async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before
 }
 
 #[cfg(unix)]
-pub(crate) mod approved_provider_start {
+mod approved_provider_start {
     use super::*;
     use crate::provider_install::{
         self as install, start_approved_provider_bundle as start,
@@ -7209,16 +7209,6 @@ int main(void) {
             home.stage(&source, &publisher).await
         };
         (home, cid)
-    }
-
-    /// A staged `example` provider with no approval yet. The caller writes the
-    /// grant while a live watcher is already running.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) async fn fresh_example_provider(
-    ) -> (Arc<Runtime>, PathBuf, String, Arc<tempfile::TempDir>) {
-        let (home, cid) = fixture(true).await;
-        let data = home.data();
-        (home.runtime, data, cid, home.dir)
     }
 
     async fn approve(home: &Home, cid: &str) {
@@ -7885,6 +7875,51 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn example_provider_registered(registry: &ProviderRegistry) -> bool {
         registry.has_provider("example").await
+    }
+
+    /// Compiles on the parent (uses fixture + approve). Fails there because the
+    /// live watcher only started replacements; passes when ordinary grants start.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn newly_approved_provider_starts_while_home_is_running() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = fixture(true).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "live-provider")
+                .unwrap();
+        let runtime = Arc::clone(&home.runtime);
+        let data = home.data();
+        let worker = crate::test_support::on_provider_runtime({
+            let runtime = Arc::clone(&runtime);
+            let registry = Arc::clone(&registry);
+            let data = data.clone();
+            async move { install::watch_updates(&runtime, &registry, &data) }
+        })
+        .await;
+        approve(&home, &cid).await;
+        install::with_store(&data, false, |store| {
+            assert!(
+                store.replacements.is_empty(),
+                "a first approval is not a replacement"
+            );
+            assert!(store.grants.contains_key(&cid));
+            Ok(((), false))
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !example_provider_registered(&registry).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a newly approved provider starts while Home is running");
+        drop(worker);
+        crate::test_support::on_provider_runtime(install::shutdown_approved_providers(
+            &runtime, &registry,
+        ))
+        .await;
     }
 
     #[tokio::test(start_paused = true)]

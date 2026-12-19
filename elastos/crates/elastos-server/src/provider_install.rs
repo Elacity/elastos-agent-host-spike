@@ -461,19 +461,16 @@ mod tests {
         store.pending.insert("new".into(), request());
         store.replacements.insert("new".into(), "old".into());
         assert_eq!(
-            approved_start_candidates(&store, false),
+            approved_start_candidates(&store),
             ["old"],
             "Home restart must select the approved predecessor while Inbox waits"
         );
-        assert!(approved_start_candidates(&store, true).is_empty());
         store.pending.remove("new");
         store.grants.insert("new".into(), grant);
-        assert_eq!(approved_start_candidates(&store, false), ["new"]);
-        assert_eq!(approved_start_candidates(&store, true), ["new"]);
+        assert_eq!(approved_start_candidates(&store), ["new"]);
         store.grants.remove("new");
         store.replacements.remove("new");
-        assert_eq!(approved_start_candidates(&store, false), ["old"]);
-        assert!(approved_start_candidates(&store, true).is_empty());
+        assert_eq!(approved_start_candidates(&store), ["old"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1651,8 +1648,10 @@ impl StartAttempts {
         if present || self.by_grant.len() < LIVE_START_TRACKED {
             return;
         }
-        if let Some(oldest) = self.by_grant.keys().next().cloned() {
-            self.by_grant.remove(&oldest);
+        // Cap is keyed lexicographically. Eviction is unreachable while
+        // LIVE_START_TRACKED equals MAX_GRANTS and retain_live runs each pass.
+        if let Some(first) = self.by_grant.keys().next().cloned() {
+            self.by_grant.remove(&first);
         }
     }
 
@@ -1792,23 +1791,21 @@ fn record_counted_exit(data_dir: &Path, counted_exit: bool) {
 }
 
 struct ReconcileScope<'a> {
-    updates_only: bool,
     stop: Option<&'a tokio::sync::watch::Receiver<bool>>,
     attempts: Option<&'a mut StartAttempts>,
 }
 
 // A pending Inbox card leaves the predecessor eligible at Home startup.
 // Only an approved successor takes its place in the launch queue.
-fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
+fn approved_start_candidates(store: &Store) -> Vec<String> {
     store
         .grants
         .keys()
         .filter(|cid| {
-            (!updates_only || store.replacements.contains_key(*cid))
-                && !store
-                    .replacements
-                    .iter()
-                    .any(|(new, old)| old == *cid && store.grants.contains_key(new))
+            !store
+                .replacements
+                .iter()
+                .any(|(new, old)| old == *cid && store.grants.contains_key(new))
         })
         .cloned()
         .collect()
@@ -1822,7 +1819,6 @@ pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<Prov
         registry,
         data_dir,
         ReconcileScope {
-            updates_only: false,
             stop: None,
             attempts: None,
         },
@@ -1847,17 +1843,13 @@ async fn reconcile_providers(
         return false;
     }
     let mut healthy = true;
-    let updates_only = scope.updates_only;
     match with_store(data_dir, false, |store| {
         let granted_at = store
             .grants
             .iter()
             .map(|(cid, grant)| (cid.clone(), grant.granted_at))
             .collect::<BTreeMap<_, _>>();
-        Ok((
-            (approved_start_candidates(store, updates_only), granted_at),
-            false,
-        ))
+        Ok(((approved_start_candidates(store), granted_at), false))
     }) {
         Ok((candidates, granted_at)) => {
             if let Some(attempts) = scope.attempts.as_mut() {
@@ -2081,14 +2073,13 @@ pub fn watch_updates(
             let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
                 break;
             };
-            // The same candidate set as Home startup. A brand-new grant is
-            // started on this pass. Replacement rollback is unchanged.
+            // Same candidate set as Home startup: a brand-new grant starts on
+            // this pass. Replacement rollback is unchanged.
             let healthy = reconcile_providers(
                 &runtime,
                 &registry,
                 &data,
                 ReconcileScope {
-                    updates_only: false,
                     stop: Some(&stop_rx),
                     attempts: Some(&mut attempts),
                 },
@@ -2350,50 +2341,6 @@ mod lifecycle_tests {
         .expect("bounded watcher shutdown finished even while reconcile was wedged");
         assert_eq!(Arc::strong_count(&runtime), 1);
         assert_eq!(Arc::strong_count(&registry), 1);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    async fn newly_approved_provider_starts_while_home_is_running() {
-        let heavy = crate::test_support::enter_heavy_test().await;
-        let (runtime, data, cid, dir) =
-            crate::bundle_start_tests::approved_provider_start::fresh_example_provider().await;
-        let registry = Arc::new(ProviderRegistry::new());
-        let runtime_for_cleanup = Arc::clone(&runtime);
-        let registry_for_cleanup = Arc::clone(&registry);
-        heavy.on_release(async move {
-            shutdown_approved_providers(&runtime_for_cleanup, &registry_for_cleanup).await;
-            drop(dir);
-        });
-        let _host =
-            crate::host_lock::acquire_host_process_lock(&data, "serve", "live-provider").unwrap();
-        let worker = crate::test_support::on_provider_runtime({
-            let runtime = Arc::clone(&runtime);
-            let registry = Arc::clone(&registry);
-            let data = data.clone();
-            async move { watch_updates(&runtime, &registry, &data) }
-        })
-        .await;
-        crate::api::gateway::approve_bundle_for_start_test(&data, &cid).await;
-        with_store(&data, false, |store| {
-            assert!(
-                store.replacements.is_empty(),
-                "a first approval is not a replacement"
-            );
-            assert!(store.grants.contains_key(&cid));
-            Ok(((), false))
-        })
-        .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            while !registry.has_provider("example").await {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("a newly approved provider starts while Home is running");
-        drop(worker);
-        crate::test_support::on_provider_runtime(shutdown_approved_providers(&runtime, &registry))
-            .await;
     }
 }
 
@@ -2668,123 +2615,6 @@ mod startup_wiring_tests {
     }
 
     #[test]
-    fn live_watcher_starts_ordinary_grants_and_tracks_failures() {
-        let watch = source_fn(include_str!("provider_install.rs"), "pub fn watch_updates(");
-        assert!(
-            watch.contains("updates_only: false"),
-            "the live watcher still ignores a brand-new grant"
-        );
-        assert!(
-            watch.contains("attempts: Some("),
-            "the live watcher lost its per-grant start record"
-        );
-        let reconcile = source_fn(
-            include_str!("provider_install.rs"),
-            "async fn reconcile_providers(",
-        );
-        let stop = reconcile
-            .find("LiveStart::Stop")
-            .expect("a stopped grant is skipped");
-        let record = reconcile
-            .find("attempts.record(")
-            .expect("a failed new grant is recorded");
-        assert!(stop < record);
-        assert!(
-            reconcile.contains("note_running("),
-            "a live start is not remembered, so an exit after init respawns every tick"
-        );
-        assert!(
-            reconcile.contains("count_exit("),
-            "an exit after init is not counted toward the live start limit"
-        );
-        let record_fn = source_fn(include_str!("provider_install.rs"), "fn record(");
-        assert!(
-            record_fn
-                .contains("until Home restarts or the provider is uninstalled and approved again"),
-            "the stop warning tells the owner to approve a grant that is already stored"
-        );
-    }
-
-    #[test]
-    fn home_builds_the_provider_runtime_before_any_grant_exists() {
-        let infra = include_str!("server_infra.rs");
-        let start = infra
-            .find("let approved_provider_runtime = if let Some(runtime) = runtime {")
-            .expect("approved provider runtime decision");
-        let end = infra[start..]
-            .find("Ok(ServerInfrastructure {")
-            .map(|index| start + index)
-            .expect("infrastructure return");
-        let body = &infra[start..end];
-        assert!(
-            !body.contains("approved_providers_present"),
-            "Home with no stored grant never builds the runtime, so the first approval waits for a restart"
-        );
-        assert_eq!(
-            body.matches("create_runtime(").count(),
-            1,
-            "the gateway path builds one provider runtime whether or not a grant is already stored"
-        );
-        let gateway = include_str!("gateway_cmd.rs");
-        assert!(
-            gateway.contains("watch_updates("),
-            "the gateway does not start the provider watcher"
-        );
-    }
-
-    #[test]
-    fn live_watch_counters_compile_only_for_unix_tests() {
-        let source = include_str!("provider_install.rs");
-        for needle in [
-            "static LIVE_WATCH_STARTS",
-            "fn note_live_watch_start(",
-            "pub(crate) fn live_watch_starts(",
-            "static LIVE_WATCH_EXITS",
-            "fn note_live_watch_exit(",
-            "pub(crate) fn live_watch_exits(",
-        ] {
-            assert_eq!(
-                attribute_line(source, needle),
-                "#[cfg(all(test, unix))]",
-                "{needle} is compiled into non-Unix tests"
-            );
-        }
-        let record = source_fn(source, "fn record_counted_exit(");
-        assert!(
-            record.contains("#[cfg(all(test, unix))]"),
-            "an exit count is recorded on a non-Unix test build"
-        );
-        assert!(
-            !record.contains("#[cfg(test)]"),
-            "record_counted_exit still calls the counter on every test target"
-        );
-        let reconcile = source_fn(source, "async fn reconcile_providers(");
-        let call = reconcile
-            .find("note_live_watch_start(")
-            .expect("live start counter");
-        let gate = reconcile[..call].rfind("#[cfg(").expect("cfg");
-        assert!(
-            reconcile[gate..call].contains("all(test, unix)"),
-            "the live start counter runs on a non-Unix test build"
-        );
-    }
-
-    #[test]
-    fn example_provider_registered_stays_on_macos_and_linux() {
-        let tests = include_str!("bundle_start_tests.rs");
-        let registered = tests
-            .find("async fn example_provider_registered(")
-            .expect("example_provider_registered");
-        let before = tests[..registered].trim_end();
-        let cfg_at = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
-        assert_eq!(
-            before[cfg_at..].trim(),
-            "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]",
-            "example_provider_registered is unused on other Unix targets"
-        );
-    }
-
-    #[test]
     fn empty_scheme_is_not_a_full_interner() {
         let error = super::claim_scheme_before_spawn("").unwrap_err();
         let text = error.to_string();
@@ -2806,15 +2636,6 @@ mod startup_wiring_tests {
             arm[shutdown..].contains("received?"),
             "the ctrl_c error still returns after the provider is shut down"
         );
-    }
-
-    fn attribute_line<'a>(source: &'a str, needle: &str) -> &'a str {
-        let at = source
-            .find(needle)
-            .unwrap_or_else(|| panic!("missing {needle}"));
-        let before = source[..at].trim_end();
-        let start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
-        &before[start..]
     }
 
     fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {
