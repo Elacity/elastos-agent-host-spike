@@ -2,6 +2,7 @@
 
 // Validate shipped data. Runtime and UI behaviour belongs in executable tests.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -407,12 +408,17 @@ export function validateConnectionDisclosures(repoRoot = root) {
 const BYTES_PER_MIB = 1024 * 1024;
 const BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB;
 
-function parseJsonStrict(source, label) {
+const BUS_WIT_FILES = {
+  "elastos:bus@v1": "elastos/wit/elastos-bus-v1.wit",
+  "elastos:bus@2.0.0": "elastos/wit-bus-v2/elastos-bus-v2.wit",
+};
+
+function parseJsonStrict(source, label, { integersOnly = false } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(source);
   } catch (error) {
-    assert.fail(`${label}: cannot read JSON: ${error.message}`);
+    throw new SyntaxError(`${label}: cannot read JSON: ${error.message}`);
   }
   let index = 0;
   const len = source.length;
@@ -439,6 +445,7 @@ function parseJsonStrict(source, label) {
     assert.fail(`${label}: unterminated JSON string`);
   };
   const skipPrimitive = () => {
+    const start = index;
     while (index < len) {
       const code = source.charCodeAt(index);
       if (
@@ -446,6 +453,14 @@ function parseJsonStrict(source, label) {
         || code === 0x2c || code === 0x5d || code === 0x7d
       ) break;
       index += 1;
+    }
+    if (!integersOnly) return;
+    const token = source.slice(start, index);
+    if (token.length > 0 && (token[0] === "-" || (token[0] >= "0" && token[0] <= "9"))) {
+      assert(
+        /^-?(0|[1-9][0-9]*)$/.test(token),
+        `${label}: JSON numbers must be integers`,
+      );
     }
   };
   const frames = [];
@@ -519,7 +534,7 @@ function loadStandardAppBundleBudget(repoRoot) {
   } catch (error) {
     assert.fail(`${path}: cannot read perf-budgets.json: ${error.message}`);
   }
-  const budgets = parseJsonStrict(source, path);
+  const budgets = parseJsonStrict(source, path, { integersOnly: true });
   assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
   const mib = budgets.standard_app_bundle_mib;
   assert(
@@ -536,6 +551,32 @@ function loadStandardAppBundleBudget(repoRoot) {
     `${path}: standard_app_bundle_mib (${mib} MiB) exceeds bundle walk byte budget (${BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)`,
   );
   return { mib, bytes };
+}
+
+function verifyComponentWitHash(repoRoot, manifest, label) {
+  if (!(
+    manifest.execution === "component"
+    || manifest.runtime_abi === "elastos.component/v1"
+    || (manifest.bus_contract !== undefined && manifest.bus_contract !== "elastos.runtime-projection/v1")
+    || manifest.wit_world_sha256 !== undefined
+    || (typeof manifest.entrypoint === "string" && manifest.entrypoint.endsWith(".component.wasm"))
+  )) {
+    return;
+  }
+  const witRel = BUS_WIT_FILES[manifest.bus_contract];
+  assert(witRel, `${label}: component bus_contract`);
+  let witBytes;
+  try {
+    witBytes = readFileSync(resolve(repoRoot, witRel));
+  } catch (error) {
+    assert.fail(`${label}: cannot read ${witRel}: ${error.message}`);
+  }
+  const expected = createHash("sha256").update(witBytes).digest("hex");
+  assert.equal(
+    manifest.wit_world_sha256,
+    expected,
+    `${label}: wit_world_sha256 ${JSON.stringify(manifest.wit_world_sha256)} does not match ${expected} for ${manifest.bus_contract}`,
+  );
 }
 
 function isBusV2StandardAppBundle(manifest) {
@@ -637,6 +678,7 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
       if (!existsSync(resolve(repoRoot, path))) continue;
       const manifest = json(path);
       validateCapsule(manifest, path);
+      verifyComponentWitHash(repoRoot, manifest, path);
       assert(!manifests[manifest.name], `${path}: duplicate capsule name`);
       manifests[manifest.name] = manifest;
       manifestPaths.push(path);

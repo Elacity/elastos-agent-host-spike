@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -34,6 +35,10 @@ VALID_RUNTIME_ABIS = (
     "microvm-linux",
     "data",
 )
+BUS_WIT_FILES = {
+    "elastos:bus@v1": ("elastos", "wit", "elastos-bus-v1.wit"),
+    "elastos:bus@2.0.0": ("elastos", "wit-bus-v2", "elastos-bus-v2.wit"),
+}
 
 
 def parse_json_object_strict(text: str, label: str) -> dict:
@@ -45,13 +50,33 @@ def parse_json_object_strict(text: str, label: str) -> dict:
             result[key] = value
         return result
 
+    def reject_constants(name: str) -> object:
+        raise SystemExit(f"{label}: invalid JSON constant {name}")
+
     try:
-        parsed = json.loads(text, object_pairs_hook=reject_duplicates)
+        parsed = json.loads(
+            text,
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_constants,
+        )
     except json.JSONDecodeError as err:
         raise SystemExit(f"{label}: cannot parse JSON: {err}") from err
     if not isinstance(parsed, dict):
         raise SystemExit(f"{label}: must be a JSON object")
     return parsed
+
+
+def reject_non_integer_numbers(value: object, label: str) -> None:
+    if isinstance(value, dict):
+        for nested in value.values():
+            reject_non_integer_numbers(nested, label)
+        return
+    if isinstance(value, list):
+        for nested in value:
+            reject_non_integer_numbers(nested, label)
+        return
+    if type(value) is float:
+        raise SystemExit(f"{label}: JSON numbers must be integers")
 
 
 def load_budget(root: pathlib.Path) -> tuple[int, int]:
@@ -61,6 +86,7 @@ def load_budget(root: pathlib.Path) -> tuple[int, int]:
     except (OSError, UnicodeDecodeError) as err:
         raise SystemExit(f"{path}: cannot read perf-budgets.json: {err}") from err
     budgets = parse_json_object_strict(text, str(path))
+    reject_non_integer_numbers(budgets, str(path))
     mib = budgets.get("standard_app_bundle_mib")
     if type(mib) is not int or mib <= 0:
         raise SystemExit(f"{path}: standard_app_bundle_mib must be a positive integer")
@@ -143,6 +169,34 @@ def validate_manifest_metadata(manifest: dict, label: str) -> None:
             raise SystemExit(
                 f"{label}: component capsule must declare a .component.wasm entrypoint"
             )
+
+
+def verify_component_wit_hash(manifest: dict, root: pathlib.Path, label: str) -> None:
+    bus_contract = manifest.get("bus_contract")
+    wit_world_sha256 = manifest.get("wit_world_sha256")
+    entrypoint = manifest.get("entrypoint")
+    is_component_like = (
+        manifest.get("execution") == "component"
+        or manifest.get("runtime_abi") == "elastos.component/v1"
+        or (bus_contract is not None and bus_contract != PROJECTION_CONTRACT)
+        or wit_world_sha256 is not None
+        or (isinstance(entrypoint, str) and entrypoint.endswith(".component.wasm"))
+    )
+    if not is_component_like:
+        return
+    wit_parts = BUS_WIT_FILES.get(bus_contract) if isinstance(bus_contract, str) else None
+    if wit_parts is None:
+        raise SystemExit(f"{label}: component capsule must declare bus_contract in {VALID_BUS_CONTRACTS!r}")
+    wit_path = root.joinpath(*wit_parts)
+    try:
+        wit_bytes = wit_path.read_bytes()
+    except OSError as err:
+        raise SystemExit(f"{label}: cannot read {wit_path}: {err}") from err
+    expected = hashlib.sha256(wit_bytes).hexdigest()
+    if wit_world_sha256 != expected:
+        raise SystemExit(
+            f"{label}: wit_world_sha256 {wit_world_sha256!r} does not match {expected} for {bus_contract}"
+        )
 
 
 def is_standard_app_bundle(manifest: dict) -> bool:
@@ -290,6 +344,7 @@ def check_capsule(
         raise SystemExit(f"{manifest_path}: cannot read capsule.json: {err}") from err
     manifest = parse_json_object_strict(manifest_text, str(manifest_path))
     validate_manifest_metadata(manifest, str(manifest_path))
+    verify_component_wit_hash(manifest, root, str(manifest_path))
     if not is_standard_app_bundle(manifest):
         return
     mib, limit = load_budget(root)

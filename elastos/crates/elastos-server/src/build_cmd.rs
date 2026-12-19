@@ -34,7 +34,8 @@ fn parse_standard_app_bundle_limit(json: &str) -> anyhow::Result<(u64, u64)> {
     Ok((bytes, mib))
 }
 
-const BAD_BUDGET_MSG: &str = "perf-budgets.json must declare standard_app_bundle_mib as a u64";
+const BAD_BUDGET_MSG: &str =
+    "perf-budgets.json must declare standard_app_bundle_mib as a positive whole number";
 
 struct StrictJsonValue;
 
@@ -61,8 +62,8 @@ impl<'de> serde::Deserialize<'de> for StrictJsonValue {
                 Ok(StrictJsonValue)
             }
 
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue)
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Err(E::custom("perf-budgets.json numbers must be integers"))
             }
 
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
@@ -1964,6 +1965,42 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                 "duplicate budget key ({payload}) must fail closed: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_standard_app_bundle_mib_refuses_non_integer_and_invalid_constants() {
+        for payload in [
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2.9999999999999999999,"home_idle_ram_mib":250}"#,
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2.0,"home_idle_ram_mib":250}"#,
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2e0,"home_idle_ram_mib":250}"#,
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":NaN}"#,
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":Infinity}"#,
+            r#"{"home_idle_ram_mib":2.5,"standard_app_bundle_mib":2}"#,
+        ] {
+            let err = super::parse_standard_app_bundle_mib(payload)
+                .unwrap_err()
+                .to_string();
+            if payload.contains("NaN") || payload.contains("Infinity") {
+                assert!(
+                    err.contains("not valid JSON"),
+                    "invalid JSON constant ({payload}) must fail closed: {err}"
+                );
+            } else if payload.contains("home_idle_ram_mib\":2.5") {
+                assert!(
+                    err.contains("numbers must be integers"),
+                    "non-integer budget field ({payload}) must fail closed: {err}"
+                );
+            } else {
+                assert!(
+                    err.contains("must declare standard_app_bundle_mib as a positive whole number"),
+                    "non-integer budget ({payload}) must fail closed: {err}"
+                );
+            }
+        }
+        assert_eq!(
+            super::parse_standard_app_bundle_mib(super::PERF_BUDGETS_JSON).unwrap(),
+            2
+        );
     }
 
     #[test]

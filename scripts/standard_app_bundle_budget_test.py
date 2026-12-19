@@ -27,6 +27,16 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             ROOT / "elastos" / "perf-budgets.json",
             self.root / "elastos" / "perf-budgets.json",
         )
+        (self.root / "elastos" / "wit").mkdir()
+        (self.root / "elastos" / "wit-bus-v2").mkdir()
+        shutil.copy(
+            ROOT / "elastos" / "wit" / "elastos-bus-v1.wit",
+            self.root / "elastos" / "wit" / "elastos-bus-v1.wit",
+        )
+        shutil.copy(
+            ROOT / "elastos" / "wit-bus-v2" / "elastos-bus-v2.wit",
+            self.root / "elastos" / "wit-bus-v2" / "elastos-bus-v2.wit",
+        )
         self.capsule = self.root / "capsules" / "documents"
         self.capsule.mkdir(parents=True)
         shutil.copy(ROOT / "capsules" / "documents" / "capsule.json", self.capsule / "capsule.json")
@@ -162,6 +172,31 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertIn("overflows a byte budget", str(raised.exception))
         budget_path.write_text(json.dumps({"standard_app_bundle_mib": 64}), encoding="utf-8")
         self.assertEqual(budget.load_budget(self.root), (64, 64 * 1024 * 1024))
+        for payload in (
+            '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,'
+            '"standard_app_bundle_mib":2.9999999999999999999,"home_idle_ram_mib":250}',
+            '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,'
+            '"standard_app_bundle_mib":2.0,"home_idle_ram_mib":250}',
+            '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,'
+            '"standard_app_bundle_mib":2e0,"home_idle_ram_mib":250}',
+            '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,'
+            '"standard_app_bundle_mib":2,"home_idle_ram_mib":NaN}',
+            '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,'
+            '"standard_app_bundle_mib":2,"home_idle_ram_mib":Infinity}',
+        ):
+            budget_path.write_text(payload, encoding="utf-8")
+            with self.assertRaises(SystemExit) as raised:
+                budget.load_budget(self.root)
+            message = str(raised.exception)
+            if "NaN" in payload or "Infinity" in payload:
+                self.assertIn("invalid JSON constant", message, payload)
+            else:
+                self.assertIn("JSON numbers must be integers", message, payload)
+        budget_path.write_text(
+            (ROOT / "elastos" / "perf-budgets.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.assertEqual(budget.load_budget(self.root), (2, 2 * 1024 * 1024))
         budget_path.unlink()
         with self.assertRaises(SystemExit):
             budget.load_budget(self.root)
@@ -479,6 +514,29 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             web_dir / "capsule.json",
         )
         budget.check_capsule(web_dir, self.root)
+
+    def test_refuses_bus_contract_wit_hash_mismatch(self) -> None:
+        manifest_path = self.capsule / "capsule.json"
+        original = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entry = self.capsule / original["entrypoint"]
+        entry.write_bytes(b"ok")
+        mutated = dict(original)
+        mutated["bus_contract"] = "elastos:bus@v1"
+        manifest_path.write_text(json.dumps(mutated), encoding="utf-8")
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(self.capsule, self.root, entry)
+        self.assertIn("wit_world_sha256", str(raised.exception))
+        self.assertIn("elastos:bus@v1", str(raised.exception))
+
+        mutated["wit_world_sha256"] = original["wit_world_sha256"].upper()
+        mutated["bus_contract"] = original["bus_contract"]
+        manifest_path.write_text(json.dumps(mutated), encoding="utf-8")
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(self.capsule, self.root, entry)
+        self.assertIn("wit_world_sha256", str(raised.exception))
+
+        manifest_path.write_text(json.dumps(original), encoding="utf-8")
+        budget.check_capsule(self.capsule, self.root, entry)
 
     def test_refuses_duplicate_json_keys_in_budget_and_manifest(self) -> None:
         budget_path = self.root / "elastos" / "perf-budgets.json"

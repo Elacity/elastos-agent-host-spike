@@ -2,6 +2,7 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -331,6 +332,10 @@ function dataFixture() {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
     }
+    for (const path of ["elastos/wit/elastos-bus-v1.wit", "elastos/wit-bus-v2/elastos-bus-v2.wit"]) {
+      mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
+      copyFileSync(resolve(root, path), resolve(fixture, path));
+    }
     const budgetSource = resolve(root, "elastos/perf-budgets.json");
     const budgetDest = resolve(fixture, "elastos/perf-budgets.json");
     mkdirSync(dirname(budgetDest), { recursive: true });
@@ -557,6 +562,14 @@ test("product data refuses invalid, zero, boolean, missing, or non-object perf-b
       assert.notEqual(result.status, 0, `expected failure for ${payload}`);
       assert.match(result.stderr, /standard_app_bundle_mib|perf-budgets\.json/);
     }
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: -1 }));
+    const negative = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(negative.status, 0);
+    assert.match(negative.stderr, /positive safe integer/);
     writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: Number.MAX_SAFE_INTEGER }));
     const overflowing = spawnSync(
       process.execPath,
@@ -827,6 +840,9 @@ test("product data refuses incomplete component metadata and preserves valid non
     busV1Manifest.name = "demo-bus-v1";
     busV1Manifest.role = "app";
     busV1Manifest.bus_contract = "elastos:bus@v1";
+    busV1Manifest.wit_world_sha256 = createHash("sha256")
+      .update(readFileSync(resolve(root, "elastos/wit/elastos-bus-v1.wit")))
+      .digest("hex");
     busV1Manifest.entrypoint = "demo-bus-v1.component.wasm";
     delete busV1Manifest.icon;
     writeFileSync(resolve(busV1Dir, "capsule.json"), JSON.stringify(busV1Manifest, null, 2));
@@ -836,6 +852,80 @@ test("product data refuses incomplete component metadata and preserves valid non
       const result = run(...extraArgs, fixture);
       assert.equal(result.status, 0, `${extraArgs.join(" ")}: ${result.stderr}`);
     }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a Bus contract whose wit_world_sha256 belongs to the other Bus", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = (...args) => spawnSync(process.execPath, [lint, ...args], { encoding: "utf8" });
+    const docsManifestPath = resolve(fixture, "capsules/documents/capsule.json");
+    const originalDocsManifest = JSON.parse(readFileSync(docsManifestPath, "utf8"));
+    const mutated = clone(originalDocsManifest);
+    mutated.bus_contract = "elastos:bus@v1";
+    writeFileSync(docsManifestPath, JSON.stringify(mutated, null, 2));
+    for (const extraArgs of [[], ["--require-built-components"]]) {
+      const result = run(...extraArgs, fixture);
+      assert.notEqual(result.status, 0, `${extraArgs.join(" ")} must refuse a Bus v1 contract with a Bus v2 WIT hash`);
+      assert.match(result.stderr, /wit_world_sha256/);
+      assert.match(result.stderr, /elastos:bus@v1/);
+    }
+
+    writeFileSync(docsManifestPath, JSON.stringify(originalDocsManifest, null, 2));
+    const mixed = clone(originalDocsManifest);
+    mixed.wit_world_sha256 = originalDocsManifest.wit_world_sha256.toUpperCase();
+    writeFileSync(docsManifestPath, JSON.stringify(mixed, null, 2));
+    const mixedResult = run(fixture);
+    assert.notEqual(mixedResult.status, 0, mixedResult.stderr);
+    assert.match(mixedResult.stderr, /wit_world_sha256/);
+
+    writeFileSync(docsManifestPath, JSON.stringify(originalDocsManifest, null, 2));
+    const valid = run(fixture);
+    assert.equal(valid.status, 0, valid.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data keeps SyntaxError for malformed capsule JSON", () => {
+  const fixture = dataFixture();
+  try {
+    writeFileSync(resolve(fixture, "capsules/assistant/capsule.json"), "{");
+    assert.throws(() => checkProductData(fixture), SyntaxError);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses rounded, fractional, exponent, and non-finite perf-budget numbers", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(process.execPath, [lint, fixture], { encoding: "utf8" });
+    const budgetPath = resolve(fixture, "elastos/perf-budgets.json");
+    const originalBudget = readFileSync(budgetPath, "utf8");
+    for (const payload of [
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2.9999999999999999999,"home_idle_ram_mib":250}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2.0,"home_idle_ram_mib":250}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2e0,"home_idle_ram_mib":250}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":NaN}',
+      '{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":Infinity}',
+    ]) {
+      writeFileSync(budgetPath, payload);
+      const result = run();
+      assert.notEqual(result.status, 0, `expected failure for ${payload}`);
+      if (payload.includes("NaN") || payload.includes("Infinity")) {
+        assert.match(result.stderr, /cannot read JSON/);
+      } else {
+        assert.match(result.stderr, /JSON numbers must be integers/);
+      }
+    }
+    writeFileSync(budgetPath, originalBudget);
+    const valid = run();
+    assert.equal(valid.status, 0, valid.stderr);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
