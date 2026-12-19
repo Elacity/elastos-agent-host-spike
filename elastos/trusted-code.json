@@ -68,6 +68,7 @@
     "elastos/crates/elastos-server/src/api/gateway_home_cli_mint.rs",
     "elastos/crates/elastos-server/src/api/gateway_home_publisher_trust.rs",
     "elastos/crates/elastos-server/src/config_file.rs",
+    "elastos/crates/elastos-server/src/carrier_web_gateway_policy.rs",
     "elastos/crates/elastos-server/src/api/gateway_passkey_step_up.rs",
     "elastos/crates/elastos-identity/src/store.rs",
     "elastos/crates/elastos-identity/src/did_key_public.rs",
