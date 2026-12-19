@@ -2668,3 +2668,202 @@ async fn decrypt_starts_on_controller_claimed_restart() {
             .unwrap();
     }
 }
+
+thread_local! {
+    static CHAIN_ISSUERS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Both the protected Init and the generic Init use this builder.
+pub(super) fn observe_chain_issuer(
+    issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
+) {
+    CHAIN_ISSUERS.with_borrow_mut(|seen| seen.push(hex::encode(issuer.as_bytes())));
+}
+
+pub(super) mod chain_fixture {
+    use super::*;
+    use elastos_server::protected_content_runtime::inactive_custody_state_root;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    pub(in crate::server_infra) fn install(root: &Path) -> String {
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let binary = root.join("bin/chain-provider");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest = serde_json::json!({
+            "external": {"chain-provider": {
+                "version": "test", "install_path": "bin/chain-provider",
+                "provider_runtime": {
+                    "role": "provider", "substrate": "native",
+                    "runtime_abi": "elastos.provider-stdio/v1",
+                    "execution": "native-provider", "provides": "elastos://chain/*"
+                },
+                "platforms": {elastos_server::setup::detect_platform(): {
+                    "source": binary, "strategy": "local-copy"
+                }}
+            }},
+            "capsules": {}, "profiles": {"home": {"components": ["chain-provider"]}}
+        });
+        fs::write(root.join("components.json"), manifest.to_string()).unwrap();
+        sign_probe(root, &binary);
+        elastos_server::binaries::AdmittedProvider::admit_path(root, "chain-provider", &binary)
+            .unwrap()
+            .unwrap()
+            .checked_executable(root)
+            .unwrap();
+        fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
+        let custody = inactive_custody_state_root(root);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(custody.parent().unwrap())
+            .unwrap();
+        did
+    }
+}
+
+cli_only! {
+// Home startup owns issuer selection, including the unreadable-custody fallback.
+#[cfg(feature = "product-bundle")]
+async fn legacy_chain_home() {
+    let infra = super::setup_control_plane_infrastructure().await.unwrap();
+    if let Some(mut service) = infra.collaboration_service {
+        service.shutdown().await.unwrap();
+    }
+    if let Some(mut carrier) = infra.carrier_service {
+        carrier.shutdown().await.unwrap();
+    }
+}
+}
+
+#[cfg(feature = "product-bundle")]
+mod chain {
+    use super::*;
+    use elastos_server::protected_content_runtime::{
+        derive_protected_content_runtime_issuer, inactive_custody_state_root,
+    };
+
+    const PROBE: &str = "server_infra::managed_tests::chain::home_chain_probe";
+
+    fn install(root: &Path, state: &str) -> String {
+        let did = chain_fixture::install(root);
+        let custody = inactive_custody_state_root(root);
+        match state {
+            "absent" => (),
+            "unreadable" | "provisioned" => {
+                let owner = derive_protected_content_runtime_issuer(&[37; 32]).unwrap();
+                custody_provider::provision_state_root(&custody, owner).unwrap();
+                if state == "unreadable" {
+                    fs::write(custody.join("trusted-runtime-issuer"), b"corrupt").unwrap();
+                    assert!(custody_provider::load_trusted_runtime_issuer(&custody).is_err());
+                }
+            }
+            _ => unreachable!(),
+        }
+        did
+    }
+
+    #[tokio::test]
+    async fn home_chain_probe() {
+        use std::os::fd::AsFd;
+        if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+            return;
+        }
+        let root = super::super::default_data_dir();
+        assert!(root.starts_with(std::env::var_os("HOME").unwrap()));
+        let state = fs::read_to_string("state").unwrap();
+        let did = install(&root, &state);
+        let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let reply = receive(stream);
+        if Path::new("legacy").exists() {
+            reply.as_ref().unwrap();
+            super::legacy_chain_home().await;
+        }
+        assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+        let seen = CHAIN_ISSUERS.take();
+        let report = (std::process::id(), did, reply.is_ok(), seen);
+        fs::write("observed", serde_json::to_vec(&report).unwrap()).unwrap();
+    }
+
+    type Operation = fn(ManagedStartup) -> anyhow::Result<()>;
+
+    // The identical fixture compiles on S09. Its only implementation runs
+    // Home startup. The managed sibling supplies the inherent operation.
+    trait LegacyChain {
+        const CHAIN_PROBE: Option<Operation> = None;
+    }
+    impl LegacyChain for ManagedStartup {}
+    const LEGACY: Option<Operation> = <ManagedStartup as LegacyChain>::CHAIN_PROBE;
+
+    fn run(state: &str, operation: Option<Operation>) {
+        CHAIN_ISSUERS.take();
+        let runtime = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = runtime.path().canonicalize().unwrap();
+        let did = install(&root, state);
+        fs::write(home.path().join("state"), state).unwrap();
+        if operation.is_none() {
+            fs::File::create_new(home.path().join("legacy")).unwrap();
+        }
+        let (stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        peer.set_read_timeout(Some(LIMIT)).unwrap();
+        let startup = admit(&root, &did, stream).unwrap();
+        let child = spawn_home(&home.path().canonicalize().unwrap(), peer, PROBE);
+        let pid = child.id();
+        let result = operation.unwrap_or(ManagedStartup::serve_identity)(startup);
+        wait_child(child);
+        let (observer, local, accepted, home_seen): (u32, String, bool, Vec<String>) =
+            serde_json::from_slice(&fs::read(home.path().join("observed")).unwrap()).unwrap();
+        assert_eq!(observer, pid);
+        assert_ne!(pid, std::process::id());
+        assert_ne!(local, did);
+        assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+        let runtime_seen = CHAIN_ISSUERS.take();
+        let public = |did| hex::encode(elastos_identity::decode_did_key(did).unwrap().as_bytes());
+        if state == "unreadable" {
+            let substituted =
+                home_seen.contains(&public(&local)) || runtime_seen.contains(&public(&did));
+            assert_eq!(
+                (home_seen.len(), runtime_seen.len()), (0, 0),
+                "unreadable custody reached Chain Init builders (Home, Runtime), local issuer substituted: {substituted}"
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Chain custody issuer is unavailable"
+            );
+            assert!(!accepted);
+            return;
+        }
+        result.unwrap();
+        assert!(accepted);
+        let (seen, other, host) = if operation.is_some() {
+            (runtime_seen, home_seen, did)
+        } else {
+            (home_seen, runtime_seen, local)
+        };
+        assert!(other.is_empty());
+        let expected = if state == "provisioned" {
+            let owner = derive_protected_content_runtime_issuer(&[37; 32]).unwrap();
+            assert_ne!(hex::encode(owner.as_bytes()), public(&host));
+            hex::encode(owner.as_bytes())
+        } else {
+            public(&host)
+        };
+        assert_eq!(seen, [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn unreadable_custody_blocks_trust() {
+        run("absent", LEGACY);
+        run("unreadable", ManagedStartup::CHAIN_PROBE);
+    }
+
+    #[test]
+    fn provisioned_and_absent_custody_select_distinct_issuers() {
+        run("provisioned", LEGACY);
+        run("provisioned", ManagedStartup::CHAIN_PROBE);
+        run("absent", ManagedStartup::CHAIN_PROBE);
+    }
+}

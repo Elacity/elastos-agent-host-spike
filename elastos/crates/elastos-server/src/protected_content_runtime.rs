@@ -415,24 +415,47 @@ pub fn derive_protected_content_runtime_issuer(
 pub fn chain_plane_runtime_issuer(data_dir: &Path) -> anyhow::Result<RuntimeOperationIssuerKeyV1> {
     let custody_state_root = inactive_custody_state_root(data_dir);
     if custody_state_root.is_dir() {
-        #[cfg(feature = "product-bundle")]
-        {
-            return custody_provider::load_trusted_runtime_issuer(&custody_state_root).map_err(
-                |error| {
-                    anyhow::anyhow!(
-                    "provisioned custody state names no readable trusted Runtime issuer: {error:?}"
-                )
-                },
-            );
-        }
-        #[cfg(not(feature = "product-bundle"))]
-        anyhow::bail!(
-            "runtime_issuer_unavailable: provisioned custody state requires product-bundle"
-        );
+        return read_custody_issuer(&custody_state_root);
     }
     let device_key = elastos_identity::load_or_create_device_key(data_dir)
         .map_err(|_| anyhow::anyhow!("chain-provider host identity is unavailable"))?;
     derive_protected_content_runtime_issuer(&device_key)
+}
+
+/// Only a missing component of the custody layout permits local trust.
+/// Inspect each component so even a dangling parent link fails closed.
+pub fn provisioned_chain_issuer(
+    data_dir: &Path,
+) -> anyhow::Result<Option<RuntimeOperationIssuerKeyV1>> {
+    let mut root = data_dir.to_owned();
+    for component in Path::new(INACTIVE_CUSTODY_ROOT) {
+        root.push(component);
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => anyhow::bail!("invalid custody directory"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => anyhow::bail!("cannot inspect custody directory"),
+        }
+    }
+    read_custody_issuer(&root).map(Some)
+}
+
+fn read_custody_issuer(root: &Path) -> anyhow::Result<RuntimeOperationIssuerKeyV1> {
+    #[cfg(feature = "product-bundle")]
+    {
+        custody_provider::load_trusted_runtime_issuer(root).map_err(|error| {
+            anyhow::anyhow!(
+                "provisioned custody state names no readable trusted Runtime issuer: {error:?}"
+            )
+        })
+    }
+    #[cfg(not(feature = "product-bundle"))]
+    {
+        let _ = root;
+        anyhow::bail!(
+            "runtime_issuer_unavailable: provisioned custody state requires product-bundle"
+        )
+    }
 }
 
 pub(crate) fn protected_content_root(data_dir: &Path) -> PathBuf {

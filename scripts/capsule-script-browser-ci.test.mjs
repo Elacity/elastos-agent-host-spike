@@ -240,3 +240,14 @@ test('shared view layout uses the WebKit-equipped content-sandbox harness',()=>{
   assert(job.includes('playwright" install webkit --with-deps'));
   assert(job.includes('ELASTOS_PLAYWRIGHT_MODULE:'));
 });
+
+// The product-bundle-off job is the only CI selection that compiles this test.
+// A missing name selects nothing, and the step's one-passed guard never sees it.
+test('product-bundle-off CI selects only_absent_custody_permits_local_issuer_without_product_bundle', () => {
+  const steps = stepsNamed(job, 'cargo test custody without product-bundle');
+  assert.equal(steps.length, 1, 'one product-bundle-off step');
+  const name =
+    'server_infra::managed::chain::tests::only_absent_custody_permits_local_issuer_without_product_bundle';
+  assert.match(steps[0], new RegExp(`\\n {12}${name}(?: \\\\)?\\n`));
+  assert.match(steps[0], /--no-default-features "\$name" -- --exact/);
+});
