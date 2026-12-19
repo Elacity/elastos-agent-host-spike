@@ -1,0 +1,2 @@
+delta = +278
+reason = "P2-4 P1 custody path-allow fence on origin/spike/agent-host 8ebc16cd3: measured 18236 -> 18514 with python3 scripts/core-size.py"

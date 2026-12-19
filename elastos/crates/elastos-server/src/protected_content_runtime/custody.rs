@@ -1396,6 +1396,13 @@ pub(crate) fn custody_bridge_known(data_dir: &Path) -> bool {
     running_custody_bridge(data_dir).is_some()
 }
 
+/// Pid of the custody provider this process forked for `data_dir`.
+#[cfg(all(test, unix))]
+pub(crate) async fn custody_provider_launched_pid(data_dir: &Path) -> Option<u32> {
+    let launched = running_custody_bridge(data_dir)?.launched_pid().await?;
+    u32::try_from(launched).ok()
+}
+
 /// One root as the running custody provider lists it (local plane only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CustodyRootStatus {
@@ -1690,9 +1697,22 @@ pub(crate) fn custody_provider_root_paths(data_dir: &Path) -> anyhow::Result<Vec
 }
 
 fn custody_utf8_path(path: &Path) -> anyhow::Result<String> {
-    path.to_str()
+    // The fence grants the real directory. Init names that directory, so the
+    // helper opens a path the profile allows.
+    canonical_custody_path(path)
+        .to_str()
         .map(str::to_owned)
         .ok_or_else(|| invalid_custody_config("custody provider folder must be valid UTF-8"))
+}
+
+/// The directory the custody fence grants. A path that does not exist yet
+/// keeps the caller's spelling.
+fn canonical_custody_path(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    path.to_path_buf()
 }
 
 #[cfg(windows)]
@@ -1722,16 +1742,45 @@ async fn spawn_custody_provider(
     #[cfg(windows)]
     require_isolated_provider("custody")?;
 
-    let bridge = Arc::new(
-        // Admit against the signed release of the Home whose custody state
-        // this provider serves, not whichever Home the default path names.
-        elastos_runtime::provider::ProviderBridge::spawn(
-            &checked_native_provider_with_data_dir(data_dir, binary_path),
-            bridge_config,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to spawn inactive custody provider: {error}"))?,
-    );
+    // Admit against the signed release of the Home whose custody state
+    // this provider serves, not whichever Home the default path names.
+    let bridge = {
+        #[cfg(unix)]
+        {
+            let authority = elastos_common::ProviderAuthority {
+                reason: "runtime grant".to_string(),
+                capabilities: Vec::new(),
+                audit_events: Vec::new(),
+                rights: Vec::new(),
+                engine_rights: Vec::new(),
+            };
+            let confined = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+                "custody-provider",
+                &authority,
+                &checked_native_provider_with_data_dir(data_dir, binary_path),
+                data_dir,
+                bridge_config,
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("failed to spawn inactive custody provider: {error}")
+            })?;
+            Arc::clone(confined.bridge())
+        }
+        #[cfg(windows)]
+        {
+            Arc::new(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &checked_native_provider_with_data_dir(data_dir, binary_path),
+                    bridge_config,
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to spawn inactive custody provider: {error}")
+                })?,
+            )
+        }
+    };
     let startup = async {
         let status =
             request_protected_provider_startup_status(&bridge, "inactive custody provider").await?;

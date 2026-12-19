@@ -1462,6 +1462,7 @@ mod tests {
             Localhost => "LOCALHOST_PROVIDER",
             Object => "OBJECT_PROVIDER",
             Chain => "CHAIN_PROVIDER",
+            Custody => "CUSTODY_PROVIDER",
             Worker => "COMPONENT_WORKER",
         };
         if users.contains(name) {
@@ -1519,6 +1520,7 @@ mod tests {
         for provider in [Did, Wallet, Model, Localhost, Object, Chain] {
             let admitted = if matches!(provider, Did | Wallet | Model) {
                 super::super::rights::admit_committed(provider)
+                    .expect("committed capsule authority")
             } else {
                 super::super::rights::admit_runtime_grant(provider)
             };
@@ -1585,6 +1587,7 @@ mod tests {
                 Localhost => "localhost-provider",
                 Object => "object-provider",
                 Chain => "chain-provider",
+                Custody => "custody-provider",
                 Worker => "elastos-component-worker",
             };
             let fixture = format!(
@@ -1599,7 +1602,8 @@ mod tests {
                 storage_dev: 7,
                 storage_ino: 9,
             };
-            let admitted = super::super::rights::admit_committed(provider);
+            let admitted = super::super::rights::admit_committed(provider)
+                .expect("committed capsule authority");
             for arch in [LoaderArch::X86_64, LoaderArch::Aarch64] {
                 let plan = build_for_arch(provider, &admitted, &bindings, arch, 5).unwrap();
                 assert_eq!(plan.abi, 5, "{name} {arch:?} abi");

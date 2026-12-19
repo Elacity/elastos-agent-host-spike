@@ -62,7 +62,8 @@ pub(super) fn declared_linux_names(
         | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object
-        | RuntimeProviderId::Chain => {}
+        | RuntimeProviderId::Chain
+        | RuntimeProviderId::Custody => {}
         RuntimeProviderId::Wallet => names.extend(["rename", "renameat"]),
         RuntimeProviderId::Model => {
             names.extend(ENGINE_MODEL.split_whitespace());
@@ -187,7 +188,17 @@ mod tests {
     ];
 
     fn slug(provider: RuntimeProviderId) -> &'static str {
-        match provider { RuntimeProviderId::Worker => "worker", RuntimeProviderId::BundleProvider => "bundle-provider", RuntimeProviderId::Did => "did", RuntimeProviderId::Wallet => "wallet", RuntimeProviderId::Model => "model", RuntimeProviderId::Localhost => "localhost", RuntimeProviderId::Object => "object", RuntimeProviderId::Chain => "chain" }
+        match provider {
+            RuntimeProviderId::Worker => "worker",
+            RuntimeProviderId::BundleProvider => "bundle-provider",
+            RuntimeProviderId::Did => "did",
+            RuntimeProviderId::Wallet => "wallet",
+            RuntimeProviderId::Model => "model",
+            RuntimeProviderId::Localhost => "localhost",
+            RuntimeProviderId::Object => "object",
+            RuntimeProviderId::Chain => "chain",
+            RuntimeProviderId::Custody => "custody",
+        }
     }
     fn same_arch(left: AuditArch, right: AuditArch) -> bool {
         matches!((left, right), (AuditArch::X86_64, AuditArch::X86_64) | (AuditArch::Aarch64, AuditArch::Aarch64))
@@ -197,7 +208,8 @@ mod tests {
         for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model] {
             let name = slug(provider);
             let profile = pin(&format!("capsules/{name}-provider/confine.sb"));
-            let admitted = crate::provider::rights::admit_committed(provider);
+            let admitted = crate::provider::rights::admit_committed(provider)
+                .expect("committed capsule authority");
             for arch in [AuditArch::X86_64, AuditArch::Aarch64] { body(provider, name, arch, &admitted, &src, &profile); }
         }
     }
@@ -439,7 +451,7 @@ mod tests {
         };
         assert!(number("readx", AuditArch::X86_64).is_none());
         assert!(!allowed("readx", AuditArch::X86_64), "a typo is not allowlisted");
-        for provider in [Did, Wallet, Model, Localhost, Object, Chain, Worker] {
+        for provider in [Did, Wallet, Model, Localhost, Object, Chain, Custody, Worker] {
             let admitted = super::super::rights::admit_runtime_grant(provider);
             let names = declared_linux_names(provider, &admitted);
             for arch in [AuditArch::X86_64, AuditArch::Aarch64] {

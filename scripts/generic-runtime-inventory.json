@@ -230,6 +230,46 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/landlock_plan.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/mod.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/mod.rs",
+      "name": "protected-content",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/os_entry.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/os_entry.rs",
+      "name": "protected-content",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/path_allow.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/path_allow.rs",
+      "name": "protected-content",
+      "slice": 4
+    },
+    {
       "file": "elastos/crates/elastos-runtime/src/provider/registry.rs",
       "name": "literal:protected-content-decrypt",
       "slice": 3
@@ -238,6 +278,16 @@
       "file": "elastos/crates/elastos-runtime/src/provider/registry.rs",
       "name": "protected-content",
       "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/rights.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/rights_table.rs",
+      "name": "custody-provider",
+      "slice": 4
     },
     {
       "file": "elastos/crates/elastos-server/Cargo.toml",
@@ -498,6 +548,16 @@
       "file": "elastos/crates/elastos-server/src/collaboration_profile_updates.rs",
       "name": "elacitylabs",
       "slice": 2
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/confine_helper_tests.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/confine_helper_tests.rs",
+      "name": "protected-content",
+      "slice": 4
     },
     {
       "file": "elastos/crates/elastos-server/src/config_cmd.rs",
@@ -998,6 +1058,21 @@
       "file": "elastos/crates/elastos-server/src/start_census_tests.rs",
       "name": "protected-content",
       "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/start_census_tests/custody.rs",
+      "name": "custody-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/start_census_tests/custody.rs",
+      "name": "protect-provider",
+      "slice": 4
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/start_census_tests/custody.rs",
+      "name": "protected-content",
+      "slice": 4
     },
     {
       "file": "elastos/crates/elastos-server/src/update.rs",

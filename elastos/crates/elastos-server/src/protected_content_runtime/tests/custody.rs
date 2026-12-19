@@ -71,27 +71,43 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         provider.prepare_private_config(&data_dir);
-        let (binary, pid_file, request_log, status_signal, status_release) =
-            write_blocking_protected_status_provider(temp.path(), provider);
+        let custody = matches!(provider, ProtectedStartupProvider::Custody);
+        let (binary, pid_file, request_log, status_signal, status_release) = if custody {
+            custody_blocking_probe(&custody_provider_base(&data_dir))
+        } else {
+            write_blocking_protected_status_provider(temp.path(), provider)
+        };
         let registry = Arc::new(ProviderRegistry::new());
         let registration = provider.register_on_current_runtime(&registry, &binary, &data_dir);
         tokio::pin!(registration);
 
-        let mut signal = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&status_signal)
-            .unwrap();
         let mut marker = [0u8; 1];
         let status_seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                match signal.read(&mut marker) {
-                    Ok(1) => break,
-                    Ok(0) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    result => panic!("{provider:?}: status signal read failed: {result:?}"),
+            if custody {
+                loop {
+                    let signaled = fs::read(&status_signal)
+                        .ok()
+                        .is_some_and(|bytes| bytes.first() == Some(&b'x'));
+                    if signaled {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            } else {
+                let mut signal = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&status_signal)
+                    .unwrap();
+                loop {
+                    match signal.read(&mut marker) {
+                        Ok(1) => break,
+                        Ok(0) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        result => panic!("{provider:?}: status signal read failed: {result:?}"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
         });
         tokio::select! {
@@ -104,24 +120,36 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
             }
         }
         .unwrap_or_else(|_| panic!("{provider:?}: child did not signal its status request"));
-        assert_eq!(marker, [b'x']);
-        let mut release = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&status_release)
-                {
-                    Ok(release) => break release,
-                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if !custody {
+            assert_eq!(marker, [b'x']);
+        }
+        let mut release = if custody {
+            None
+        } else {
+            Some(
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NONBLOCK)
+                            .open(&status_release)
+                        {
+                            Ok(release) => break release,
+                            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                            Err(error) => {
+                                panic!("{provider:?}: status release open failed: {error}")
+                            }
+                        }
                     }
-                    Err(error) => panic!("{provider:?}: status release open failed: {error}"),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{provider:?}: child did not open its status release pipe"));
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{provider:?}: child did not open its status release pipe")
+                }),
+            )
+        };
         // The child has received status and is blocked on the FIFO. Both the
         // status deadline and this clock now belong to the test executor.
         tokio::time::pause();
@@ -134,7 +162,15 @@ async fn protected_provider_startup_timeout_sends_shutdown_and_reaps_child() {
         let premature = futures_lite::future::poll_once(registration.as_mut()).await;
         // Shutdown must use real time while the child is released and reaped.
         tokio::time::resume();
-        release.write_all(b"x").unwrap();
+        if custody {
+            fs::write(&status_release, b"x").unwrap();
+        } else {
+            release
+                .take()
+                .expect("status release pipe")
+                .write_all(b"x")
+                .unwrap();
+        }
         drop(release);
         if let Some(result) = premature {
             if result.is_ok() {
@@ -894,16 +930,44 @@ async fn custody_target_registration_adds_no_capsule_sub_provider_scheme() {
     assert_eq!(schemes, vec!["library".to_string()]);
 }
 
+/// A home reached through a directory alias. Init must report the canonical
+/// directory: the alias spelling is a different path on Linux, where the
+/// temporary directory is already canonical.
+#[cfg(unix)]
+fn home_through_alias(temp: &Path) -> PathBuf {
+    let real_root = temp.join("real");
+    owner_only_dir(&real_root);
+    let link = temp.join("link");
+    std::os::unix::fs::symlink(&real_root, &link).unwrap();
+    let data_dir = link.join("data");
+    owner_only_dir(&data_dir);
+    data_dir
+}
+
+#[cfg(unix)]
+fn assert_base_path_is_canonical(actual: &Value, spelled: &Path) {
+    let canonical = std::fs::canonicalize(spelled).unwrap();
+    assert_ne!(
+        spelled,
+        canonical.as_path(),
+        "the fixture path and its canonical path must differ"
+    );
+    assert_eq!(
+        actual,
+        &Value::String(canonical.to_string_lossy().into_owned())
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn custody_registration_passes_the_root_set_from_disk() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let temp = Arc::new(tempfile::tempdir().unwrap());
-    let data_dir = temp.path().join("data");
-    owner_only_dir(&data_dir);
+    let data_dir = home_through_alias(temp.path());
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -949,10 +1013,7 @@ async fn custody_registration_passes_the_root_set_from_disk() {
     assert_eq!(init["op"], "init");
     // Plan B T2.1: the base is the custody-provider folder and `extra`
     // lists the roots found on disk, capped by the node settings.
-    assert_eq!(
-        init["config"]["base_path"],
-        Value::String(state_root.parent().unwrap().to_string_lossy().to_string())
-    );
+    assert_base_path_is_canonical(&init["config"]["base_path"], state_root.parent().unwrap());
     assert_eq!(init["config"]["allowed_paths"], json!([]));
     assert_eq!(init["config"]["read_only"], false);
     assert_eq!(init["config"]["encryption_key"], "");
@@ -979,7 +1040,8 @@ async fn custody_wrapper_rejects_public_private_op_and_evidence_injection() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -1072,7 +1134,8 @@ async fn custody_wrapper_status_surface_matches_public_dispatch() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, _request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -1139,7 +1202,8 @@ async fn custody_wrapper_accepts_local_and_carrier_envelopes() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&inactive_custody_state_root(&data_dir));
     let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     for transport in ["runtime-local-provider-plane", "carrier-provider-plane"] {
@@ -1178,7 +1242,8 @@ async fn custody_wrapper_rejects_invalid_transport_and_injected_carrier_data() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, _request_log) =
+        write_mock_custody_provider(&inactive_custody_state_root(&data_dir));
     let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     let invalid_transport = provider
@@ -2851,7 +2916,8 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("fresh");
     owner_only_dir(&data_dir);
-    let (binary, pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -2991,7 +3057,8 @@ async fn inactive_custody_registry_unregisters_shutdowns_and_restarts_bridge() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, pid_file, _request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3051,7 +3118,8 @@ async fn inactive_custody_duplicate_registration_rejects_and_settles_rejected_ch
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, pid_file, _request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3525,7 +3593,8 @@ async fn existing_roots_shares_replay_and_journals_are_untouched() {
     owner_only_dir(&state_root);
     fs::write(state_root.join("existing-share.bin"), b"share bytes").unwrap();
     let before = fs::read(state_root.join("existing-share.bin")).unwrap();
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3583,11 +3652,10 @@ async fn custody_host_registration_passes_one_legacy_root() {
     // The custody-host profile keeps the legacy init: the root itself and
     // `extra: null`.
     let temp = Arc::new(tempfile::tempdir().unwrap());
-    let data_dir = temp.path().join("data");
-    owner_only_dir(&data_dir);
+    let data_dir = home_through_alias(temp.path());
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) = write_mock_custody_provider(&state_root);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3614,10 +3682,7 @@ async fn custody_host_registration_passes_one_legacy_root() {
     )
     .unwrap();
     assert_eq!(init["op"], "init");
-    assert_eq!(
-        init["config"]["base_path"],
-        Value::String(state_root.to_string_lossy().to_string())
-    );
+    assert_base_path_is_canonical(&init["config"]["base_path"], &state_root);
     assert!(init["config"]["extra"].is_null());
 }
 
@@ -3703,8 +3768,10 @@ async fn public_status_never_lists_roots() {
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     let key = format!("0x{}", "5a".repeat(32));
-    let (binary, _pid_file, _request_log) =
-        write_mock_custody_provider_with_status(temp.path(), &custody_status_with_roots(&key));
+    let (binary, _pid_file, _request_log) = write_mock_custody_provider_with_status(
+        &custody_provider_base(&data_dir),
+        &custody_status_with_roots(&key),
+    );
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3752,7 +3819,8 @@ async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     let unsafe_root = state_root.parent().unwrap().join(&pool);
     owner_only_dir(&unsafe_root);
     fs::set_permissions(&unsafe_root, fs::Permissions::from_mode(0o755)).unwrap();
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3784,18 +3852,58 @@ async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     );
 }
 
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Kernel birth of one process: macOS start time, or Linux boot id and start.
+fn start_names_one_process(birth: &str) -> bool {
+    let mut parts = birth.split(':');
+    match parts.next() {
+        Some("macos") => {
+            let sec = parts.next();
+            let usec = parts.next();
+            parts.next().is_none() && sec.is_some_and(digits) && usec.is_some_and(digits)
+        }
+        Some("linux") => {
+            let rest: Vec<&str> = parts.collect();
+            match rest.as_slice() {
+                [start] => digits(start),
+                [boot, start] => !boot.is_empty() && digits(start),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn provider_start(pid: u32) -> String {
+    let birth = elastos_common::process_identity::process_identity(pid)
+        .unwrap_or_else(|error| panic!("provider start for pid {pid}: {error}"))
+        .unwrap_or_else(|| panic!("no start for pid {pid}"));
+    assert!(start_names_one_process(&birth), "{birth}");
+    birth
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn new_root_reaches_the_running_provider_without_restart() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     // Plan B T2.2 (S2-Q1, user decision 2026-11-12 10:35): the server keeps
     // the custody bridge and sends a fresh init; no registry change.
+    // The pool is created after launch, so the first init does not name it.
+    // The parent records the forked pid and its kernel start before that
+    // second init. Both inits, the marker, and the token must name that pid,
+    // and the kernel start must be the same afterwards. A directory outside
+    // the fence stays closed. An open the fence allows is read_dir's own
+    // result, even when a later listing or the marker write fails.
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, request_log) = write_mock_root_set_custody_provider(temp.path());
+    let base = state_root.parent().unwrap().to_path_buf();
+    let (binary, request_log) = write_mock_root_set_custody_provider(&base);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3812,10 +3920,48 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     ))
     .await
     .unwrap();
+    // Forked pid and its kernel start, taken before the second init.
+    let pid = super::super::custody_provider_launched_pid(&data_dir)
+        .await
+        .expect("the running custody provider");
+    let birth = provider_start(pid);
     let pool = format!("pools/{}", "c".repeat(64));
     assert!(!super::super::custody_root_loaded(&data_dir, &pool).await);
 
-    owner_only_dir(&state_root.parent().unwrap().join(&pool));
+    let pool_dir = base.join(&pool);
+    owner_only_dir(&pool_dir);
+    fs::write(pool_dir.join("open-token"), b"inside-fence\n").unwrap();
+    assert!(!pool_dir.join("provider-opened").exists());
+    let unassigned = data_dir.join("unassigned-root");
+    owner_only_dir(&unassigned);
+    fs::write(unassigned.join("open-token"), b"outside-fence\n").unwrap();
+    let unassigned_real = std::fs::canonicalize(&unassigned).unwrap();
+    fs::write(
+        base.join("unassigned-root.path"),
+        format!("{}\n", unassigned_real.display()),
+    )
+    .unwrap();
+    // Inside the fence, but the marker path is a directory, so the write fails.
+    let split = base.join("split-open");
+    owner_only_dir(&split);
+    owner_only_dir(&split.join("provider-opened"));
+    let split_real = std::fs::canonicalize(&split).unwrap();
+    fs::write(
+        base.join("split-open.path"),
+        format!("{}\n", split_real.display()),
+    )
+    .unwrap();
+    // Inside the fence. read_dir succeeds. The list-error entry is a listing
+    // failure, and the open result must stay an open.
+    let list_split = base.join("list-split");
+    owner_only_dir(&list_split);
+    fs::write(list_split.join("list-error"), b"listing failed\n").unwrap();
+    let list_real = std::fs::canonicalize(&list_split).unwrap();
+    fs::write(
+        base.join("list-split.path"),
+        format!("{}\n", list_real.display()),
+    )
+    .unwrap();
     let roots = super::super::refresh_custody_roots(&data_dir)
         .await
         .unwrap();
@@ -3828,7 +3974,7 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     );
     assert!(super::super::custody_root_loaded(&data_dir, &pool).await);
     assert!(super::super::custody_root_loaded(&data_dir, "inactive").await);
-    // The same process: one spawn, a second init with both roots.
+    // Both inits name this process. A replacement stamps a new pid or session.
     let inits: Vec<Value> = fs::read_to_string(&request_log)
         .unwrap()
         .lines()
@@ -3837,8 +3983,83 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         .collect();
     assert_eq!(inits.len(), 2);
     assert_eq!(
+        inits[0]["config"]["extra"]["roots"],
+        json!([{"path": "inactive"}])
+    );
+    assert_eq!(
         inits[1]["config"]["extra"]["roots"],
         json!([{"path": "inactive"}, {"path": pool}])
+    );
+    let pid_after = super::super::custody_provider_launched_pid(&data_dir)
+        .await
+        .expect("the custody provider stayed up");
+    let birth_after = provider_start(pid_after);
+    assert_eq!(pid_after, pid);
+    assert_eq!(birth_after, birth);
+    let session = inits[0]["provider_session"].as_str().unwrap();
+    assert_ne!(pid, 0);
+    assert_eq!(session.len(), 32);
+    assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(inits[0]["provider_pid"].as_u64(), Some(u64::from(pid)));
+    assert_eq!(inits[1]["provider_pid"].as_u64(), Some(u64::from(pid)));
+    assert_eq!(inits[1]["provider_session"].as_str(), Some(session));
+    assert!(process_is_running(pid), "pid {pid}");
+    assert_eq!(
+        fs::read_to_string(pool_dir.join("provider-opened")).unwrap(),
+        format!("opened {pid} {session}\n")
+    );
+    let opened = fs::read_to_string(base.join("opened-root-tokens")).unwrap();
+    assert!(
+        opened
+            .lines()
+            .any(|line| line == format!("{pool}\tinside-fence\t{pid}\t{session}")),
+        "{opened}"
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("unassigned-root.result")).unwrap(),
+        format!("denied {}", unassigned_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("unassigned-root.list-result")).unwrap(),
+        format!("denied {}", unassigned_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("unassigned-root.write-result")).unwrap(),
+        format!("denied {}", unassigned_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("split-open.result")).unwrap(),
+        format!("opened {}", split_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("split-open.list-result")).unwrap(),
+        format!("listed {}", split_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("split-open.write-result")).unwrap(),
+        format!("denied {}", split_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("list-split.result")).unwrap(),
+        format!("opened {}", list_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("list-split.list-result")).unwrap(),
+        format!("list-error {}", list_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("list-split.write-result")).unwrap(),
+        format!("wrote {}", list_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(list_split.join("provider-opened")).unwrap(),
+        format!("opened {pid} {session}\n")
+    );
+    assert!(split.join("provider-opened").is_dir());
+    assert!(!unassigned_real.join("provider-opened").exists());
+    assert_eq!(
+        fs::read(unassigned_real.join("open-token")).unwrap(),
+        b"outside-fence\n"
     );
     assert!(
         registry
@@ -3873,8 +4094,8 @@ async fn stop_serving_reports_a_failed_refresh_and_a_retry_finishes() {
         owner_only_dir(&base.join(format!("pools/{hex}")));
         plant_served_entry(&data_dir, hex);
     }
-    let refuse = temp.path().join("refuse-init");
-    let binary = write_failing_root_set_custody_provider(temp.path(), &refuse, 0);
+    let refuse = base.join("refuse-init");
+    let binary = write_failing_root_set_custody_provider(&base, 0);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3950,8 +4171,7 @@ async fn stop_serving_the_last_root_reports_a_failed_unregister_and_a_retry_fini
     let root = base.join(format!("pools/{only}"));
     owner_only_dir(&root);
     plant_served_entry(&data_dir, &only);
-    let binary =
-        write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
+    let binary = write_failing_root_set_custody_provider(&base, 1);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4041,8 +4261,8 @@ async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
     crate::custody_pool_setup::tests::write_local_node(&data_dir, "Home", "Paris");
     let node_file = crate::custody_pool_setup::local_node_path(&data_dir);
     assert!(node_file.exists());
-    let refuse = temp.path().join("refuse-init");
-    let binary = write_failing_root_set_custody_provider(temp.path(), &refuse, 0);
+    let refuse = base.join("refuse-init");
+    let binary = write_failing_root_set_custody_provider(&base, 0);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4092,8 +4312,7 @@ async fn interrupted_removal_is_not_complete_while_the_provider_is_settling() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (temp, data_dir, node_file, tombstone) = interrupted_removal_home(false);
     let temp = Arc::new(temp);
-    let binary =
-        write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
+    let binary = write_failing_root_set_custody_provider(&custody_provider_base(&data_dir), 1);
     // Boot saw the own root, so the provider runs; then the removal set the
     // root aside and the provider's shutdown did not finish.
     let own = tombstone.with_file_name("d".repeat(64));
@@ -4209,7 +4428,8 @@ async fn serves_only_pools_roots_and_still_starts_the_provider() {
     let pool = format!("pools/{}", "d".repeat(64));
     owner_only_dir(&base.join(&pool));
     assert!(!inactive_custody_state_root(&data_dir).exists());
-    let (binary, _pid_file, request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, request_log) =
+        write_mock_custody_provider(&custody_provider_base(&data_dir));
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4265,7 +4485,8 @@ async fn inactive_custody_wrapper_refuses_in_a_fixed_order_with_fixed_texts() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     owner_only_dir(&inactive_custody_state_root(&data_dir));
-    let (binary, _pid_file, _request_log) = write_mock_custody_provider(temp.path());
+    let (binary, _pid_file, _request_log) =
+        write_mock_custody_provider(&inactive_custody_state_root(&data_dir));
     let provider = spawn_custody_wrapper_for_test(&temp, &binary, &data_dir).await;
 
     // Each request also breaks every later rule, so the first refusal wins.

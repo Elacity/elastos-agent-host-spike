@@ -218,6 +218,19 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["super::os_entry::start_", "path_allow("].concat(),
             os_path: "",
         },
+        // The test-hooks helper re-checks the caller-supplied digest, then
+        // starts the same path-allow child as spawn_path_allow_with.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "start_path_allow",
+            call: "confined start",
+            class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
+            trust_root: "caller-pinned-checksum",
+            verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow("].concat(),
+            os_path: "",
+        },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
         // runs /usr/bin/sandbox-exec. It does not check the executable bytes.
@@ -597,43 +610,33 @@ fn columns() -> Vec<TrustColumn> {
             evidence: [".start_b", "y_bundle("].concat(),
             os_path: "",
         },
-        // Custody provisioning requires a signed digest before command
-        // creation; the source-Home dev_mode path is refused before spawn.
+        // Provisioning and protocol sessions share the custody path-allow fence.
         TrustColumn {
             file: "elastos-server/src/protected_content_config.rs",
             function: "provision_custody_node_with_installed_provider",
-            call: "command",
+            call: "ProviderBridge::spawn",
             class: "release-component",
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
+            evidence: ["ProviderBridge::spawn_", "custody_provision("].concat(),
             os_path: "",
         },
-        TrustColumn {
-            file: "elastos-server/src/protected_content_config.rs",
-            function: "provision_custody_node_with_installed_provider",
-            call: "spawn()",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
+        // Both custody registrations call spawn_custody_provider. Unix admits
+        // the path allow-list and re-checks the pinned digest before the
+        // process starts. Windows still calls ProviderBridge::spawn after the
+        // same checked executable. The scanner's label is ProviderBridge::spawn
+        // because spawn_path_allow starts with that prefix.
         // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
-        // Both custody registrations call spawn_custody_provider; neither
-        // checks the binary itself (the boot path's caller does, through
-        // start_custody_provider_at_boot; ProviderPlane::register does not).
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "spawn_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
             checks: "checksum",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2414,7 +2417,16 @@ fn trust_column_counts_and_chokepoint_queue() {
     // on both operating systems. Length stays 139. other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
-    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
+    // #1879 replaces the provision command and its spawn() with one
+    // spawn_custody_provision call, so one release-component row is gone.
+    // spawn_custody_provider leaves none and never for release-signature and
+    // at-every-start. Those two moves cancel in the signature and
+    // at-every-start totals. Length, release-component, none, and never are
+    // each one below main.
+    // The test-hooks start_path_allow helper is one more caller-pinned
+    // confined-start column, so length and caller-pinned-checksum rise by one
+    // from that post-provision count.
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&3));
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
     assert_eq!(columns.len(), 144);
@@ -2425,11 +2437,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&71));
+    assert_eq!(classes.get("n/a"), Some(&72));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&21));
+    assert_eq!(classes.get("release-component"), Some(&20));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2437,14 +2449,17 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
     );
+    // spawn_custody_provider joins release-signature. The removed provision
+    // command row was already release-signature, so that total stays at main's
+    // number. none loses the custody row on both hosts.
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&27));
+        assert_eq!(roots.get("none"), Some(&26));
         assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&37));
+        assert_eq!(roots.get("none"), Some(&36));
         assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
@@ -2460,18 +2475,18 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&88));
+    assert_eq!(times.get("at-every-start"), Some(&89));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&78));
+        assert_eq!(times.get("at-every-start"), Some(&79));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    // Main's 34 never rows, minus the seven this slice moved to at-every-start.
-    assert_eq!(times.get("never"), Some(&27));
+    // Main's never rows, minus the custody spawn that now verifies at every start.
+    assert_eq!(times.get("never"), Some(&26));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 16);
     #[cfg(windows)]
@@ -2554,30 +2569,39 @@ fn installed_component_start_callers_keep_the_signed_gate() {
         "custody start must admit the resolver's selected binary"
     );
     let guard = "prepared.signed_checksum()?;";
-    for (file, function, label) in [
-        (
-            "elastos-server/src/protected_content_config.rs",
-            "provision_custody_node_with_installed_provider",
-            "custody",
-        ),
-        ("elastos-server/src/publish.rs", "start", "publication"),
-    ] {
-        let code = source::code_only(&sources[file]);
-        let guard_at = code
-            .match_indices(guard)
-            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
-            .map(|(at, _)| at)
-            .unwrap_or_else(|| panic!("{label} start lost signed-digest guard"));
-        let spawn_at = code
-            .match_indices("let mut child = command")
-            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
-            .map(|(at, _)| at)
-            .unwrap_or_else(|| panic!("{label} spawn moved"));
-        assert!(
-            guard_at < spawn_at,
-            "{label} digest guard moved after spawn"
-        );
-    }
+    let custody_code = source::code_only(custody);
+    let guard_at = custody_code
+        .find(guard)
+        .expect("custody start lost signed-digest guard");
+    assert_eq!(
+        source::enclosing_fn(&custody_code, guard_at),
+        "provision_custody_node_with_installed_provider"
+    );
+    let spawn_at = custody_code
+        .find("ProviderBridge::spawn_custody_provision(")
+        .expect("custody spawn moved");
+    assert!(
+        guard_at < spawn_at,
+        "custody digest guard moved after spawn"
+    );
+    // Incoming kept this publication digest-guard row. Custody left the
+    // two-row loop because its spawn is now spawn_custody_provision.
+    let (file, function, label) = ("elastos-server/src/publish.rs", "start", "publication");
+    let code = source::code_only(&sources[file]);
+    let guard_at = code
+        .match_indices(guard)
+        .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("{label} start lost signed-digest guard"));
+    let spawn_at = code
+        .match_indices("let mut child = command")
+        .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("{label} spawn moved"));
+    assert!(
+        guard_at < spawn_at,
+        "{label} digest guard moved after spawn"
+    );
 }
 
 /// A start path that runs a component with no check, only on an owner's opt-in.

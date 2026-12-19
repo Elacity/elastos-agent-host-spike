@@ -1,10 +1,8 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use custody_provider::{
     load_state_from_root, parse_runtime_issuer_hex, provision_state_root, PROVISIONING_PROVIDER_ID,
@@ -22,7 +20,12 @@ use elastos_protected_content_provider_contracts::{
     CustodyProviderRequestV1, CustodyProviderResponseStatusV1, CustodyProviderResponseV1,
     RightsProviderRequestV1,
 };
+#[path = "support/provision.rs"]
+mod custody_test_support;
+#[path = "support/process.rs"]
+mod process_support;
 use elastos_protected_content_rights::PrivateCustodyRightsRequestV1;
+use process_support::CustodyTestProcess;
 use zeroize::Zeroizing;
 
 #[path = "support/fixtures.rs"]
@@ -47,78 +50,38 @@ fn expires_unix_seconds() -> u64 {
 const PROCESS_TEST_VALID_RELEASE_LIFETIME_SECS: u64 =
     elastos_protected_content_contracts::MAX_RELEASE_REQUEST_LIFETIME_SECS;
 
-struct ProviderProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
+struct ProviderProcess(CustodyTestProcess);
 
 impl ProviderProcess {
-    fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_custody-provider"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin,
-            stdout,
-        }
+    fn start(data_dir: &Path) -> Self {
+        Self(CustodyTestProcess::start(
+            Path::new(env!("CARGO_BIN_EXE_custody-provider")),
+            data_dir,
+        ))
     }
 
     fn request(&mut self, value: serde_json::Value) -> serde_json::Value {
-        serde_json::to_writer(&mut self.stdin, &value).unwrap();
-        writeln!(self.stdin).unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+        self.0.request(value)
     }
 
-    fn stop(mut self) {
-        let _ = self.request(serde_json::json!({"op": "shutdown"}));
-        drop(self.stdin);
-        let _ = self.child.wait();
+    fn stop(self) {
+        self.shutdown_and_wait_with_stdin_open();
     }
 
     fn shutdown_and_wait_with_stdin_open(mut self) {
         let response = self.request(serde_json::json!({"op": "shutdown"}));
         assert_eq!(response["status"], "ok");
-        for _ in 0..50 {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.child.kill();
-        panic!("custody provider did not exit after shutdown acknowledgement");
+        self.0.wait_with_stdin_open();
     }
 }
 
 fn run_provision_command(root: &Path, trusted_runtime_issuer: &str) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_custody-provider"))
-        .args([
-            "provision",
-            "--base-path",
-            root.to_str().unwrap(),
-            "--trusted-runtime-issuer",
-            trusted_runtime_issuer,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "status={:?} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let output = custody_test_support::provision(
+        Path::new(env!("CARGO_BIN_EXE_custody-provider")),
+        root,
+        trusted_runtime_issuer,
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    serde_json::from_slice(&output).unwrap()
 }
 
 fn signed_decision_with(
@@ -166,18 +129,8 @@ fn runtime_issuer_hex(seed: u8) -> String {
 fn prepare_config_with_seeds(root: &Path, custody_seed: u8, signing_seed: u8) -> serde_json::Value {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = fs::canonicalize(root).unwrap();
-    let provider_parent = root.join("providers");
-    if !provider_parent.exists() {
-        fs::create_dir(&provider_parent).unwrap();
-        fs::set_permissions(&provider_parent, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let provider_root =
-        provider_parent.join(format!("provider-{custody_seed:02x}-{signing_seed:02x}"));
-    let runtime_issuer = parse_runtime_issuer_hex(&runtime_issuer_hex(0x42)).unwrap();
-    if !provider_root.exists() {
-        provision_state_root(&provider_root, runtime_issuer).unwrap();
-    }
+    let provider_root = custody_test_support::state_root(root);
+    run_provision_command(&provider_root, &runtime_issuer_hex(0x42));
     if custody_seed != 1 {
         let custody = provider_root.join("node-custody-secret");
         fs::write(&custody, format!("0x{}", hex_bytes(&[custody_seed; 32]))).unwrap();
@@ -228,7 +181,7 @@ fn custody_provider_provision_command_returns_both_public_keys_and_redacts_priva
 
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let root = fs::canonicalize(temp.path()).unwrap().join("provider-root");
+    let root = custody_test_support::state_root(temp.path());
     let issuer = runtime_issuer_hex(0x42);
     let response = run_provision_command(&root, &issuer);
     assert_eq!(response["status"], "ok", "{response}");
@@ -283,7 +236,7 @@ fn custody_provider_provision_command_is_idempotent_for_public_identities() {
 
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let root = fs::canonicalize(temp.path()).unwrap().join("provider-root");
+    let root = custody_test_support::state_root(temp.path());
     let issuer = runtime_issuer_hex(0x42);
     let first = run_provision_command(&root, &issuer);
     let second = run_provision_command(&root, &issuer);
@@ -315,7 +268,7 @@ fn custody_provider_process_keeps_provisioning_issuer_while_buyer_runtime_releas
     let provisioning = signed_provisioning(&record);
     let provision_request =
         CustodyProviderRequestV1::new_provision_node_share(&record, &provisioning).unwrap();
-    let mut provider = ProviderProcess::start();
+    let mut provider = ProviderProcess::start(temp.path());
     let init = provider.request(init_request);
     assert_eq!(init["status"], "ok", "{init}");
     assert_eq!(init["data"]["provider"], PROVISIONING_PROVIDER_ID);
@@ -373,7 +326,7 @@ fn custody_provider_process_keeps_provisioning_issuer_while_buyer_runtime_releas
     assert_eq!(replay["data"], contribution["data"]);
     provider.stop();
 
-    let mut restarted = ProviderProcess::start();
+    let mut restarted = ProviderProcess::start(temp.path());
     assert_eq!(
         restarted.request(prepare_config(temp.path()))["status"],
         "ok"
@@ -382,11 +335,10 @@ fn custody_provider_process_keeps_provisioning_issuer_while_buyer_runtime_releas
     assert_eq!(restart_replay["data"], contribution["data"]);
     restarted.stop();
 
-    let mut wrong_secret = ProviderProcess::start();
-    assert_eq!(
-        wrong_secret.request(prepare_config_with_seeds(temp.path(), 2, 1))["status"],
-        "ok"
-    );
+    let wrong_secret_home = tempfile::tempdir().unwrap();
+    let wrong_secret_config = prepare_config_with_seeds(wrong_secret_home.path(), 2, 1);
+    let mut wrong_secret = ProviderProcess::start(wrong_secret_home.path());
+    assert_eq!(wrong_secret.request(wrong_secret_config)["status"], "ok");
     let wrong_secret_response =
         serde_json::to_string(&wrong_secret.request(request_value(&provision_request))).unwrap();
     assert!(
@@ -408,11 +360,10 @@ fn custody_provider_process_keeps_provisioning_issuer_while_buyer_runtime_releas
         &wrong_signing_decision,
     )
     .unwrap();
-    let mut wrong_signing = ProviderProcess::start();
-    assert_eq!(
-        wrong_signing.request(prepare_config_with_seeds(temp.path(), 1, 2))["status"],
-        "ok"
-    );
+    let wrong_signing_home = tempfile::tempdir().unwrap();
+    let wrong_signing_config = prepare_config_with_seeds(wrong_signing_home.path(), 1, 2);
+    let mut wrong_signing = ProviderProcess::start(wrong_signing_home.path());
+    assert_eq!(wrong_signing.request(wrong_signing_config)["status"], "ok");
     let wrong_signing_response =
         serde_json::to_string(&wrong_signing.request(request_value(&wrong_signing_request)))
             .unwrap();
@@ -447,7 +398,7 @@ fn custody_provider_process_names_a_pre_write_refusal_so_the_caller_can_keep_the
     let expired_request =
         CustodyProviderRequestV1::new_provision_node_share(&record, &expired).unwrap();
 
-    let mut provider = ProviderProcess::start();
+    let mut provider = ProviderProcess::start(temp.path());
     assert_eq!(provider.request(init_request)["status"], "ok");
     let response = provider.request(request_value(&expired_request));
     let rendered = serde_json::to_string(&response).unwrap();
@@ -563,7 +514,7 @@ fn custody_provider_process_names_an_expired_operation() {
         &expired,
     ));
 
-    let mut provider = ProviderProcess::start();
+    let mut provider = ProviderProcess::start(temp.path());
     assert_eq!(provider.request(init_request)["status"], "ok");
     for response in [
         provider.request(request_value(&release_request)),
@@ -605,7 +556,7 @@ fn custody_provider_process_names_expired_rights_evidence() {
         chain_evidence_data(&operation, issued_at, issued_at + 30),
     );
 
-    let mut provider = ProviderProcess::start();
+    let mut provider = ProviderProcess::start(temp.path());
     assert_eq!(provider.request(init_request)["status"], "ok");
     let response = provider.request(private_rights_value(&expired_evidence));
     assert_eq!(response["status"], "error", "{response}");
@@ -619,7 +570,8 @@ fn custody_provider_process_names_expired_rights_evidence() {
 
 #[test]
 fn custody_provider_process_shutdown_exits_while_stdin_remains_open() {
-    ProviderProcess::start().shutdown_and_wait_with_stdin_open();
+    let temp = tempfile::tempdir().unwrap();
+    ProviderProcess::start(temp.path()).shutdown_and_wait_with_stdin_open();
 }
 
 #[test]
@@ -632,7 +584,7 @@ fn custody_provider_process_rejects_wrong_issuer_node_conflict_and_redacts_diagn
     let provisioning = signed_provisioning(&record);
     let provision_request =
         CustodyProviderRequestV1::new_provision_node_share(&record, &provisioning).unwrap();
-    let mut provider = ProviderProcess::start();
+    let mut provider = ProviderProcess::start(temp.path());
     let init = provider.request(init_request);
     assert_eq!(init["status"], "ok", "{init}");
     assert_eq!(
@@ -754,7 +706,8 @@ fn custody_provider_process_rejects_wrong_issuer_node_conflict_and_redacts_diagn
 
 #[test]
 fn custody_provider_process_malformed_shutdown_keeps_serving_until_valid_shutdown() {
-    let mut provider = ProviderProcess::start();
+    let temp = tempfile::tempdir().unwrap();
+    let mut provider = ProviderProcess::start(temp.path());
 
     let malformed = provider.request(serde_json::json!({
         "op": "shutdown",
@@ -823,7 +776,7 @@ mod pool_release {
         let temp = tempfile::tempdir().unwrap();
         let config =
             prepare_config_with_seeds(temp.path(), CUSTODY_KEY_SEED_BASE + POOL_NODE, POOL_NODE);
-        let mut provider = ProviderProcess::start();
+        let mut provider = ProviderProcess::start(temp.path());
         assert_eq!(provider.request(config)["status"], "ok");
         let now = now_unix_seconds();
         let pool = pool_did();
@@ -941,7 +894,7 @@ mod pool_release {
                 &nodes,
             )
             .unwrap();
-            let mut provider = ProviderProcess::start();
+            let mut provider = ProviderProcess::start(temp);
             assert_eq!(provider.request(init)["status"], "ok");
             if provision {
                 let record = CustodyNodeProvisioningRecordV1::new(
@@ -1068,13 +1021,7 @@ mod pool_release {
 
         let temp = tempfile::tempdir().unwrap();
         let mut node = PoolNode::start(temp.path(), None, None, false);
-        let root = fs::canonicalize(temp.path())
-            .unwrap()
-            .join("providers")
-            .join(format!(
-                "provider-{:02x}-{POOL_NODE:02x}",
-                CUSTODY_KEY_SEED_BASE + POOL_NODE
-            ));
+        let root = custody_test_support::state_root(temp.path());
         let mut loaded = load_state_from_root(&root).unwrap();
         let now = now_unix_seconds();
         let selected = node_public_key(POOL_NODE);
@@ -1394,13 +1341,7 @@ mod pool_release {
 
         let temp = tempfile::tempdir().unwrap();
         let node = PoolNode::start(temp.path(), None, None, false);
-        let root = fs::canonicalize(temp.path())
-            .unwrap()
-            .join("providers")
-            .join(format!(
-                "provider-{:02x}-{POOL_NODE:02x}",
-                CUSTODY_KEY_SEED_BASE + POOL_NODE
-            ));
+        let root = custody_test_support::state_root(temp.path());
         let loaded = load_state_from_root(&root).unwrap();
         let now = node.now + 10;
         let descriptor =
@@ -1915,7 +1856,7 @@ mod pool_release {
             let mut node = PoolNode::start(temp.path(), None, None, false);
             provisioned(&mut node, &Provision::default());
             node.provider.stop();
-            node.provider = ProviderProcess::start();
+            node.provider = ProviderProcess::start(temp.path());
             let init = prepare_config_with_seeds(
                 temp.path(),
                 CUSTODY_KEY_SEED_BASE + POOL_NODE,
@@ -2316,6 +2257,10 @@ mod root_set {
         format!("pools/{}", fill.to_string().repeat(64))
     }
 
+    fn start_provider(base: &Path) -> ProviderProcess {
+        ProviderProcess::start(base.parent().unwrap().parent().unwrap())
+    }
+
     fn provision_root(base: &Path, path: &str) -> ProvisionedProviderNode {
         let root = base.join(path);
         if !root.exists() {
@@ -2421,7 +2366,7 @@ mod root_set {
         assert_ne!(first.node_public_key, second.node_public_key);
         let (first_item, second_item) = (held_item(&first), held_item(&second));
 
-        let mut provider = ProviderProcess::start();
+        let mut provider = start_provider(&base);
         let init = provider.request(roots_init(&base, &["inactive", &pool]));
         assert_eq!(init["status"], "ok", "{init}");
         for item in [&first_item, &second_item] {
@@ -2437,7 +2382,7 @@ mod root_set {
         provider.stop();
 
         // A restart loads both roots again; each replays exactly.
-        let mut restarted = ProviderProcess::start();
+        let mut restarted = start_provider(&base);
         assert_eq!(
             restarted.request(roots_init(&base, &["inactive", &pool]))["status"],
             "ok"
@@ -2462,7 +2407,7 @@ mod root_set {
         let second = provision_root(&base, &pool);
         let (first_item, second_item) = (held_item(&first), held_item(&second));
 
-        let mut provider = ProviderProcess::start();
+        let mut provider = start_provider(&base);
         assert_eq!(
             provider.request(roots_init(&base, &["inactive", &pool]))["status"],
             "ok"
@@ -2541,7 +2486,7 @@ mod root_set {
             .unwrap();
         let sign: serde_json::Value = serde_json::from_slice(&sign.to_json_vec().unwrap()).unwrap();
 
-        let mut provider = ProviderProcess::start();
+        let mut provider = start_provider(&base);
         assert_eq!(
             provider.request(roots_init(&base, &["inactive", &stopped_path]))["status"],
             "ok"
@@ -2599,7 +2544,7 @@ mod root_set {
         let other = provision_root(&base, &other_path);
         let other_item = held_item(&other);
 
-        let mut provider = ProviderProcess::start();
+        let mut provider = start_provider(&base);
         // The set holds only `inactive`; the request names the other node.
         assert_eq!(
             provider.request(roots_init(&base, &["inactive"]))["status"],
@@ -2639,7 +2584,7 @@ mod root_set {
         )
         .unwrap();
 
-        let mut provider = ProviderProcess::start();
+        let mut provider = start_provider(&base);
         assert_eq!(
             provider.request(roots_init(&base, &["inactive", &broken_path]))["status"],
             "ok"
@@ -2669,7 +2614,7 @@ mod root_set {
         let pool = pool_path('d');
         let first = provision_root(&base, "inactive");
         let second = provision_root(&base, &pool);
-        let mut provider = ProviderProcess::start();
+        let mut provider = start_provider(&base);
         assert_eq!(
             provider.request(roots_init(&base, &["inactive", &pool]))["status"],
             "ok"

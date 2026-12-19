@@ -384,10 +384,11 @@ pub(super) fn prepare_path_allow(
         RuntimeProviderId::Localhost
             | RuntimeProviderId::Object
             | RuntimeProviderId::Chain
+            | RuntimeProviderId::Custody
             | RuntimeProviderId::Worker
     ) {
         return Err(
-            "provider start is refused: the path allow-list filter is only for localhost, object, chain, and worker"
+            "provider start is refused: the path allow-list filter is only for localhost, object, chain, custody, and worker"
                 .into(),
         );
     }
