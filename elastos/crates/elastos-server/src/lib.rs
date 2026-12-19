@@ -7,6 +7,7 @@
 pub(crate) mod action_trace;
 pub(crate) mod agent_admission;
 pub(crate) mod agent_record_audit;
+pub(crate) mod agent_signing_key;
 pub(crate) mod agents;
 pub mod api;
 pub mod auth;

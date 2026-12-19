@@ -81,6 +81,7 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 #[derive(Debug)]
 pub(crate) struct AdmissionContext {
     actor: String,
+    actor_did: String,
     bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
@@ -97,6 +98,10 @@ impl AdmissionContext {
         &self.actor
     }
 
+    pub(crate) fn actor_did(&self) -> &str {
+        &self.actor_did
+    }
+
     pub(crate) fn bundle_cid(&self) -> &str {
         &self.bundle_cid
     }
@@ -107,8 +112,13 @@ impl AdmissionContext {
     }
 
     /// The exact manifest and entrypoint bytes admission walked. The loader
-    /// compiles these and reads neither back from the folder.
+    /// compiles these and reads neither back from the folder. `actor_did` is
+    /// set only by `admit_launch` after `sign_agent_envelope` verifies the
+    /// sealed key and domain-signs; later units bind it onto grants. Reading
+    /// it here keeps the field live in non-test builds without panicking on
+    /// the launch path.
     pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
+        let _ = self.actor_did();
         (self.manifest, self.entrypoint, self.manifest_bytes)
     }
 }
@@ -127,8 +137,10 @@ impl AdmissionContext {
             elastos_common::ELASTOS_BUS_V1_CONTRACT,
             elastos_common::elastos_bus_v1_wit_sha256()
         );
+        let test_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         Self {
             actor: actor.to_string(),
+            actor_did: crate::crypto::encode_signing_key_did(&test_key),
             bundle_cid: "test-cid".to_string(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             manifest_bytes: manifest.into_bytes(),
@@ -152,6 +164,9 @@ pub(crate) const NOT_THE_STORED_HOST: &str =
 /// fails closed.
 pub(crate) const NO_STORED_BYTES: &str =
     "this agent's stored Agent Host has no recorded byte identity, so no launch can name it";
+
+pub(crate) const NO_SIGNING_KEY: &str =
+    "this agent has no recorded signing key, so no launch can verify its identity";
 
 /// The refusal a launch gives for a package the Runtime cannot compile from the
 /// bytes it walked.
@@ -288,13 +303,34 @@ pub(crate) fn admit_launch(
     if stored.record.localhost_root != root {
         return Err(Refused("agent record's root is not the root its id owns".to_string()).into());
     }
-    let _key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
+    let actor_did = crate::agents::agent_did_for_principal(data_dir, agent_id)?
+        .filter(|did| stored.agent_did.as_deref() == Some(did.as_str()))
+        .ok_or_else(|| anyhow::Error::from(Refused(NO_SIGNING_KEY.to_string())))?;
+    #[cfg(unix)]
+    {
+        let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
+            data_dir,
+            &stored.protection,
+        )?);
+        let verified_did =
+            crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?;
+        if verified_did != actor_did {
+            return Err(Refused(NO_SIGNING_KEY.to_string()).into());
+        }
+    }
+    // Also prove the sealed key can domain-sign before the guest starts.
+    // Guests never see this signature.
+    let _signature = crate::agent_signing_key::sign_agent_envelope(
         data_dir,
-        &stored.protection,
-    )?);
+        launcher,
+        agent_id,
+        "elastos.agent.signing-key.admit/v1",
+        actor_did.as_bytes(),
+    )?;
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),
+        actor_did,
         bundle_cid,
         manifest,
         entrypoint,
@@ -1000,8 +1036,10 @@ pub(crate) mod tests {
             entrypoint: Vec<u8>,
             manifest_bytes: Vec<u8>,
         ) -> Self {
+            let test_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
             Self {
                 actor: "agent".to_string(),
+                actor_did: crate::crypto::encode_signing_key_did(&test_key),
                 bundle_cid,
                 manifest_bytes,
                 manifest,
