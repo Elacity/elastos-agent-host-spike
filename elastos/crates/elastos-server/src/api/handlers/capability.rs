@@ -1055,6 +1055,15 @@ mod tests {
             "elastos://peer/ [::1]:443",
             "elastos://peer:8080",
             "elastos://peer@127.0.0.1",
+            "elastos:///peer/127.0.0.1:8080",
+            "elastos://./peer/127.0.0.1:8080",
+            "elastos:////./peer/[::1]:443",
+            "elastos://./carrier/127.0.0.1:8080/echo",
+            "elastos:///./Peer/127.0.0.1:8080",
+            "elastos://./peer/http://example.invalid/x",
+            "elastos:///peer?http://127.0.0.1:8080",
+            "elastos://./peer:8080",
+            "elastos:///peer@127.0.0.1",
         ];
         for resource in refused {
             let state = test_state();
@@ -1082,6 +1091,8 @@ mod tests {
         }
         for resource in [
             "elastos://peer/list_peers",
+            "elastos:///peer/list_peers",
+            "elastos://./peer/list_peers",
             "elastos://Peer/list_peers",
             "elastos://peer/invite?token=abc-123",
             "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",

@@ -21,12 +21,24 @@ pub const DIRECT_ADDRESSING_REFUSAL: &str =
 
 /// Refuse `elastos://peer/...` and `elastos://carrier/...` URIs that name an
 /// IP literal, `host:port`, or a URL scheme before any provider lookup.
+///
+/// Leading empty and `.` path segments are skipped before reading the provider
+/// name, matching `ResourceId::normalize` so equivalent resources receive the
+/// same refusal.
 pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
     let Some(rest) = uri.strip_prefix("elastos://") else {
         return Ok(());
     };
-    let scheme_end = rest.find(is_scheme_delimiter).unwrap_or(rest.len());
-    let scheme = &rest[..scheme_end];
+    let Some(first_segment) = rest
+        .split('/')
+        .find(|segment| !segment.is_empty() && *segment != ".")
+    else {
+        return Ok(());
+    };
+    let scheme_end = first_segment
+        .find(is_scheme_delimiter)
+        .unwrap_or(first_segment.len());
+    let scheme = &first_segment[..scheme_end];
     if !scheme.eq_ignore_ascii_case("peer") && !scheme.eq_ignore_ascii_case("carrier") {
         return Ok(());
     }
@@ -2546,6 +2558,12 @@ mod tests {
             "elastos://peer/",
             "elastos://peer/.",
             "elastos://peer/..",
+            "elastos:///peer/list_peers",
+            "elastos://./peer/list_peers",
+            "elastos://./carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://./object/read?http://127.0.0.1:8080",
+            "elastos:///",
+            "elastos://./.",
             "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
             "elastos://carrier/DID:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
             "elastos://peer/did:elastos:iXyzAbc123",
@@ -2557,8 +2575,29 @@ mod tests {
         ] {
             assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
         }
+        let peer_pattern = elastos_runtime::capability::ResourceId::new("elastos://peer/*");
+        for uri in [
+            "elastos:///peer/127.0.0.1:8080",
+            "elastos://./peer/127.0.0.1:8080",
+            "elastos:////./peer/[::1]:443",
+        ] {
+            assert!(
+                elastos_runtime::capability::ResourceId::new(uri).matches(&peer_pattern),
+                "capability matcher treats {uri} as a peer resource"
+            );
+        }
         for uri in [
             "elastos://peer/127.0.0.1:8080",
+            "elastos:///peer/127.0.0.1:8080",
+            "elastos://./peer/127.0.0.1:8080",
+            "elastos:////./peer/[::1]:443",
+            "elastos://./carrier/2001:db8::1/echo",
+            "elastos:///./Peer/127.0.0.1:8080",
+            "elastos://./CARRIER/127.0.0.1:8080/echo",
+            "elastos://./peer/http://example.invalid/x",
+            "elastos:///peer?http://127.0.0.1:8080",
+            "elastos://./peer:8080",
+            "elastos:///peer@127.0.0.1",
             "elastos://Peer/127.0.0.1:8080",
             "elastos://CARRIER/127.0.0.1:8080/echo",
             "elastos://peer/did:443",

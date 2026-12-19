@@ -13,7 +13,9 @@ use std::sync::Arc;
 use crate::resource_bridge::{
     handle_component_resource_request, handle_remote_request, BridgeContext,
 };
-use crate::start_census_tests::{code_only, enclosing_fn, without_test_items};
+use crate::start_census_tests::{
+    code_only, enclosing_fn, production_sources_from, without_test_items,
+};
 
 const EXPECTED_DIRECT_ADDRESSING_REFUSAL: &str =
     "direct TCP/IP or URL addressing is refused; address peers by DID";
@@ -103,6 +105,15 @@ fn direct_address_uris() -> &'static [&'static str] {
         "elastos://peer/did:443",
         "elastos://peer/DID:443",
         "elastos://carrier/did:443/echo",
+        "elastos:///peer/127.0.0.1:8080",
+        "elastos://./peer/127.0.0.1:8080",
+        "elastos:////./peer/[::1]:443",
+        "elastos://./carrier/127.0.0.1:8080/echo",
+        "elastos:///./Peer/127.0.0.1:8080",
+        "elastos://./peer/http://example.invalid/x",
+        "elastos:///peer?http://127.0.0.1:8080",
+        "elastos://./peer:8080",
+        "elastos:///peer@127.0.0.1",
     ]
 }
 
@@ -199,6 +210,12 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         "elastos://peer/did:443",
         "elastos://peer/DID:443",
         "elastos://carrier/did:443/echo",
+        "elastos:///peer/127.0.0.1:8080",
+        "elastos://./peer/127.0.0.1:8080",
+        "elastos:////./peer/[::1]:443",
+        "elastos://./carrier/127.0.0.1:8080/echo",
+        "elastos://./peer/http://example.invalid/x",
+        "elastos:///peer?http://127.0.0.1:8080",
     ] {
         let response =
             handle_component_resource_request(&peer_invoke_line(3, uri), bridge_context())
@@ -208,6 +225,44 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         assert!(
             message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
             "uri {uri} must refuse direct addressing, got {response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resource_invoke_on_remote_bridge_refuses_direct_addressing() {
+    for uri in [
+        "elastos://peer/127.0.0.1:8080",
+        "elastos:///peer/127.0.0.1:8080",
+        "elastos://./peer/127.0.0.1:8080",
+        "elastos:////./peer/[::1]:443",
+        "elastos://./carrier/127.0.0.1:8080/echo",
+        "elastos://./peer/http://example.invalid/x",
+        "elastos:///peer?http://127.0.0.1:8080",
+    ] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_remote_request(
+                &peer_invoke_line(9, uri),
+                "http://127.0.0.1:9",
+                "client-token",
+                "tripwire-capsule",
+                &[elastos_common::AuthorityBound::from("elastos://peer/*")],
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("remote bridge hung on {uri}"))
+        .expect("bridge returns a JSON envelope");
+        let message = response["response"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
+            "uri {uri} must refuse direct addressing, got {response}"
+        );
+        assert_eq!(
+            response["response"]["code"].as_str(),
+            Some("invalid_resource_invoke"),
+            "{uri} {response}"
         );
     }
 }
@@ -226,6 +281,24 @@ fn forbidden_source_needles() -> Vec<String> {
         needle(&["std", "::", "net"]),
         needle(&["tokio", "::", "net", "::", "Tcp"]),
         needle(&["tokio", "::", "net", "::", "Udp"]),
+        needle(&["libc", "::", "socket"]),
+        needle(&["libc", "::", "connect"]),
+        needle(&["libc", "::", "bind"]),
+        needle(&["libc", "::", "listen"]),
+        needle(&["libc", "::", "accept"]),
+        needle(&["libc", "::", "sendto"]),
+        needle(&["libc", "::", "recvfrom"]),
+        needle(&["libc", "::", "sendmsg"]),
+        needle(&["libc", "::", "recvmsg"]),
+        needle(&["libc", "::", "syscall"]),
+        needle(&["SYS_", "socket"]),
+        needle(&["SYS_", "connect"]),
+        needle(&["AF_", "INET"]),
+        needle(&["PF_", "INET"]),
+        needle(&["SOCK_", "STREAM"]),
+        needle(&["SOCK_", "DGRAM"]),
+        needle(&["sockaddr_", "in"]),
+        needle(&["getaddr", "info"]),
         needle(&["req", "west"]),
         needle(&["wasi", ":", "sockets"]),
         needle(&["wasi", ":", "http"]),
@@ -284,38 +357,16 @@ fn forbidden_manifest_features() -> Vec<(String, Vec<&'static str>)> {
     ]
 }
 
-fn walk_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries =
-        fs::read_dir(dir).unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()));
-    for entry in entries {
-        let entry =
-            entry.unwrap_or_else(|err| panic!("read_dir entry in {}: {err}", dir.display()));
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .unwrap_or_else(|err| panic!("file_type {}: {err}", path.display()));
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            if name == ".git" || name == "target" || name == "target-build" {
-                continue;
-            }
-            walk_rust_files(&path, out);
-        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-}
-
-fn scan_sources(paths: &[PathBuf], needles: &[String]) -> BTreeMap<String, Vec<String>> {
+fn scan_production_sources(
+    sources: &BTreeMap<String, String>,
+    needles: &[String],
+) -> BTreeMap<String, Vec<String>> {
     let mut hits = BTreeMap::new();
-    for path in paths {
-        let raw = fs::read_to_string(path)
-            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
-            .replace("\r\n", "\n");
-        let mut found = source_hits(&raw, needles);
-        allow_loopback_reqwest(path, &raw, &mut found);
+    for (file, production) in sources {
+        let mut found = production_source_hits(production, needles);
+        allow_loopback_reqwest(file, production, &mut found);
         if !found.is_empty() {
-            hits.insert(path.display().to_string(), found);
+            hits.insert(file.clone(), found);
         }
     }
     hits
@@ -360,12 +411,12 @@ fn is_approved_loopback_reqwest_site(code: &str) -> bool {
         == Some(approved_loopback_client_statement().as_str())
 }
 
-fn allow_loopback_reqwest(path: &Path, raw: &str, found: &mut Vec<String>) {
+fn allow_loopback_reqwest(file: &str, production: &str, found: &mut Vec<String>) {
     let reqwest = needle(&["req", "west"]);
-    if !path.ends_with("resource_bridge.rs") || !found.iter().any(|hit| hit == &reqwest) {
+    if file != "elastos-server/src/resource_bridge.rs" || !found.contains(&reqwest) {
         return;
     }
-    let code = code_only(&without_test_items(raw));
+    let code = code_only(production);
     if is_approved_loopback_reqwest_site(&code) {
         found.retain(|hit| hit != &reqwest);
     }
@@ -544,23 +595,37 @@ fn manifest_hits(manifest: &str) -> Vec<String> {
 #[test]
 fn no_tcp_tripwire_source_census() {
     let crates = crates_dir();
-    let mut paths = Vec::new();
-    for dir_name in ["elastos-compute/src", "elastos-component-worker/src"] {
-        let before = paths.len();
-        walk_rust_files(&crates.join(dir_name), &mut paths);
-        assert!(
-            paths.len() > before,
-            "{dir_name} must contain at least one Rust source file"
-        );
-    }
-    for name in [
+    let sources = production_sources_from(
+        &crates,
+        vec![
+            crates.join("elastos-compute/src/lib.rs"),
+            crates.join("elastos-component-worker/src/main.rs"),
+            crates.join("elastos-server/src/component.rs"),
+            crates.join("elastos-server/src/resource_bridge.rs"),
+            crates.join("elastos-server/src/provider_resource.rs"),
+        ],
+    );
+    for expected in [
+        "elastos-compute/src/lib.rs",
+        "elastos-compute/src/providers/component.rs",
+        "elastos-component-worker/src/main.rs",
+        "elastos-component-worker/src/load.rs",
         "elastos-server/src/component.rs",
         "elastos-server/src/resource_bridge.rs",
         "elastos-server/src/provider_resource.rs",
     ] {
-        paths.push(crates.join(name));
+        assert!(
+            sources.contains_key(expected),
+            "production module traversal must include {expected}"
+        );
     }
-    let hits = scan_sources(&paths, &forbidden_source_needles());
+    assert!(
+        !sources
+            .keys()
+            .any(|file| file.ends_with("no_tcp_tripwire_tests.rs")),
+        "tripwire test file must not be in the production set"
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
     assert!(
         hits.is_empty(),
         "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
@@ -581,12 +646,162 @@ fn no_tcp_tripwire_source_census() {
 }
 
 #[test]
-#[should_panic(expected = "read_dir")]
-fn walk_rust_files_panics_on_missing_directory() {
+#[should_panic(expected = "missing")]
+fn production_sources_from_panics_on_missing_root() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let missing = dir.path().join("missing-crate-src");
-    let mut paths = Vec::new();
-    walk_rust_files(&missing, &mut paths);
+    let missing = dir.path().join("missing-crate-src/lib.rs");
+    let _ = production_sources_from(dir.path(), vec![missing]);
+}
+
+/// Separate Rust files referenced only via `#[cfg(test)] mod ...;` stay out of
+/// the production scan, while production child modules are traversed and
+/// checked.
+#[test]
+fn production_sources_from_skips_test_only_child_modules_and_scans_prod_children() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "mod prod_child;\n#[cfg(test)]\nmod test_only_child;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(dir.path().join("prod_child.rs"), "pub fn ok() {}\n").expect("write prod_child.rs");
+    fs::write(
+        dir.path().join("test_only_child.rs"),
+        concat!(
+            "pub fn fixture() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "    let _ = unsafe { libc::soc",
+            "ket(libc::AF_",
+            "INET, libc::SOCK_",
+            "STREAM, 0) };\n",
+            "}\n",
+        ),
+    )
+    .expect("write test_only_child.rs");
+
+    let sources = production_sources_from(dir.path(), vec![root.clone()]);
+    assert!(sources.contains_key("lib.rs"));
+    assert!(sources.contains_key("prod_child.rs"));
+    assert!(
+        !sources.contains_key("test_only_child.rs"),
+        "test-only child module must not enter production sources: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    assert!(hits.is_empty(), "test-only fixture caused hits: {hits:?}");
+
+    fs::write(
+        dir.path().join("prod_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = unsafe { libc::soc",
+            "ket(libc::AF_",
+            "INET, libc::SOCK_",
+            "STREAM, 0) };\n",
+            "}\n",
+        ),
+    )
+    .expect("rewrite prod_child.rs");
+    let prod_sources = production_sources_from(dir.path(), vec![root]);
+    let prod_hits = scan_production_sources(&prod_sources, &forbidden_source_needles());
+    let child_hits = prod_hits
+        .get("prod_child.rs")
+        .expect("production child socket use must trip the census");
+    assert!(
+        child_hits.contains(&needle(&["libc", "::", "socket"])),
+        "expected libc socket hit, got {child_hits:?}"
+    );
+}
+
+/// Native `libc` socket primitives trip the source census while the worker's
+/// legitimate process-hardening and pipe-polling `libc` calls stay allowed.
+#[test]
+fn census_detects_native_libc_socket_primitives() {
+    let cases = [
+        (
+            concat!(
+                "fn dial() { let _ = unsafe { libc::soc",
+                "ket(libc::AF_",
+                "INET, libc::SOCK_",
+                "STREAM, 0) }; }\n",
+            ),
+            vec![
+                needle(&["libc", "::", "socket"]),
+                needle(&["AF_", "INET"]),
+                needle(&["SOCK_", "STREAM"]),
+            ],
+        ),
+        (
+            concat!(
+                "fn dial6() { let _ = unsafe { libc::soc",
+                "ket(libc::AF_",
+                "INET6, libc::SOCK_",
+                "DGRAM, 0) }; }\n",
+            ),
+            vec![
+                needle(&["libc", "::", "socket"]),
+                needle(&["AF_", "INET"]),
+                needle(&["SOCK_", "DGRAM"]),
+            ],
+        ),
+        (
+            concat!(
+                "fn conn(fd: i32, a: *const libc::sockaddr_",
+                "in) { let _ = unsafe { libc::con",
+                "nect(fd, a.cast(), 16) }; }\n",
+            ),
+            vec![
+                needle(&["sockaddr_", "in"]),
+                needle(&["libc", "::", "connect"]),
+            ],
+        ),
+        (
+            concat!(
+                "fn resolve() { let _ = unsafe { libc::getaddr",
+                "info(std::ptr::null(), std::ptr::null(), ",
+                "std::ptr::null(), std::ptr::null_mut()) }; }\n",
+            ),
+            vec![needle(&["getaddr", "info"])],
+        ),
+        (
+            concat!(
+                "fn raw_sys() { let _ = unsafe { libc::sys",
+                "call(libc::SYS_",
+                "socket, 2, 1, 0) }; }\n",
+            ),
+            vec![
+                needle(&["libc", "::", "syscall"]),
+                needle(&["SYS_", "socket"]),
+            ],
+        ),
+    ];
+    let needles = forbidden_source_needles();
+    for (snippet, expected) in cases {
+        let hits = source_hits(snippet, &needles);
+        for want in expected {
+            assert!(
+                hits.contains(&want),
+                "native socket snippet {snippet:?} must hit {want}, got {hits:?}"
+            );
+        }
+    }
+
+    let worker_legit = concat!(
+        "fn harden() {\n",
+        "    let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };\n",
+        "    let _ = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };\n",
+        "    let _ = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, libc::O_NONBLOCK) };\n",
+        "    let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };\n",
+        "    let _ = unsafe { libc::poll(&mut p, 1, 100) };\n",
+        "}\n",
+    );
+    let legit_hits = source_hits(worker_legit, &needles);
+    assert!(
+        legit_hits.is_empty(),
+        "legitimate worker libc calls must stay allowed, got {legit_hits:?}"
+    );
 }
 
 /// WIT import names live in string literals, so the scanner must keep those
@@ -791,10 +1006,9 @@ fn census_pins_one_loopback_reqwest_client() {
     );
 }
 
-fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
-    let production = without_test_items(raw);
-    let code = code_only(&production);
-    let literals = comments_keep_strings(&production);
+fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
+    let code = code_only(production);
+    let literals = comments_keep_strings(production);
     let mut found = Vec::new();
     for needle in needles {
         let haystack = if needle.starts_with("wasi:") {
@@ -807,4 +1021,9 @@ fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
         }
     }
     found
+}
+
+fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
+    let production = without_test_items(raw);
+    production_source_hits(&production, needles)
 }
