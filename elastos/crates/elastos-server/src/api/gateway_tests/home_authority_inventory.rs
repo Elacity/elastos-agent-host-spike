@@ -410,8 +410,8 @@ fn rows() -> Vec<AuthorityRow> {
             HOME_SYSTEM,
             "home_v2_frame",
             "require_home_token_context",
-            1,
-            "home-own: /api/apps/home/frame admits the signed-in caller's Home token, including a Guest, and returns that principal's frame; /api/residents/frame admits one attach shell on the managed Runtime",
+            2,
+            "home-own: /api/apps/home/frame checks the caller's Home token before reading their frame and again before replying when `after` is set. Guests read their own frames. /api/residents/frame admits one attach shell on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,

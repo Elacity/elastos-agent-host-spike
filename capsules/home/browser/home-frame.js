@@ -1,7 +1,7 @@
 // The owner's Home paints one stored document. Each block is an element.
 // Text is textContent. An image is its name, unless the caller supplies a
 // read of a grant the presenting app holds, and that read is a blob: URL.
-// Nothing here builds a script, a link, or a byte URL.
+// Media uses a Home-owned sandbox with an allow-listed data image.
 
 // What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
@@ -431,6 +431,7 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "status_badge") return paintStatusBadge(doc, block);
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "media-surface") return paintMedia(doc, block, read);
   if (kind === "tabs") return paintTabs(doc, block, read);
   if (kind === "file-picker-intent") return paintPicker(doc, block, read);
   if (kind === "modal-confirm") return paintConfirm(doc, block, read);
@@ -903,6 +904,27 @@ function paintComposer(doc, block, { root, drafts }) {
   return form;
 }
 
+const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
+const maxMediaEncoded = 16 * 1024;
+function paintMedia(doc, block, read) {
+  const alt = typeof block.alt === "string" ? block.alt : "";
+  const { mime, bytes } = block;
+  if (!read.app || !mediaTypes.has(mime) || typeof bytes !== "string"
+    || !bytes.length || bytes.length > maxMediaEncoded || bytes.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes) || /\s/.test(bytes)) {
+    const place = box(doc.createElement("p"));
+    place.textContent = alt;
+    return place;
+  }
+  const surface = box(doc.createElement("iframe"));
+  surface.title = alt || "App media";
+  surface.setAttribute("sandbox", "");
+  // Only fixed MIME strings and base64 enter this Home-owned document.
+  surface.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:">`
+    + `<img alt="" src="data:${mime};base64,${bytes}">`;
+  return surface;
+}
+
 function displayLimits() {
   let shortened = false;
   return {
@@ -1088,6 +1110,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   let busy = false;
   let again = false;
   let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+  let watch = null;
+  const watching = (app, epoch) => watch?.app === app && watch.epoch === epoch;
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
@@ -1167,6 +1191,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
     const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+    const epoch = root.dataset?.frameEpoch;
+    const after = watching(app, epoch) ? watch.revision : undefined;
     if (app !== lastApp) {
       lastApp = app;
       setStatus("");
@@ -1175,7 +1201,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     try {
       const frame = await Promise.race([
-        Promise.resolve(readFrame(controller ? controller.signal : undefined)),
+        Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
         new Promise((_, reject) => {
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
@@ -1185,20 +1211,30 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       ]);
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app || (typeof authorized === "function" && !authorized())) return;
+      if (current !== app || root.dataset?.frameEpoch !== epoch) return;
+      if (typeof authorized === "function" && !authorized()) {
+        if (after !== undefined) paintFrame(root, unavailableFrame);
+        watch = null;
+        return;
+      }
       paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.picker);
       if (retryCurrent && !retryCurrent()) setStatus("");
+      watch = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes)
+        && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
     } catch {
       failures += 1;
-      if (failures >= 2) {
+      if ((after !== undefined || failures >= 2) && root.dataset?.frameEpoch === epoch) {
         paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
       }
+      watch = null;
     } finally {
       clearDeadline(timer);
       busy = false;
       if (again && !hidden()) {
         again = false;
         tick();
+      } else if (watching(app, epoch) && options.watchMedia) {
+        scheduleDeadline(tick, 0);
       }
     }
   };

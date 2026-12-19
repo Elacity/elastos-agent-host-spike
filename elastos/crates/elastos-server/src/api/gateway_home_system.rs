@@ -1424,6 +1424,7 @@ fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
 #[derive(Deserialize)]
 pub(super) struct HomeFrameQuery {
     app: Option<String>,
+    after: Option<u64>,
 }
 
 pub(super) async fn home_v2_frame(
@@ -1445,9 +1446,18 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &app, query.after).await
     };
-    Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
+    if query.after.is_some() {
+        if let Err(err) = require_home_token_context(&state.data_dir, &headers) {
+            return home_error_response(err);
+        }
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "revision": revision, "nodes": nodes })),
+    )
+        .into_response()
 }
 
 pub(super) async fn home_v2_frame_press(
@@ -2041,17 +2051,21 @@ async fn ask_resident_frame(
     shell: &str,
     principal: &str,
     app: &str,
+    after: Option<u64>,
 ) -> FrameAnswer {
-    let Ok(response) = client
+    let request = client
         .get(format!(
             "{}/api/residents/frame",
             api_url.trim_end_matches('/')
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .query(&[("app", app), ("principal", principal)])
-        .send()
-        .await
-    else {
+        .query(&[("app", app), ("principal", principal)]);
+    let request = if let Some(after) = after {
+        request.query(&[("after", after)])
+    } else {
+        request
+    };
+    let Ok(response) = request.send().await else {
         return FrameAnswer::Other;
     };
     if response.status() == StatusCode::UNAUTHORIZED {
@@ -2073,6 +2087,7 @@ async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     app: &str,
+    after: Option<u64>,
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
         return (0, Vec::new());
@@ -2082,7 +2097,7 @@ async fn managed_frame_nodes(
     else {
         return (0, Vec::new());
     };
-    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await {
         FrameAnswer::Frame(revision, nodes) => (revision, nodes),
         FrameAnswer::Other => (0, Vec::new()),
         FrameAnswer::Unauthorized => {
@@ -2092,7 +2107,8 @@ async fn managed_frame_nodes(
             else {
                 return (0, Vec::new());
             };
-            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await
+            {
                 FrameAnswer::Frame(revision, nodes) => (revision, nodes),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
