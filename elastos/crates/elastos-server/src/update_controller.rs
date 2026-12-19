@@ -1074,6 +1074,9 @@ fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
 /// How often a controller-opened Home looks for the update journal to clear.
 const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 
+/// A browser document waits this long for archive repair, then reads once.
+const BROWSER_ARCHIVE_REPAIR_WAIT: Duration = Duration::from_secs(45);
+
 /// After the journal is gone, the updater may still be dropping its lock.
 const SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS: u32 = 200;
 
@@ -1150,6 +1153,52 @@ pub(crate) fn native_provider_refused_at_boot(data: &Path) {
     if let Some(boot) = state.boot.as_mut().filter(|boot| boot.data == data) {
         boot.native_refused = true;
     }
+}
+
+/// True while this Home is still repairing signed capsule archives.
+///
+/// The published updater freezes folders and omits their archives. Browser
+/// admission refuses that tree. Repair writes the signed folders, then the
+/// same request can read them. Callers compare the canonical data directory.
+#[cfg(unix)]
+pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    home_restart()
+        .boot
+        .as_ref()
+        .is_some_and(|boot| boot.data == data)
+}
+
+/// Block until archive repair finishes or [`BROWSER_ARCHIVE_REPAIR_WAIT`] ends.
+///
+/// System's reload is one navigation. Returning "not found" for that navigation
+/// leaves the document on screen with its modules refused. Waiting lets the
+/// navigation read the repaired release instead.
+#[cfg(unix)]
+pub(crate) async fn wait_until_signed_archive_repair_settles(data: &Path) {
+    let deadline = tokio::time::Instant::now() + BROWSER_ARCHIVE_REPAIR_WAIT;
+    while signed_archive_repair_pending(data) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
+    let data = fs::canonicalize(data).expect("test home");
+    home_restart().boot = Some(CutoverBoot {
+        data,
+        native_refused: false,
+    });
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn end_signed_archive_repair_for_test(data: &Path) {
+    let Ok(data) = fs::canonicalize(data) else {
+        return;
+    };
+    home_restart().boot.take_if(|boot| boot.data == data);
 }
 
 #[cfg(unix)]

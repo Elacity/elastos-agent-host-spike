@@ -2162,6 +2162,57 @@ async fn browser_admission_after_v2_cutover_preserves_installed_folders() {
         .is_err());
 }
 
+/// The published updater leaves signed folders and no archives. Browser admission
+/// refuses that start. After repair writes the archives, the same folder is served.
+#[tokio::test]
+async fn a_cutover_browser_request_reads_the_signed_folder_after_repair() {
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_BROWSER_ASSET";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    use crate::release_closure::RestartArchives;
+    let (home, _, served) = installed_without_archives().await;
+    let data = home.data.clone();
+    let refused = match admit_browser_capsule_folder(&data, "root").await {
+        Err(error) => error,
+        Ok(_) => panic!("missing archives refuse the browser start"),
+    };
+    assert!(
+        format!("{refused:#}").contains("cannot be verified"),
+        "{refused:#}"
+    );
+    crate::update_controller::begin_signed_archive_repair_for_test(&data);
+    let pending = data.clone();
+    let waiter = tokio::spawn(async move { admit_browser_capsule_folder(&pending, "root").await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let publish_at = data.clone();
+    transport::FILES
+        .scope(served, async move {
+            let prepared = RestartArchives::prepare(&publish_at).await.unwrap();
+            RestartArchives::publish_for_runtime(&publish_at)
+                .await
+                .unwrap();
+            drop(prepared);
+        })
+        .await;
+    crate::update_controller::end_signed_archive_repair_for_test(&data);
+    let admission = waiter.await.unwrap().expect("repaired folder is admitted");
+    let payload_path = admission.data_dir().join("capsules/root/payload.bin");
+    let payload = admission.read_asset(payload_path).await.unwrap();
+    assert_eq!(payload, b"root");
+}
+
 /// Both a pre-archive upgrade and the old crash window leave installed
 /// receipts without a root archive. Each state refuses launch by name.
 async fn installed_archive_absence_refuses_launch(crash: bool) {

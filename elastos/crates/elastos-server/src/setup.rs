@@ -7278,6 +7278,9 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
+/// A request that arrives while signed-archive repair is still writing waits
+/// for that repair, then reads the repaired folder. A Home that is not
+/// repairing is admitted immediately.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
 /// A hit checks metadata and content digests without repeating signed admission.
@@ -7289,6 +7292,10 @@ pub(crate) async fn admit_browser_capsule_folder(
     data_dir: &Path,
     app: &str,
 ) -> anyhow::Result<BrowserCapsuleAdmission> {
+    #[cfg(unix)]
+    if crate::update_controller::signed_archive_repair_pending(data_dir) {
+        crate::update_controller::wait_until_signed_archive_repair_settles(data_dir).await;
+    }
     #[cfg(unix)]
     {
         use std::sync::Arc;
