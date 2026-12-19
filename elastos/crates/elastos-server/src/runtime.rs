@@ -4812,19 +4812,20 @@ impl Runtime {
             None => (None, None),
             Some(LaunchInput::Document(uri)) => (Some(uri), None),
             Some(LaunchInput::Selector(selector)) => {
-                if principal_id.is_none()
-                    || !manifest.is_component_capsule()
-                    || manifest.agent.is_some()
-                    || manifest.bus_contract.as_deref()
-                        != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-                    || !selector.valid_for(&manifest.name)
-                {
-                    return Err(ElastosError::InvalidManifest(
-                        "invalid launch selector".into(),
-                    ));
-                }
+                let principal = principal_id
+                    .as_ref()
+                    .filter(|_| {
+                        manifest.is_component_capsule()
+                            && manifest.agent.is_none()
+                            && manifest.bus_contract.as_deref()
+                                == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+                            && selector.valid_for(&manifest.name)
+                    })
+                    .ok_or_else(|| {
+                        ElastosError::InvalidManifest("invalid launch selector".into())
+                    })?;
                 let message = serde_json::to_vec(&selector).expect("string selector");
-                (None, Some(message))
+                (None, Some((principal.principal_str(), message)))
             }
         };
         if document_uri.is_some()
@@ -5088,16 +5089,12 @@ impl Runtime {
             _single_turn = turn.lock_owned().await;
             if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
                 if let Some(handle) = info.handle.clone() {
-                    let open_fresh = if let Some(message) = selector.as_ref() {
+                    let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
                             ElastosError::Compute("missing component provider".into())
                         })?;
                         match component
-                            .deliver_launch_selector(
-                                &handle.id,
-                                launcher.principal_str(),
-                                message.clone(),
-                            )
+                            .deliver_launch_selector(&handle.id, principal, message.clone())
                             .await
                         {
                             Ok(()) => false,
@@ -5148,14 +5145,11 @@ impl Runtime {
             .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
-            } else if let (Some(message), Some(component)) = (selector, &self.component_provider) {
-                let Some(principal) = principal_id.as_ref() else {
-                    return Err(ElastosError::InvalidManifest(
-                        "invalid launch selector".into(),
-                    ));
-                };
+            } else if let (Some((principal, message)), Some(component)) =
+                (selector, &self.component_provider)
+            {
                 component
-                    .deliver_launch_selector(&handle.id, principal.principal_str(), message)
+                    .deliver_launch_selector(&handle.id, principal, message)
                     .await?;
             }
         }

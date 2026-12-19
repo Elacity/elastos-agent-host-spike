@@ -3264,6 +3264,8 @@ mod tests {
         ));
         let mut wrong_app = BTreeMap::from([("notification_id".into(), "contact:42".into())]);
         assert!(component_input("people", &mut wrong_app).is_none());
+        let mut invalid = BTreeMap::from([("did".into(), "did:key:invalid".into())]);
+        assert!(component_input("people", &mut invalid).is_none());
         let mut unknown = BTreeMap::from([("zoom".into(), "1".into())]);
         assert!(component_input("typed-docs", &mut unknown).is_none());
     }
@@ -3321,6 +3323,19 @@ mod tests {
         let origin = ("home_origin".into(), "http://localhost:61180".into());
         let plain = component_input("people", &mut BTreeMap::from([origin.clone()]));
         assert!(matches!(plain, Some(HomeLaunchInput::Document(None))));
+        launch_runtime_capsule(
+            data,
+            &folder,
+            "people",
+            &context,
+            plain.unwrap(),
+            |body| async move {
+                assert!(body.get("launch_selector").is_none());
+                Ok(GatewayRuntimeLaunchOutcome::default())
+            },
+        )
+        .await
+        .unwrap();
         for seed in [1, 2] {
             let did = crate::crypto::encode_signing_key_did(&SigningKey::from_bytes(&[seed; 32]));
             expected.push_str(&serde_json::json!({"did": did}).to_string());
@@ -3379,6 +3394,18 @@ mod tests {
                 touch capsules/people/people.component.wasm
                 printf icon > capsules/people/icons/icon-32.png
                 stage_wasm_capsule people capsules/people stage
+                mv capsules/people/icons saved-icons
+                RED= NC=
+                if error=$(stage_wasm_capsule people capsules/people missing 2>&1); then
+                    echo "staged a component without its declared icons" >&2
+                    exit 1
+                fi
+                [[ "$error" == "Error: people component icon directory missing: icons" ]]
+                [[ ! -e missing ]]
+                sed 's/,"icon":"icons"//' capsules/people/capsule.json > plain.json
+                mv plain.json capsules/people/capsule.json
+                stage_wasm_capsule people capsules/people plain
+                [[ -f plain/people.component.wasm && ! -e plain/icons ]]
             "#, "stage-test"])
             .arg(dir.path())
             .status()
@@ -3775,8 +3802,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{launched}");
         assert_eq!(launched["attach_kind"], "component");
         assert_eq!(launched["launch_status"], "launched");
-        let forwarded = seen.lock().unwrap().clone().expect("runtime launch");
+        let forwarded = seen.lock().unwrap().take().expect("runtime launch");
         assert_eq!(forwarded["launch_selector"], json!({ "did": did }));
+
+        let (status, plain) = launch(json!({ "home_origin": "http://localhost:61180" })).await;
+        assert_eq!(status, StatusCode::OK, "{plain}");
+        let forwarded = seen.lock().unwrap().take().expect("plain runtime launch");
+        assert!(forwarded.get("launch_selector").is_none());
 
         let (status, extra) = launch(json!({
             "home_origin": "http://localhost:61180",
@@ -3786,6 +3818,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
         assert_eq!(extra["error"], "invalid launch selector");
+        assert!(seen.lock().unwrap().is_none());
 
         runtime_task.abort();
     }

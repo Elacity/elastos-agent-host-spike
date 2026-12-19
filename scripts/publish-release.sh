@@ -702,6 +702,10 @@ stage_wasm_capsule() {
     fi
 
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
+        local icon_dir
+        icon_dir=$(capsule_manifest_field "$capsule_name" "icon") || return
+        [[ -z "$icon_dir" || -d "${capsule_dir}/${icon_dir}" ]] \
+            || die "${capsule_name} component icon directory missing: ${icon_dir}"
         ensure_rust_target_installed "wasm32-unknown-unknown" || return
         info "  Building ${capsule_name} Component..." >&2
         scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
