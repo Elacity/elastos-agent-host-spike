@@ -165,6 +165,7 @@ mod tests {
     rule!(long_raw_url, {}, [route(BASE, EVM, &format!("{OP:<4097}"))] => false);
     rule!(trim_url, {}, [route(BASE, EVM, &format!("{OP}/ "))] => true);
     rule!(empty_list, {"networks":[]}, [] => false);
+    rule!(top_level_networks_with_extra, {"extra":{}, "networks":[network(BASE, EVM, NEW)]}, [route(BASE, EVM, NEW)] => true);
     rule!(unknown_kind, {"networks":[network(BASE, "other", NEW)]}, [] => false);
     rule!(empty_id, {"networks":[network(" ", EVM, NEW)]}, [] => false);
     rule!(empty_rpc, {"networks":[network(BASE, EVM, "")]}, [] => false);

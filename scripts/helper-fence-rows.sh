@@ -84,6 +84,8 @@ case "$(uname -s)" in
       provider::os_entry::failure_record::tests::an_add_refusal_names_the_rule_and_its_path
       provider::os_entry::failure_record::tests::installer_failure_crosses_pipe_and_child_is_reaped
       provider::os_entry::failure_record::tests::swapped_storage_root_refuses_and_leaves_the_canary
+      provider::chain_socket::tests::www_chain_setgid_parent_starts_at_0700_and_refuses_another_owner
+      provider::os_entry::preexec_installer::tests::www_chain_install_refuses_inherited_descriptor_collisions
     )
     ;;
   *)
@@ -91,6 +93,21 @@ case "$(uname -s)" in
     exit 1
     ;;
 esac
+
+# Run each shared Chain socket test in its own process, including the fd probe.
+names+=(
+  provider::bridge::tests::www_chain_confined_child_gets_only_the_connected_fd
+  provider::chain_socket::tests::www_chain_requires_a_valid_matching_pid
+  provider::chain_socket::tests::www_chain_private_until_runtime_connects
+  provider::chain_socket::tests::www_chain_skips_foreign_peers_for_at_most_eight_accepts
+  provider::chain_socket::tests::www_chain_refuses_another_process
+  provider::chain_socket::tests::www_chain_tightens_mode_2700_to_0700
+  provider::chain_socket::tests::www_chain_names_a_path_that_is_not_a_directory
+  provider::chain_socket::tests::www_chain_names_a_socket_path_that_is_too_long
+  provider::chain_socket::tests::www_chain_refuses_a_directory_owned_by_another_user
+  provider::os_entry::tests::www_chain_refuses_standard_and_non_cloexec_descriptors
+  provider::os_entry::tests::www_chain_refused_for_other_providers_closes_the_fd
+)
 
 for name in "${names[@]}"; do
   log="${RUNNER_TEMP}/helper-fence-${name//:/_}.log"
