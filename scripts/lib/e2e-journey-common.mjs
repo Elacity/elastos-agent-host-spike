@@ -13,9 +13,10 @@ export const DESKTOP_VIEWPORT = { width: 1440, height: 900 };
 export const PHONE_VIEWPORT = { width: 390, height: 844 };
 export const RECEIPT_MAX_BYTES = 1024 * 1024;
 
-// First-run screens keep node, relay, and network off the page.
-// Marketplace copy may say an app cannot reach the internet, so that word stays.
-const BANNED_JOURNEY_TERMS = /\b(node|relay|network)\b/i;
+// First-run screens keep node, relay, and network off the page, including
+// the plurals nodes, relays, and networks. Marketplace copy may say an app
+// cannot reach the internet, so that word stays.
+const BANNED_JOURNEY_TERMS = /\b(nodes?|relays?|networks?)\b/i;
 const RAW_DID = /\bdid:key:z[1-9A-HJ-NP-Za-km-z]+/i;
 const RAW_HEX_ACCOUNT = /\b0x[0-9a-f]{40}\b/i;
 // Long z-base58 blobs look like raw identity material outside Copy ID.
@@ -41,6 +42,11 @@ const KEPT_PATH_SUFFIXES = new Set([
   "mjs", "peak", "pid", "py", "service", "sh", "sock", "stat", "status", "toml", "txt",
 ]);
 const LONG_TOKEN = /(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*[0-9])(?=[A-Za-z0-9+/=_-]*[A-Za-z])[A-Za-z0-9+/=_-]{20,}/g;
+// A receipt field is lowercase snake_case of at most 64 characters. Each
+// underscore-separated word is 1 to 15 characters, so the name cannot hold a
+// long token. A secret-named field is not this kind of name.
+const SAFE_RECEIPT_FIELD = /^[a-z][a-z0-9_]{0,63}$/;
+const SAFE_RECEIPT_PART_LIMIT = 16;
 const DIGEST_KEY = /(?:^|_)(?:sha256|sha|digest)$/i;
 const CID_KEY = /(?:^|_)cids?$/i;
 const SCREENSHOT_KEY = /(?:^|_)screenshots?$/i;
@@ -99,7 +105,7 @@ function knownRoots() {
   return cachedRoots;
 }
 
-function redactText(text) {
+function redactText(text, options = {}) {
   let value = String(text);
   value = value.replace(new RegExp(URL_USERINFO, "g"), "$1<redacted>@");
   for (const root of knownRoots()) {
@@ -114,9 +120,23 @@ function redactText(text) {
     return `${key}${sep}${q}<redacted>${q}`;
   });
   value = value.replace(/\bdid:([a-z0-9]+):[^\s'",;]+/gi, "did:$1:<redacted>");
-  LONG_TOKEN.lastIndex = 0;
-  value = value.replace(LONG_TOKEN, "<redacted>");
+  if (options.keepLongToken !== true) {
+    LONG_TOKEN.lastIndex = 0;
+    value = value.replace(LONG_TOKEN, "<redacted>");
+  }
   return value;
+}
+
+function safeReceiptField(key) {
+  if (!SAFE_RECEIPT_FIELD.test(key)) return false;
+  if (secretKeyPattern().test(key)) return false;
+  return key.split("_").every((part) => part.length > 0 && part.length < SAFE_RECEIPT_PART_LIMIT);
+}
+
+function redactObjectKey(key) {
+  // URL userinfo, paths, auth headers, secret assignments, and DIDs still
+  // scrub. Only the long-token rule yields for a safe field name.
+  return redactText(key, { keepLongToken: safeReceiptField(key) });
 }
 
 function preservedField(key, value) {
@@ -149,7 +169,7 @@ function redactValue(value, key) {
   if (value && typeof value === "object") {
     const out = {};
     for (const [child, entry] of Object.entries(value)) {
-      out[redactText(child)] = redactValue(entry, child);
+      out[redactObjectKey(child)] = redactValue(entry, child);
     }
     return out;
   }

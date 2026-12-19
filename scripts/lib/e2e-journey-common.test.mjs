@@ -22,10 +22,46 @@ function tempReceipt() {
   };
 }
 
+// A lowercase snake_case name of `total` characters whose words stay under
+// 16 characters. The second word carries a digit so the long-token rule applies.
+function snakeCaseField(total) {
+  const maxPart = 12;
+  const sizes = [];
+  let remaining = total;
+  while (remaining > 0) {
+    let size = Math.min(maxPart, remaining);
+    if (size !== remaining && remaining - size - 1 === 0) size -= 1;
+    if (size < 1) throw new Error(`cannot build a ${total}-character field`);
+    sizes.push(size);
+    remaining -= size;
+    if (remaining > 0) remaining -= 1;
+  }
+  const parts = sizes.map((size, index) => `${index === 1 ? "1" : "a"}${"b".repeat(size - 1)}`);
+  const field = parts.join("_");
+  if (field.length !== total) throw new Error(`field length ${field.length} !== ${total}`);
+  return field;
+}
+
 test("assertPlainUserSurface refuses transport jargon node, relay, and network", () => {
   for (const line of ["Connect to the relay", "Open a node", "Choose a network"]) {
     assert.throws(() => assertPlainUserSurface(line), /node|relay|network|jargon/);
   }
+});
+
+test("assertPlainUserSurface refuses plural transport jargon nodes, relays, and networks", () => {
+  for (const line of [
+    "Connect to relays",
+    "Open the nodes",
+    "Choose networks",
+    "Relays",
+    "NODES",
+    "Networks",
+  ]) {
+    assert.throws(() => assertPlainUserSurface(line), /node|relay|network|jargon/);
+  }
+  assert.doesNotThrow(() => assertPlainUserSurface("Your notes stay on this Home."));
+  assert.doesNotThrow(() => assertPlainUserSurface("This app cannot reach the internet."));
+  assert.doesNotThrow(() => assertPlainUserSurface("A networking note stays on this Home."));
 });
 
 test("assertPlainUserSurface refuses a raw did:key outside Copy ID", () => {
@@ -723,6 +759,89 @@ test("writeRedactedE2eReceipt redacts object keys that hold paths, DIDs, URL use
     assert.equal(saved.links["https://<redacted>@files.example/x"], "ok");
     assert.equal(saved["password=<redacted>"], "ok");
     assert.equal(saved["Bearer <redacted>"], "ok");
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt keeps library_photo_sha256 and e2e1_welcome_screenshots keys", () => {
+  const photo = "ab".repeat(32);
+  const desktop = "cd".repeat(32);
+  const weights = "ef".repeat(32);
+  const token = "Abcd1234efgh5678ijkl9012";
+  const shots = "e2e1_welcome_screenshots";
+  assert.equal("library_photo_sha256".length, 20);
+  assert.equal("welcome_desktop_sha256".length, 22);
+  assert.equal("kept_weights_prefix_sha256".length, 26);
+  assert.equal(shots.length, 24);
+  assert.equal("e2e1_note_for_home_1".length, 20);
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      library_photo_sha256: photo,
+      welcome_desktop_sha256: desktop,
+      kept_weights_prefix_sha256: weights,
+      [shots]: ["e2e1-welcome-desktop.png", token],
+      evidence: { library_photo_sha256: photo },
+      e2e1_note_for_home_1: "/Users/Jane Doe/Home",
+    });
+    const body = readFileSync(receipt.path, "utf8");
+    const saved = JSON.parse(body);
+    assert.equal(saved.library_photo_sha256, photo);
+    assert.equal(saved.welcome_desktop_sha256, desktop);
+    assert.equal(saved.kept_weights_prefix_sha256, weights);
+    assert.deepEqual(saved[shots], ["e2e1-welcome-desktop.png", "<redacted>"]);
+    assert.equal(saved.evidence.library_photo_sha256, photo);
+    assert.equal(saved.e2e1_note_for_home_1, "<path>");
+    assert.equal(body.includes("Jane"), false);
+    assert.equal(Object.hasOwn(saved, "<redacted>"), false);
+    assert.equal(body.includes(token), false);
+    assert.notEqual(saved.library_photo_sha256, saved.welcome_desktop_sha256);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt keeps short snake_case parts and redacts long token keys", () => {
+  const shortPart = "field_abcde12345fghij";
+  const longPart = "field_abcde12345fghijk";
+  const emptyPart = "field__abcde12345fghij";
+  const tokenKey = "Abcd1234efgh5678ijkl9012";
+  const secretKey = "session_token_sha256_extra";
+  const upperKey = "Library_Photo_SHA256";
+  const field64 = snakeCaseField(64);
+  const field65 = snakeCaseField(65);
+  assert.equal(shortPart.split("_")[1].length, 15);
+  assert.equal(longPart.split("_")[1].length, 16);
+  assert.equal(shortPart.length, 21);
+  assert.equal(longPart.length, 22);
+  assert.equal(emptyPart.split("_").some((part) => part.length === 0), true);
+  assert.equal(field64.length, 64);
+  assert.equal(field65.length, 65);
+  assert.equal(field64.split("_").every((part) => part.length > 0 && part.length < 16), true);
+  assert.equal(field65.split("_").every((part) => part.length > 0 && part.length < 16), true);
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      stage: "sign_in",
+      [shortPart]: "kept-short",
+      [field64]: "kept-64",
+      [longPart]: "dropped-long",
+      [emptyPart]: "dropped-empty",
+      [tokenKey]: "ok",
+      [upperKey]: "12".repeat(32),
+      [field65]: "dropped-65",
+      [secretKey]: "super-secret-value",
+    });
+    const body = readFileSync(receipt.path, "utf8");
+    const saved = JSON.parse(body);
+    assert.equal(saved.stage, "sign_in");
+    assert.equal(saved[shortPart], "kept-short");
+    assert.equal(saved[field64], "kept-64");
+    const leaked = [longPart, emptyPart, tokenKey, upperKey, field65, secretKey, "super-secret-value"];
+    for (const leak of leaked) {
+      assert.equal(body.includes(leak), false, leak);
+    }
   } finally {
     receipt.cleanup();
   }
