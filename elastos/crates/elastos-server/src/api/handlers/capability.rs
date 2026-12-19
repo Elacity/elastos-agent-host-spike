@@ -1034,6 +1034,67 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn capability_route_refuses_direct_tcp_addressing_before_pending() {
+        let refused = [
+            "elastos://peer/127.0.0.1:8080",
+            "elastos://peer/[::1]:443",
+            "elastos://peer/::1",
+            "elastos://carrier/2001:db8::1/echo",
+            "elastos://peer?http://127.0.0.1:8080",
+            "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+        ];
+        for resource in refused {
+            let state = test_state();
+            let error = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "message".into(),
+                    reason: "tripwire".into(),
+                }),
+            )
+            .await
+            .expect_err(resource);
+            assert_eq!(error.0, StatusCode::BAD_REQUEST, "{resource}");
+            assert_eq!(
+                error.1,
+                crate::provider_resource::DIRECT_ADDRESSING_REFUSAL,
+                "{resource}"
+            );
+            assert!(
+                state.pending_store.list_pending().await.is_empty(),
+                "{resource}"
+            );
+        }
+        for resource in [
+            "elastos://peer/list_peers",
+            "elastos://peer/invite?token=abc-123",
+        ] {
+            let state = test_state();
+            let body = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "message".into(),
+                    reason: "tripwire".into(),
+                }),
+            )
+            .await
+            .expect(resource)
+            .0;
+            assert_eq!(body.status, "pending", "{resource}");
+            assert!(body.request_id.is_some(), "{resource}");
+            assert_eq!(
+                state.pending_store.list_pending().await.len(),
+                1,
+                "{resource}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn capability_route_refuses_user_area_roots_before_pending() {
         let state = test_state();
         for area in ["Users", "UsersAI"] {

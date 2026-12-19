@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::provider_resource::{refuse_direct_tcp_addressing, DIRECT_ADDRESSING_REFUSAL};
-use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
+use crate::resource_bridge::{
+    handle_component_resource_request, handle_remote_request, BridgeContext,
+};
 use crate::start_census_tests::{code_only, without_test_items};
 
 fn crates_dir() -> PathBuf {
@@ -64,6 +66,43 @@ fn peer_invoke_line(id: u64, uri: &str) -> String {
     .to_string()
 }
 
+fn capability_line(id: u64, resource: &str) -> String {
+    serde_json::json!({
+        "id": id,
+        "request": {
+            "type": "request_capability",
+            "resource": resource,
+            "action": "message",
+            "reason": "tripwire"
+        }
+    })
+    .to_string()
+}
+
+fn direct_address_uris() -> &'static [&'static str] {
+    &[
+        "elastos://peer/127.0.0.1:8080",
+        "elastos://peer/[::1]:443",
+        "elastos://peer/::1",
+        "elastos://carrier/2001:db8::1/echo",
+        "elastos://peer?http://127.0.0.1:8080",
+        "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+    ]
+}
+
+fn assert_capability_refusal(response: &serde_json::Value, resource: &str) {
+    let message = response["response"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains(DIRECT_ADDRESSING_REFUSAL),
+        "resource {resource} must refuse direct addressing, got {response}"
+    );
+    assert_eq!(
+        response["response"]["code"].as_str(),
+        Some("direct_addressing_refused"),
+        "{resource} {response}"
+    );
+}
+
 /// Failing-first for BUS-2.2: IP literals in `elastos://peer/...` must be
 /// refused by name before any provider call.
 #[tokio::test]
@@ -86,6 +125,43 @@ async fn peer_uri_with_ip_literal_is_refused_before_provider() {
             Some("invalid_resource_invoke"),
             "{response}"
         );
+    }
+}
+
+/// Both bridge `request_capability` arms must refuse before a provider call.
+/// Deleting either guard fails the arm that lost it.
+#[tokio::test]
+async fn request_capability_on_component_bridge_refuses_direct_addressing() {
+    for resource in direct_address_uris() {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_component_resource_request(&capability_line(7, resource), bridge_context()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("component bridge hung on {resource}"))
+        .expect("bridge returns a JSON envelope");
+        assert_capability_refusal(&response, resource);
+    }
+}
+
+#[tokio::test]
+async fn request_capability_on_remote_bridge_refuses_direct_addressing() {
+    for resource in direct_address_uris() {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_remote_request(
+                &capability_line(8, resource),
+                "http://127.0.0.1:9",
+                "client-token",
+                "tripwire-capsule",
+                &[elastos_common::AuthorityBound::from("elastos://peer/*")],
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("remote bridge hung on {resource}"))
+        .expect("bridge returns a JSON envelope");
+        assert_capability_refusal(&response, resource);
     }
 }
 
@@ -244,15 +320,28 @@ fn refuse_direct_tcp_addressing_unit_cases() {
     for uri in [
         "elastos://peer/list_peers",
         "elastos://peer/gossip_join",
+        "elastos://peer/*",
+        "elastos://Peer/list_peers",
+        "elastos://peer/invite?token=abc-123",
         "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+        "elastos://carrier/DID:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
         "elastos://object/read",
+        "elastos://object/read?http://127.0.0.1:8080",
         "localhost://Local/a",
     ] {
         assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
     }
     for uri in [
         "elastos://peer/127.0.0.1:8080",
+        "elastos://Peer/127.0.0.1:8080",
         "elastos://peer/[::1]:443",
+        "elastos://peer/::1",
+        "elastos://carrier/2001:db8::1/echo",
+        "elastos://peer?http://127.0.0.1:8080",
+        "elastos://PEER?TCP://10.0.0.1:9",
+        "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+        "elastos://peer/invite?token=http://127.0.0.1:8080",
+        "elastos://peer/invite?token=127.0.0.1",
         "elastos://peer/http://example.invalid",
         "elastos://carrier/10.0.0.2:9/echo",
     ] {
