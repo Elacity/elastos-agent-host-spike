@@ -27038,7 +27038,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct BundleFetchHooks(bool);
+    struct BundleFetchHooks(fn(bool));
 
     #[async_trait::async_trait]
     impl
@@ -27053,8 +27053,7 @@ pub(crate) mod tests {
             send: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
             file_ack: bool,
         ) -> Result<()> {
-            assert!(file_ack, "bundle acknowledgement must have a deadline");
-            assert_eq!(bundle_transfer::serving("fixture"), self.0);
+            (self.0)(file_ack);
             Ok(send.shutdown().await?)
         }
         async fn invoke(
@@ -27080,10 +27079,15 @@ pub(crate) mod tests {
         }
     }
 
-    async fn bundle_fetch_reply(data_dir: &Path, cid: &str, published: bool) -> Vec<u8> {
-        let hooks = BundleFetchHooks(published);
+    pub(super) async fn bundle_fetch_reply(
+        data_dir: &Path,
+        cid: &str,
+        peer: &str,
+        check: fn(bool),
+    ) -> Vec<u8> {
+        let hooks = BundleFetchHooks(check);
         let transport = CarrierTransportObservation {
-            sending_runtime_did: "fixture".into(),
+            sending_runtime_did: peer.into(),
             did_messages: None,
         };
         let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -27140,9 +27144,16 @@ pub(crate) mod tests {
             b"PUBLISHED-SIG-U4",
         )
         .unwrap();
-        record_published_bundle(home.path(), &cid).unwrap();
+        let index = home.path().join("marketplace-published-capsules.json");
+        let listed = |id: &str| {
+            serde_json::json!({
+                "schema":"elastos.marketplace.published-capsules/v1", "bundles":[{"cid":id}]
+            })
+            .to_string()
+        };
+        std::fs::write(&index, listed(&cid)).unwrap();
 
-        let published = bundle_fetch_reply(home.path(), &cid, true).await;
+        let published = bundle_fetch_reply(home.path(), &cid, "fixture", |_| {}).await;
         let published_text = String::from_utf8_lossy(&published);
         assert!(
             !published_text.contains("unknown op"),
@@ -27169,18 +27180,30 @@ pub(crate) mod tests {
             b"other",
         )
         .unwrap();
-        let refused = bundle_fetch_reply(home.path(), &unpublished, false).await;
+        let refused = bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
-                &bundle_fetch_reply(home.path(), "invalid", false).await
+                &bundle_fetch_reply(home.path(), "invalid", "fixture", |_| {}).await
             )
             .unwrap(),
             serde_json::json!({"ok":false, "error":"invalid_cid"})
         );
-        let refused_text = String::from_utf8_lossy(&refused);
-        assert!(
-            refused_text.contains("not_published"),
-            "unpublished CID must be refused with not_published, got {refused_text}"
+        let denial = serde_json::json!({"ok":false,"error":"not_published"});
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused).unwrap(),
+            denial
+        );
+
+        // Even a stale listing cannot make an installed-only bundle public.
+        std::fs::create_dir_all(home.path().join("capsules")).unwrap();
+        std::fs::rename(published_root, home.path().join("capsules/by-cid")).unwrap();
+        std::fs::write(&index, listed(&unpublished)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await
+            )
+            .unwrap(),
+            denial
         );
     }
 }

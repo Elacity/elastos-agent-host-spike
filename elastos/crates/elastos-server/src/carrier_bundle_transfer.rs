@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::path::Path;
@@ -10,6 +10,7 @@ use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabC
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+use tokio::sync::oneshot;
 
 use super::file_transfer::IDLE_TIMEOUT;
 use crate::bundle_admission::{BUNDLE_WALK_BUDGET, MAX_SIGNATURE_FILE_BYTES};
@@ -32,7 +33,7 @@ pub(super) struct PublishedCapsuleStore {
 
 impl PublishedCapsuleStore {
     pub(super) fn load(data_dir: &Path) -> Result<Self> {
-        let file = match open_local(&data_dir.join(STORE), false) {
+        let file = match open_local(&data_dir.join(STORE), LocalOpen::Index) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self { cids: Vec::new() });
@@ -72,8 +73,11 @@ impl PublishedCapsuleStore {
         let _guard = home_mutex(&LOCKS, data_dir)
             .lock()
             .map_err(|_| anyhow::anyhow!("published capsule writer unavailable"))?;
-        let file = open_local(&data_dir.join(STORE).with_extension("json.lock"), true)
-            .context("published capsule lock is not usable")?;
+        let file = open_local(
+            &data_dir.join(STORE).with_extension("json.lock"),
+            LocalOpen::Lock,
+        )
+        .context("published capsule lock is not usable")?;
         ensure!(
             file.metadata()?.is_file(),
             "published capsule lock is not usable"
@@ -93,7 +97,25 @@ impl PublishedCapsuleStore {
     }
 }
 
-fn open_local(path: &Path, lock: bool) -> std::io::Result<File> {
+enum LocalOpen {
+    Index,
+    Lock,
+    Pinned,
+}
+
+#[cfg(any(windows, test))]
+impl LocalOpen {
+    fn share_mode(&self) -> u32 {
+        // Only index readers share DELETE so a publisher can replace the file.
+        match self {
+            Self::Index => 7,
+            Self::Lock | Self::Pinned => 3,
+        }
+    }
+}
+
+fn open_local(path: &Path, kind: LocalOpen) -> std::io::Result<File> {
+    let lock = matches!(kind, LocalOpen::Lock);
     let mut options = OpenOptions::new();
     options.read(true).write(lock).create(lock);
     #[cfg(unix)]
@@ -109,7 +131,7 @@ fn open_local(path: &Path, lock: bool) -> std::io::Result<File> {
         // Open reparse points themselves. While a directory is open, deny rename/delete.
         let file = options
             .custom_flags(0x00200000 | 0x02000000)
-            .share_mode(3)
+            .share_mode(kind.share_mode())
             .open(path)?;
         if file.metadata()?.file_attributes() & 0x400 != 0 {
             return Err(std::io::Error::other("published path is a reparse point"));
@@ -130,7 +152,7 @@ fn read_limited(file: File, limit: u64, label: &str) -> Result<Vec<u8>> {
 
 fn snapshot(data_dir: &Path, cid: &LabCid) -> Result<(CheckedBundle, Vec<u8>)> {
     let root = data_dir.join("marketplace-published");
-    let handle = open_local(&root, false).context("published folder is not usable")?;
+    let handle = open_local(&root, LocalOpen::Pinned).context("published folder is not usable")?;
     ensure!(
         handle.metadata()?.is_dir(),
         "published folder is not a directory"
@@ -147,7 +169,7 @@ fn snapshot(data_dir: &Path, cid: &LabCid) -> Result<(CheckedBundle, Vec<u8>)> {
         let meta = handle.metadata()?;
         std::path::PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()))
     };
-    let sig = open_local(&root.join(format!("{cid}.sig.json")), false)
+    let sig = open_local(&root.join(format!("{cid}.sig.json")), LocalOpen::Pinned)
         .context("published signature is not usable")?;
     let signature = read_limited(sig, MAX_SIGNATURE_FILE_BYTES, "published signature")?;
     let bundle = checked_bundle_within(&root.join(cid.to_string()), STAGING_BUDGET)
@@ -165,26 +187,55 @@ fn snapshot(data_dir: &Path, cid: &LabCid) -> Result<(CheckedBundle, Vec<u8>)> {
 
 // One transfer per authenticated sender and four checked snapshots per process.
 // The worker owns the permit even when its awaiting request is cancelled.
-static ACTIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+enum Transfer {
+    Sending,
+    Draining,
+    Waiting(oneshot::Sender<ServeSlot>),
+}
+type Pool = Mutex<BTreeMap<String, Transfer>>;
+static ACTIVE: Pool = Mutex::new(BTreeMap::new());
 #[cfg(test)]
-pub(super) fn serving(peer: &str) -> bool {
-    ACTIVE.lock().unwrap().contains(peer)
+fn serving(peer: &str) -> bool {
+    ACTIVE.lock().unwrap().contains_key(peer)
 }
 
-pub(super) struct ServeSlot(&'static Mutex<BTreeSet<String>>, String);
+pub(super) struct ServeSlot(&'static Pool, String);
 
 impl ServeSlot {
-    fn acquire(pool: &'static Mutex<BTreeSet<String>>, peer: &str) -> Option<Self> {
-        let mut active = pool.lock().ok()?;
-        (active.len() < 4 && active.insert(peer.to_owned())).then(|| Self(pool, peer.to_owned()))
+    async fn acquire(pool: &'static Pool, peer: &str) -> Option<Self> {
+        let wait = {
+            let mut active = pool.lock().ok()?;
+            let full = active.len() >= 4;
+            match active.get_mut(peer) {
+                None if !full => {
+                    active.insert(peer.to_owned(), Transfer::Sending);
+                    return Some(Self(pool, peer.to_owned()));
+                }
+                Some(state @ Transfer::Draining) => {
+                    let (tx, rx) = oneshot::channel();
+                    *state = Transfer::Waiting(tx);
+                    rx
+                }
+                _ => return None,
+            }
+        };
+        // EOF can precede the FIN acknowledgement. One successor waits up to 500 ms,
+        // outside the mutex and within the client's 30 s header deadline.
+        tokio::time::timeout(std::time::Duration::from_millis(500), wait)
+            .await
+            .ok()?
+            .ok()
     }
 }
 impl Drop for ServeSlot {
     fn drop(&mut self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.1);
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Transfer::Waiting(tx)) = active.remove(&self.1) {
+            active.insert(self.1.clone(), Transfer::Sending);
+            // A cancelled receiver drops the handed-off slot here. Unlock first.
+            drop(active);
+            let _ = tx.send(Self(self.0, self.1.clone()));
+        }
     }
 }
 
@@ -194,10 +245,20 @@ pub(super) async fn serve_published_bundle<S: AsyncWrite + Unpin>(
     peer: &str,
     request: &serde_json::Value,
 ) -> Result<Option<ServeSlot>> {
+    serve_in_pool(&ACTIVE, send, data_dir, peer, request).await
+}
+
+async fn serve_in_pool<S: AsyncWrite + Unpin>(
+    pool: &'static Pool,
+    send: &mut S,
+    data_dir: &Path,
+    peer: &str,
+    request: &serde_json::Value,
+) -> Result<Option<ServeSlot>> {
     let Ok(cid) = LabCid::from_str(request["cid"].as_str().unwrap_or("")) else {
         return refuse(send, "invalid_cid").await;
     };
-    let Some(slot) = ServeSlot::acquire(&ACTIVE, peer) else {
+    let Some(slot) = ServeSlot::acquire(pool, peer).await else {
         return refuse(send, "publisher_busy").await;
     };
     let data = data_dir.to_owned();
@@ -221,6 +282,9 @@ pub(super) async fn serve_published_bundle<S: AsyncWrite + Unpin>(
     files.push((&sig_name, &signature));
     files.sort_unstable_by_key(|(path, _)| *path);
     write_bundle(send, &cid, &files).await?;
+    pool.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(slot.1.clone(), Transfer::Draining);
     Ok(Some(slot))
 }
 
@@ -471,7 +535,10 @@ fn write_store(data_dir: &Path, store: &PublishedCapsuleStore) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
     serde_json::to_writer_pretty(&mut tmp, &body)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    tmp.persist(&path)?;
+    #[cfg(unix)]
+    crate::auth_state_files::sync_parent_directory(&path)
+        .context("published index replaced but directory sync failed")?;
     Ok(())
 }
 
@@ -827,31 +894,171 @@ mod tests {
         assert_eq!(header["files"][2]["path"], "index.html");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn publisher_refuses_a_second_transfer_until_acknowledgement() {
+        static POOL: Pool = Mutex::new(BTreeMap::new());
         let home = tempfile::tempdir().unwrap();
         let cid = slot(home.path(), "test", b"abc");
         PublishedCapsuleStore::record(home.path(), &cid).unwrap();
         let request = json!({"cid":cid.to_string()});
         let mut wire = Vec::new();
         {
-            let _pending =
-                serve_published_bundle(&mut tokio::io::sink(), home.path(), "waiting", &request)
-                    .await
-                    .unwrap();
-            serve_published_bundle(&mut wire, home.path(), "waiting", &request)
+            let _pending = serve_in_pool(
+                &POOL,
+                &mut tokio::io::sink(),
+                home.path(),
+                "waiting",
+                &request,
+            )
+            .await
+            .unwrap();
+            let start = tokio::time::Instant::now();
+            serve_in_pool(&POOL, &mut wire, home.path(), "waiting", &request)
                 .await
                 .unwrap();
+            assert_eq!(start.elapsed(), std::time::Duration::from_millis(500));
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&wire).unwrap(),
                 json!({"ok":false,"error":"publisher_busy"})
             );
         }
         wire.clear();
-        serve_published_bundle(&mut wire, home.path(), "waiting", &request)
+        serve_in_pool(&POOL, &mut wire, home.path(), "waiting", &request)
             .await
             .unwrap();
         assert!(wire.ends_with(b"abc"));
+    }
+
+    #[tokio::test]
+    async fn bundle_dispatch_holds_only_successful_transfers_through_finish() {
+        use super::super::tests::bundle_fetch_reply;
+        let home = tempfile::tempdir().unwrap();
+        let cid = slot(home.path(), "app", b"body");
+        let refused = |file_ack: bool| {
+            assert!(file_ack, "bundle acknowledgement must have a deadline");
+            assert!(!serving("ack"));
+        };
+        bundle_fetch_reply(home.path(), &cid.to_string(), "ack", refused).await;
+        PublishedCapsuleStore::record(home.path(), &cid).unwrap();
+        bundle_fetch_reply(home.path(), &cid.to_string(), "ack", |file_ack| {
+            assert!(file_ack, "bundle acknowledgement must have a deadline");
+            assert!(serving("ack"));
+        })
+        .await;
+        assert!(!serving("ack"));
+        bundle_fetch_reply(home.path(), "invalid", "ack", refused).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_bundle_waits_for_the_previous_ack() {
+        static POOL: Pool = Mutex::new(BTreeMap::new());
+        let home = tempfile::tempdir().unwrap();
+        let app = slot(home.path(), "app", b"first");
+        let provider = slot(home.path(), "provider", b"second");
+        PublishedCapsuleStore::record(home.path(), &app).unwrap();
+        PublishedCapsuleStore::record(home.path(), &provider).unwrap();
+        let mut wire = Vec::new();
+        let first = serve_in_pool(
+            &POOL,
+            &mut wire,
+            home.path(),
+            "sequential",
+            &json!({"cid":app.to_string()}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _app = receive_published_bundle(&mut wire.as_slice(), &app)
+            .await
+            .unwrap();
+        wire.clear();
+        let request = json!({"cid":provider.to_string()});
+        {
+            let next = serve_in_pool(&POOL, &mut wire, home.path(), "sequential", &request);
+            tokio::pin!(next);
+            tokio::select! {
+                biased;
+                _ = &mut next => panic!("follow-up did not wait for the first acknowledgement"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let mut third = Vec::new();
+            let start = tokio::time::Instant::now();
+            serve_in_pool(&POOL, &mut third, home.path(), "sequential", &request)
+                .await
+                .unwrap();
+            assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&third).unwrap(),
+                json!({"ok":false,"error":"publisher_busy"})
+            );
+            drop(first);
+            let second = next.await.unwrap().unwrap();
+            assert!(POOL.lock().unwrap().contains_key("sequential"));
+            drop(second);
+        }
+        let fetched = receive_published_bundle(&mut wire.as_slice(), &provider)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(fetched.path().join("bundle/index.html")).unwrap(),
+            b"second"
+        );
+        assert!(POOL.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn windows_only_index_readers_share_delete() {
+        assert_eq!(LocalOpen::Index.share_mode(), 7);
+        assert_eq!(LocalOpen::Lock.share_mode(), 3);
+        assert_eq!(LocalOpen::Pinned.share_mode(), 3);
+    }
+
+    #[test]
+    fn index_reader_survives_concurrent_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let one = slot(root, "one", b"first");
+        let two = slot(root, "two", b"second");
+        PublishedCapsuleStore::record(root, &one).unwrap();
+        let old = open_local(&root.join(STORE), LocalOpen::Index).unwrap();
+        PublishedCapsuleStore::record(root, &two).unwrap();
+        let bytes = read_limited(old, 16_384, "old index").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"schema": STORE_SCHEMA, "bundles":[{"cid":one.to_string()}]})
+        );
+        assert_eq!(
+            PublishedCapsuleStore::load(root).unwrap().cids,
+            [one.to_string(), two.to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_reports_directory_sync_failure_after_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cid = slot(root, "one", b"x");
+        let store = PublishedCapsuleStore {
+            cids: vec![cid.to_string()],
+        };
+        // Allow replacement but deny opening the directory for sync.
+        fs::set_permissions(root, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_read = File::open(root).is_ok();
+        let result = write_store(root, &store);
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        if can_read {
+            // Privileged test users can still open and sync this directory.
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "published index replaced but directory sync failed"
+            );
+        }
+        assert_eq!(PublishedCapsuleStore::load(root).unwrap().cids, store.cids);
+        PublishedCapsuleStore::record(root, &cid).unwrap();
     }
 
     #[tokio::test]
@@ -865,6 +1072,8 @@ mod tests {
         let payload = vec![42; 65537];
         let cid = slot(home.path(), "test", &payload).to_string();
         record_published_bundle(home.path(), &cid).unwrap();
+        let provider = slot(home.path(), "provider", b"provider").to_string();
+        record_published_bundle(home.path(), &provider).unwrap();
         let (sk, did) = elastos_identity::derive_did(&[71; 32]);
         let node = start_carrier_node_with_network(
             &sk,
@@ -892,9 +1101,14 @@ mod tests {
         .await
         .unwrap();
         let result = client.fetch_published_bundle_to_tempdir(&cid).await;
+        let second = client.fetch_published_bundle_to_tempdir(&provider).await;
         client.close().await;
         shutdown_test_carrier_node(node).await;
         let temp = result.unwrap();
+        assert_eq!(
+            fs::read(second.unwrap().path().join("bundle/index.html")).unwrap(),
+            b"provider"
+        );
         assert_eq!(
             fs::read(temp.path().join("bundle/index.html")).unwrap(),
             payload
@@ -905,14 +1119,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn four_distinct_senders_fill_the_publisher() {
-        static POOL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-        let held =
-            ["one", "two", "three", "four"].map(|peer| ServeSlot::acquire(&POOL, peer).unwrap());
-        assert!(ServeSlot::acquire(&POOL, "five").is_none());
+    #[tokio::test]
+    async fn four_distinct_senders_fill_the_publisher() {
+        static POOL: Pool = Mutex::new(BTreeMap::new());
+        let mut held = Vec::new();
+        for peer in ["one", "two", "three", "four"] {
+            held.push(ServeSlot::acquire(&POOL, peer).await.unwrap());
+        }
+        assert!(ServeSlot::acquire(&POOL, "five").await.is_none());
+        assert!(ServeSlot::acquire(&POOL, "one").await.is_none());
         drop(held);
-        assert!(ServeSlot::acquire(&POOL, "five").is_some());
+        assert!(ServeSlot::acquire(&POOL, "five").await.is_some());
     }
 
     #[tokio::test]
