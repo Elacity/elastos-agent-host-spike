@@ -445,10 +445,11 @@ pub struct HomeRun {
 impl HomeRun {
     pub fn write_stop(&mut self, output: &mut impl Write) -> Result<(), WireError> {
         let seq = self.stop_seq.ok_or(WireError::Field("stop"))?;
-        let next = self.next.take().ok_or(WireError::Field("ended"))?;
+        if self.next.is_none() {
+            return Err(WireError::Field("ended"));
+        }
         let stop = self.loaded.control("stop", seq);
         write_frame(output, &serde_json::to_vec(&stop)?)?;
-        self.next = Some(next);
         self.stop_seq = None;
         Ok(())
     }
@@ -497,6 +498,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+    use std::io::{self, Write};
 
     fn load() -> Value {
         json!({
@@ -728,6 +730,51 @@ mod tests {
         assert!(home.receive(&body).is_err());
         let mut fresh = ack().write_run(&mut frames, 2, &manifest).unwrap();
         assert!(fresh.receive(&body).is_err());
+    }
+
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn home_drains_ended_after_write_stop_broken_pipe() {
+        let start = || ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        let ready = reply(2, Event::GuestReady);
+        let returned = reply(3, Event::Ended(Outcome::Returned));
+
+        let mut home = start();
+        home.receive(&ready).unwrap();
+        assert!(matches!(
+            home.write_stop(&mut BrokenPipe),
+            Err(WireError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(
+            home.receive(&returned).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
+        assert!(matches!(
+            home.write_stop(&mut Vec::new()),
+            Err(WireError::Field("ended"))
+        ));
+
+        let mut before_ready = start();
+        assert!(matches!(
+            before_ready.write_stop(&mut BrokenPipe),
+            Err(WireError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(before_ready.receive(&ready).unwrap(), Event::GuestReady);
+        assert_eq!(
+            before_ready.receive(&returned).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
     }
 
     #[test]

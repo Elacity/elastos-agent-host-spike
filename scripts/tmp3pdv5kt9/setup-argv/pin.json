@@ -1,8 +1,0 @@
-{
-  "head_cid": "QmPj3GXuF6AJTXv6indqrA6mNVucrndhviFqufNbteNcST",
-  "release_cid": "QmU1HACeL6g6hNnseXuS5TSyaSQdv6WRjsA1d9iaiVUrGc",
-  "release_sha256": "64acc11588276a2dbce35ebda5d5df00c7e35e12cd65798958920d0b1b0430c8",
-  "schema": "elastos.update-hop.previous-release/v1",
-  "signer_did": "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z",
-  "version": "0.8.0-alpha.8"
-}

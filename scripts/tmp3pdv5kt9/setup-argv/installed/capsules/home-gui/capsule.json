@@ -1,1 +1,0 @@
-{"schema": "elastos.capsule/v1", "name": "home-gui", "entrypoint": "browser/index.html", "execution": "web-projection"}
