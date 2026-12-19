@@ -125,6 +125,8 @@ pub async fn request_capability(
             "Unsupported resource scheme. Allowed: elastos://, localhost://".to_string(),
         ));
     }
+    crate::provider_resource::refuse_direct_tcp_addressing(&input.resource)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     reject_localhost_user_area_root(&input.resource)
         .map_err(|message| (StatusCode::FORBIDDEN, message))?;
 
@@ -1032,6 +1034,91 @@ pub async fn get_audit_event_types(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn capability_route_refuses_direct_tcp_addressing_before_pending() {
+        let refused = [
+            "elastos://peer/127.0.0.1:8080",
+            "elastos://peer/[::1]:443",
+            "elastos://peer/::1",
+            "elastos://carrier/2001:db8::1/echo",
+            "elastos://peer?http://127.0.0.1:8080",
+            "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+            "elastos://Peer/127.0.0.1:8080",
+            "elastos://peer/list_peers#http://127.0.0.1:8080",
+            "elastos://CARRIER/127.0.0.1:8080/echo",
+            "elastos://peer/list_peers?127.0.0.1=x",
+            "elastos://peer/user@[::1]:443",
+            "elastos://carrier/user@[::1]:443/echo",
+            "elastos://peer/user@127.0.0.1",
+            "elastos://peer/127.0.0.1 ",
+            "elastos://peer/ [::1]:443",
+            "elastos://peer:8080",
+            "elastos://peer@127.0.0.1",
+            "elastos:///peer/127.0.0.1:8080",
+            "elastos://./peer/127.0.0.1:8080",
+            "elastos:////./peer/[::1]:443",
+            "elastos://./carrier/127.0.0.1:8080/echo",
+            "elastos:///./Peer/127.0.0.1:8080",
+            "elastos://./peer/http://example.invalid/x",
+            "elastos:///peer?http://127.0.0.1:8080",
+            "elastos://./peer:8080",
+            "elastos:///peer@127.0.0.1",
+        ];
+        for resource in refused {
+            let state = test_state();
+            let error = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "message".into(),
+                    reason: "tripwire".into(),
+                }),
+            )
+            .await
+            .expect_err(resource);
+            assert_eq!(error.0, StatusCode::BAD_REQUEST, "{resource}");
+            assert_eq!(
+                error.1,
+                crate::provider_resource::DIRECT_ADDRESSING_REFUSAL,
+                "{resource}"
+            );
+            assert!(
+                state.pending_store.list_pending().await.is_empty(),
+                "{resource}"
+            );
+        }
+        for resource in [
+            "elastos://peer/list_peers",
+            "elastos:///peer/list_peers",
+            "elastos://./peer/list_peers",
+            "elastos://Peer/list_peers",
+            "elastos://peer/invite?token=abc-123",
+            "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+        ] {
+            let state = test_state();
+            let body = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "message".into(),
+                    reason: "tripwire".into(),
+                }),
+            )
+            .await
+            .expect(resource)
+            .0;
+            assert_eq!(body.status, "pending", "{resource}");
+            assert!(body.request_id.is_some(), "{resource}");
+            assert_eq!(
+                state.pending_store.list_pending().await.len(),
+                1,
+                "{resource}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn capability_route_refuses_user_area_roots_before_pending() {

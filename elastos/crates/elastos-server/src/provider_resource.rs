@@ -15,6 +15,133 @@ use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
 
+/// Plain-word refusal when a peer or carrier URI names a host, port, or URL.
+pub const DIRECT_ADDRESSING_REFUSAL: &str =
+    "direct TCP/IP or URL addressing is refused; address peers by DID";
+
+/// Refuse `elastos://peer/...` and `elastos://carrier/...` URIs that name an
+/// IP literal, `host:port`, or a URL scheme before any provider lookup.
+///
+/// Leading empty and `.` path segments are skipped before reading the provider
+/// name, matching `ResourceId::normalize` so equivalent resources receive the
+/// same refusal.
+pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
+    let Some(rest) = uri.strip_prefix("elastos://") else {
+        return Ok(());
+    };
+    let Some(first_segment) = rest
+        .split('/')
+        .find(|segment| !segment.is_empty() && *segment != ".")
+    else {
+        return Ok(());
+    };
+    let scheme_end = first_segment
+        .find(is_scheme_delimiter)
+        .unwrap_or(first_segment.len());
+    let scheme = &first_segment[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("peer") && !scheme.eq_ignore_ascii_case("carrier") {
+        return Ok(());
+    }
+    if remainder_has_direct_addressing(rest) {
+        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+    }
+    Ok(())
+}
+
+fn is_scheme_delimiter(ch: char) -> bool {
+    matches!(ch, '/' | '?' | '#' | ':' | '@') || ch.is_whitespace()
+}
+
+fn is_address_delimiter(ch: char) -> bool {
+    matches!(ch, '/' | '?' | '#' | '&' | '=' | '@' | ',' | ';') || ch.is_whitespace()
+}
+
+fn remainder_has_direct_addressing(remainder: &str) -> bool {
+    if remainder.is_empty() {
+        return false;
+    }
+    let lower = remainder.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "tcp://", "udp://"] {
+        if lower.contains(scheme) {
+            return true;
+        }
+    }
+    remainder
+        .split(is_address_delimiter)
+        .any(segment_is_direct_address)
+}
+
+fn segment_is_direct_address(segment: &str) -> bool {
+    if segment.is_empty() || elastos_common::parse_did_shape(segment).is_ok() {
+        return false;
+    }
+    if looks_like_ipv6(segment) || segment.starts_with('[') {
+        return true;
+    }
+    if looks_like_ipv4_host(segment) {
+        return true;
+    }
+    looks_like_host_port(segment)
+}
+
+fn looks_like_ipv6(text: &str) -> bool {
+    let candidate = if let Some(rest) = text.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return true;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return true;
+            };
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return true;
+            }
+        }
+        addr
+    } else {
+        text
+    };
+    let candidate = candidate
+        .split_once('%')
+        .map(|(addr, _)| addr)
+        .unwrap_or(candidate);
+    let colons = candidate.bytes().filter(|byte| *byte == b':').count();
+    colons >= 2
+        && candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':' || byte == b'.')
+}
+
+fn looks_like_ipv4_host(text: &str) -> bool {
+    let host = text.split_once(':').map(|(host, _)| host).unwrap_or(text);
+    let mut parts = host.split('.');
+    let mut count = 0usize;
+    for part in parts.by_ref() {
+        count += 1;
+        if count > 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return false;
+        }
+        if part.parse::<u32>().map(|value| value > 255).unwrap_or(true) {
+            return false;
+        }
+    }
+    count == 4
+}
+
+fn looks_like_host_port(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Build the capability resource string for a provider request.
 ///
 /// First-party `elastos://` sub-providers use `elastos://<scheme>/...`.
@@ -2412,5 +2539,108 @@ mod tests {
             object_operation_action("download_owned_copy"),
             Some(Action::Write)
         );
+    }
+
+    #[test]
+    fn refuse_direct_tcp_addressing_unit_cases() {
+        for uri in [
+            "elastos://peer/list_peers",
+            "elastos://peer/gossip_join",
+            "elastos://peer/*",
+            "elastos://Peer/list_peers",
+            "elastos://CARRIER/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://peer/invite?token=abc-123",
+            "elastos://peer/listPeers",
+            "elastos://peer/list peers",
+            "elastos://peer/room: general",
+            "elastos://peer/alice@example.invalid",
+            "elastos://peer/invite?token=emoji-🎉",
+            "elastos://peer/",
+            "elastos://peer/.",
+            "elastos://peer/..",
+            "elastos:///peer/list_peers",
+            "elastos://./peer/list_peers",
+            "elastos://./carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://./object/read?http://127.0.0.1:8080",
+            "elastos:///",
+            "elastos://./.",
+            "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://carrier/DID:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://peer/did:elastos:iXyzAbc123",
+            "elastos://carrier/did:web:example.com:443/echo",
+            "elastos://peer/did:example:123",
+            "elastos://object/read",
+            "elastos://object/read?http://127.0.0.1:8080",
+            "localhost://Local/a",
+        ] {
+            assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
+        }
+        let peer_pattern = elastos_runtime::capability::ResourceId::new("elastos://peer/*");
+        for uri in [
+            "elastos:///peer/127.0.0.1:8080",
+            "elastos://./peer/127.0.0.1:8080",
+            "elastos:////./peer/[::1]:443",
+        ] {
+            assert!(
+                elastos_runtime::capability::ResourceId::new(uri).matches(&peer_pattern),
+                "capability matcher treats {uri} as a peer resource"
+            );
+        }
+        for uri in [
+            "elastos://peer/127.0.0.1:8080",
+            "elastos:///peer/127.0.0.1:8080",
+            "elastos://./peer/127.0.0.1:8080",
+            "elastos:////./peer/[::1]:443",
+            "elastos://./carrier/2001:db8::1/echo",
+            "elastos:///./Peer/127.0.0.1:8080",
+            "elastos://./CARRIER/127.0.0.1:8080/echo",
+            "elastos://./peer/http://example.invalid/x",
+            "elastos:///peer?http://127.0.0.1:8080",
+            "elastos://./peer:8080",
+            "elastos:///peer@127.0.0.1",
+            "elastos://Peer/127.0.0.1:8080",
+            "elastos://CARRIER/127.0.0.1:8080/echo",
+            "elastos://peer/did:443",
+            "elastos://peer/DID:443",
+            "elastos://peer/Did:8080",
+            "elastos://carrier/did:443/echo",
+            "elastos://peer/[::1]:443",
+            "elastos://peer/::1",
+            "elastos://peer/[::1",
+            "elastos://peer/fe80::1%lo0",
+            "elastos://peer/::ffff:127.0.0.1",
+            "elastos://carrier/2001:db8::1/echo",
+            "elastos://peer?http://127.0.0.1:8080",
+            "elastos://PEER?TCP://10.0.0.1:9",
+            "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+            "elastos://peer/list_peers#http://127.0.0.1:8080",
+            "elastos://peer/invite?token=http://127.0.0.1:8080",
+            "elastos://peer/invite?token=127.0.0.1",
+            "elastos://peer/list_peers?127.0.0.1=x",
+            "elastos://peer/./127.0.0.1",
+            "elastos://peer/../127.0.0.1:9",
+            "elastos://peer/http://example.invalid",
+            "elastos://carrier/10.0.0.2:9/echo",
+            "elastos://peer/user@[::1]:443",
+            "elastos://carrier/user@[::1]:443/echo",
+            "elastos://peer/user@127.0.0.1",
+            "elastos://peer/user:pass@127.0.0.1:8080",
+            "elastos://peer/127.0.0.1 ",
+            "elastos://peer/ [::1]:443",
+            "elastos://peer/\t127.0.0.1\n",
+            "elastos://peer/did:key:abc@127.0.0.1",
+            "elastos://peer/did:key:abc 127.0.0.1",
+            "elastos://peer:8080",
+            "elastos://peer@127.0.0.1",
+            "elastos://carrier:443/echo",
+            "elastos://peer/list_peers?peers=127.0.0.1,10.0.0.1",
+            "elastos://peer/list_peers;127.0.0.1",
+        ] {
+            assert_eq!(
+                refuse_direct_tcp_addressing(uri),
+                Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
+                "{uri}"
+            );
+        }
     }
 }

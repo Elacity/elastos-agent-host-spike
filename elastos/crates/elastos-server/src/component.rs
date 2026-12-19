@@ -1855,6 +1855,23 @@ mod tests {
         assert!(err.contains("wasi:filesystem/types@0.2.0"), "{err}");
     }
 
+    #[test]
+    fn bus_v2_refuses_wasi_sockets_and_http_imports() {
+        for name in [
+            "wasi:sockets/tcp@0.2.0",
+            "wasi:sockets/udp@0.2.0",
+            "wasi:http/outgoing-handler@0.2.0",
+        ] {
+            let err = validate_component_imports_for_contract(
+                &wat_imports(&[name]),
+                ELASTOS_BUS_V2_CONTRACT,
+            )
+            .expect_err(name);
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("not allowed"), "{err}");
+        }
+    }
+
     /// A component with custom sections named `top` at its top level, `core`
     /// in an embedded core module, and `nested` in a nested component.
     fn component_with_sections(top: &[&str], core: &[&str], nested: &[&str]) -> Vec<u8> {

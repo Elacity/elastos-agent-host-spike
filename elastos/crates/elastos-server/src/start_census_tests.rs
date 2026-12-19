@@ -918,31 +918,21 @@ fn fn_prefix(prefix: &str) -> bool {
     })
 }
 
-/// A map of every file each crate compiles for production, keyed from the
-/// crates directory, with every `#[cfg(test)]` item removed.
-pub(super) fn production_sources() -> BTreeMap<String, String> {
-    let crates = fs::canonicalize(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("the crates directory"),
-    )
-    .expect("the crates directory exists");
-    let mut queue = vec![
-        crates.join("elastos-server/src/lib.rs"),
-        crates.join("elastos-server/src/main.rs"),
-        // Count the staged Runtime composition even before the installer can select it.
-        crates.join("elastos-server/src/server_infra/managed.rs"),
-        crates.join("elastos-runtime/src/lib.rs"),
-        crates.join("elastos-vz/src/lib.rs"),
-        crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
-        crates.join("elastos-crosvm/src/lib.rs"),
-    ];
+/// Production sources reachable via `mod` and `include!` from `roots`, keyed
+/// relative to `base` (with `/` separators), with every `#[cfg(test)]` item
+/// removed before child declarations are resolved.
+pub(super) fn production_sources_from(
+    base: &Path,
+    roots: Vec<PathBuf>,
+) -> BTreeMap<String, String> {
+    let base = fs::canonicalize(base).unwrap_or_else(|_| panic!("missing {}", base.display()));
+    let mut queue = roots;
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
         let file = path
-            .strip_prefix(&crates)
-            .expect("under the crates directory")
+            .strip_prefix(&base)
+            .unwrap_or_else(|_| panic!("{} outside {}", path.display(), base.display()))
             .to_string_lossy()
             .replace('\\', "/");
         if sources.contains_key(&file) {
@@ -957,6 +947,25 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         sources.insert(file, text);
     }
     sources
+}
+
+/// A map of every file each crate compiles for production, keyed from the
+/// crates directory, with every `#[cfg(test)]` item removed.
+pub(super) fn production_sources() -> BTreeMap<String, String> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates directory");
+    let roots = vec![
+        crates.join("elastos-server/src/lib.rs"),
+        crates.join("elastos-server/src/main.rs"),
+        // Count the staged Runtime composition even before the installer can select it.
+        crates.join("elastos-server/src/server_infra/managed.rs"),
+        crates.join("elastos-runtime/src/lib.rs"),
+        crates.join("elastos-vz/src/lib.rs"),
+        crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
+        crates.join("elastos-crosvm/src/lib.rs"),
+    ];
+    production_sources_from(crates, roots)
 }
 
 /// Every module file and included file one source names.

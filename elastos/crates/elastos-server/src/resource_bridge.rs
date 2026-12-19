@@ -19,7 +19,7 @@ use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
     build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, WALLET_STATUS_RESOURCE,
+    provider_operation_action, refuse_direct_tcp_addressing, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
@@ -2660,6 +2660,7 @@ fn resource_invoke_dispatch(
             .to_string()
             .into());
     }
+    refuse_direct_tcp_addressing(uri)?;
     if is_system_only_backend_resource(uri) {
         return Err(
             "system backends are not app capabilities; use elastos://content"
@@ -4403,6 +4404,16 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                if let Err(message) = refuse_direct_tcp_addressing(resource) {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": {
+                            "type": "error",
+                            "code": "direct_addressing_refused",
+                            "message": message,
+                        },
+                    }));
+                }
                 if is_system_only_backend_resource(resource) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -5031,6 +5042,16 @@ pub async fn handle_remote_request_with_audit_dir(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
+            if let Err(message) = refuse_direct_tcp_addressing(resource) {
+                return Ok(serde_json::json!({
+                    "id": id,
+                    "response": {
+                        "type": "error",
+                        "code": "direct_addressing_refused",
+                        "message": message,
+                    }
+                }));
+            }
             // Nor is a launch name ever sent on to be put to the shell.
             if resource.starts_with(LAUNCH_NAMES) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
