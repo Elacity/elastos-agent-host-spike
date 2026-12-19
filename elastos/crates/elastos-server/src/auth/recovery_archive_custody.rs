@@ -73,6 +73,28 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     legacy_or_new(&path, true)
 }
 
+/// Open the archive key that already seals a recovery kit. Never creates one.
+pub(crate) fn load_existing_recovery_archive_key(dir: &Path) -> Result<Key> {
+    let path = recovery_archive_key_path(dir)?;
+    let _guard = lock_directory(dir, &path)?;
+    let enc = path.with_extension("key.enc");
+    if envelope_present(dir, &enc)? {
+        if object_helper_process() {
+            return read_existing_legacy(&path);
+        }
+        return HomeKeyVault::archive_key(dir);
+    }
+    read_existing_legacy(&path)
+}
+
+fn read_existing_legacy(path: &Path) -> Result<Key> {
+    ensure!(
+        observe_optional_regular_file_identity(path, PURPOSE)?.is_some(),
+        OBJECT_HELPER_RECOVERY_KEY_REFUSAL
+    );
+    legacy_or_new(path, false)
+}
+
 pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     ensure!(

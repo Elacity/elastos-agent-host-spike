@@ -7561,7 +7561,7 @@ pub(crate) fn recovery_kit_from_archive(
     if archive.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER {
         anyhow::bail!("unsupported recovery kit archive cipher");
     }
-    let archive_key = load_or_create_recovery_archive_key(data_dir)?;
+    let archive_key = recovery_archive_custody::load_existing_recovery_archive_key(data_dir)?;
     let nonce = b64_url_decode(&archive.nonce)?;
     if nonce.len() != 12 {
         anyhow::bail!("recovery kit archive nonce must be 12 bytes");

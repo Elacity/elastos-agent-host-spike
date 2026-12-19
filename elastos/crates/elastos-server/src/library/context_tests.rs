@@ -1589,6 +1589,114 @@ fn object_line_is_only_built_for_unix_or_tests() {
 }
 
 #[test]
+fn max_object_line_bytes_is_gated_for_supported_targets() {
+    let source = include_str!("../library.rs");
+    let (before, _) = source
+        .split_once("const MAX_OBJECT_LINE_BYTES:")
+        .expect("MAX_OBJECT_LINE_BYTES");
+    assert!(
+        before
+            .trim_end()
+            .ends_with("#[cfg(any(unix, windows, test))]"),
+        "MAX_OBJECT_LINE_BYTES must stay gated with its readers"
+    );
+}
+
+#[test]
+fn object_line_refuses_coordinator_ops_before_loading_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home.path().join("ElastOS/System/Auth/recovery-archive.key");
+    let before = std::fs::read(&key_path).unwrap();
+    for op in [
+        "publish",
+        "publish_progress",
+        "unpublish",
+        "repair",
+        "discard_protection",
+        "unfinished_protections",
+        "list_runtime_custody",
+        "import_runtime_custody",
+        "buy",
+        "buy_offer",
+        "download_owned_copy",
+        "open_viewer",
+        "read_viewer",
+        "close_viewer",
+    ] {
+        let request = match op {
+            "list_runtime_custody" => json!({"op":op,"principal_id":principal}),
+            "import_runtime_custody" => {
+                json!({"op":op,"principal_id":principal,"listing_uri":uri})
+            }
+            "buy" | "open_viewer" => json!({"op":op,"principal_id":principal,"mint_id":"mint"}),
+            "read_viewer" | "close_viewer" => json!({
+                "op":op,
+                "principal_id":principal,
+                "mint_id":"mint",
+                "viewer_session_handle":"handle"
+            }),
+            "download_owned_copy" => {
+                json!({"op":op,"principal_id":principal,"mint_id":"mint"})
+            }
+            "buy_offer" => json!({
+                "op":op,
+                "principal_id":principal,
+                "item":{
+                    "chain_namespace":"eip155",
+                    "network":"1",
+                    "ledger":"0xabc",
+                    "token_id":"1"
+                },
+                "asset_uri":uri,
+                "seller":"did:key:z6Mkseller",
+                "agreed":{"price":"1","pay_token":"0x0","quantity":"1"}
+            }),
+            _ => json!({"op":op,"principal_id":principal,"uri":uri}),
+        };
+        let err = object_line(home.path(), &request.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{op} was admitted"));
+        assert!(
+            err.to_string()
+                .contains("library content operation requires Runtime content coordinator"),
+            "{op}: {err}"
+        );
+        assert!(!err.to_string().contains("_runtime_object_dek"), "{op}");
+    }
+    assert_eq!(std::fs::read(&key_path).unwrap(), before);
+}
+
+#[test]
+fn object_line_does_not_create_archive_key_when_plaintext_vanishes() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home.path().join("ElastOS/System/Auth/recovery-archive.key");
+    assert!(key_path.is_file());
+    std::fs::remove_file(&key_path).unwrap();
+    let request = json!({"op":"read","principal_id":principal,"uri":uri});
+    let err = object_line(home.path(), &request.to_string())
+        .err()
+        .expect("missing archive key must refuse");
+    assert!(
+        err.to_string()
+            .contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL)
+            || err.to_string().contains("recovery"),
+        "{err}"
+    );
+    assert!(
+        !key_path.exists(),
+        "object admission must not create recovery-archive.key"
+    );
+}
+
+#[test]
 fn object_bridge_refuses_caller_keys_before_storage() {
     let home = tempfile::tempdir().unwrap();
     let principal = "person:local:ada";

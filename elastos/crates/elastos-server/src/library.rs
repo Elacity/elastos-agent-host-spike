@@ -957,6 +957,26 @@ fn object_line(
     use ObjectProviderRequest as Op;
     let mut request: Value = serde_json::from_str(line)?;
     let op = Op::deserialize(&request)?;
+    // Coordinator ops stay in Runtime. Refuse before Auth or key unwrap.
+    if matches!(
+        op,
+        Op::Publish { .. }
+            | Op::PublishProgress { .. }
+            | Op::Unpublish { .. }
+            | Op::Repair { .. }
+            | Op::DiscardProtection { .. }
+            | Op::UnfinishedProtections { .. }
+            | Op::ListRuntimeCustody { .. }
+            | Op::ImportRuntimeCustody { .. }
+            | Op::Buy { .. }
+            | Op::BuyOffer { .. }
+            | Op::DownloadOwnedCopy { .. }
+            | Op::OpenViewer { .. }
+            | Op::ReadViewer { .. }
+            | Op::CloseViewer { .. }
+    ) {
+        anyhow::bail!("library content operation requires Runtime content coordinator");
+    }
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
@@ -1055,6 +1075,7 @@ pub fn read_object_stdin(
 }
 
 // Fits a base64-encoded 100 MiB Library upload plus its authority envelope.
+#[cfg(any(unix, windows, test))]
 const MAX_OBJECT_LINE_BYTES: usize = elastos_common::MAX_WHOLE_CONTENT_BYTES;
 
 /// Read the private pipe without leaving consumed bytes in a buffered reader.
