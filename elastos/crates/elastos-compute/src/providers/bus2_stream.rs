@@ -117,6 +117,33 @@ impl ReadHold {
         self.slot.bytes.store(bytes, Ordering::Relaxed);
         ledger.held = ledger.held.saturating_sub(current - bytes);
     }
+
+    /// Moves this hold to `bytes` under the ledger lock. A smaller size
+    /// releases the spare. A larger size takes only the extra, and leaves
+    /// this hold unchanged when the provider cap cannot hold the new size.
+    /// `false` means this hold was already released, or the growth does not fit.
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        let mut ledger = self.budget.inner.lock().expect("read ledger");
+        if self.slot.released.load(Ordering::Relaxed) {
+            return false;
+        }
+        let current = self.slot.bytes.load(Ordering::Relaxed);
+        if bytes <= current {
+            self.slot.bytes.store(bytes, Ordering::Relaxed);
+            ledger.held = ledger.held.saturating_sub(current - bytes);
+            return true;
+        }
+        let extra = bytes - current;
+        let Some(next) = ledger.held.checked_add(extra) else {
+            return false;
+        };
+        if next > HOST_MAX_READ_BYTES {
+            return false;
+        }
+        ledger.held = next;
+        self.slot.bytes.store(bytes, Ordering::Relaxed);
+        true
+    }
 }
 
 impl Drop for ReadHold {
@@ -213,18 +240,38 @@ pub(crate) fn parse_read_params(params: &[u8]) -> Result<ReadParams, String> {
 }
 
 /// The read-params scan nests at most this deep.
-const JSON_DEPTH: usize = 8;
+pub(crate) const JSON_DEPTH: usize = 8;
+
+/// A provider invoke body may nest a model or object payload past the read-param
+/// cap. Thirty-two stays on one host stack frame.
+pub(crate) const PROVIDER_JSON_DEPTH: usize = 32;
+
+struct JsonScan {
+    max_depth: usize,
+    surrogate_pairs: bool,
+}
 
 /// serde_json keeps the last copy of a repeated key. This walk refuses that
 /// before the value is built. Keys are compared after string escapes.
-/// Guest JSON, bounded before any recursive walk. `read` params use this.
-fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
-    reject_duplicate_keys(bytes)
+/// Guest JSON, bounded before any recursive walk. `read` params use this:
+/// depth 8, and a UTF-16 surrogate is not a character.
+pub(crate) fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
+    reject_guest_json_with(bytes, JSON_DEPTH, false)
 }
 
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+/// `surrogate_pairs` accepts one high/low `\u` pair as one character.
+/// A lone surrogate is still refused, and the error names that cause.
+pub(crate) fn reject_guest_json_with(
+    bytes: &[u8],
+    max_depth: usize,
+    surrogate_pairs: bool,
+) -> Result<(), String> {
     let mut i = 0;
-    scan_value(bytes, &mut i, 1)?;
+    let scan = JsonScan {
+        max_depth,
+        surrogate_pairs,
+    };
+    scan_value(bytes, &mut i, 1, &scan)?;
     skip_ws(bytes, &mut i);
     if i != bytes.len() {
         return Err("document is not JSON".to_string());
@@ -238,17 +285,17 @@ fn skip_ws(bytes: &[u8], i: &mut usize) {
     }
 }
 
-fn scan_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
-    // Checked before any further call. Eight is this checker's own cap.
-    if depth > JSON_DEPTH {
-        return Err(format!("depth cap {JSON_DEPTH}"));
+fn scan_value(bytes: &[u8], i: &mut usize, depth: usize, scan: &JsonScan) -> Result<(), String> {
+    // Checked before any further call. The caller chooses the cap.
+    if depth > scan.max_depth {
+        return Err(format!("depth cap {}", scan.max_depth));
     }
     skip_ws(bytes, i);
     match bytes.get(*i).copied() {
-        Some(b'{') => scan_object(bytes, i, depth),
-        Some(b'[') => scan_array(bytes, i, depth),
+        Some(b'{') => scan_object(bytes, i, depth, scan),
+        Some(b'[') => scan_array(bytes, i, depth, scan),
         Some(b'"') => {
-            scan_string(bytes, i)?;
+            scan_string(bytes, i, scan)?;
             Ok(())
         }
         Some(b't') => scan_lit(bytes, i, b"true"),
@@ -259,7 +306,7 @@ fn scan_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
     }
 }
 
-fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+fn scan_object(bytes: &[u8], i: &mut usize, depth: usize, scan: &JsonScan) -> Result<(), String> {
     *i += 1;
     let mut keys = HashSet::new();
     loop {
@@ -275,7 +322,7 @@ fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> 
             *i += 1;
             skip_ws(bytes, i);
         }
-        let key = scan_string(bytes, i)?;
+        let key = scan_string(bytes, i, scan)?;
         if !keys.insert(key.clone()) {
             return Err(format!("duplicate key {key:?}"));
         }
@@ -284,11 +331,11 @@ fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> 
             return Err("document is not JSON".to_string());
         }
         *i += 1;
-        scan_value(bytes, i, depth + 1)?;
+        scan_value(bytes, i, depth + 1, scan)?;
     }
 }
 
-fn scan_array(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+fn scan_array(bytes: &[u8], i: &mut usize, depth: usize, scan: &JsonScan) -> Result<(), String> {
     *i += 1;
     let mut seen = false;
     loop {
@@ -303,12 +350,12 @@ fn scan_array(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
             }
             *i += 1;
         }
-        scan_value(bytes, i, depth + 1)?;
+        scan_value(bytes, i, depth + 1, scan)?;
         seen = true;
     }
 }
 
-fn scan_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
+fn scan_string(bytes: &[u8], i: &mut usize, scan: &JsonScan) -> Result<String, String> {
     if bytes.get(*i) != Some(&b'"') {
         return Err("document is not JSON".to_string());
     }
@@ -332,14 +379,7 @@ fn scan_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
                     b'n' => '\n',
                     b'r' => '\r',
                     b't' => '\t',
-                    b'u' => {
-                        let hex = bytes.get(*i..*i + 4).ok_or("document is not JSON")?;
-                        *i += 4;
-                        let text = std::str::from_utf8(hex).map_err(|_| "document is not JSON")?;
-                        let code = u32::from_str_radix(text, 16)
-                            .map_err(|_| "document is not JSON".to_string())?;
-                        char::from_u32(code).ok_or("document is not JSON")?
-                    }
+                    b'u' => decode_u_escape(bytes, i, scan.surrogate_pairs)?,
                     _ => return Err("document is not JSON".to_string()),
                 };
                 raw.extend(ch.encode_utf8(&mut [0; 4]).as_bytes());
@@ -349,6 +389,36 @@ fn scan_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
         }
     }
     Err("document is not JSON".to_string())
+}
+
+fn decode_u_escape(bytes: &[u8], i: &mut usize, surrogate_pairs: bool) -> Result<char, String> {
+    let code = read_hex4(bytes, i)?;
+    if !surrogate_pairs {
+        return char::from_u32(code).ok_or_else(|| "document is not JSON".to_string());
+    }
+    if (0xD800..=0xDBFF).contains(&code) {
+        if bytes.get(*i) != Some(&b'\\') || bytes.get(*i + 1) != Some(&b'u') {
+            return Err("a utf-16 surrogate is not a pair".to_string());
+        }
+        *i += 2;
+        let low = read_hex4(bytes, i)?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return Err("a utf-16 surrogate is not a pair".to_string());
+        }
+        let unified = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+        return char::from_u32(unified).ok_or_else(|| "document is not JSON".to_string());
+    }
+    if (0xDC00..=0xDFFF).contains(&code) {
+        return Err("a utf-16 surrogate is not a pair".to_string());
+    }
+    char::from_u32(code).ok_or_else(|| "document is not JSON".to_string())
+}
+
+fn read_hex4(bytes: &[u8], i: &mut usize) -> Result<u32, String> {
+    let hex = bytes.get(*i..*i + 4).ok_or("document is not JSON")?;
+    *i += 4;
+    let text = std::str::from_utf8(hex).map_err(|_| "document is not JSON".to_string())?;
+    u32::from_str_radix(text, 16).map_err(|_| "document is not JSON".to_string())
 }
 
 fn scan_lit(bytes: &[u8], i: &mut usize, lit: &[u8]) -> Result<(), String> {
@@ -498,6 +568,22 @@ impl<D> StreamProducer<D> for WindowRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_params_keep_depth_eight_and_refuse_a_surrogate_pair() {
+        let mut nested = br#""leaf""#.to_vec();
+        for _ in 0..8 {
+            let mut wrapped = br#"{"n":"#.to_vec();
+            wrapped.extend_from_slice(&nested);
+            wrapped.push(b'}');
+            nested = wrapped;
+        }
+        let err = reject_guest_json(&nested).expect_err("depth");
+        assert!(err.contains("depth cap 8"), "{err}");
+        let err = reject_guest_json(br#"{"a":"\uD83D\uDE00"}"#).expect_err("pair");
+        assert!(err.contains("not JSON"), "{err}");
+        assert!(reject_guest_json(br#"{"a":"ok"}"#).is_ok());
+    }
 
     #[test]
     fn the_two_hundred_fifty_seventh_one_byte_hold_is_refused() {
