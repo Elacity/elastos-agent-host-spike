@@ -35,44 +35,29 @@
   (type $run (func async (param "events" (stream $event)) (result $reply)))
   (core module $shim
     (type $invoke (func (param i32 i32) (result i32)))
-    (type $new-stream (func (result i64)))
-    (type $write (func (param i32 i32 i32) (result i32)))
-    (type $drop (func (param i32)))
     (type $done (func (param i32 i32 i32 i32)))
     (type $new-set (func (result i32)))
     (type $join (func (param i32 i32)))
-    (table (export "table") 7 funcref)
+    (table (export "table") 4 funcref)
     (func (export "invoke") (type $invoke)
       local.get 0 local.get 1 i32.const 0 call_indirect (type $invoke))
-    (func (export "new-stream") (type $new-stream)
-      i32.const 1 call_indirect (type $new-stream))
-    (func (export "write") (type $write)
-      local.get 0 local.get 1 local.get 2 i32.const 2 call_indirect (type $write))
-    (func (export "dropw") (type $drop)
-      local.get 0 i32.const 3 call_indirect (type $drop))
     (func (export "done") (type $done)
-      local.get 0 local.get 1 local.get 2 local.get 3 i32.const 4 call_indirect (type $done))
+      local.get 0 local.get 1 local.get 2 local.get 3 i32.const 1 call_indirect (type $done))
     (func (export "new-set") (type $new-set)
-      i32.const 5 call_indirect (type $new-set))
+      i32.const 2 call_indirect (type $new-set))
     (func (export "join") (type $join)
-      local.get 0 local.get 1 i32.const 6 call_indirect (type $join)))
+      local.get 0 local.get 1 i32.const 3 call_indirect (type $join)))
   (core instance $shim-i (instantiate $shim))
   (alias core export $shim-i "invoke" (core func $shim-invoke))
-  (alias core export $shim-i "new-stream" (core func $shim-new-stream))
-  (alias core export $shim-i "write" (core func $shim-write))
-  (alias core export $shim-i "dropw" (core func $shim-dropw))
   (alias core export $shim-i "done" (core func $shim-done))
   (alias core export $shim-i "new-set" (core func $shim-new-set))
   (alias core export $shim-i "join" (core func $shim-join))
   (core instance $host (export "invoke" (func $shim-invoke))
-    (export "new-stream" (func $shim-new-stream)) (export "write" (func $shim-write))
-    (export "dropw" (func $shim-dropw)) (export "done" (func $shim-done))
-    (export "new-set" (func $shim-new-set)) (export "join" (func $shim-join)))
+    (export "done" (func $shim-done))
+    (export "new-set" (func $shim-new-set))
+    (export "join" (func $shim-join)))
   (core module $guest
     (import "host" "invoke" (func $invoke (param i32 i32) (result i32)))
-    (import "host" "new-stream" (func $new-stream (result i64)))
-    (import "host" "write" (func $write (param i32 i32 i32) (result i32)))
-    (import "host" "dropw" (func $dropw (param i32)))
     (import "host" "done" (func $done (param i32 i32 i32 i32)))
     (import "host" "new-set" (func $new-set (result i32)))
     (import "host" "join" (func $join (param i32 i32)))
@@ -83,8 +68,6 @@
     (data (i32.const 224) "{\"from\":\"params\"}")
     (global $heap (mut i32) (i32.const 1024))
     (global $set (mut i32) (i32.const 0))
-    (global $writer (mut i32) (i32.const 0))
-    (global $wait (mut i32) (i32.const 0))
     (global $phase (mut i32) (i32.const 0))
     (func (export "realloc") (param i32 i32 i32 i32) (result i32)
       (local $old i32)
@@ -105,32 +88,6 @@
         i32.const 0 return
       end
       call $ret-err)
-    (func $after-write (result i32)
-      global.get $writer call $dropw
-      i32.const 2 global.set $phase
-      global.get $wait call $park)
-    (func $write-body (result i32)
-      (local $code i32)
-      global.get $writer i32.const 224 i32.const 7 call $write local.tee $code
-      i32.const -1 i32.eq
-      if
-        i32.const 1 global.set $phase
-        global.get $writer call $park
-        return
-      end
-      local.get $code i32.const 15 i32.and i32.const 1 i32.gt_u if unreachable end
-      call $after-write)
-    (func $start-write (result i32)
-      (local $code i32)
-      global.get $writer i32.const 224 i32.const 0 call $write local.tee $code
-      i32.const -1 i32.eq
-      if
-        i32.const 0 global.set $phase
-        global.get $writer call $park
-        return
-      end
-      local.get $code i32.const 15 i32.and i32.const 1 i32.gt_u if unreachable end
-      call $write-body)
     (func (export "run") (param $events i32) (result i32)
       (local $code i32)
       call $new-set global.set $set
@@ -159,37 +116,26 @@
         call $on-invoke
         return
       end
-      local.get $event i32.const 3 i32.ne if unreachable end
-      local.get $result i32.const 15 i32.and i32.const 1 i32.gt_u if unreachable end
-      global.get $phase i32.eqz
-      if call $write-body return end
-      call $after-write))
+      unreachable))
   (core instance $guest-i (instantiate $guest (with "host" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $invoke (canon lower (func $invoke-f) (memory $memory) (realloc $realloc) async))
-  (core func $new-stream (canon stream.new $body))
-  (core func $write (canon stream.write $body (memory $memory) async))
-  (core func $dropw (canon stream.drop-writable $body))
   (core func $done (canon task.return (result $reply) (memory $memory) string-encoding=utf8))
   (core func $new-set (canon waitable-set.new))
   (core func $join (canon waitable.join))
   (core module $fix
     (import "" "0" (func $invoke (param i32 i32) (result i32)))
-    (import "" "1" (func $new-stream (result i64)))
-    (import "" "2" (func $write (param i32 i32 i32) (result i32)))
-    (import "" "3" (func $dropw (param i32)))
-    (import "" "4" (func $done (param i32 i32 i32 i32)))
-    (import "" "5" (func $new-set (result i32)))
-    (import "" "6" (func $join (param i32 i32)))
-    (import "" "$imports" (table 7 funcref))
-    (elem (i32.const 0) func $invoke $new-stream $write $dropw $done $new-set $join))
+    (import "" "1" (func $done (param i32 i32 i32 i32)))
+    (import "" "2" (func $new-set (result i32)))
+    (import "" "3" (func $join (param i32 i32)))
+    (import "" "$imports" (table 4 funcref))
+    (elem (i32.const 0) func $invoke $done $new-set $join))
   (alias core export $shim-i "table" (core table $table))
   (core instance $fix-args
-    (export "0" (func $invoke)) (export "1" (func $new-stream))
-    (export "2" (func $write)) (export "3" (func $dropw))
-    (export "4" (func $done)) (export "5" (func $new-set))
-    (export "6" (func $join)) (export "$imports" (table $table)))
+    (export "0" (func $invoke)) (export "1" (func $done))
+    (export "2" (func $new-set)) (export "3" (func $join))
+    (export "$imports" (table $table)))
   (core instance $fix-i (instantiate $fix (with "" (instance $fix-args))))
   (alias core export $guest-i "run" (core func $guest-run))
   (alias core export $guest-i "callback" (core func $guest-callback))

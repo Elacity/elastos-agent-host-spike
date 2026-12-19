@@ -3319,6 +3319,9 @@ struct PendingRead {
 struct PendingInvoke {
     bridge: OpenBridge,
     grant: String,
+    /// The bridge line, the host's copy of that line, and the caller's
+    /// `params`, until the result replaces them.
+    hold: super::bus2_stream::ReadHold,
 }
 
 struct PreparedInvoke {
@@ -3596,6 +3599,16 @@ impl ComponentState {
         self.stop_requested.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire)
     }
 
+    /// A stop or cancel during present is the closed book. The bridge's own
+    /// error stays when the book is still open.
+    fn closed_book_or(&self, err: V2BusError) -> V2BusError {
+        if self.book_closed() {
+            V2BusError::Denied(BOOK_CLOSED.into())
+        } else {
+            err
+        }
+    }
+
     fn present_parts(&self, blocks: Vec<Block>) -> V2Result<(Frame, Vec<OpenBridge>)> {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
@@ -3619,7 +3632,9 @@ impl ComponentState {
 
     fn store_present(&mut self, frame: Frame, raws: &[HostAnswer], checks: usize) -> V2Result<()> {
         for raw in &raws[..checks] {
-            grant_counted(raw, false)?;
+            if let Err(err) = grant_counted(raw, false) {
+                return Err(self.closed_book_or(err));
+            }
         }
         // The guest book follows the Runtime: every answer that says
         // `use_spent` is spent here, even after an earlier refusal.
@@ -3641,7 +3656,7 @@ impl ComponentState {
             for id in &counted {
                 book.spend(id);
             }
-            return Err(err);
+            return Err(self.closed_book_or(err));
         }
         let mut book = self.grants.lock().expect("grant book");
         #[cfg(test)]
@@ -3773,9 +3788,15 @@ impl ComponentState {
                 "provider invoke is over the bridge frame".into(),
             ));
         }
+        let hold = super::bus2_stream::ReadHold::try_reserve(
+            &self.reads,
+            provider_invoke_reservation(line.len(), request.params.len()),
+        )
+        .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
         Ok(PendingInvoke {
             bridge: self.open_bridge(line),
             grant,
+            hold,
         })
     }
 
@@ -3785,7 +3806,7 @@ impl ComponentState {
         raw: HostAnswer,
     ) -> V2Result<PreparedInvoke> {
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
-        let grant = pending.grant.clone();
+        let PendingInvoke { grant, hold, .. } = pending;
         let finished = (|| {
             if self.book_closed() {
                 return Err(V2BusError::Denied(BOOK_CLOSED.into()));
@@ -3800,10 +3821,7 @@ impl ComponentState {
             }
             let bytes = serde_json::to_vec(&result)
                 .map_err(|_| V2BusError::Internal("provider result is not JSON".into()))?;
-            let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, bytes.len())
-                .ok_or_else(|| {
-                    V2BusError::Unavailable("the host read cap is already in use".into())
-                })?;
+            let hold = settle_invoke_hold(&self.reads, hold, bytes.len())?;
             let found = result
                 .get("status")
                 .and_then(|value| value.as_str())
@@ -3821,6 +3839,27 @@ impl ComponentState {
         }
         finished
     }
+}
+
+/// The open call keeps the bridge line, and the host copies that line again
+/// before it returns. `params` stays beside both for the whole call.
+fn provider_invoke_reservation(line_len: usize, params_len: usize) -> usize {
+    line_len.saturating_mul(2).saturating_add(params_len)
+}
+
+/// The parked frame hold becomes the result. A hold that was already released
+/// is replaced by a new one on `budget`.
+fn settle_invoke_hold(
+    budget: &std::sync::Arc<super::bus2_stream::ReadBudget>,
+    mut hold: super::bus2_stream::ReadHold,
+    bytes: usize,
+) -> V2Result<super::bus2_stream::ReadHold> {
+    if hold.resize(bytes) {
+        return Ok(hold);
+    }
+    drop(hold);
+    super::bus2_stream::ReadHold::try_reserve(budget, bytes)
+        .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))
 }
 
 #[cfg(test)]
@@ -4375,9 +4414,9 @@ struct InvokeBodySlot {
     too_large: bool,
 }
 
-/// Copies `incoming` into the body. One extra byte clears the buffer and
-/// sets `too_large` without growing past [`V2_INVOKE_BODY_MAX`]. `false`
-/// means the stream is dropped.
+/// Copies `incoming` when the whole chunk fits. A chunk past the room is
+/// refused before it is copied: the buffer is cleared, `too_large` is set,
+/// and the capacity stays where it was. `false` means the stream is dropped.
 fn store_invoke_body(slot: &mut InvokeBodySlot, incoming: &[u8]) -> bool {
     if slot.done || slot.too_large {
         return false;
@@ -4386,17 +4425,37 @@ fn store_invoke_body(slot: &mut InvokeBodySlot, incoming: &[u8]) -> bool {
         return true;
     }
     let room = V2_INVOKE_BODY_MAX.saturating_sub(slot.buf.len());
-    let take = incoming.len().min(room);
-    if take > 0 {
-        slot.buf.reserve_exact(take);
-        slot.buf.extend_from_slice(&incoming[..take]);
-    }
     if incoming.len() > room {
         slot.too_large = true;
         slot.buf.clear();
         return false;
     }
+    reserve_invoke_body(&mut slot.buf, incoming.len());
+    slot.buf.extend_from_slice(incoming);
     true
+}
+
+/// Grows `buf` so `extra` more bytes fit. Each step doubles. The allocator
+/// is asked only for a size at or under [`V2_INVOKE_BODY_MAX`].
+fn reserve_invoke_body(buf: &mut Vec<u8>, extra: usize) {
+    let Some(need) = buf.len().checked_add(extra) else {
+        return;
+    };
+    if need <= buf.capacity() {
+        return;
+    }
+    let mut next = buf.capacity().max(1);
+    while next < need {
+        if next > V2_INVOKE_BODY_MAX / 2 {
+            next = V2_INVOKE_BODY_MAX;
+            break;
+        }
+        next *= 2;
+    }
+    if next < need || next <= buf.len() {
+        return;
+    }
+    buf.reserve_exact(next - buf.len());
 }
 
 struct InvokeBodySink {
@@ -4481,11 +4540,11 @@ impl StreamConsumer<ComponentState> for InvokeBodySink {
 async fn drain_invoke_body(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
     mut body: StreamReader<u8>,
-) -> V2Result<serde_json::Value> {
+) -> V2Result<(serde_json::Value, super::bus2_stream::ReadHold)> {
     let hold = accessor.with(|mut access| {
         super::bus2_stream::ReadHold::try_reserve(&access.get().reads, V2_INVOKE_BODY_MAX)
     });
-    let Some(_hold) = hold else {
+    let Some(mut hold) = hold else {
         let _ = accessor.with(|mut access| body.close(&mut access));
         return Err(V2BusError::Unavailable(
             "the host read cap is already in use".into(),
@@ -4521,7 +4580,9 @@ async fn drain_invoke_body(
     if too_large {
         return Err(V2BusError::Invalid("invoke body is over the cap".into()));
     }
-    invoke_body_object(&bytes)
+    hold.shrink(bytes.len());
+    let value = invoke_body_object(&bytes)?;
+    Ok((value, hold))
 }
 
 type ProviderInvokeOut = (
@@ -4548,12 +4609,30 @@ async fn invoke_provider(
         }
         return Err(err);
     }
-    let value = match body {
-        Some(body) => drain_invoke_body(accessor, body).await?,
-        None => invoke_body_object(&request.params)?,
+    let pending = match body {
+        Some(body) => {
+            let (value, body_hold) = drain_invoke_body(accessor, body).await?;
+            let pending =
+                accessor.with(|mut access| access.get().begin_provider_invoke(&request, value))?;
+            drop(body_hold);
+            pending
+        }
+        None => accessor.with(|mut access| {
+            if request.params.len() > V2_INVOKE_BODY_MAX {
+                return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+            }
+            let state = access.get();
+            let params_hold =
+                super::bus2_stream::ReadHold::try_reserve(&state.reads, request.params.len())
+                    .ok_or_else(|| {
+                        V2BusError::Unavailable("the host read cap is already in use".into())
+                    })?;
+            let value = invoke_body_object(&request.params)?;
+            let pending = state.begin_provider_invoke(&request, value)?;
+            drop(params_hold);
+            Ok(pending)
+        })?,
     };
-    let pending =
-        accessor.with(|mut access| access.get().begin_provider_invoke(&request, value))?;
     let grant_id = pending.grant.clone();
     let deadline = provider_host_deadline(&request.resource, &request.operation);
     let raw = await_v2_bridge(&pending.bridge, deadline).await;
@@ -8381,6 +8460,44 @@ mod tests {
         assert!(format!("{err:?}").contains("over the cap"), "{err:?}");
     }
 
+    /// One chunk past the room must not be copied in and then thrown away.
+    /// The bytes that fit stay at the capacity they already had.
+    #[test]
+    fn an_oversize_invoke_chunk_is_refused_before_the_body_grows() {
+        let mut slot = InvokeBodySlot::default();
+        let first = vec![b'a'; V2_INVOKE_BODY_MAX - 32];
+        assert!(store_invoke_body(&mut slot, &first));
+        let before = slot.buf.capacity();
+        assert!(before <= V2_INVOKE_BODY_MAX);
+        let extra = vec![b'b'; 64];
+        assert!(!store_invoke_body(&mut slot, &extra));
+        assert!(slot.too_large);
+        assert!(slot.buf.is_empty());
+        assert_eq!(
+            slot.buf.capacity(),
+            before,
+            "an oversize chunk grew the body from {before} to {}",
+            slot.buf.capacity()
+        );
+    }
+
+    /// One-byte writes double the buffer instead of copying the whole body
+    /// on every chunk. The cap still stops the growth.
+    #[test]
+    fn tiny_invoke_chunks_grow_the_body_by_doubling() {
+        let mut slot = InvokeBodySlot::default();
+        assert!(store_invoke_body(&mut slot, b"a"));
+        assert!(store_invoke_body(&mut slot, b"b"));
+        assert!(store_invoke_body(&mut slot, b"c"));
+        assert_eq!(slot.buf, b"abc");
+        assert!(
+            slot.buf.capacity() >= 4,
+            "three one-byte chunks left capacity {}",
+            slot.buf.capacity()
+        );
+        assert!(slot.buf.capacity() <= V2_INVOKE_BODY_MAX);
+    }
+
     fn nested_object(levels: usize) -> Vec<u8> {
         let mut value = serde_json::Value::String("leaf".into());
         for _ in 0..levels {
@@ -8487,6 +8604,90 @@ mod tests {
         assert!(line.contains("\"operation\":\"write\""), "{line}");
     }
 
+    #[test]
+    fn the_params_guest_has_no_stream_writer() {
+        let source = include_str!("../../../../tests/fixtures/components/v2-provider-params.wat");
+        assert!(
+            !source.contains("stream.write"),
+            "the params guest still lowers a stream writer"
+        );
+        assert!(!source.contains("stream.new"));
+        assert!(!source.contains("drop-writable"));
+        assert!(!source.contains("$write-body"));
+    }
+
+    async fn assert_parked_invoke_holds_its_frame(
+        bytes: Vec<u8>,
+        params_len: usize,
+        body_mark: &str,
+    ) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |line, _capsule, _principal| {
+            let seen = seen.clone();
+            let entered = entered.clone();
+            let gate = gate.clone();
+            let line = line.to_string();
+            Box::pin(async move {
+                seen.lock().expect("lines").push(line);
+                entered.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), gate.notified()).await;
+                Ok(provider_invoke_ok())
+            })
+        }));
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let reached = tokio::time::timeout(Duration::from_secs(2), parked.notified()).await;
+        assert!(reached.is_ok(), "the invoke must reach the bridge");
+        let stored = lines.lock().expect("lines").clone();
+        let line = stored.last().expect("one bridge line");
+        assert!(line.contains(body_mark), "{line}");
+        let charged = line.len().saturating_mul(2).saturating_add(params_len);
+        let budget = &provider.read_budget;
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        let over = crate::providers::bus2_stream::ReadHold::try_reserve(budget, host - charged + 1);
+        let over_refused = over.is_none();
+        drop(over);
+        let exact = crate::providers::bus2_stream::ReadHold::try_reserve(budget, host - charged);
+        let exact_held = exact.is_some();
+        drop(exact);
+        release.notify_one();
+        assert!(
+            over_refused,
+            "a parked invoke of {charged} bytes left the read budget open"
+        );
+        assert!(
+            exact_held,
+            "a parked invoke held more than its frame of {charged} bytes"
+        );
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_params_invoke_keeps_its_read_hold_until_the_bridge_returns() {
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-provider-params.wat"
+        ))
+        .expect("params guest");
+        // `{"from":"params"}` is 17 bytes and stays live for the whole call.
+        assert_parked_invoke_holds_its_frame(bytes, 17, "\"from\":\"params\"").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_body_invoke_keeps_its_read_hold_until_the_bridge_returns() {
+        let bytes = provider_invoke_guest("elastos://object/stat", "write");
+        assert_parked_invoke_holds_its_frame(bytes, 0, "\"n\":1").await;
+    }
+
     fn resource_result(result: serde_json::Value) -> String {
         serde_json::json!({
             "id": 1,
@@ -8583,6 +8784,7 @@ mod tests {
                 wake: None,
             },
             grant: grant.into(),
+            hold: crate::providers::bus2_stream::ReadHold::empty(),
         }
     }
 
@@ -8614,6 +8816,77 @@ mod tests {
             Err(err) => assert!(format!("{err:?}").contains("closed")),
             Ok(_) => panic!("grant stayed open"),
         }
+    }
+
+    fn invoke_frame_charge(line_len: usize, params_len: usize) -> usize {
+        line_len.saturating_mul(2).saturating_add(params_len)
+    }
+
+    fn read_room(budget: &Arc<crate::providers::bus2_stream::ReadBudget>, bytes: usize) -> bool {
+        crate::providers::bus2_stream::ReadHold::try_reserve(budget, bytes).is_some()
+    }
+
+    #[test]
+    fn a_provider_invoke_frame_stays_on_the_read_budget_until_the_result_replaces_it() {
+        let (mut state, mut request) = granted_invoke("elastos://object/stat");
+        request.params = object_of_len(4096);
+        let value = invoke_body_object(&request.params).expect("params object");
+        let pending = state
+            .begin_provider_invoke(&request, value)
+            .expect("the frame fits");
+        let charged = invoke_frame_charge(pending.bridge.line.len(), request.params.len());
+        assert!(charged >= pending.bridge.line.len());
+        assert!(charged >= request.params.len());
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        let budget = state.reads.clone();
+        assert!(
+            !read_room(&budget, host - charged + 1),
+            "the parked frame of {charged} bytes was not on the read budget"
+        );
+        assert!(
+            read_room(&budget, host - charged),
+            "the parked frame held more than {charged} bytes"
+        );
+        let prepared = state
+            .finish_provider_invoke(pending, Ok(provider_invoke_ok()))
+            .expect("the result replaces the frame");
+        let result_len = prepared.bytes.len();
+        assert!(
+            charged > result_len,
+            "the frame must be larger than the result"
+        );
+        assert!(
+            read_room(&budget, host - result_len),
+            "the frame hold was not replaced by the {result_len}-byte result"
+        );
+        assert!(!read_room(&budget, host - result_len + 1));
+        drop(prepared);
+        assert!(read_room(&budget, host));
+    }
+
+    #[test]
+    fn finish_provider_invoke_replaces_the_frame_hold_when_the_result_is_larger() {
+        let (mut state, mut request) = granted_invoke("elastos://object/stat");
+        // The frame reservation is about 4 MiB. A 13 MiB result does not fit
+        // beside it, and it does fit once the frame hold moves onto the result.
+        request.params = vec![b'p'; 4 * 1024 * 1024];
+        let pending = state
+            .begin_provider_invoke(&request, serde_json::json!({}))
+            .expect("a small body still reserves the params");
+        let blob = "x".repeat(13 * 1024 * 1024);
+        let raw = resource_result(serde_json::json!({"status": "ok", "blob": blob}));
+        let prepared = state
+            .finish_provider_invoke(pending, Ok(raw))
+            .expect("the result replaces the frame hold");
+        let result_len = prepared.bytes.len();
+        assert!(result_len > 13 * 1024 * 1024, "{result_len}");
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        assert!(result_len <= host);
+        assert!(
+            read_room(&state.reads, host - result_len),
+            "the result hold is not {result_len} bytes"
+        );
+        assert!(!read_room(&state.reads, host - result_len + 1));
     }
 
     #[tokio::test]
@@ -9759,6 +10032,110 @@ mod tests {
         assert_eq!(answered.len(), 1, "the list stops at the first refusal");
         assert_eq!(spends(&lines, "g5"), 0);
         assert!(held(&state, "g5"));
+    }
+
+    fn counted_grant_ok() -> String {
+        serde_json::json!({
+            "id": 1,
+            "response": {
+                "type": "resource_result",
+                "result": {"status": "ok"},
+                "use_spent": true
+            }
+        })
+        .to_string()
+    }
+
+    fn one_image_grant(state: &mut ComponentState, id: &str) -> String {
+        let pending = one_read_grant(state);
+        let grant = state
+            .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
+            .expect("image grant")
+            .id;
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes(&grant, b"\x89PNG\r\n\x1a\n");
+        grant
+    }
+
+    fn image_doc(ids: &[&str]) -> String {
+        let nodes: Vec<_> = ids
+            .iter()
+            .map(|id| format!(r#"{{"image":{{"grant":"{id}"}}}}"#))
+            .collect();
+        format!(r#"{{"frame":[{}]}}"#, nodes.join(","))
+    }
+
+    /// A stop while `ui::present` is checking an image grant is the closed
+    /// book. The same stop after a counted use still records that use.
+    /// A bridge error while the book is open stays that error.
+    #[test]
+    fn a_stop_during_an_image_grant_check_returns_the_closed_book() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let flag = state.stop_requested.clone();
+        let grant = one_image_grant(&mut state, "pic");
+        state.hostcall = Some(Arc::new(move |_line, _, _| {
+            flag.store(true, Ordering::Release);
+            Err("stopped".into())
+        }));
+        let err = state
+            .present_document(typed_doc(&image_doc(&[&grant])))
+            .expect_err("a stop during the image check denies present");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == BOOK_CLOSED),
+            "{err:?}"
+        );
+        assert!(state.frames.lock().expect("frames").is_empty());
+        assert!(
+            !state.grants.lock().expect("grant book").blocks_read(&grant),
+            "the check never counted the grant"
+        );
+
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let flag = state.stop_requested.clone();
+        let first = one_image_grant(&mut state, "pic1");
+        let second = one_image_grant(&mut state, "pic2");
+        let stop_at = second.clone();
+        state.hostcall = Some(Arc::new(move |line, _, _| {
+            let value: serde_json::Value =
+                serde_json::from_str(line).map_err(|err| err.to_string())?;
+            let spend = value["request"]["body"]["use_grant"].as_bool() == Some(true);
+            let token = value["request"]["token"].as_str().unwrap_or("");
+            if spend && token == stop_at {
+                flag.store(true, Ordering::Release);
+                return Err("stopped".into());
+            }
+            Ok(counted_grant_ok())
+        }));
+        let err = state
+            .present_document(typed_doc(&image_doc(&[&first, &second])))
+            .expect_err("a stop during the count denies present");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == BOOK_CLOSED),
+            "{err:?}"
+        );
+        assert!(state.frames.lock().expect("frames").is_empty());
+        let book = state.grants.lock().expect("grant book");
+        assert!(
+            book.blocks_read(&first),
+            "the use the runtime counted is spent"
+        );
+        assert!(!book.blocks_read(&second), "the stopped count is not spent");
+        drop(book);
+
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let grant = one_image_grant(&mut state, "pic");
+        state.hostcall = Some(Arc::new(|_line, _, _| Err("bridge down".into())));
+        let err = state
+            .present_document(typed_doc(&image_doc(&[&grant])))
+            .expect_err("an open book keeps the bridge error");
+        assert!(
+            matches!(err, V2BusError::Internal(ref message) if message == "bridge down"),
+            "{err:?}"
+        );
+        assert!(state.frames.lock().expect("frames").is_empty());
     }
 
     #[test]

@@ -117,6 +117,33 @@ impl ReadHold {
         self.slot.bytes.store(bytes, Ordering::Relaxed);
         ledger.held = ledger.held.saturating_sub(current - bytes);
     }
+
+    /// Moves this hold to `bytes` under the ledger lock. A smaller size
+    /// releases the spare. A larger size takes only the extra, and leaves
+    /// this hold unchanged when the provider cap cannot hold the new size.
+    /// `false` means this hold was already released, or the growth does not fit.
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        let mut ledger = self.budget.inner.lock().expect("read ledger");
+        if self.slot.released.load(Ordering::Relaxed) {
+            return false;
+        }
+        let current = self.slot.bytes.load(Ordering::Relaxed);
+        if bytes <= current {
+            self.slot.bytes.store(bytes, Ordering::Relaxed);
+            ledger.held = ledger.held.saturating_sub(current - bytes);
+            return true;
+        }
+        let extra = bytes - current;
+        let Some(next) = ledger.held.checked_add(extra) else {
+            return false;
+        };
+        if next > HOST_MAX_READ_BYTES {
+            return false;
+        }
+        ledger.held = next;
+        self.slot.bytes.store(bytes, Ordering::Relaxed);
+        true
+    }
 }
 
 impl Drop for ReadHold {
