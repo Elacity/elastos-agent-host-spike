@@ -291,16 +291,22 @@ fn open_epoch_directory(dir: &Path) -> std::io::Result<fs::File> {
         .open(dir)
 }
 
-/// Create or replace `epoch.tmp` without following a symlink or blocking on a fifo.
-fn open_epoch_temp(path: &Path) -> std::io::Result<fs::File> {
+/// Open options for `epoch.tmp`: private mode `0o600`, no symlink follow, non-blocking.
+fn epoch_temp_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    options
+}
+
+/// Create or replace `epoch.tmp` without following a symlink or blocking on a fifo.
+fn open_epoch_temp(path: &Path) -> std::io::Result<fs::File> {
+    let file = epoch_temp_options().open(path)?;
     #[cfg(unix)]
     tighten_epoch_temp(&file)?;
     Ok(file)
@@ -668,6 +674,20 @@ mod tests {
         );
         assert_eq!(store.current_epoch(), 0);
         assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_temp_options_creates_file_mode_0600_before_tighten() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("epoch.tmp");
+        let _umask = RestoreUmask::group_read();
+        let _file = epoch_temp_options().open(&tmp).unwrap();
+        assert_eq!(
+            file_mode(&tmp),
+            0o600,
+            "a new epoch.tmp must be created mode 0600 without waiting for fchmod"
+        );
     }
 
     #[cfg(unix)]

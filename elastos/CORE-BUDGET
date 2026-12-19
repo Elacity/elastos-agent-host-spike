@@ -326,4 +326,6 @@
 # +46: SEC-AUD-U1 review. State opens use O_NONBLOCK, a reused epoch.tmp is
 # mode 0600, and the directory is opened before the epoch rename.
 # Measured 18328 -> 18374 with python3 scripts/core-size.py, 18 Dec 2026.
-18374
+# -10: SEC-AUD-U1 r3/r4 adjustment. Cleanup in 1add16dbc measured 18360; r4
+# restores create-time mode(0o600) via epoch_temp_options (+4 -> 18364).
+18364
