@@ -289,14 +289,14 @@ pub(super) fn helper_program(
          rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group set_tid_address \
          getcwd getrandom getpid geteuid fcntl poll ppoll unlink unlinkat clock_gettime nanosleep \
          clock_nanosleep gettid sched_yield set_robust_list statx readlinkat writev readv lseek prctl \
-         arch_prctl rseq getdents64 pread64 pwrite64 pipe2 sendmmsg brk stat lstat \
+         arch_prctl rseq getdents64 pread64 pwrite64 pipe2 brk stat lstat \
          bind listen accept accept4 connect uname sysinfo faccessat openat2 flock \
          epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 prlimit64 socketpair \
          mkdir mkdirat rename renameat fsync ftruncate dup2",
     );
     let outbound = network == super::helper_plan::NetworkPolicy::Outbound;
     if outbound {
-        names.push_str(" sendto recvfrom recvmsg setsockopt getsockopt shutdown");
+        names.push_str(" sendto sendmmsg recvfrom recvmsg setsockopt getsockopt shutdown");
         // TcpStream::connect_timeout toggles nonblocking mode. Check both
         // words of the ioctl request (arg 1) against Linux FIONBIO.
         code.extend([
@@ -669,6 +669,18 @@ mod tests {
                     assert_eq!(check("socket", domain), if policy == Outbound { ALLOW } else { DENY });
                 }
                 assert_eq!(check("socket", 17), DENY);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_limits_sendmmsg_to_outbound() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit, sendmmsg) in [(AuditArch::X86_64, 0xc000_003e, 307), (AuditArch::Aarch64, 0xc000_00b7, 269)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let expected = if policy == Outbound { ALLOW } else { DENY };
+                assert_eq!(interpret(&code, sendmmsg, [0; 6], audit), expected, "{arch:?} {policy:?}");
             }
         }
     }

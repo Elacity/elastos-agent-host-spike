@@ -474,11 +474,16 @@ impl CheckedExecutable {
             .map_err(|_| "provider executable verification worker failed".to_string())?
     }
 
-    pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
-        pause_verification(&self.path);
+    pub(super) fn check_admission(&self) -> Result<(), String> {
         if let Some(reason) = &self.refusal {
             return Err(reason.clone());
         }
+        Ok(())
+    }
+
+    pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
+        pause_verification(&self.path);
+        self.check_admission()?;
         let before = std::fs::symlink_metadata(&self.path)
             .map_err(|e| format!("provider executable cannot be inspected: {e}"))?;
         if before.file_type().is_symlink() {

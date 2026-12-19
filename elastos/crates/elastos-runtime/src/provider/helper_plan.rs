@@ -192,6 +192,7 @@ fn null_fd() -> Result<OwnedFd, String> {
     )
 ))]
 fn admit_plan(plan: &HelperPlan, executable: &CheckedExecutable) -> Result<AdmittedHelper, String> {
+    executable.check_admission()?;
     plan.admit(
         executable
             .home_data_dir()
@@ -509,9 +510,25 @@ fn inspect_socket_path(path: &Path) -> Result<(), String> {
     )
 ))]
 impl AdmittedHelper {
+    fn reopen_grant(grant: &HeldGrant) -> Result<OwnedFd, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(grant.path.as_os_str().as_bytes())
+            .map_err(|_| "helper start refused: path contains NUL".to_string())?;
+        let flags = if grant.is_dir {
+            super::root_pin::DIRECTORY_OPEN_FLAGS
+        } else {
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+        };
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("helper start refused: granted path changed".into());
+        }
+        super::landlock_plan::owned_fd_above_stdio(fd)
+            .map_err(|_| "helper start refused: granted path changed".to_string())
+    }
+
     pub(super) fn confirm_pins(&self) -> Result<(), String> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
         for grant in &self.grants {
             let mut held = std::mem::MaybeUninit::<libc::stat>::uninit();
             if unsafe { libc::fstat(grant.hold.as_raw_fd(), held.as_mut_ptr()) } < 0 {
@@ -525,18 +542,7 @@ impl AdmittedHelper {
             if held_dev != grant.dev || held.st_ino != grant.ino {
                 return Err("helper start refused: granted path changed".into());
             }
-            let c_path = std::ffi::CString::new(grant.path.as_os_str().as_bytes())
-                .map_err(|_| "helper start refused: path contains NUL".to_string())?;
-            let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-            if grant.is_dir {
-                flags |= libc::O_DIRECTORY;
-            }
-            let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
-            if fd < 0 {
-                return Err("helper start refused: granted path changed".into());
-            }
-            let reopened = super::landlock_plan::owned_fd_above_stdio(fd)
-                .map_err(|_| "helper start refused: granted path changed".to_string())?;
+            let reopened = Self::reopen_grant(grant)?;
             let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
             if unsafe { libc::fstat(reopened.as_raw_fd(), info.as_mut_ptr()) } < 0 {
                 return Err(std::io::Error::last_os_error().to_string());
@@ -1062,6 +1068,25 @@ int main(void) {
     }
 
     #[test]
+    fn helper_start_preserves_signed_release_refusal() {
+        let home = owned_temp();
+        let path = home.path().join("browser-local-exit");
+        let reason = "provider signed release admission refused: signed release receipt is missing";
+        let refused = CheckedExecutable::refused(&path, reason.into());
+        let plan = empty_plan();
+        assert_eq!(start(&plan, &refused).err().as_deref(), Some(reason));
+        assert_eq!(refused.verify_at_spawn().err().as_deref(), Some(reason));
+
+        let pinned =
+            CheckedExecutable::pinned(&path, &format!("sha256:{}", "ab".repeat(32))).unwrap();
+        assert_eq!(
+            start(&plan, &pinned).err().as_deref(),
+            Some("helper start refused: data directory unavailable")
+        );
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn helper_plan_refuses_terminal_stdio() {
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
@@ -1132,6 +1157,28 @@ int main(void) {
         let mut plan = empty_plan();
         plan.read_write = vec![rw];
         plan.check(&data).unwrap();
+    }
+
+    #[test]
+    fn helper_grants_reopen_with_the_held_access_flags() {
+        let home = owned_temp();
+        let dir = home.path().join("local Exit: relay");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(&file, b"{}").unwrap();
+        let mut plan = empty_plan();
+        plan.read_write.push(dir);
+        plan.read_only.push(file);
+        let admitted = plan.admit(home.path()).unwrap();
+        assert_eq!(admitted.grants.len(), 2);
+        for grant in &admitted.grants {
+            let reopened = AdmittedHelper::reopen_grant(grant).unwrap();
+            let flags = |fd: &OwnedFd| unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            let held = flags(&grant.hold);
+            assert!(held >= 0);
+            assert_eq!(flags(&reopened), held, "{}", grant.path.display());
+        }
+        admitted.confirm_pins().unwrap();
     }
 
     #[test]
