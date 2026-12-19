@@ -2,7 +2,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use elastos_protected_content_contracts::{CanonicalContract, Digest32};
 use sha2::Digest as _;
 
 use super::*;
@@ -20,7 +19,6 @@ const MODEL_TEXT_OUTPUT_SCHEMA: &str = "elastos.model.output.text/v1";
 const MODEL_OBJECT_OUTPUT_SCHEMA: &str = "elastos.model.output.object/v1";
 const MODEL_CONTENT_OUTPUT_SCHEMA: &str = "elastos.model.output.content/v1";
 const MODEL_OUTPUT_URI_MAX_BYTES: usize = 4 * 1024;
-use crate::protected_content_runtime::{ELACITY_PLAYER_CAPSULE_ID, ELACITY_READER_CAPSULE_ID};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,19 +210,6 @@ mod library_transfer;
 pub(crate) use self::creator_publish::*;
 pub(crate) use self::custody_buy::*;
 pub(super) use self::library_transfer::*;
-
-// The creator-mint wire, defined once in the contracts crate and used by both
-// sides of it. These aliases keep the names this file already reads by.
-//
-// Declaring these shapes here as well is what let four field mismatches reach
-// a person: `deny_unknown_fields` on one side and a JSON literal on the other,
-// reconciled only by a hand-written mock that the tests answered with instead
-// of the capsule.
-pub(crate) use elastos_protected_content_contracts::{
-    ProtectedContentCreatorMintSourceV1 as ResolvedProtectedContentCreatorMintSource,
-    ProtectedContentCreatorMintV1 as ResolvedProtectedContentCreatorMint,
-    ProtectedContentMintReceiptV1 as ResolvedProtectedContentMintReceipt,
-};
 
 /// One pay token the deployment offers, as the capsule describes it.
 
@@ -494,7 +479,7 @@ pub(crate) mod test_seams {
 /// for an attempt whose transaction was sent or mined, or that is listed.
 #[cfg(test)]
 fn runtime_custody_creator_mint_blocked(
-    mint_id: Digest32,
+    mint_id: elastos_protected_content_contracts::Digest32,
     existing: &elastos_protected_content_runtime::RuntimeMintCreatorState,
     progress: Option<serde_json::Value>,
     conflict: Option<crate::protected_content_runtime::RuntimeCustodyCreatorMintConflict>,
@@ -898,15 +883,10 @@ pub(crate) fn bus_model_provider_request(
     }
     let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)
         .map_err(|err| refused(err.to_string()))?;
-    let proof_binding_id = crate::auth::load_auth_state(data_dir)
-        .ok()
-        .and_then(|state| {
-            state
-                .principals
-                .into_iter()
-                .find(|principal| principal.principal_id == principal_id)
-        })
-        .map(|principal| principal.proof_binding_id);
+    let proof_binding_id = crate::auth::reads::PrincipalView::read(data_dir)
+        .map_err(|err| refused(err.to_string()))?
+        .by_id(principal_id)
+        .map(|principal| principal.proof_binding_id.clone());
     let context = HomeLaunchTokenContext::resolved(
         root,
         session_id.to_string(),

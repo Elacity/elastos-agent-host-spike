@@ -2673,7 +2673,13 @@ fn resource_invoke_dispatch(
         .ok_or_else(|| "resource_invoke missing operation".to_string())?;
     refuse_unoffered_v2_read(operation, request, uri, principal_id, data_dir)?;
     let operation = operation.to_string();
-    let uri = scope_current_user_alias(uri, principal_id, data_dir)?;
+    // Check both names independently: a body path can replace the invoke URI.
+    let scope_path = |path: &str| -> Result<String, String> {
+        let scoped = scope_current_user_alias(path, principal_id, data_dir)?;
+        reject_localhost_parent_segments(&scoped)?;
+        Ok(scoped)
+    };
+    let uri = scope_path(uri)?;
 
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
@@ -2722,7 +2728,7 @@ fn resource_invoke_dispatch(
             object.remove("token");
         }
         let path = match body.get("path").and_then(|value| value.as_str()) {
-            Some(path) => scope_current_user_alias(path, principal_id, data_dir)?,
+            Some(path) => scope_path(path)?,
             None => uri.to_string(),
         };
         body["path"] = serde_json::Value::String(path);
@@ -3020,8 +3026,14 @@ async fn authorize_and_dispatch_resource_invoke(
             resource_error_response("capability_denied", "Capability validation failed"),
         );
     }
-    dispatch.use_spent = dispatch.operation == "read";
-    let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
+    // Stamp every spent capability invoke, including write/execute/object, so
+    // the Bus v2 host closes one-use grants after the bridge spends them.
+    dispatch.use_spent = true;
+    // `use_grant` is the read-only present after spend. Non-read ops still run
+    // Agents refusal and the admitted effect even when the body carries it.
+    let response = if dispatch.operation == "read"
+        && dispatch.request["use_grant"].as_bool() == Some(true)
+    {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
         finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
     } else {
@@ -4270,28 +4282,21 @@ fn scope_current_user_alias(
         return Ok(uri_or_resource.to_string());
     };
 
-    // A parent spelling that collapses to an area root is invalid here. A
-    // plain area root reaches the manifest ceiling first, so a launched agent
-    // receives the same refusal as any other name beyond its own grant.
-    if let Err(message) = reject_localhost_user_area_root(&rooted) {
-        if message == "localhost paths cannot contain .." {
-            return Err(message);
-        }
-        let area = rooted
-            .trim_start_matches("localhost://")
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        return Ok(format!("localhost://{area}"));
-    }
-
-    // A5-S3a-2: the stored record's kind picks the one root area a principal may use.
+    // Only user areas need alias scoping. Other roots keep their literal
+    // segments for the manifest check, then the traversal guard before grant.
     let Some(area) = ["Users", "UsersAI"]
         .into_iter()
         .find(|area| rooted.starts_with(&format!("localhost://{area}/")))
     else {
         return Ok(rooted);
     };
+    // A parent segment must never become a bare area or a principal alias.
+    reject_localhost_parent_segments(&rooted)?;
+    if reject_localhost_user_area_root(&rooted).is_err() {
+        return Ok(format!("localhost://{area}"));
+    }
+
+    // A5-S3a-2: the stored record's kind picks the one root area a principal may use.
     let alias = format!("localhost://{area}/self");
     let is_alias = rooted == alias || rooted.starts_with(&format!("{alias}/"));
     let Some(principal_id) = principal_id else {
@@ -7555,14 +7560,15 @@ pub(crate) mod tests {
             expected_counts(&[("elastos-server/src/runtime.rs", 1)]),
             "BridgePrincipal::from_admission callers"
         );
-        // The accessors: routes read the typed launcher for admission and
-        // audit; Runtime reads and unwraps it once at each typed-principal
-        // boundary (`run_signer` and `start_resident_by_bundle_observed`);
-        // supervisor reads it at its own boundary. Definitions are excluded.
+        // The accessors: routes read the typed launcher for agent admission
+        // and audit, plus `resident_launch`'s audit-owner read; Runtime reads
+        // and unwraps it once at each typed-principal boundary (`run_signer`
+        // and `start_resident_by_bundle_observed`); supervisor reads it at its
+        // own boundary. Definitions are excluded.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
-                ("elastos-server/src/api/routes.rs", 2),
+                ("elastos-server/src/api/routes.rs", 3),
                 ("elastos-server/src/runtime.rs", 2),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
@@ -7653,6 +7659,7 @@ pub(crate) mod tests {
         assert_eq!(
             fields,
             [
+                "admitted_cid",
                 "capsule_args",
                 "guest_payload",
                 "interactive",
@@ -8145,6 +8152,145 @@ pub(crate) mod tests {
         assert_eq!(capability_use_successes(&ctx, &token.id().to_string()), 1);
     }
 
+    /// A spent write grant stamps `use_spent` the same way a spent read does,
+    /// so the Bus v2 host can close the grant for every spent invoke.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_component_invoke_marks_use_spent() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-spent-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let object_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-spent.json",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![object_uri.clone()]);
+        let write_token = bridge_token(&ctx, &object_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 31,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-spent.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"spent-write".to_vec(),
+                    "append": false
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(
+            written["response"]["use_spent"], true,
+            "a granted write must stamp use_spent after spend: {written}"
+        );
+    }
+
+    /// `use_grant` is the read-only present after spend. A write or delete that
+    /// carries it must still hit the Agents refusal and the admitted effect,
+    /// not settle as a silent ok.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_use_grant_still_runs_agents_refusal_and_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-grant-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let chat_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-grant-write.json",
+            protection.localhost_root
+        );
+        let agent_uri = format!(
+            "{}/.AppData/Agents/demo-agent/tasks/task-1/journal",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![
+            format!("{}/.AppData/LocalHost/Chat/*", protection.localhost_root),
+            format!("{}/.AppData/Agents/*", protection.localhost_root),
+        ]);
+
+        let write_token = bridge_token(&ctx, &chat_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 41,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-grant-write.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"use-grant-must-write".to_vec(),
+                    "append": false,
+                    "use_grant": true
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(written["response"]["use_spent"], true, "{written}");
+        let read_token = bridge_token(&ctx, &chat_uri, Action::Read);
+        let read_line = serde_json::json!({
+            "id": 42,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-grant-write.json",
+                "operation": "read",
+                "token": read_token,
+                "body": {}
+            }
+        })
+        .to_string();
+        let read = handle_request(&read_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        let content: Vec<u8> =
+            serde_json::from_value(read["response"]["result"]["data"]["content"].clone())
+                .expect("written bytes");
+        assert_eq!(
+            content, b"use-grant-must-write",
+            "write+use_grant must still run dispatch_admitted_effect: {read}"
+        );
+
+        let delete_token = bridge_token(&ctx, &agent_uri, Action::Delete);
+        let delete_line = serde_json::json!({
+            "id": 43,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/Agents/demo-agent/tasks/task-1/journal",
+                "operation": "delete",
+                "token": delete_token,
+                "body": { "use_grant": true }
+            }
+        })
+        .to_string();
+        let deleted = handle_request(&delete_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(
+            deleted["response"]["code"], "operation_not_allowed",
+            "delete+use_grant under Agents must still run agents_area_dispatch_refusal: {deleted}"
+        );
+    }
+
     /// A plan grant whose dispatch was dropped is refused for the present
     /// check as well as for the counted present. Neither counts a use.
     #[cfg(unix)]
@@ -8497,6 +8643,26 @@ pub(crate) mod tests {
         let right = provider_operation_action("webspace", "write")
             .expect("webspace write has a required right");
         assert_eq!(right.to_string().as_bytes(), b"write");
+    }
+
+    #[test]
+    fn resource_invoke_refuses_parent_segments_in_either_path() {
+        let safe = "localhost://Public/allowed.txt";
+        for parent in [
+            "localhost://Public/../outside.txt",
+            "localhost://Public/.. /",
+        ] {
+            for (uri, path) in [(parent, safe), (safe, parent)] {
+                let request = serde_json::json!({
+                    "uri": uri, "operation": "read", "body": {"path": path}
+                });
+                let error = resource_invoke_dispatch(&request, None, None)
+                    .err()
+                    .expect("each invoke path must be safe independently");
+                assert_eq!(error.code, "invalid_resource_invoke");
+                assert_eq!(error.message, "localhost paths cannot contain ..");
+            }
+        }
     }
 
     #[test]
@@ -9451,6 +9617,34 @@ pub(crate) mod tests {
             .unwrap();
         let response = task.await.unwrap().expect("the bridge answers");
         assert_eq!(response["response"]["message"], "test done");
+    }
+
+    #[tokio::test]
+    async fn numbered_exit_refuses_invoke_and_capability_before_dispatch() {
+        let ctx = Some(bridge_context());
+        for scheme in ["exit:01-02", "EXIT:01-02"] {
+            let uri = format!("elastos://{scheme}/open_stream");
+            for (kind, expected) in [
+                ("resource_invoke", "invalid_resource_invoke"),
+                ("request_capability", "system_backend_denied"),
+            ] {
+                let line = serde_json::json!({"id":8,"request":{"type":kind,"uri":uri,
+                    "resource":uri,"operation":"open_stream","action":"execute"}})
+                .to_string();
+                let reply = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    handle_request(&line, &ctx),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(reply["response"]["code"], expected, "{reply}");
+                assert!(reply["response"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("system backends"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -12174,6 +12368,57 @@ pub(crate) mod tests {
         assert_eq!(requests[0]["path"], principal_root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launched_agent_parent_path_is_refused_at_the_manifest_ceiling() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = "person:local:owner";
+        crate::auth::store_test_human_principal(home.path(), owner);
+        let agent = crate::agents::tests::plant_for_dispatch(home.path(), owner, owner);
+        let (mut ctx, provider) = submit_plan_bridge(home.path(), &agent).await;
+        let resource = "localhost://Public/../../outside.txt";
+        let line = serde_json::json!({
+            "id": 43,
+            "request": {"type": "request_capability", "resource": resource, "action": "read"}
+        })
+        .to_string();
+
+        // Even an exact manifest entry cannot turn a parent path into a grant.
+        for (bound, code, message) in [
+            (
+                "localhost://Public/allowed/*",
+                "manifest_capability_denied",
+                format!("capsule manifest does not declare authority for {resource}"),
+            ),
+            (
+                resource,
+                "principal_context_required",
+                "localhost paths cannot contain ..".to_string(),
+            ),
+        ] {
+            ctx.manifest_capabilities = vec![bound.into()];
+            let attached = handle_remote_request_with_audit_dir(
+                &line,
+                "http://127.0.0.1:12345",
+                "client-token",
+                &ctx.capsule_id,
+                &ctx.manifest_capabilities,
+                Some(&agent),
+                Some(home.path()),
+            )
+            .await
+            .unwrap();
+            let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+            for reply in [attached, local] {
+                assert_eq!(reply["response"]["type"], "error");
+                assert_eq!(reply["response"]["code"], code, "{reply}");
+                assert_eq!(reply["response"]["message"], message);
+            }
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+            assert!(provider.requests().await.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn capability_request_refuses_bare_user_area_roots_before_pending() {
         let mut ctx = bridge_context();
@@ -14047,7 +14292,8 @@ fn after() {
         // front door (`require_home_launch_token_binding`).
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
+            // Runtime also checks the carried frame credential.
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front

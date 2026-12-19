@@ -74,6 +74,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: Allow unprivileged user namespaces for capsule-kit isolation tests
+        if: matrix.gate.name == 'capsule-kit-guest' || matrix.gate.name == 'photo-viewer' || matrix.gate.name == 'docs-viewer'
+        run: |
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the gate
         env:
           GATE: ${{ matrix.gate.run }}

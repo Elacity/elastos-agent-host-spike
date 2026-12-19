@@ -18,6 +18,9 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
             rp_id,
             expires_in,
         } => {
+            if elastos_server::api::auth_gateway::owner_setup_completed(&default_data_dir())? {
+                anyhow::bail!("This Home already has an owner. Sign in with your passkey.");
+            }
             if !io::stdout().is_terminal() {
                 anyhow::bail!("owner enrollment requires a local operator terminal");
             }
