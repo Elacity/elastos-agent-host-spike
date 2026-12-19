@@ -1477,13 +1477,14 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
                          "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
                          + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
-        self.assertEqual(named("musl-check-linux-arm64", "start musl helpers under the fence"),
-                         "name: start musl helpers under the fence\n"
-                         "        # 40, not 45 and not 30. Passing runs finish in about 30 minutes.\n"
-                         "        # 45 is how long a stalled compile sat until GitHub killed the step.\n"
-                         "        # 30 fails those passing runs. The script names the cargo that stalls.\n"
-                         "        timeout-minutes: 40\n        run: |\n"
-                         + join + "          bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl\n")
+        # 40 is the backstop under the old 45-minute hang ceiling. The script's
+        # own 39-minute deadline kills the stalled cargo's process group first.
+        fence_step = named("musl-check-linux-arm64", "start musl helpers under the fence")
+        self.assertIn("        timeout-minutes: 40\n", fence_step)
+        self.assertNotIn("timeout-minutes: 45\n", fence_step)
+        self.assertIn("          bash scripts/musl-helper-fence.sh "
+                      "aarch64-unknown-linux-musl\n", fence_step)
+        self.assertNotIn("MUSL_FENCE_LIMIT", fence_step)
         arm_order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux-arm64")
                      if step.startswith("name: ")]
         self.assertEqual(arm_order[arm_order.index("install the musl toolchain"):],
@@ -1492,11 +1493,17 @@ class ReleasePolicyTests(unittest.TestCase):
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
         self.assertIn("cargo test --locked -p elastos-server --lib -- --exact --nocapture "
                       "confine_helper_tests::musl_release_helpers_start_under_the_fence", script)
-        self.assertIn('run_bounded 35m "release build of $name for $target"', script)
-        self.assertIn('run_bounded "${MUSL_FENCE_LIMIT:-39m}" "musl helper fence for $target"', script)
-        self.assertIn('run_bounded 39m "host test compile and run for $target"', script)
+        self.assertIn('run_with_budget 35m "release build of $name for $target"', script)
+        self.assertIn('run_with_budget 39m "host test compile and run for $target"', script)
+        self.assertNotIn('run_bounded "${MUSL_FENCE_LIMIT:-39m}" "musl helper fence for $target"', script)
+        self.assertNotIn("MUSL_FENCE_BOUNDED", script)
         self.assertIn("timeout --verbose --kill-after=5s $limit", script)
         self.assertIn("--self-test", script)
+        # Finding 2: the self-test must run, not only appear as a substring.
+        self_test = subprocess.run(
+            ["bash", str(WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh"), "--self-test"],
+            check=False, capture_output=True, text=True)
+        self.assertEqual(self_test.returncode, 0, self_test.stderr)
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -3502,7 +3509,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
-                         "run_bounded 39m \"host test compile and run for $target\" "
+                         "run_with_budget 39m \"host test compile and run for $target\" "
                          "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
                          "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
 

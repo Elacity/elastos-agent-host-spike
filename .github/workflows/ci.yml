@@ -3101,9 +3101,10 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # 40, not 45 and not 30. Passing runs finish in about 30 minutes.
-        # 45 is how long a stalled compile sat until GitHub killed the step.
-        # 30 fails those passing runs. The script names the cargo that stalls.
+        # 40 is the backstop, six minutes under the old 45-minute hang ceiling.
+        # Passing uncapped runs measured 24 to 41 minutes on 8 Dec. The script
+        # stops at 39 minutes, names the cargo that stalled, and kills its whole
+        # process group, so GitHub does not have to kill the step.
         timeout-minutes: 40
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi

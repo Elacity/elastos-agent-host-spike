@@ -7,20 +7,23 @@
 # Bound every cargo. A stall prints which command and which deadline, then
 # exits. The host test process has a shorter bound: its launch and reap calls
 # are synchronous, and a Tokio timer does not interrupt them.
+#
+# There is no outer timeout re-exec. The wall clock is MUSL_FENCE_LIMIT
+# (default 39m, under the 40m step). Each command gets min(its cap, remaining
+# wall clock). A deadline kills the command's whole process group, and output
+# goes to a file rather than a pipe: a stalled rustc or build script cannot
+# outlive cargo and hold the step's output open.
 set -euo pipefail
 
-# GNU `timeout` exits 124. Where it is absent, python applies the same
-# deadline and the same exit. The message names the command. Cargo does not
+# Python exits 124, like GNU `timeout`, after SIGTERM and then SIGKILL reach
+# the command's whole session. The message names the command. Cargo does not
 # use exit 124, so that code means the deadline fired.
 run_bounded() {
   local limit="$1"
   local what="$2"
   shift 2
   local status=0
-  if command -v timeout >/dev/null 2>&1 && timeout --version >/dev/null 2>&1; then
-    timeout --verbose --kill-after=15s "$limit" "$@" || status=$?
-  else
-    python3 - "$limit" "$@" << 'PY' || status=$?
+  python3 - "$limit" "$@" << 'PY' || status=$?
 import os, signal, subprocess, sys
 limit = sys.argv[1]
 scale = {"s": 1, "m": 60, "h": 3600}
@@ -28,31 +31,68 @@ if not limit[:-1].isdigit() or limit[-1:] not in scale:
     sys.stderr.write("musl helper fence: bad deadline %s\n" % limit)
     raise SystemExit(2)
 seconds = int(limit[:-1]) * scale[limit[-1]]
-proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True, stdin=subprocess.DEVNULL)
+def stop(sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass
 try:
     code = proc.wait(seconds)
 except subprocess.TimeoutExpired:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        pass
+    stop(signal.SIGTERM)
     try:
         proc.wait(15)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        stop(signal.SIGKILL)
         proc.wait()
     raise SystemExit(124)
 raise SystemExit(code)
 PY
-  fi
   if [[ "$status" -eq 124 ]]; then
     echo "musl helper fence: $what did not finish within $limit" >&2
     return 123
   fi
   return "$status"
+}
+
+limit_to_seconds() {
+  local limit="$1"
+  local unit="${limit: -1}"
+  local value="${limit%?}"
+  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+    echo "musl helper fence: bad deadline $limit" >&2
+    return 2
+  fi
+  case "$unit" in
+    s) echo "$value" ;;
+    m) echo $((value * 60)) ;;
+    h) echo $((value * 3600)) ;;
+    *)
+      echo "musl helper fence: bad deadline $limit" >&2
+      return 2
+      ;;
+  esac
+}
+
+# One timeout owns the child. The wall clock is FENCE_DEADLINE_SECS from
+# SECONDS=0 at the start of the fence body. Cap is the command's own max.
+run_with_budget() {
+  local cap="$1"
+  local what="$2"
+  shift 2
+  local cap_secs left use
+  cap_secs="$(limit_to_seconds "$cap")" || return $?
+  left=$((FENCE_DEADLINE_SECS - SECONDS))
+  if (( left <= 0 )); then
+    echo "musl helper fence: $what missed the ${FENCE_LIMIT} step deadline" >&2
+    return 123
+  fi
+  use=$cap_secs
+  if (( left < use )); then
+    use=$left
+  fi
+  run_bounded "${use}s" "$what" "$@"
 }
 
 # A failing command inside $(...) does not stop the script under set -e.
@@ -66,7 +106,7 @@ build_one() {
   local status=0
   (
     cd "$manifest_dir"
-    run_bounded 35m "release build of $name for $target" \
+    run_with_budget 35m "release build of $name for $target" \
       cargo build --locked --release --target "$target" -p "$package" --bin "$name"
   ) >&2 || status=$?
   if [[ "$status" -ne 0 ]]; then
@@ -76,13 +116,19 @@ build_one() {
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
-  if ! run_bounded 5s "self-test true" true; then
+  FENCE_LIMIT=5s
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=0
+  if ! run_with_budget 5s "self-test true" true; then
     echo "musl helper fence: self-test failed on a command that finishes" >&2
     exit 1
   fi
   log="$(mktemp)"
   status=0
-  run_bounded 1s "self-test sleep" sleep 30 >"$log" 2>&1 || status=$?
+  FENCE_LIMIT=1s
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=0
+  run_with_budget 30s "self-test sleep" sleep 30 >"$log" 2>&1 || status=$?
   if [[ "$status" -ne 123 ]] ||
     ! grep -q "musl helper fence: self-test sleep did not finish within 1s" "$log"; then
     echo "musl helper fence: self-test failed (status $status)" >&2
@@ -91,14 +137,35 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   rm -f "$log"
-  # The CI path re-execs under the deadline. A child that sleeps must die
-  # with the same message. MUSL_FENCE_LIMIT is the test override; CI uses 39m.
+  # Remaining budget must shrink: with 1s already spent of a 2s wall, a long
+  # sleep is killed by the leftover second, not by its 30s cap. SECONDS is set
+  # directly so the check does not depend on sleep wall-clock jitter.
   log="$(mktemp)"
   status=0
-  env -u MUSL_FENCE_BOUNDED MUSL_FENCE_LIMIT=1s "$0" --self-test-sleep >"$log" 2>&1 || status=$?
+  FENCE_LIMIT=2s
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=1
+  run_with_budget 30s "self-test remaining" sleep 30 >"$log" 2>&1 || status=$?
   if [[ "$status" -ne 123 ]] ||
-    ! grep -q "did not finish within 1s" "$log"; then
-    echo "musl helper fence: self-test re-exec failed (status $status)" >&2
+    ! grep -q "musl helper fence: self-test remaining did not finish within 1s" "$log"; then
+    echo "musl helper fence: self-test remaining-budget failed (status $status)" >&2
+    cat "$log" >&2
+    rm -f "$log"
+    exit 1
+  fi
+  rm -f "$log"
+  # A deadline kills the whole session. A child that outlives its parent must
+  # not keep the step open: `wait` holds the shell alive, and both it and the
+  # sleep share the session, so one group kill ends both.
+  log="$(mktemp)"
+  status=0
+  FENCE_LIMIT=1s
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=0
+  run_with_budget 30s "self-test group" bash -c 'sleep 30 & wait' >"$log" 2>&1 || status=$?
+  elapsed=$SECONDS
+  if [[ "$status" -ne 123 ]] || [[ "$elapsed" -ge 10 ]]; then
+    echo "musl helper fence: self-test group failed (status $status elapsed ${elapsed}s)" >&2
     cat "$log" >&2
     rm -f "$log"
     exit 1
@@ -110,6 +177,9 @@ if [[ "${1:-}" == "--self-test" ]]; then
   printf '%s\n' '#!/bin/sh' 'exit 9' > "$fail_dir/cargo"
   chmod +x "$fail_dir/cargo"
   target="self-test"
+  FENCE_LIMIT=35m
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=0
   status=0
   out="$(PATH="$fail_dir:$PATH" build_one "$fail_dir" pkg name)" || status=$?
   rm -rf "$fail_dir"
@@ -124,20 +194,11 @@ target="${1:?usage: musl-helper-fence.sh <target>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
-# Under the workflow step's 40 minutes, so this message is printed before
-# GitHub kills the step. Passing runs finish sooner (about 30 minutes).
-# MUSL_FENCE_LIMIT overrides the deadline for the self-test only.
-if [[ -z "${MUSL_FENCE_BOUNDED:-}" ]]; then
-  export MUSL_FENCE_BOUNDED=1
-  status=0
-  run_bounded "${MUSL_FENCE_LIMIT:-39m}" "musl helper fence for $target" "$0" "$@" || status=$?
-  exit "$status"
-fi
-
-if [[ "$target" == "--self-test-sleep" ]]; then
-  sleep 30
-  exit 0
-fi
+# Under the workflow step timeout, so this message is printed before GitHub
+# kills the step. The default 39m leaves a minute inside the 40m step.
+FENCE_LIMIT="${MUSL_FENCE_LIMIT:-39m}"
+FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+SECONDS=0
 
 localhost="$(build_one "$root/elastos" localhost-provider localhost-provider)" || exit $?
 object="$(build_one "$root/capsules/object-provider" object-provider object-provider)" || exit $?
@@ -163,9 +224,12 @@ status=0
   host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
   export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
   echo "musl helper fence: building host test ($limit execution limit)"
-  run_bounded 39m "host test compile and run for $target" \
+  run_with_budget 39m "host test compile and run for $target" \
     cargo test --locked -p elastos-server --lib -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
-) 2>&1 | tee "$log" || status=$?
+) >"$log" 2>&1 || status=$?
+# A regular file, not a pipe: a rustc or helper left behind by a killed cargo
+# cannot hold this step open after its deadline. Show what was written.
+cat "$log"
 # 123 is a cargo deadline above. The runner's own timeout is cargo exit 101,
 # and its verbose line is what distinguishes that from a test failure.
 if [[ "$status" -eq 123 ]]; then
