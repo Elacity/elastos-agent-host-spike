@@ -861,7 +861,20 @@ fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
     );
 }
 
-fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String) -> Router {
+fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
+    gateway_routes(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        Default::default(),
+    )
+}
+
+fn gateway_routes(
+    mut state: GatewayState,
+    gateway_api_url: String,
+    #[cfg(unix)] key_tasks: super::home_lock_gateway::KeyTasks,
+) -> Router {
     // Identity opens the Home root without following links. Resolve a linked
     // root once for admission and all handlers, leaving Auth checks in place.
     if state.data_dir.is_symlink() {
@@ -917,7 +930,7 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
             post(super::auth_gateway::sign_out_session),
         );
     #[cfg(unix)]
-    let routes = routes
+    let key_routes = Router::new()
         .route(
             "/api/auth/home/lock-status",
             get(super::home_lock_gateway::lock_status),
@@ -931,6 +944,8 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
             post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
+    #[cfg(unix)]
+    let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
     routes
         .route(
             "/api/auth/sessions/refresh",

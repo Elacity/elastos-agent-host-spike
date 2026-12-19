@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use elastos_runtime::provider::ProviderRegistry;
 use tokio::net::TcpListener;
 
-use super::{gateway_router_with_api_url, GatewayState, GATEWAY_VERSION};
+use super::{gateway_routes, GatewayState, GATEWAY_VERSION};
 
 #[derive(Clone, Default)]
 pub struct GatewayCollaborationContext {
@@ -172,7 +172,14 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         }
     }
     let home_url = format!("{gateway_api_url}/home/");
-    let app = gateway_router_with_api_url(state, gateway_api_url);
+    #[cfg(unix)]
+    let key_tasks = crate::api::home_lock_gateway::KeyTasks::default();
+    let app = gateway_routes(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        key_tasks.clone(),
+    );
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {
@@ -259,12 +266,7 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         }
     };
     #[cfg(unix)]
-    {
-        idle.abort();
-        if crate::home_key_custody::lock_and_record(&data_dir, None, "gateway shutdown").is_err() {
-            tracing::warn!("Home locked but its shutdown audit record could not be saved");
-        }
-    }
+    idle.abort();
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
@@ -278,6 +280,8 @@ pub(crate) async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    #[cfg(unix)]
+    key_tasks.lock_on_shutdown(&data_dir).await;
     update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;

@@ -844,3 +844,230 @@ async fn gateway_unlock_refuses_to_mint_or_wrap_when_the_envelope_is_absent() {
     assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
     crate::HomeKeyVault::lock(dir);
 }
+
+#[test]
+fn shutdown_waits_for_a_detached_unlock_before_the_final_lock() {
+    // Keep the only blocking thread busy until the request future is gone.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    crate::HomeKeyVault::lock(dir);
+    let tasks = crate::api::home_lock_gateway::KeyTasks::default();
+    let app = super::super::gateway_routes(
+        test_state(dir),
+        "http://localhost:61180".into(),
+        tasks.clone(),
+    );
+    let request = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri(UNLOCK)
+        .header("x-elastos-home-token", &owner.home_token)
+        .header("content-type", "application/json")
+        .body(Body::from(GOOD))
+        .unwrap();
+
+    runtime.block_on(async {
+        let (release, held) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || held.blocking_recv().unwrap());
+        {
+            let mut request = Box::pin(app.oneshot(request));
+            assert!(futures_util::poll!(&mut request).is_pending());
+        }
+        let mut shutdown = Box::pin(tasks.lock_on_shutdown(dir));
+        let finished_early = futures_util::poll!(&mut shutdown).is_ready();
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        if !finished_early {
+            shutdown.await;
+        }
+        // A barrier on the same single worker also settles the old implementation.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let audit = crate::auth::load_auth_state(dir).unwrap().audit;
+        assert!(
+            !crate::HomeKeyVault::is_unlocked(dir),
+            "late unlock survived shutdown"
+        );
+        assert_eq!(audit[audit.len() - 2].event_type, "auth.home.unlocked");
+        assert_eq!(audit.last().unwrap().event_type, "auth.home.locked");
+        assert!(!finished_early);
+        crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
+    });
+}
+
+#[tokio::test]
+async fn lock_status_matches_archive_reads_and_fails_closed_for_unsupported_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let plain = plain_key(dir);
+    let enc = plain.with_extension("key.enc");
+    crate::auth_state_files::ensure_regular_auth_parent(dir, plain.parent().unwrap()).unwrap();
+    for (backend, legacy, locked) in [
+        ("none", false, false),
+        ("legacy-plaintext", true, false),
+        ("unsupported", true, true),
+    ] {
+        if backend == "legacy-plaintext" {
+            crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+        } else if backend == "unsupported" {
+            crate::auth_state_files::write_secret_bytes_atomic(&enc, b"unsupported").unwrap();
+        }
+        let (status, body) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "locked": locked, "kek_backend": backend, "legacy_plaintext_keys_present": legacy
+            })
+        );
+        assert_eq!(
+            crate::auth::reads::archive_key_state(dir).unwrap().locked,
+            locked
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsupported_envelope_never_reports_an_open_home() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let enc = plain_key(dir).with_extension("key.enc");
+    let original = enc.with_extension("original");
+    std::fs::rename(&enc, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &enc).unwrap();
+    let (status, body) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["kek_backend"], "unsupported");
+    assert_eq!(value["locked"], true);
+    assert!(crate::HomeKeyVault::is_unlocked(dir), "status is read-only");
+    crate::HomeKeyVault::lock(dir);
+}
+
+#[tokio::test]
+async fn owner_lock_writes_the_audit_off_the_async_worker() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let (writer, mut observed) = tokio::sync::oneshot::channel();
+    crate::auth_state_files::AUTH_STATE_WRITE_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            crate::auth::auth_state_path(dir).unwrap(),
+            Box::new(move |_| {
+                writer.send(std::thread::current().id()).unwrap();
+                Ok(())
+            }),
+        );
+    let (status, body) = send(
+        dir,
+        "POST",
+        "/api/auth/home/lock",
+        Some(&owner.home_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert_ne!(observed.try_recv().unwrap(), std::thread::current().id());
+}
+
+#[tokio::test]
+async fn owner_lock_keeps_the_vault_closed_if_the_audit_write_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    crate::auth_state_files::AUTH_STATE_WRITE_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            crate::auth::auth_state_path(dir).unwrap(),
+            Box::new(|_| anyhow::bail!("audit interrupted")),
+        );
+    let (status, body) = send(
+        dir,
+        "POST",
+        "/api/auth/home/lock",
+        Some(&owner.home_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, "Home locked, but its audit record could not be saved");
+    assert!(crate::api::home_lock_gateway::is_displayable_home_lock_error(&body));
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let token = super::owner_cli_home_launch_grant(dir, &owner);
+    let plain = plain_key(dir);
+    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    let tasks = crate::api::home_lock_gateway::KeyTasks::default();
+    let app = super::super::gateway_routes(
+        test_state(dir),
+        "http://localhost:61180".into(),
+        tasks.clone(),
+    );
+    tasks.lock_on_shutdown(dir).await;
+    let before = crate::auth::load_auth_state(dir).unwrap().audit.len();
+    for action in ["wrap-keys", "lock", "unlock"] {
+        if action == "lock" {
+            assert!(!plain.with_extension("key.enc").exists());
+            unlock_phrase(dir);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post(format!("/api/auth/home/{action}"))
+                    .header("host", "localhost:61180")
+                    .header("x-elastos-home-token", &token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(GOOD))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{action}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 256)
+            .await
+            .unwrap();
+        assert_eq!(body, "The Home gateway is shutting down");
+        assert!(
+            crate::api::home_lock_gateway::is_displayable_home_lock_error(
+                std::str::from_utf8(&body).unwrap()
+            )
+        );
+        assert_eq!(
+            crate::auth::load_auth_state(dir).unwrap().audit.len(),
+            before
+        );
+    }
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    crate::HomeKeyVault::lock(dir);
+}

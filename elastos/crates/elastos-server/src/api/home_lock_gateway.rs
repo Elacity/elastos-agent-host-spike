@@ -9,11 +9,44 @@ use anyhow::{anyhow, Context, Result};
 use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+/// One gate per gateway. A receiver lives in each accepted blocking task,
+/// even if the HTTP future drops its JoinHandle during the two-second drain.
+#[derive(Clone, Default)]
+pub(crate) struct KeyTasks(tokio::sync::watch::Sender<bool>);
+
+impl KeyTasks {
+    async fn run(&self, change: impl FnOnce() -> Response + Send + 'static) -> Response {
+        // Subscribe before checking shutdown so every admitted task is counted.
+        let active = self.0.subscribe();
+        if *active.borrow() {
+            return (StatusCode::SERVICE_UNAVAILABLE, STOPPING).into_response();
+        }
+        tokio::task::spawn_blocking(move || {
+            let _active = active;
+            change()
+        })
+        .await
+        .unwrap_or_else(|_| (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response())
+    }
+
+    pub(super) async fn lock_on_shutdown(&self, dir: &Path) {
+        // Wait without the Home mutex. Each worker releases it before its
+        // receiver drops, so the final lock follows the last signed change.
+        self.0.send_replace(true);
+        self.0.closed().await;
+        if custody::lock_and_record(dir, None, "gateway shutdown").is_err() {
+            tracing::warn!("Home locked but its shutdown audit record could not be saved");
+        }
+    }
+}
+
+const STOPPING: &str = "The Home gateway is shutting down";
+const LOCK_AUDIT_FAILED: &str = "Home locked, but its audit record could not be saved";
 const OWNER_REQUIRED: &str = "A signed-in Home owner is required";
 const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
 const STATUS_UNAVAILABLE: &str = "Home lock status is unavailable";
@@ -33,6 +66,8 @@ pub fn is_displayable_home_lock_error(text: &str) -> bool {
             | STATUS_UNAVAILABLE
             | LENGTH
             | FAILED
+            | STOPPING
+            | LOCK_AUDIT_FAILED
             | CHECK_FAILED
             | PASSPHRASE_UNLOCK_DISABLED
     ) || text == HomeVaultPoisonedError.to_string()
@@ -88,6 +123,7 @@ pub(in crate::api) fn owner_session(
 
 pub(crate) async fn unlock(
     State(state): State<GatewayState>,
+    Extension(tasks): Extension<KeyTasks>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Json(body): Json<UnlockBody>,
@@ -95,32 +131,35 @@ pub(crate) async fn unlock(
     let passphrase = Zeroizing::new(body.passphrase);
     let wrap = uri.path() == "/api/auth/home/wrap-keys";
     let dir = state.data_dir;
-    match tokio::task::spawn_blocking(move || {
-        change_keys(&dir, &headers, passphrase, wrap)?;
-        home_lock_status(&dir)
-    })
-    .await
-    {
-        Ok(Ok(status)) => Json(status).into_response(),
-        Ok(Err(err)) => refusal(err),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response(),
-    }
+    tasks
+        .run(
+            move || match change_keys(&dir, &headers, passphrase, wrap) {
+                Ok(()) => status_response(&dir),
+                Err(err) => refusal(err),
+            },
+        )
+        .await
 }
 
-pub(crate) async fn lock(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    let Ok(owner) = owner_session(&state.data_dir, &headers, false) else {
-        return (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response();
-    };
-    if custody::lock_and_record(
-        &state.data_dir,
-        Some(owner.principal_id()),
-        "owner locked home",
-    )
-    .is_err()
-    {
-        return (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response();
-    }
-    status_response(&state.data_dir)
+pub(crate) async fn lock(
+    State(state): State<GatewayState>,
+    Extension(tasks): Extension<KeyTasks>,
+    headers: HeaderMap,
+) -> Response {
+    let dir = state.data_dir;
+    tasks
+        .run(move || {
+            let Ok(owner) = owner_session(&dir, &headers, false) else {
+                return (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response();
+            };
+            if custody::lock_and_record(&dir, Some(owner.principal_id()), "owner locked home")
+                .is_err()
+            {
+                return (StatusCode::SERVICE_UNAVAILABLE, LOCK_AUDIT_FAILED).into_response();
+            }
+            status_response(&dir)
+        })
+        .await
 }
 
 fn change_keys(
@@ -207,7 +246,9 @@ pub(crate) fn home_lock_status(dir: &Path) -> Result<HomeLockStatus> {
         "none"
     };
     Ok(HomeLockStatus {
-        locked: !HomeKeyVault::is_unlocked(dir),
+        // A malformed or linked envelope cannot authorize reads, even if
+        // the vault still holds a key from a previously valid envelope.
+        locked: kek_backend == "unsupported" || auth::reads::archive_key_state(dir)?.locked,
         kek_backend: kek_backend.to_string(),
         legacy_plaintext_keys_present: legacy,
     })
