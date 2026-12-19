@@ -4516,14 +4516,15 @@ impl StreamConsumer<ComponentState> for InvokeBodySink {
                 // A zero-length write is complete. Pending here would not arm the waker.
                 (StreamResult::Completed, 0, false)
             } else {
-                let room = V2_INVOKE_BODY_MAX.saturating_sub(slot.buf.len());
-                let take = incoming.len().min(room);
                 let kept = store_invoke_body(&mut slot, incoming);
                 let outcome = if kept {
                     StreamResult::Completed
                 } else {
                     StreamResult::Dropped
                 };
+                // A refused chunk stays in the guest buffer. The write count is
+                // the bytes this call kept.
+                let take = if kept { incoming.len() } else { 0 };
                 (outcome, take, !kept)
             }
         };
@@ -4591,6 +4592,27 @@ type ProviderInvokeOut = (
     wasmtime::component::FutureReader<std::result::Result<(), V2BusError>>,
 );
 
+/// The request is already on the host while a body stream can stay open for
+/// the drain deadline. A name or a params buffer past the frame cap is refused
+/// first, and the error drops those bytes before that wait.
+fn refuse_unbounded_invoke_request(
+    request: &v2::elastos::bus::types::InvokeRequest,
+) -> V2Result<()> {
+    let names = request
+        .resource
+        .len()
+        .saturating_add(request.operation.len());
+    if names > V2_BRIDGE_FRAME_MAX {
+        return Err(V2BusError::Invalid(
+            "provider invoke is over the bridge frame".into(),
+        ));
+    }
+    if request.params.len() > V2_INVOKE_BODY_MAX {
+        return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+    }
+    Ok(())
+}
+
 async fn invoke_provider(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
     request: v2::elastos::bus::types::InvokeRequest,
@@ -4603,7 +4625,8 @@ async fn invoke_provider(
         (opened, bucket, grant)
     });
     let _guard = arm_host_wait(opened, &bucket);
-    if let Err(err) = grant {
+    let admitted = grant.and_then(|_| refuse_unbounded_invoke_request(&request));
+    if let Err(err) = admitted {
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
@@ -4618,9 +4641,6 @@ async fn invoke_provider(
             pending
         }
         None => accessor.with(|mut access| {
-            if request.params.len() > V2_INVOKE_BODY_MAX {
-                return Err(V2BusError::Invalid("invoke body is over the cap".into()));
-            }
             let state = access.get();
             let params_hold =
                 super::bus2_stream::ReadHold::try_reserve(&state.reads, request.params.len())
@@ -8496,6 +8516,350 @@ mod tests {
             slot.buf.capacity()
         );
         assert!(slot.buf.capacity() <= V2_INVOKE_BODY_MAX);
+    }
+
+    const INVOKE_BUFFER: usize = 65_536;
+    const SHORT_RESOURCE: &str = "elastos://object/stat";
+    const SHORT_OPERATION: &str = "write";
+
+    fn invoke_grow_pages(fill: usize) -> usize {
+        if fill == 0 {
+            return 0;
+        }
+        (INVOKE_BUFFER + fill).div_ceil(65_536).saturating_sub(1)
+    }
+
+    fn provider_invoke_component(guest: &str) -> String {
+        let source = include_str!("../../../../tests/fixtures/components/v2-provider-invoke.wat");
+        let start = source.find("(core module $guest\n").expect("guest module");
+        let end = source
+            .find("(core instance $guest-i ")
+            .expect("guest instance");
+        let mut component = String::with_capacity(source.len() + guest.len());
+        component.push_str(&source[..start]);
+        component.push_str("(core module $guest\n");
+        component.push_str(guest);
+        component.push_str("\n  )\n  ");
+        component.push_str(&source[end..]);
+        component
+    }
+
+    fn invoke_guest_prefix() -> &'static str {
+        r#"
+    (import "host" "invoke" (func $invoke (param i32 i32) (result i32)))
+    (import "host" "new-stream" (func $new-stream (result i64)))
+    (import "host" "write" (func $write (param i32 i32 i32) (result i32)))
+    (import "host" "dropw" (func $dropw (param i32)))
+    (import "host" "done" (func $done (param i32 i32 i32 i32)))
+    (import "host" "new-set" (func $new-set (result i32)))
+    (import "host" "join" (func $join (param i32 i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 128) "elastos://object/stat")
+    (data (i32.const 200) "write")
+    (data (i32.const 208) "grant-token")
+    (data (i32.const 400) "kept bytes")
+    (global $heap (mut i32) (i32.const 1024))
+    (global $set (mut i32) (i32.const 0))
+    (global $writer (mut i32) (i32.const 0))
+    (global $wait (mut i32) (i32.const 0))
+    (global $phase (mut i32) (i32.const 0))
+    (global $bad (mut i32) (i32.const 0))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32) (local $mask i32) (local $end i32) (local $have i32)
+      local.get 2 i32.const 1 i32.sub local.set $mask
+      global.get $heap local.get $mask i32.add
+      local.get $mask i32.const -1 i32.xor i32.and local.set $ptr
+      local.get $ptr local.get 3 i32.add local.set $end
+      memory.size i32.const 16 i32.shl local.set $have
+      local.get $end local.get $have i32.gt_u
+      if
+        local.get $end local.get $have i32.sub
+        i32.const 65535 i32.add
+        i32.const 16 i32.shr_u
+        memory.grow drop
+      end
+      local.get $end global.set $heap
+      local.get $ptr)
+    (func $park (param $handle i32) (result i32)
+      local.get $handle global.get $set call $join
+      global.get $set i32.const 4 i32.shl i32.const 2 i32.or)
+    (func $ret-err (result i32)
+      i32.const 256 i32.load i32.const 260 i32.load
+      i32.const 264 i32.load i32.const 268 i32.load call $done
+      i32.const 0)
+"#
+    }
+
+    struct OpenInvoke {
+        resource_ptr: usize,
+        resource_len: usize,
+        operation_ptr: usize,
+        operation_len: usize,
+        params_ptr: usize,
+        params_len: usize,
+    }
+
+    fn open_invoke_guest(fields: OpenInvoke) -> Vec<u8> {
+        let OpenInvoke {
+            resource_ptr,
+            resource_len,
+            operation_ptr,
+            operation_len,
+            params_ptr,
+            params_len,
+        } = fields;
+        if resource_ptr == 128 {
+            assert_eq!(resource_len, SHORT_RESOURCE.len());
+        }
+        if operation_ptr == 200 {
+            assert_eq!(operation_len, SHORT_OPERATION.len());
+        }
+        let fill = [resource_ptr, operation_ptr, params_ptr]
+            .into_iter()
+            .zip([resource_len, operation_len, params_len])
+            .find_map(|(ptr, len)| (ptr == INVOKE_BUFFER).then_some(len))
+            .expect("one field occupies the body buffer");
+        let grow = invoke_grow_pages(fill);
+        let body = format!(
+            r#"
+    (func $finish (result i32)
+      global.get $writer call $dropw
+      call $ret-err)
+    (func (export "run") (param $events i32) (result i32)
+      (local $pair i64) (local $code i32)
+      i32.const {grow} memory.grow drop
+      i32.const {INVOKE_BUFFER} i32.const 97 i32.const {fill} memory.fill
+      call $new-set global.set $set
+      call $new-stream local.tee $pair
+      i64.const 32 i64.shr_u i32.wrap_i64 global.set $writer
+      i32.const 64 i32.const {resource_ptr} i32.store
+      i32.const 68 i32.const {resource_len} i32.store
+      i32.const 72 i32.const {operation_ptr} i32.store
+      i32.const 76 i32.const {operation_len} i32.store
+      i32.const 80 i32.const 1 i32.store
+      i32.const 84 i32.const 208 i32.store
+      i32.const 88 i32.const 11 i32.store
+      i32.const 92 i32.const {params_ptr} i32.store
+      i32.const 96 i32.const {params_len} i32.store
+      i32.const 100 i32.const 1 i32.store
+      i32.const 104 local.get $pair i32.wrap_i64 i32.store
+      i32.const 64 i32.const 256 call $invoke local.set $code
+      local.get $code i32.const 15 i32.and i32.const 2 i32.eq
+      if call $finish return end
+      local.get $code i32.const 4 i32.shr_u call $park)
+    (func (export "callback") (param $event i32) (param $handle i32) (param $result i32) (result i32)
+      local.get $event i32.const 1 i32.ne if unreachable end
+      local.get $result i32.const 2 i32.ne if unreachable end
+      call $finish)
+"#
+        );
+        let source = provider_invoke_component(&format!("{}{body}", invoke_guest_prefix()));
+        wat::parse_str(&source).unwrap_or_else(|err| panic!("open invoke guest: {err}"))
+    }
+
+    fn oversize_body_guest(len: usize) -> Vec<u8> {
+        let grow = invoke_grow_pages(len);
+        let body = format!(
+            r#"
+    (func $note (param $code i32)
+      local.get $code i32.const 15 i32.and i32.const 1 i32.ne
+      if i32.const 1 global.set $bad end
+      local.get $code i32.const 4 i32.shr_u
+      if i32.const 1 global.set $bad end)
+    (func $finish (result i32)
+      global.get $writer call $dropw
+      global.get $bad
+      if
+        i32.const 1 i32.const 0 i32.const 400 i32.const 10 call $done
+        i32.const 0 return
+      end
+      call $ret-err)
+    (func $after-write (result i32)
+      i32.const 1 global.set $phase
+      global.get $wait call $park)
+    (func $on-write (param $code i32) (result i32)
+      local.get $code call $note
+      call $after-write)
+    (func $start-write (result i32)
+      (local $code i32)
+      global.get $writer i32.const {INVOKE_BUFFER} i32.const {len} call $write local.tee $code
+      i32.const -1 i32.eq
+      if
+        global.get $writer call $park
+        return
+      end
+      local.get $code call $on-write)
+    (func (export "run") (param $events i32) (result i32)
+      (local $pair i64) (local $code i32)
+      i32.const {grow} memory.grow drop
+      i32.const {INVOKE_BUFFER} i32.const 120 i32.const {len} memory.fill
+      call $new-set global.set $set
+      call $new-stream local.tee $pair
+      i64.const 32 i64.shr_u i32.wrap_i64 global.set $writer
+      i32.const 64 i32.const 128 i32.store
+      i32.const 68 i32.const 21 i32.store
+      i32.const 72 i32.const 200 i32.store
+      i32.const 76 i32.const 5 i32.store
+      i32.const 80 i32.const 1 i32.store
+      i32.const 84 i32.const 208 i32.store
+      i32.const 88 i32.const 11 i32.store
+      i32.const 92 i32.const 0 i32.store
+      i32.const 96 i32.const 0 i32.store
+      i32.const 100 i32.const 1 i32.store
+      i32.const 104 local.get $pair i32.wrap_i64 i32.store
+      i32.const 64 i32.const 256 call $invoke local.set $code
+      local.get $code i32.const 15 i32.and i32.const 2 i32.eq
+      if
+        i32.const 1 global.set $bad
+        call $finish
+        return
+      end
+      local.get $code i32.const 4 i32.shr_u global.set $wait
+      call $start-write)
+    (func (export "callback") (param $event i32) (param $handle i32) (param $result i32) (result i32)
+      global.get $phase i32.const 1 i32.eq
+      if
+        local.get $event i32.const 1 i32.ne if unreachable end
+        local.get $result i32.const 2 i32.ne if unreachable end
+        call $finish
+        return
+      end
+      local.get $event i32.const 3 i32.ne if unreachable end
+      local.get $result call $on-write)
+"#
+        );
+        let source = provider_invoke_component(&format!("{}{body}", invoke_guest_prefix()));
+        wat::parse_str(&source).unwrap_or_else(|err| panic!("oversize body guest: {err}"))
+    }
+
+    async fn invoke_ending(provider: &ComponentProvider, handle: &CapsuleHandle) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("v2 task must end within the test bound")
+    }
+
+    async fn assert_invoke_refused_before_the_body_drains(bytes: Vec<u8>, needle: &str) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", SHORT_RESOURCE, SHORT_OPERATION)
+            .await;
+        let started = Instant::now();
+        provider.start(&handle).await.unwrap();
+        let ending = invoke_ending(&provider, &handle).await;
+        assert!(
+            ending.contains(needle),
+            "after {:?}: {ending}",
+            started.elapsed()
+        );
+        let bridge = calls.lock().expect("calls").clone();
+        assert!(
+            bridge.is_empty(),
+            "an oversize invoke reached the bridge: {bridge:?}"
+        );
+    }
+
+    /// Params one byte over the body cap fail while the body stream is still open.
+    /// The bridge stays idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_invoke_params_buffer_is_refused_before_its_body_drains() {
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: 128,
+            resource_len: SHORT_RESOURCE.len(),
+            operation_ptr: 200,
+            operation_len: SHORT_OPERATION.len(),
+            params_ptr: INVOKE_BUFFER,
+            params_len: V2_INVOKE_BODY_MAX + 1,
+        });
+        assert_invoke_refused_before_the_body_drains(
+            bytes,
+            "Invalid(\"invoke body is over the cap\")",
+        )
+        .await;
+    }
+
+    /// The operation alone fits in the frame. Added to the resource, it is one
+    /// byte over. The host refuses before it reads the body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_invoke_operation_is_refused_before_its_body_drains() {
+        let operation_len = V2_BRIDGE_FRAME_MAX - SHORT_RESOURCE.len() + 1;
+        assert!(operation_len <= V2_BRIDGE_FRAME_MAX);
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: 128,
+            resource_len: SHORT_RESOURCE.len(),
+            operation_ptr: INVOKE_BUFFER,
+            operation_len,
+            params_ptr: 0,
+            params_len: 0,
+        });
+        assert_invoke_refused_before_the_body_drains(
+            bytes,
+            "Invalid(\"provider invoke is over the bridge frame\")",
+        )
+        .await;
+    }
+
+    /// The resource alone fits in the frame. Added to the operation, it is one
+    /// byte over. The host refuses before it reads the body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_invoke_resource_is_refused_before_its_body_drains() {
+        let resource_len = V2_BRIDGE_FRAME_MAX - SHORT_OPERATION.len() + 1;
+        assert!(resource_len <= V2_BRIDGE_FRAME_MAX);
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: INVOKE_BUFFER,
+            resource_len,
+            operation_ptr: 200,
+            operation_len: SHORT_OPERATION.len(),
+            params_ptr: 0,
+            params_len: 0,
+        });
+        assert_invoke_refused_before_the_body_drains(
+            bytes,
+            "Invalid(\"provider invoke is over the bridge frame\")",
+        )
+        .await;
+    }
+
+    /// One write of the body cap plus one byte is a dropped write of zero bytes.
+    /// The run ends with the cap error. A counted write ends with "kept bytes".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_streamed_invoke_body_keeps_no_bytes_and_names_the_cap() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let bytes = oversize_body_guest(V2_INVOKE_BODY_MAX + 1);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", SHORT_RESOURCE, SHORT_OPERATION)
+            .await;
+        provider.start(&handle).await.unwrap();
+        let ending = invoke_ending(&provider, &handle).await;
+        assert!(
+            ending.contains("Invalid(\"invoke body is over the cap\")"),
+            "{ending}"
+        );
+        let bridge = calls.lock().expect("calls").clone();
+        assert!(
+            bridge.is_empty(),
+            "an oversize body reached the bridge: {bridge:?}"
+        );
     }
 
     fn nested_object(levels: usize) -> Vec<u8> {
