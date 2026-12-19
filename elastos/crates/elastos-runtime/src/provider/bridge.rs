@@ -21,7 +21,6 @@ use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBindin
 
 #[cfg(test)]
 use elastos_provider_fence::process_group::test_hooks::*;
-use elastos_provider_fence::{signal_provider_tree, ProviderPid};
 use elastos_provider_fence::{ForkChild, GroupChild};
 use serde::Serialize;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1379,9 +1378,6 @@ impl ProviderBridge {
         child: &mut GroupChild,
         shutdown_timeout: std::time::Duration,
     ) -> Result<(), BridgeError> {
-        if let Some(pid) = ProviderPid::from_child_id(child.id()) {
-            signal_provider_tree(pid);
-        }
         child.start_kill().map_err(BridgeError::Io)?;
         match tokio::time::timeout(shutdown_timeout, child.wait()).await {
             Ok(Ok(_)) => Ok(()),
@@ -2651,9 +2647,6 @@ impl ProviderBridge {
                             // Dropping a bridge ends its provider. Hold the copy
                             // until the child is reaped, even across that drop.
                             if Arc::strong_count(&child) == 1 {
-                                if let Some(pid) = ProviderPid::from_child_id(process.id()) {
-                                    signal_provider_tree(pid);
-                                }
                                 let _ = process.start_kill();
                             }
                             matches!(process.try_wait(), Ok(Some(_)))
@@ -3849,6 +3842,7 @@ mod tests {
     use super::*;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use elastos_model_contract::{model_input_hash, RUNTIME_CREATE_BINDING_SCHEMA};
+    use elastos_provider_fence::{signal_provider_tree, ProviderPid};
     #[cfg(unix)]
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -5998,6 +5992,49 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn dropped_bridge_signals_once_before_reap() {
+        let temp = TempDir::new().unwrap();
+        let (binary, pid_file) =
+            write_mock_provider_script(temp.path(), r#"{"status":"ok"}"#, None, 0);
+        let bridge = spawn_test_bridge(&binary, ProviderConfig::default())
+            .await
+            .unwrap();
+        let pid = libc::pid_t::try_from(read_pid(&pid_file)).unwrap();
+        let copy = bridge.executable_copy.clone();
+        // Keep stdin open so only the watcher can end the waiting provider.
+        let _io = bridge.io.clone();
+        let _ = take_sigkills();
+        drop(bridge);
+
+        // Sample faster than the watcher's 20 ms interval on a paused clock.
+        // Resume real time after the first signal so the OS can finish exit.
+        tokio::time::pause();
+        let mut first_poll = None;
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let sent = take_sigkills();
+            let reaped = copy.lock().await.is_none();
+            if first_poll.is_none() && !sent.is_empty() {
+                first_poll = Some((sent, reaped));
+                tokio::time::resume();
+            }
+            if reaped {
+                assert_pid_reaped(pid, "dropped bridge provider");
+                // try_wait signals again only if the same poll also reaps.
+                let (sent, reaped_immediately) = first_poll.expect("watcher signalled provider");
+                if reaped_immediately {
+                    assert_eq!(sent, [-pid, pid, -pid, pid]);
+                } else {
+                    assert_eq!(sent, [-pid, pid]);
+                }
+                return;
+            }
+        }
+        panic!("the watcher retained the provider copy after 200 checks");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn checked_executable_copy_goes_when_provider_exits_without_bridge_shutdown() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("short-provider");
@@ -6650,9 +6687,14 @@ int main(void) {
             .await
             .unwrap();
         let pid = read_pid(&pid_file);
+        let _ = take_sigkills();
         let error = bridge.shutdown().await.unwrap_err();
         assert!(matches!(error, BridgeError::Timeout));
         assert!(!process_is_running(pid));
+        // GroupChild signals the group and leader once at start_kill and
+        // once at the final pre-reap check while the pid is still reserved.
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        assert_eq!(take_sigkills(), [-pid, pid, -pid, pid]);
         bridge.shutdown().await.unwrap();
     }
 

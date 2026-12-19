@@ -1414,7 +1414,7 @@ fn canonical_contract_base64<T: CanonicalContract>(value: &T) -> anyhow::Result<
 /// Create (if missing) and validate the owner-only directory chain that must
 /// exist before the inactive custody provider state root can be provisioned
 /// or registered at boot.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn provisioned_inactive_custody_root(data_dir: &Path) -> anyhow::Result<PathBuf> {
     validate_existing_data_dir(data_dir)?;
     let protected_root = protected_content_root(data_dir);
