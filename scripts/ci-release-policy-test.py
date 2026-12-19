@@ -1428,6 +1428,34 @@ class ReleasePolicyTests(unittest.TestCase):
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
+    def test_musl_fence_preserves_failed_host_compile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            release = fixture / "probe/release"
+            release.mkdir(parents=True)
+            for name in ("localhost-provider", "object-provider", "chain-provider"):
+                (release / name).touch()
+            # A successful start would mask the failed compile if the fence continued.
+            for tool, body in {
+                "rustc": "echo 'host: x86_64-unknown-linux-gnu'",
+                "cargo": '[ "$1" = build ] && exit 0\nexit "$COMPILE_STATUS"',
+                "timeout": 'touch "$CARGO_TARGET_DIR/started"\necho "musl helper fence: started"',
+            }.items():
+                shim = fixture / tool
+                shim.write_text("#!/bin/sh\n" + body + "\n")
+                shim.chmod(0o755)
+            # The fence maps a command timeout (124) to its deadline status (123).
+            # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
+            for status, expected in ((41, 41), (124, 123), (0, 0)):
+                with self.subTest(compile_status=status):
+                    result = subprocess.run(
+                        ["/bin/bash", "scripts/musl-helper-fence.sh", "probe"], cwd=REPO,
+                        env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
+                             "CARGO_TARGET_DIR": directory, "COMPILE_STATUS": str(status),
+                             "MUSL_FENCE_LIMIT": "15s"}, capture_output=True, text=True, timeout=40)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual((fixture / "started").exists(), status == 0)
+
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
         # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
         # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
@@ -3511,7 +3539,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile for $target\" "
-                         "cargo test --locked -p elastos-server --lib --no-run"),
+                         "cargo test --locked -p elastos-server --lib --no-run || exit $?"),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile and run for $target\" "
                          "timeout --kill-after=20s 600 "

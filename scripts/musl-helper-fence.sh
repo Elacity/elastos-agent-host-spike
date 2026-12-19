@@ -682,8 +682,9 @@ status=0
   host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
   export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
   echo "musl helper fence: building host test ($limit execution limit)"
+  # The caller captures this subshell's status with ||, so errexit is inactive.
   run_with_budget 39m "host test compile for $target" \
-    cargo test --locked -p elastos-server --lib --no-run
+    cargo test --locked -p elastos-server --lib --no-run || exit $?
   echo "musl helper fence: bounding the start at 600s" >&2
   run_with_budget 39m "host test compile and run for $target" \
     timeout --kill-after=20s 600 \
