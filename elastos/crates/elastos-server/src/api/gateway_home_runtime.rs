@@ -3377,43 +3377,140 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn stage_wasm_capsule_includes_people_icons() {
+    fn stage_people_fixture(checks: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("bash")
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
-            .args(["-ec", r#"
+        let setup = r#"
                 source scripts/publish-release.sh
                 cd "$1"
                 unset RELEASE_PREPARE_SOURCE_COMMIT
-                ensure_rust_target_installed() { :; }
+                RED= NC=
+                ensure_rust_target_installed() { touch started; }
                 mkdir -p scripts capsules/people/icons
                 printf '#!/bin/sh\nexit 0\n' > scripts/build-component-capsule.sh
                 chmod +x scripts/build-component-capsule.sh
-                echo '{"type":"wasm","runtime_abi":"elastos.component/v1","execution":"component","entrypoint":"people.component.wasm","icon":"icons"}' > capsules/people/capsule.json
+                manifest() {
+                    printf '{"type":"wasm","runtime_abi":"elastos.component/v1","execution":"component","entrypoint":"people.component.wasm","icon":%s}\n' "$1" > capsules/people/capsule.json
+                }
+                refuse() {
+                    if error=$(stage_wasm_capsule people capsules/people rejected 2>&1); then
+                        echo "expected refusal: $1" >&2
+                        exit 1
+                    fi
+                    [[ "$error" == "Error: people component $1" ]] || { echo "$error" >&2; exit 1; }
+                    [[ ! -e started && ! -e rejected ]] || exit 1
+                }
+                manifest '"icons"'
                 touch capsules/people/people.component.wasm
                 printf icon > capsules/people/icons/icon-32.png
-                stage_wasm_capsule people capsules/people stage
-                mv capsules/people/icons saved-icons
-                RED= NC=
-                if error=$(stage_wasm_capsule people capsules/people missing 2>&1); then
-                    echo "staged a component without its declared icons" >&2
-                    exit 1
-                fi
-                [[ "$error" == "Error: people component icon directory missing: icons" ]]
-                [[ ! -e missing ]]
-                sed 's/,"icon":"icons"//' capsules/people/capsule.json > plain.json
-                mv plain.json capsules/people/capsule.json
-                stage_wasm_capsule people capsules/people plain
-                [[ -f plain/people.component.wasm && ! -e plain/icons ]]
-            "#, "stage-test"])
+                for size in 64 128 256; do printf %s "$size" > "capsules/people/icons/icon-$size.png"; done
+            "#;
+        let status = std::process::Command::new("bash")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+            .args(["-ec", &format!("{setup}\n{checks}"), "stage-test"])
             .arg(dir.path())
             .status()
             .unwrap();
         assert!(status.success());
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_includes_people_icons() {
+        let dir = stage_people_fixture(
+            r#"
+                stage_wasm_capsule people capsules/people stage
+                mv capsules/people/icons saved-icons
+                mv started first-build
+                if error=$(stage_wasm_capsule people capsules/people missing 2>&1); then
+                    echo "staged a component without its declared icons" >&2
+                    exit 1
+                fi
+                [[ "$error" == "Error: people component icon directory missing: icons" ]] || exit 1
+                [[ ! -e missing && ! -e started ]] || exit 1
+                sed 's/,"icon":"icons"//' capsules/people/capsule.json > plain.json
+                mv plain.json capsules/people/capsule.json
+                stage_wasm_capsule people capsules/people plain
+                [[ -f plain/people.component.wasm && ! -e plain/icons ]] || exit 1
+                mv saved-icons capsules/people/icons
+                stage_wasm_capsule people capsules/people undeclared
+                [[ -f undeclared/people.component.wasm && ! -e undeclared/icons ]] || exit 1
+            "#,
+        );
         assert!(dir.path().join("stage/people.component.wasm").is_file());
         let icon = std::fs::read(dir.path().join("stage/icons/icon-32.png"));
         assert_eq!(icon.ok().as_deref(), Some(b"icon".as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_uses_declared_icon_paths() {
+        stage_people_fixture(
+            r#"
+                for path in assets/icons 'ASSETS/AppIcons: People 🖼' browser/Icons browser; do
+                    mkdir -p "capsules/people/$path"
+                    cp capsules/people/icons/*.png "capsules/people/$path/"
+                    manifest "\"$path\""
+                    if [[ "$path" == ASSETS/* ]]; then manifest "\" $path/ \""; fi
+                    if [[ "$path" == browser* ]]; then
+                        # The browser tree already includes these files.
+                        copy_release_source_file() {
+                            [[ "$1" == */capsule.json ]] || exit 1
+                            cp "$1" "$2"
+                        }
+                    else
+                        touch "capsules/people/$path/icon-512.png"
+                    fi
+                    dest="stage/$path/people"
+                    stage_wasm_capsule people capsules/people "$dest"
+                    for size in 32 64 128 256; do
+                        file="$path/icon-$size.png"
+                        cmp "capsules/people/$file" "$dest/$file"
+                    done
+                    [[ ! -e "$dest/icons" && ! -e "$dest/$path/icon-512.png" ]] || exit 1
+                done
+            "#,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_requires_each_icon_before_build() {
+        stage_people_fixture(
+            r#"
+                for size in 32 64 128 256; do
+                    file="icons/icon-$size.png"
+                    mv "capsules/people/$file" saved
+                    refuse "icon missing: $file"
+                    mv saved "capsules/people/$file"
+                done
+            "#,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_rejects_invalid_icon_paths() {
+        stage_people_fixture(
+            r#"
+                for path in '' ' ' /icons '\\icons' . .. ./icons 'a/../icons' 'a//icons' 'a/./icons' 'icons?' 'icons#' 'http://[::1]/icons' 'a\nb'; do
+                    manifest "\"$path\""
+                    refuse "icon must be a relative directory path with valid segments"
+                done
+                manifest '{"icons":"assets/icons"}'
+                refuse "icon must be a directory string"
+                ln -s . capsules/people/alias
+                manifest '"alias/icons"'
+                refuse "icon path contains a symbolic link: alias/icons"
+                ln -s icons capsules/people/linked
+                manifest '"linked"'
+                refuse "icon path contains a symbolic link: linked"
+                manifest '"icons"'
+                mv capsules/people/icons/icon-32.png saved
+                ln -s "$PWD/saved" capsules/people/icons/icon-32.png
+                refuse "icon path contains a symbolic link: icons/icon-32.png"
+            "#,
+        );
     }
 
     #[cfg(unix)]
