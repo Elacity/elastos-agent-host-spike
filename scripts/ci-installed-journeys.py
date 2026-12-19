@@ -2667,8 +2667,9 @@ try {
 }
 """
 
-# Passkey node: 180s. Process-group stop after node exits: 5s. Browser-exit wait: 5s.
-# Both 5s waits are shorter than the 180s registration deadline.
+# Passkey node: 180s. Process-group stop and detached-browser stop: 5s per signal
+# (SIGTERM then SIGKILL, 20s worst case across both). Browser-exit wait: 5s.
+# Every stop and exit wait is shorter than the 180s registration deadline.
 PASSKEY_REGISTRATION_S = 180
 PASSKEY_GROUP_STOP_S = 5
 BROWSER_EXIT_WAIT_S = 5
@@ -2914,10 +2915,117 @@ def _command_listing():
         raise RuntimeError("the browser process could not be checked") from error
 
 
-def stop_process_group(proc, wait_s=PASSKEY_GROUP_STOP_S):
-    """Kill the node session and every Chromium child. Limit: wait_s seconds."""
+def _browser_process_rows():
+    try:
+        output = subprocess.check_output(
+            ["ps", "-axww", "-o", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("the browser process could not be checked") from error
+    rows = {}
+    for line in output.splitlines():
+        fields = line.strip().split(None, 7)
+        if len(fields) == 8 and fields[0].isdigit() and fields[1].isdigit():
+            rows[int(fields[0])] = {
+                "ppid": int(fields[1]),
+                "start": " ".join(fields[2:7]),
+                "command": fields[7],
+            }
+    return rows
+
+
+def _command_matches_profile(command, profile):
+    """True when profile appears as a path argument or flag value (even with spaces)."""
+    if not isinstance(command, str):
+        return False
+    for form in _path_forms(profile):
+        if not form or form == "/":
+            continue
+        start = 0
+        while True:
+            index = command.find(form, start)
+            if index < 0:
+                break
+            end = index + len(form)
+            before = index == 0 or command[index - 1].isspace() or command[index - 1] == "="
+            after = end == len(command) or command[end].isspace() or command[end] == "/"
+            if before and after:
+                return True
+            start = index + 1
+    return False
+
+
+def _profile_is_running(profile):
+    return any(
+        _command_matches_profile(line, profile)
+        for line in _command_listing().splitlines()
+    )
+
+
+def _protected_pids(rows):
+    protected = {0, 1, os.getpid()}
+    parent = os.getpid()
+    while parent in rows:
+        next_parent = rows[parent]["ppid"]
+        if next_parent in protected:
+            break
+        protected.add(next_parent)
+        parent = next_parent
+    return protected
+
+
+def _remember_profile_processes(profile, known):
+    rows = {pid: row for pid, row in _browser_process_rows().items()
+            if not row["command"].endswith(" <defunct>")}
+    protected = _protected_pids(rows)
+    roots = {pid for pid, old in known.items() if pid in rows and pid not in protected
+             and all(rows[pid][key] == old[key] for key in ("start", "command"))}
+    roots.update(
+        pid for pid, row in rows.items()
+        if pid not in protected and _command_matches_profile(row["command"], profile))
+    for pid, row in rows.items():
+        if pid in protected:
+            continue
+        parent, visited = pid, set()
+        while parent in rows and parent not in roots and parent not in visited:
+            visited.add(parent)
+            parent = rows[parent]["ppid"]
+        if parent in roots:
+            known[pid] = row
+    return {pid: row for pid, row in known.items() if pid in rows and pid not in protected
+            and all(rows[pid][key] == row[key] for key in ("start", "command"))}
+
+
+def stop_profile_processes(profile, wait_s=None):
+    """Stop detached Chromium processes and their descendants for this profile."""
+    if wait_s is None:
+        wait_s = PASSKEY_GROUP_STOP_S
+    known = {}
+    remaining = _remember_profile_processes(profile, known)
+    if not remaining:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        current = _browser_process_rows()
+        for pid, row in list(remaining.items()):
+            latest = current.get(pid)
+            if latest and all(latest[key] == row[key] for key in ("start", "command")):
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + wait_s
+        while remaining and time.monotonic() < deadline:
+            time.sleep(0.05)
+            remaining = _remember_profile_processes(profile, known)
+        if not remaining:
+            return
+
+
+def stop_process_group(proc, wait_s=None):
+    """Kill the node session and every child in its group. Limit: 2 * wait_s seconds."""
     if proc is None:
         return
+    if wait_s is None:
+        wait_s = PASSKEY_GROUP_STOP_S
     pid = proc.pid
     if not isinstance(pid, int) or pid <= 1:
         return
@@ -2925,7 +3033,7 @@ def stop_process_group(proc, wait_s=PASSKEY_GROUP_STOP_S):
         try:
             os.killpg(pid, sig)
         except OSError:
-            return
+            break
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -2962,11 +3070,14 @@ def register_configured_home(home, browse, environment, profile):
             raise RuntimeError("passkey registration failed")
     finally:
         stop_process_group(proc)
-        script.unlink(missing_ok=True)
+        try:
+            stop_profile_processes(profile)
+        finally:
+            script.unlink(missing_ok=True)
     deadline = time.monotonic() + BROWSER_EXIT_WAIT_S
-    while time.monotonic() < deadline and str(profile) in _command_listing():
+    while time.monotonic() < deadline and _profile_is_running(profile):
         time.sleep(0.2)
-    if str(profile) in _command_listing():
+    if _profile_is_running(profile):
         raise RuntimeError("the browser process is still running")
 
 
@@ -3016,10 +3127,10 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             time.sleep(delay)
             if finite is not None and finite.error:
                 raise RuntimeError("idle memory journey lost its process accounting")
-            if str(profile) in _command_listing():
+            if _profile_is_running(profile):
                 raise RuntimeError("the browser process is still running")
             owned = {pid: row for pid, row in owned_processes(process_rows(), runtime_pid, data).items()
-                     if pid != os.getpid() and str(profile) not in row.get("command", "")}
+                     if pid != os.getpid() and not _command_matches_profile(row.get("command", ""), profile)}
             require_idle_providers(owned, data, platform)
             if runtime_pid not in owned:
                 raise RuntimeError("owned process list is missing the runtime")

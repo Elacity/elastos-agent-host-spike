@@ -627,46 +627,121 @@ class IdleRamJourneyTest(unittest.TestCase):
         info = (bindir / "did-provider").lstat()
         self.assertTrue(stat.S_ISREG(info.st_mode))
 
+    def test_command_matches_profile_handles_spaces_symlinks_and_boundaries(self):
+        home = self.root / "Application Support" / "idle home"
+        profile = home / "idle-browser-profile"
+        profile.mkdir(parents=True)
+        linked = self.root / "profile-link"
+        linked.symlink_to(profile)
+        matcher = self.journey._command_matches_profile
+        self.assertTrue(matcher(f"chromium --user-data-dir={profile} --headless", profile))
+        self.assertTrue(matcher(f"crashpad --database={profile}/Crash Reports", profile))
+        self.assertTrue(matcher(f"node script.mjs http://localhost:1 {profile}", profile))
+        self.assertTrue(matcher(f"chromium --user-data-dir={os.path.realpath(profile)}", linked))
+        self.assertFalse(matcher(f"chromium --user-data-dir={profile}-other", profile))
+        self.assertFalse(matcher(f"chromium --user-data-dir={profile}2", profile))
+        self.assertFalse(matcher(f"chromium --user-data-dir={str(profile).upper()}", profile))
+        self.assertFalse(matcher("chromium --user-data-dir=/", Path("/")))
+
     def test_passkey_timeout_kills_the_browser_process_group(self):
         bindir = self.root / "node-bin"
         bindir.mkdir()
-        child_file = self.root / "child.pid"
+        node_file = self.root / "node.json"
+        detached_file = self.root / "detached.json"
+        detached_script = self.root / "detached-browser.py"
+        detached_script.write_text(
+            "import json, os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "grandchild = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)',\n"
+            "])\n"
+            "payload = json.dumps({'pid': os.getpid(), 'pgid': os.getpgid(0), 'grandchild': grandchild.pid})\n"
+            "target = os.environ['PASSKEY_DETACHED_FILE']\n"
+            "tmp = target + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as out:\n"
+            "    out.write(payload)\n"
+            "os.replace(tmp, target)\n"
+            "time.sleep(120)\n",
+            encoding="utf-8")
         node = bindir / "node"
         node.write_text(
             "#!/usr/bin/env python3\n"
-            "import os, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-            "open(os.environ['PASSKEY_CHILD_PID_FILE'], 'w', encoding='utf-8').write(str(child.pid))\n"
+            "import json, os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "profile = sys.argv[3]\n"
+            "in_group = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)',\n"
+            "])\n"
+            "subprocess.Popen(\n"
+            "    [sys.executable, os.environ['PASSKEY_DETACHED_SCRIPT'], f'--user-data-dir={profile}'],\n"
+            "    start_new_session=True)\n"
+            "payload = json.dumps({'node_pgid': os.getpgid(0), 'in_group': in_group.pid})\n"
+            "target = os.environ['PASSKEY_NODE_FILE']\n"
+            "tmp = target + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as out:\n"
+            "    out.write(payload)\n"
+            "os.replace(tmp, target)\n"
             "time.sleep(120)\n",
             encoding="utf-8")
         node.chmod(0o700)
-        home = self.root / "passkey-home"
+
+        def cleanup_pids():
+            for path, keys in ((node_file, ("in_group",)), (detached_file, ("pid", "grandchild"))):
+                if not path.is_file():
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                for key in keys:
+                    pid = data.get(key)
+                    if isinstance(pid, int) and pid > 1:
+                        try:
+                            os.kill(pid, 9)
+                        except OSError:
+                            pass
+
+        self.addCleanup(cleanup_pids)
+        home = self.root / "passkey home"
         home.mkdir()
         profile = home / "idle-browser-profile"
         profile.mkdir()
         env = dict(os.environ)
         env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
-        env["PASSKEY_CHILD_PID_FILE"] = str(child_file)
+        env["PASSKEY_NODE_FILE"] = str(node_file)
+        env["PASSKEY_DETACHED_FILE"] = str(detached_file)
+        env["PASSKEY_DETACHED_SCRIPT"] = str(detached_script)
         started = time.monotonic()
-        with mock.patch.object(self.journey, "PASSKEY_REGISTRATION_S", 1):
-            with self.assertRaises(RuntimeError) as caught:
-                self.journey.register_configured_home(home, "localhost:1", env, profile)
+        with mock.patch.object(self.journey, "PASSKEY_REGISTRATION_S", 2):
+            with mock.patch.object(self.journey, "PASSKEY_GROUP_STOP_S", 1):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.register_configured_home(home, "localhost:1", env, profile)
         self.assertEqual(str(caught.exception), "passkey registration failed")
         self.assertLess(time.monotonic() - started, 20)
-        self.assertTrue(child_file.is_file(), "fake node did not record its child")
-        child = int(child_file.read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.kill(child, 0)
-            except OSError:
-                return
-            time.sleep(0.05)
-        try:
-            os.kill(child, 9)
-        except OSError:
-            pass
-        self.fail("passkey timeout left a child process running")
+        self.assertTrue(node_file.is_file(), "fake node did not record its group child")
+        self.assertTrue(detached_file.is_file(), "detached browser did not start before timeout")
+        node_info = json.loads(node_file.read_text(encoding="utf-8"))
+        detached_info = json.loads(detached_file.read_text(encoding="utf-8"))
+        self.assertNotEqual(
+            node_info["node_pgid"], detached_info["pgid"],
+            "detached browser must run in its own process group like Playwright Chromium")
+        for label, pid in (
+            ("in-group child", node_info["in_group"]),
+            ("detached browser", detached_info["pid"]),
+            ("detached browser grandchild", detached_info["grandchild"]),
+        ):
+            deadline = time.monotonic() + 5
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"passkey timeout left {label} running")
 
 
 def _sha256_file(path):
@@ -687,14 +762,44 @@ class RestartReceiptCargoProfileTest(unittest.TestCase):
     """Restart accepts the old receipt and the receipt that records cargo_profile."""
 
     def setUp(self):
-        parent = Path.home() if sys.platform.startswith("linux") else None
-        self.base = Path(tempfile.mkdtemp(prefix="perf-restart-receipt.", dir=parent)).resolve()
+        # Anchor under Path.home() on every OS so TMPDIR=/tmp on macOS does not
+        # trip disposable_location, and run against a clean fixture repository
+        # so dirty local worktrees do not fail linux-source-home-restart's git gate.
+        home = Path.home().resolve()
+        self.base = Path(tempfile.mkdtemp(prefix="perf-restart-receipt.", dir=home)).resolve()
         self.base.chmod(0o700)
         self.addCleanup(shutil.rmtree, self.base, True)
+        self.repo, self.git_env = self._init_clean_repo()
+
+    def _init_clean_repo(self):
+        repo = self.base / "repo"
+        for rel, mode in (
+            ("scripts/linux-source-home-restart.sh", 0o700),
+            ("scripts/mac-source-home-restart.sh", 0o700),
+            ("capsules/home/browser/index.html", 0o600),
+            ("capsules/system/browser/index.html", 0o600),
+        ):
+            dest = repo / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / rel, dest)
+            dest.chmod(mode)
+        env = fixture_git.fixture_git_env(
+            self.base, {key: "fixture" for key in fixture_git.IDENTITY})
+        for args in (
+            ("init", "-q", "-b", "main"),
+            ("add", "-A"),
+            ("commit", "-q", "-m", "fixture"),
+        ):
+            subprocess.run(
+                ["git", "-C", str(repo), *args],
+                env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, check=True)
+        return repo, env
 
     def _git(self, revision):
         return subprocess.check_output(
-            ["git", "-C", str(REPO), "rev-parse", revision], text=True).strip()
+            ["git", "-C", str(self.repo), "rev-parse", revision],
+            env=self.git_env, stdin=subprocess.DEVNULL, text=True).strip()
 
     def _mac_fixture(self):
         home = self.base / "mac home"
@@ -706,10 +811,12 @@ class RestartReceiptCargoProfileTest(unittest.TestCase):
         runtime.chmod(0o700)
         components = data / "components.json"
         components.write_text('{"profile":"source-home"}\n', encoding="utf-8")
+        components.chmod(0o600)
         capsules = data / "receipts/source-home-capsules.json"
         capsules.write_text(
             '{"schema":"elastos.source-home.managed-capsules/v1","capsules":[]}\n',
             encoding="utf-8")
+        capsules.chmod(0o600)
         receipt = {
             "schema": "elastos.source-home.installation-receipt/v1",
             "source": {"commit": self._git("HEAD"), "tree": self._git("HEAD^{tree}"), "clean": True},
@@ -744,7 +851,7 @@ class RestartReceiptCargoProfileTest(unittest.TestCase):
         capsules.chmod(0o600)
         for name in ("home", "system"):
             target = data / f"capsules/{name}/browser/index.html"
-            shutil.copyfile(REPO / f"capsules/{name}/browser/index.html", target)
+            shutil.copyfile(self.repo / f"capsules/{name}/browser/index.html", target)
             target.chmod(0o600)
         machine = os.uname().machine.lower()
         platform = "linux-amd64" if machine in {"x86_64", "amd64"} else "linux-arm64"
@@ -766,13 +873,13 @@ class RestartReceiptCargoProfileTest(unittest.TestCase):
 
     def _run_mac(self, home):
         return subprocess.run(
-            [str(REPO / "scripts/mac-source-home-restart.sh"),
+            [str(self.repo / "scripts/mac-source-home-restart.sh"),
              "--test-home", str(home), "--addr", "127.0.0.1:9", "--dry-run"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
 
     def _run_linux(self, home, xdg):
         return subprocess.run(
-            [str(REPO / "scripts/linux-source-home-restart.sh"),
+            [str(self.repo / "scripts/linux-source-home-restart.sh"),
              "--home", str(home), "--xdg-data-home", str(xdg),
              "--addr", "127.0.0.1:9", "--dry-run"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
@@ -809,8 +916,6 @@ class RestartReceiptCargoProfileTest(unittest.TestCase):
             lambda: self._run_linux(linux_home, linux_xdg),
             "installation_receipt_runtime",
             "installation_receipt_runtime_profile")
-        if sys.platform != "darwin":
-            return
         mac_home, mac_receipt, mac_value = self._mac_fixture()
         self._assert_shapes(
             mac_receipt, mac_value,

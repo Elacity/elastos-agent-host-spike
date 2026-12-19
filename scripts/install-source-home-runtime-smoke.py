@@ -568,6 +568,9 @@ def test_setup_stage_cleanup(temp_root):
             "args = sys.argv[1:]\n"
             "if args[:1] != [expected_installer]:\n"
             "    raise SystemExit('unexpected installer path')\n"
+            "profile_index = args.index('--cargo-profile') if '--cargo-profile' in args else -1\n"
+            "if profile_index < 0 or profile_index + 1 >= len(args) or args[profile_index + 1] != 'release':\n"
+            "    raise SystemExit('unexpected cargo profile')\n"
             "stage = pathlib.Path(args[args.index('--built-runtime') + 1])\n"
             "built = pathlib.Path(os.environ['FIXTURE_BUILT_RUNTIME'])\n"
             "log.write_text(log.read_text(encoding='utf-8') + f'python:{stage}\\n', encoding='utf-8')\n"
@@ -592,6 +595,9 @@ def test_setup_stage_cleanup(temp_root):
             "export FIXTURE_BUILT_RUNTIME\n"
             "source_home_runtime_bin() {\n"
             "  printf '%s\\n' \"$FIXTURE_BUILT_RUNTIME\"\n"
+            "}\n"
+            "source_home_cargo_profile() {\n"
+            "  printf 'release\\n'\n"
             "}\n"
             "install() {\n"
             "  if [[ \"${FIXTURE_STAGE_MODE:-}\" == \"copy_failure\" && \"$1\" == \"-m\" && \"$2\" == \"0700\" ]]; then\n"
@@ -628,6 +634,10 @@ def test_setup_stage_cleanup(temp_root):
         if result.returncode != expected_exit:
             raise AssertionError(
                 f"setup stage wrapper returned {result.returncode} for {mode}, expected {expected_exit}: stdout={result.stdout!r} stderr={result.stderr!r}"
+            )
+        if result.stderr:
+            raise AssertionError(
+                f"setup stage wrapper wrote unexpected stderr for {mode}: {result.stderr!r}"
             )
         log_text = log.read_text(encoding="utf-8")
         if mode == "copy_failure":
