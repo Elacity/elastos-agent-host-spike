@@ -105,15 +105,24 @@ impl WrappedHomeKeyEnvelopeV1 {
     }
 
     fn aad(&self, did: &str) -> Result<Vec<u8>> {
-        let binding = (
-            SCHEMA,
-            &self.key_purpose,
-            did,
-            self.salt,
-            &self.kek_backend,
-            &self.kdf_params,
-        );
-        Ok(serde_json::to_vec(&binding)?)
+        // Passphrase v1 keeps the original 4-tuple AAD so Homes wrapped by
+        // earlier builds upgrade and downgrade cleanly. First-run (and any
+        // mutated header) uses the 6-tuple AAD so rewriting kek_backend or
+        // kdf_params always fails authentication.
+        if self.kek_backend == "passphrase" && self.kdf_params.as_deref() == Some(KDF) {
+            let binding = (SCHEMA, &self.key_purpose, did, self.salt);
+            Ok(serde_json::to_vec(&binding)?)
+        } else {
+            let binding = (
+                SCHEMA,
+                &self.key_purpose,
+                did,
+                self.salt,
+                &self.kek_backend,
+                &self.kdf_params,
+            );
+            Ok(serde_json::to_vec(&binding)?)
+        }
     }
     fn wrap_with(
         id: (&str, &str),
@@ -537,5 +546,62 @@ fn first_run_envelope_aad_binds_kek_backend_and_kdf_params() -> Result<()> {
     let passphrase =
         WrappedHomeKeyEnvelopeV1::wrap(("recovery-archive", did), [5; 16], &kek, &key)?;
     assert!(passphrase.open(did, &kek)? == key);
+    Ok(())
+}
+
+/// A `v1` passphrase envelope keeps the original 4-tuple AAD so Homes wrapped
+/// on earlier builds upgrade and downgrade cleanly, while any rewrite of
+/// `kek_backend` or `kdf_params` switches AAD domain and fails to open.
+#[cfg(test)]
+#[test]
+fn passphrase_v1_envelope_keeps_4_tuple_aad_and_rejects_header_rewrites() -> Result<()> {
+    let key = Key::new([7; 32]);
+    let kek = Key::new([9; 32]);
+    let did = "did:example:home";
+    let salt = [5; 16];
+    let nonce = [3; 12];
+    let legacy_aad = serde_json::to_vec(&(SCHEMA, "recovery-archive", did, salt))?;
+
+    let legacy = WrappedHomeKeyEnvelopeV1 {
+        schema: SCHEMA.into(),
+        key_purpose: "recovery-archive".into(),
+        kek_backend: "passphrase".into(),
+        kdf_params: Some(KDF.into()),
+        salt,
+        nonce,
+        ciphertext: encrypt(&kek[..], &nonce, &key[..], &legacy_aad)?,
+        key_fingerprint: hex::encode(Sha256::digest(&key[..])),
+    };
+    assert!(legacy.open(did, &kek)? == key);
+
+    let wrapped = WrappedHomeKeyEnvelopeV1::wrap(("recovery-archive", did), salt, &kek, &key)?;
+    let raw_ciphertext = b64_url_decode(&wrapped.ciphertext)?;
+    let decrypted = decrypt(&kek[..], &wrapped.nonce, &raw_ciphertext, &legacy_aad)?;
+    assert_eq!(decrypted.as_slice(), &key[..]);
+
+    let mut rewritten_backend =
+        WrappedHomeKeyEnvelopeV1::wrap(("recovery-archive", did), salt, &kek, &key)?;
+    rewritten_backend.kek_backend = FIRST_RUN_BACKEND.into();
+    rewritten_backend.kdf_params = Some(FIRST_RUN_KDF.into());
+    assert_eq!(
+        rewritten_backend.open(did, &kek).err().unwrap().to_string(),
+        "wrong Home passphrase or corrupted wrapped key"
+    );
+
+    let mut rewritten_kdf =
+        WrappedHomeKeyEnvelopeV1::wrap(("recovery-archive", did), salt, &kek, &key)?;
+    rewritten_kdf.kdf_params = Some(FIRST_RUN_KDF.into());
+    assert_eq!(
+        rewritten_kdf.open(did, &kek).err().unwrap().to_string(),
+        "wrong Home passphrase or corrupted wrapped key"
+    );
+
+    let mut missing_kdf =
+        WrappedHomeKeyEnvelopeV1::wrap(("recovery-archive", did), salt, &kek, &key)?;
+    missing_kdf.kdf_params = None;
+    assert_eq!(
+        missing_kdf.open(did, &kek).err().unwrap().to_string(),
+        "wrong Home passphrase or corrupted wrapped key"
+    );
     Ok(())
 }

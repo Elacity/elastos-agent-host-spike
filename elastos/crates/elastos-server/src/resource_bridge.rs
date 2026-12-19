@@ -3185,6 +3185,34 @@ async fn dispatch_admitted_effect(
         }
     }
 
+    if dispatch.scheme == "object" {
+        let Some(data_dir) = principal_data_dir(bridge_ctx.data_dir.as_deref()) else {
+            return finish_component_invoke(
+                bridge_ctx,
+                audit_id,
+                &dispatch,
+                "error",
+                resource_error_response(
+                    "principal_context_required",
+                    "object requests require a local runtime data directory",
+                ),
+            );
+        };
+        let result = crate::library::handle_object_provider_runtime_request(
+            &data_dir,
+            Arc::clone(&bridge_ctx.provider_registry),
+            &dispatch.request,
+        )
+        .await;
+        return finish_component_invoke(
+            bridge_ctx,
+            audit_id,
+            &dispatch,
+            invoke_outcome(&result),
+            serde_json::json!({"type": "resource_result", "result": result}),
+        );
+    }
+
     let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
         await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
     } else {
@@ -3194,12 +3222,7 @@ async fn dispatch_admitted_effect(
             .await
     };
     match result {
-        Ok(mut result) => {
-            if dispatch.scheme == "object" {
-                if let Some(data_dir) = bridge_ctx.data_dir.as_deref() {
-                    crate::library::fill_fenced_library_fields(data_dir, &mut result);
-                }
-            }
+        Ok(result) => {
             if dispatch.scheme == "model" && dispatch.operation == "offers_list" {
                 if let Some(ref budget) = bridge_ctx.model_budget {
                     cache_model_offers(budget, &result);
@@ -13436,6 +13459,285 @@ pub(crate) mod tests {
             .expect("an object request without a launch principal must be refused");
         assert_eq!(err.code, "principal_context_required");
     }
+
+    #[cfg(unix)]
+    struct HoldingContentProvider {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        cid: String,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for HoldingContentProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "content fixture does not implement ResourceRequest".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["content"]
+        }
+
+        fn name(&self) -> &'static str {
+            "holding-content"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            if request["op"] == "publish" {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Ok(serde_json::json!({
+                    "status": "ok",
+                    "data": {
+                        "cid": self.cid,
+                        "receipt": {"status": "ok"},
+                        "availability": {"status": "available"},
+                    }
+                }));
+            }
+            Ok(serde_json::json!({
+                "status": "ok",
+                "data": {}
+            }))
+        }
+    }
+
+    /// Bus `elastos://object/*` dispatches through the Runtime coordinator so
+    /// coordinator operations (`publish`, `unpublish`) work and concurrent
+    /// file moves (`rename`) serialize on `PUBLICATIONS` instead of bypassing
+    /// the lock to `object-provider`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bus_object_dispatch_uses_runtime_coordinator_and_serializes_with_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = "person:local:bus-object-owner";
+        let protection = crate::auth::store_test_principal_root_protection(temp.path(), owner);
+        crate::auth::store_test_human_principal(temp.path(), owner);
+        let root = protection.localhost_root;
+        let a_uri = format!("{root}/Documents/a.txt");
+        let b_uri = format!("{root}/Documents/b.txt");
+        let a_path = rooted_localhost_fs_path(temp.path(), &a_uri).unwrap();
+        let b_path = rooted_localhost_fs_path(temp.path(), &b_uri).unwrap();
+        std::fs::create_dir_all(a_path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            temp.path(),
+            owner,
+            &root,
+            &a_uri,
+            &a_path,
+            b"published bus bytes",
+        )
+        .unwrap();
+
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(owner.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        ctx.manifest_capabilities = any_action(vec!["elastos://object/*".to_string()]);
+        let object_provider = Arc::new(ObjectRawProvider {
+            data_dir: temp.path().to_path_buf(),
+            requests: Mutex::new(Vec::new()),
+        });
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let cid = "bafybusobjectpublish01";
+        let content_provider = Arc::new(HoldingContentProvider {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            cid: cid.to_string(),
+        });
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test-object",
+            object_provider.clone(),
+        )
+        .await
+        .expect("test object provider claim");
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test-content",
+            content_provider,
+        )
+        .await
+        .expect("test content provider claim");
+
+        let publish_token = bridge_token(&ctx, "elastos://object/publish", Action::Write);
+        let rename_token = bridge_token(&ctx, "elastos://object/rename", Action::Write);
+        let unpublish_token = bridge_token(&ctx, "elastos://object/unpublish", Action::Write);
+
+        let pub_line = serde_json::json!({
+            "id": 91,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://object/publish",
+                "operation": "publish",
+                "token": publish_token,
+                "body": {"uri": a_uri},
+            }
+        })
+        .to_string();
+        let ren_line = serde_json::json!({
+            "id": 92,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://object/rename",
+                "operation": "rename",
+                "token": rename_token,
+                "body": {"uri": a_uri, "name": "b.txt"},
+            }
+        })
+        .to_string();
+
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+
+        let pub_ctx = Some(ctx.clone());
+        let publish = tokio::spawn(async move { handle_request(&pub_line, &pub_ctx).await });
+        tokio::time::timeout(Duration::from_secs(5), entered_wait)
+            .await
+            .expect("Bus publish must reach the Runtime coordinator content provider");
+
+        let ren_ctx = Some(ctx.clone());
+        let rename = tokio::spawn(async move { handle_request(&ren_line, &ren_ctx).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !rename.is_finished(),
+            "Bus rename must wait on PUBLICATIONS while publish holds it"
+        );
+        assert!(
+            object_provider.requests().await.is_empty(),
+            "Bus rename must not bypass PUBLICATIONS to reach object-provider"
+        );
+        assert!(a_path.is_file() && !b_path.exists());
+
+        release.notify_one();
+        let publish_resp = tokio::time::timeout(Duration::from_secs(5), publish)
+            .await
+            .expect("publish finished")
+            .unwrap()
+            .unwrap();
+        let rename_resp = tokio::time::timeout(Duration::from_secs(5), rename)
+            .await
+            .expect("rename finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            publish_resp["response"]["result"]["status"], "ok",
+            "{publish_resp}"
+        );
+        assert_eq!(
+            rename_resp["response"]["result"]["status"], "ok",
+            "{rename_resp}"
+        );
+        assert!(!a_path.exists() && b_path.is_file());
+        assert_eq!(object_provider.requests().await.len(), 1);
+        assert!(crate::library::cid_is_published_here(temp.path(), cid));
+
+        let unpublish_line = serde_json::json!({
+            "id": 93,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://object/unpublish",
+                "operation": "unpublish",
+                "token": unpublish_token,
+                "body": {"uri": b_uri},
+            }
+        })
+        .to_string();
+        let unpublish_resp = handle_request(&unpublish_line, &Some(ctx)).await.unwrap();
+        assert_eq!(
+            unpublish_resp["response"]["result"]["status"], "ok",
+            "{unpublish_resp}"
+        );
+        assert!(!crate::library::cid_is_published_here(temp.path(), cid));
+        crate::HomeKeyVault::lock(temp.path());
+    }
+
+    #[derive(Default)]
+    struct CapturingObjectProvider {
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CapturingObjectProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "object fixture does not implement ResourceRequest".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["object"]
+        }
+
+        fn name(&self) -> &'static str {
+            "capturing-object"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            self.requests.lock().await.push(request.clone());
+            Ok(serde_json::json!({"status": "ok", "data": {}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn bus_object_dispatch_refuses_without_data_dir() {
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some("person:local:bus-object-no-dir".to_string());
+        ctx.data_dir = None;
+        ctx.manifest_capabilities = any_action(vec!["elastos://object/*".to_string()]);
+        let provider = Arc::new(CapturingObjectProvider::default());
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test-object",
+            provider.clone(),
+        )
+        .await
+        .expect("test object provider claim");
+        let token = bridge_token(&ctx, "elastos://object/list", Action::Read);
+        let line = serde_json::json!({
+            "id": 94,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://object/list",
+                "operation": "list",
+                "token": token,
+                "body": {},
+            }
+        })
+        .to_string();
+
+        let response = handle_request(&line, &Some(ctx)).await.unwrap();
+
+        assert_eq!(response["response"]["type"], "error", "{response}");
+        assert_eq!(
+            response["response"]["code"], "principal_context_required",
+            "{response}"
+        );
+        assert!(
+            response["response"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("local runtime data directory"),
+            "{response}"
+        );
+        assert!(provider.requests.lock().await.is_empty());
+    }
+
     /// Stands in for the model-provider capsule, which this crate cannot link
     /// (its own workspace; its library exports only `run_main`). A run is
     /// created from the contract's create binding under the contract's run

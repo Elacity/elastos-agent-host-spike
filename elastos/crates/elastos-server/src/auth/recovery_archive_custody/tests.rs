@@ -407,3 +407,29 @@ fn unlocked_first_run_refuses_a_corrupt_envelope() -> Result<()> {
     HomeKeyVault::lock(dir);
     Ok(())
 }
+
+/// A first-run vault that is already open in memory must still refuse with
+/// `HomeLockedError` when a legacy plaintext `recovery-archive.key` sits
+/// beside `recovery-archive.key.enc`, matching `archive_key_state`.
+#[test]
+fn open_first_run_vault_refuses_restored_plaintext_archive_key() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let archive = load_or_create_recovery_archive_key(dir)?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert_eq!(load_or_create_recovery_archive_key(dir)?[..], archive[..]);
+
+    let plain = recovery_archive_key_path(dir)?;
+    open_new_secret_file(&plain)?.write_all(&[9; 32])?;
+    assert!(crate::auth::reads::archive_key_state(dir)?.locked);
+
+    let error = load_or_create_recovery_archive_key(dir)
+        .expect_err("restored plaintext key beside open first-run vault must refuse");
+    assert!(
+        error.is::<HomeLockedError>(),
+        "expected HomeLockedError, got {error:?}"
+    );
+    HomeKeyVault::lock(dir);
+    Ok(())
+}

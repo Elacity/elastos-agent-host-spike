@@ -50,11 +50,14 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     let enc = path.with_extension("key.enc");
     let guard = lock_directory(dir, &path)?;
     let wrapped = observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some();
-    let legacy = !wrapped && observe_optional_regular_file_identity(&path, PURPOSE)?.is_some();
+    let has_plain = observe_optional_regular_file_identity(&path, PURPOSE)?.is_some();
     if wrapped {
         match Envelope::read(&enc, PURPOSE) {
             Ok(envelope) if envelope.is_first_run() => {
                 envelope.validate_structure()?;
+                if has_plain {
+                    return Err(HomeLockedError.into());
+                }
                 drop(guard);
                 if let Ok(key) = HomeKeyVault::archive_key(dir) {
                     return Ok(key);
@@ -78,7 +81,7 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
         drop(guard);
         anyhow::bail!("the wrapped recovery archive key is missing");
     }
-    if legacy {
+    if has_plain {
         return HomeKeyVault::archive_key(dir);
     }
     drop(guard);
