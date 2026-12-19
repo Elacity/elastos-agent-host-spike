@@ -4,9 +4,10 @@
 # target. The step fails when a helper cannot be started.
 #
 # cargo waits forever for a target-directory lock, and rustc has no deadline.
-# Bound every cargo. A stall prints which command and which deadline, then
-# exits. The host test process has a shorter bound: its launch and reap calls
-# are synchronous, and a Tokio timer does not interrupt them.
+# Bound every cargo and the rustc host query. A stall prints which command and
+# which deadline, then exits. The host test process has a shorter bound: its
+# launch and reap calls are synchronous, and a Tokio timer does not interrupt
+# them.
 #
 # There is no outer timeout re-exec. The wall clock is MUSL_FENCE_LIMIT
 # (default 39m, under the 40m step). Each command gets min(its cap, remaining
@@ -101,8 +102,9 @@ def start_stamp(pid):
         out = subprocess.check_output(
             ["ps", "-p", str(pid), "-o", "lstart="],
             stderr=subprocess.DEVNULL,
+            timeout=5,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     stamp = out.strip()
     return stamp or None
@@ -120,8 +122,9 @@ def parent_children():
         out = subprocess.check_output(
             ["ps", "-ax", "-o", "pid=,ppid="],
             stderr=subprocess.DEVNULL,
+            timeout=5,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return children
     for line in out.splitlines():
         parts = line.split()
@@ -177,8 +180,9 @@ def is_zombie(pid):
         out = subprocess.check_output(
             ["ps", "-p", str(pid), "-o", "state="],
             stderr=subprocess.DEVNULL,
+            timeout=5,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return False
     state = out.strip()
     return state[:1] in (b"Z", b"z")
@@ -672,7 +676,11 @@ status=0
   export ELASTOS_MUSL_OBJECT="$object" ELASTOS_MUSL_CHAIN="$chain"
   # Cargo builds the host test here. The runner bounds only the test process,
   # including synchronous launch and reap calls a Tokio timer cannot interrupt.
-  host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
+  # The Cargo test runner variable names the host triple. Bound the query too:
+  # a rustup shim waiting on a toolchain lock must not outlive the wall clock.
+  host_triple="$(run_with_budget 10s "rustc host query for $target" rustc -vV \
+    | awk '/^host: / {print $2}')" || exit $?
+  host="$(printf '%s' "$host_triple" | tr '[:lower:]-' '[:upper:]_')"
   export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
   echo "musl helper fence: building host test ($limit execution limit)"
   run_with_budget 39m "host test compile and run for $target" \

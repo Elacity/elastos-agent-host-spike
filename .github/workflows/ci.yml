@@ -3102,9 +3102,10 @@ jobs:
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
         # 40 is the backstop, five minutes under the old 45-minute hang ceiling.
-        # Passing uncapped runs measured 24 to 41 minutes on 8 Dec. The script
-        # stops at 39 minutes, names the cargo that stalled, and kills its whole
-        # session, so GitHub does not have to kill the step.
+        # The 8 Dec measurement put the whole arm64 job at 24 to 41 minutes;
+        # its fence step reached the old 30-minute limit twice. The script
+        # stops at 39 minutes, names the cargo that stalled, and kills its
+        # whole session, so GitHub does not have to kill the step.
         timeout-minutes: 40
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
