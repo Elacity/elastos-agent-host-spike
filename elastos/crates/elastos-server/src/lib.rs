@@ -81,7 +81,7 @@ pub mod custody_pool_setup;
 pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
-pub(crate) mod did_route_resolver;
+pub mod did_route_resolver;
 pub mod documents;
 pub mod enclave;
 pub mod esp_binding;

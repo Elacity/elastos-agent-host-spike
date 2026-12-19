@@ -9913,8 +9913,7 @@ impl CarrierProviderInvoker {
         self.peer_clients.lock().await.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_did_route_resolver(
+    pub fn set_did_route_resolver(
         &self,
         resolver: Arc<dyn crate::did_route_resolver::DidRouteResolver>,
     ) {
@@ -9933,18 +9932,13 @@ impl CarrierProviderInvoker {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let route = match resolver {
+        match resolver {
             Some(resolver) => resolver
                 .resolve(peer_did)
-                .map_err(ProviderError::Provider)?,
-            None => crate::did_route_resolver::ResolvedDidRoute {
-                target_did: peer_did.to_string(),
-                device_did: peer_did.to_string(),
-                binding: crate::did_route_resolver::DidRouteBinding::DirectDeviceKey,
-            },
-        };
-        let _ = (&route.target_did, route.binding);
-        Ok(route.device_did)
+                .map(|route| route.device_did)
+                .map_err(ProviderError::Provider),
+            None => Ok(peer_did.to_owned()),
+        }
     }
 }
 
@@ -27055,6 +27049,35 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn did_route_resolver_provider_refuses_before_dial() {
+        use crate::did_route_resolver::{
+            tests::contacts::crossed_pair, RuntimeDidRouteResolver, REMOVED_PROFILE_CONTACT,
+        };
+        let (_root, a, b) = crossed_pair().await;
+        let registry = ProviderRegistry::new();
+        let invoker = Arc::new(CarrierProviderInvoker::new());
+        invoker.set_did_route_resolver(Arc::new(RuntimeDidRouteResolver::new(Arc::downgrade(
+            &b.store,
+        ))));
+        registry.set_carrier_invoker(invoker.clone()).await;
+        let did = a.store.local_profile_did();
+        assert_eq!(
+            invoker.dial_did_for_peer_route(did).unwrap(),
+            a.store.local_device_did()
+        );
+        b.service
+            .remove_contact(&b.store, &b.identity.profile, did, crate::auth::now_ts())
+            .await
+            .unwrap();
+        let refused = registry.invoke_provider(peer_did_invocation(did)).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Provider(ref reason)) if reason == REMOVED_PROFILE_CONTACT),
+            "{refused:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn profile_did_peer_route_reaches_the_bound_device_and_refuses_a_removed_contact() {
         let contact_root = tempfile::tempdir().unwrap();
         let pair =
@@ -27108,12 +27131,7 @@ pub(crate) mod tests {
             .set_carrier_invoker(local_invoker.clone())
             .await;
         local_invoker.set_did_route_resolver(Arc::new(
-            crate::did_route_resolver::RuntimeDidRouteResolver::new(Arc::new(
-                crate::did_route_resolver::ContactStoreBindingLookup::new(
-                    Arc::downgrade(&pair.store_a),
-                    pair.profile_a.clone(),
-                ),
-            )),
+            crate::did_route_resolver::RuntimeDidRouteResolver::new(Arc::downgrade(&pair.store_a)),
         ));
         let invoke = |peer_did: String| {
             let registry = local_registry.clone();

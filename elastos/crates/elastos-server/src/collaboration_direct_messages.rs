@@ -1470,37 +1470,33 @@ impl CollaborationDirectMessageService {
     ) -> anyhow::Result<DirectDeliveryStatus> {
         let raw: SignedCollaborationMessage =
             serde_json::from_slice(message).context("invalid direct message envelope")?;
-        let (recipient_profile, bound_device_did) =
-            crate::did_route_resolver::device_did_for_accepted_profile(
-                &context.contact_store,
-                &raw.payload.recipient.id,
-            )?;
-        if bound_device_did != recipient_endpoint_did {
+        let recipient = crate::did_route_resolver::accepted_message_recipient(
+            &context.contact_store,
+            &raw.payload.recipient.id,
+        )?;
+        if recipient.remote_presence_device_did() != recipient_endpoint_did {
             anyhow::bail!("direct message route does not match the recipient Profile");
         }
         let message_hash = collaboration_message_envelope_sha256(message);
-        if context.message_store.has_receipt(&message_hash)? {
-            let stored = crate::collaboration_protocol::verify_stored_collaboration_message(
+        let settled = context.message_store.has_receipt(&message_hash)?;
+        let envelope = if settled {
+            crate::collaboration_protocol::verify_stored_collaboration_message(
                 message,
                 &self.inner.network,
                 "chat",
-            )?;
-            validate_direct_message_authority(
-                stored,
-                &raw.payload.conversation_id,
-                &context.profile,
-                &recipient_profile,
-            )?;
+            )?
+        } else {
+            verify_collaboration_message(message, &self.inner.network, "chat", now)?
+        };
+        let verified = validate_direct_message_authority(
+            envelope,
+            recipient.conversation_id(),
+            &context.profile,
+            recipient.remote_profile_did(),
+        )?;
+        if settled {
             return Ok(DirectDeliveryStatus::ReceiptSettled);
         }
-        let verified = verify_direct_message(
-            message,
-            &self.inner.network,
-            &raw.payload.conversation_id,
-            &context.profile,
-            &recipient_profile,
-            now,
-        )?;
         let response = match self
             .inner
             .registry
@@ -1983,20 +1979,25 @@ pub(crate) fn verify_direct_message(
     now: u64,
 ) -> anyhow::Result<VerifiedCollaborationMessage> {
     let message = verify_collaboration_message(bytes, network, "chat", now)?;
-    validate_direct_message_authority(message, conversation_id, sender_profile, recipient_profile)
+    validate_direct_message_authority(
+        message,
+        conversation_id,
+        sender_profile,
+        &recipient_profile.document().profile_did,
+    )
 }
 
 fn validate_direct_message_authority(
     message: VerifiedCollaborationMessage,
     conversation_id: &str,
     sender_profile: &VerifiedCollaborationProfileDocument,
-    recipient_profile: &VerifiedCollaborationProfileDocument,
+    recipient_profile_did: &str,
 ) -> anyhow::Result<VerifiedCollaborationMessage> {
     let payload = &message.envelope().payload;
     if payload.conversation_id != conversation_id
         || payload.sender_profile_did != sender_profile.document().profile_did
         || payload.recipient.kind != CollaborationRecipientKind::Profile
-        || payload.recipient.id != recipient_profile.document().profile_did
+        || payload.recipient.id != recipient_profile_did
         || payload.payload_type != DIRECT_MESSAGE_PAYLOAD_TYPE
     {
         anyhow::bail!("direct message authority does not match the accepted contact");
@@ -2039,3 +2040,73 @@ fn decode(value: &str, label: &str) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn did_route_resolver_deliver_refuses_removed_recipient() {
+    let (_root, a, b) = crate::did_route_resolver::tests::contacts::crossed_pair().await;
+    let direct = b.service.direct_message_service();
+    let profile = &b.identity.profile;
+    let recipient = a.store.local_profile_did();
+    let now = now_ts();
+    direct
+        .register_verified_context_for_test(b.store.clone(), profile.clone())
+        .unwrap();
+    let context = direct.context(b.store.local_profile_did(), now).unwrap();
+    let contacts = b.store.snapshot().unwrap();
+    let prepare = |conversation_id| {
+        prepare_direct_message(
+            &b.identity.device_key,
+            &b.service.network_profile(),
+            profile,
+            DirectMessageIntent {
+                request_id: "route-test",
+                conversation_id,
+                recipient_profile_did: recipient,
+                text: "Hello: Alice 👋",
+            },
+            now,
+        )
+        .unwrap()
+    };
+    let endpoint = a.store.local_device_did();
+    let message = prepare(contacts.contacts()[0].conversation_id());
+    // A verified message waits for delivery on this Home without a transport.
+    assert_eq!(
+        direct
+            .deliver(&context, &message, endpoint, now)
+            .await
+            .unwrap(),
+        DirectDeliveryStatus::Pending
+    );
+    let wrong = prepare("other-conversation");
+    let error = direct
+        .deliver(&context, &wrong, endpoint, now)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "direct message authority does not match the accepted contact"
+    );
+    let error = direct
+        .deliver(&context, &message, b.store.local_device_did(), now)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "direct message route does not match the recipient Profile"
+    );
+    b.service
+        .remove_contact(&b.store, profile, recipient, now)
+        .await
+        .unwrap();
+    let error = direct
+        .deliver(&context, &message, a.store.local_device_did(), now)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::did_route_resolver::REMOVED_PROFILE_CONTACT
+    );
+    assert!(context.message_store.records().unwrap().is_empty());
+}
