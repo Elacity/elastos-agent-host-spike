@@ -1454,9 +1454,8 @@ class ReleasePolicyTests(unittest.TestCase):
                          + join + "          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl\n")
         self.assertEqual(named("musl-check-linux", "start musl helpers under the fence"),
                          "name: start musl helpers under the fence\n"
-                         "        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the\n"
-                         "        # capped lib-test compile.\n"
-                         "        timeout-minutes: 40\n        run: |\n"
+                         "        # 65: the script's own 64-minute clock fires first and names the command.\n"
+                         "        timeout-minutes: 65\n        run: |\n"
                          + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
         # The cap goes on after the toolchain install and before the first compile; the job
         # ends with the report and then the swap removal.
@@ -1477,11 +1476,11 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
                          "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
                          + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
-        # 40 is the backstop under the old 45-minute hang ceiling. The script's
-        # own 39-minute deadline kills the stalled cargo's process group first.
+        # 65 is the backstop. The script's own 64-minute deadline kills the
+        # stalled cargo's process group first (see test_musl_fence_limits_nest).
         fence_step = named("musl-check-linux-arm64", "start musl helpers under the fence")
-        self.assertIn("        timeout-minutes: 40\n", fence_step)
-        self.assertNotIn("timeout-minutes: 45\n", fence_step)
+        self.assertIn("        timeout-minutes: 65\n", fence_step)
+        self.assertNotIn("timeout-minutes: 40\n", fence_step)
         self.assertIn("          bash scripts/musl-helper-fence.sh "
                       "aarch64-unknown-linux-musl\n", fence_step)
         self.assertNotIn("MUSL_FENCE_LIMIT", fence_step)
@@ -1504,6 +1503,27 @@ class ReleasePolicyTests(unittest.TestCase):
             ["bash", str(WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh"), "--self-test"],
             check=False, capture_output=True, text=True)
         self.assertEqual(self_test.returncode, 0, self_test.stderr)
+
+    def test_musl_fence_limits_nest(self):
+        # On 19 Dec the arm64 fence stopped three live compiles at its 39-minute
+        # clock (1767s and 1719s left for the host test). The script clock must
+        # fire before the step's, and the step's before the job's, with room
+        # for the job's setup steps.
+        script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
+        default = re.findall(r"(?m)^FENCE_DEFAULT_LIMIT=(\d+)m$", script)
+        self.assertEqual(default, ["64"])
+        self.assertIn('FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"', script)
+        self.assertNotIn(":-39m}", script)
+        for job in ("musl-check-linux", "musl-check-linux-arm64"):
+            with self.subTest(job=job):
+                job_limit = re.findall(r"(?m)^    timeout-minutes: (\d+)\b", JOBS[job])
+                fence = [step for step in steps(job)
+                         if step.startswith("name: start musl helpers under the fence\n")]
+                self.assertEqual(len(fence), 1)
+                step_limit = re.findall(r"(?m)^        timeout-minutes: (\d+)$", fence[0])
+                self.assertEqual((job_limit, step_limit), (["90"], ["65"]))
+                self.assertLess(int(default[0]), int(step_limit[0]))
+                self.assertGreaterEqual(int(job_limit[0]), int(step_limit[0]) + 15)
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),

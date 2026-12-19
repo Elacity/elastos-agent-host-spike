@@ -226,9 +226,9 @@ const MUSL_ARM_CAPPED = {
 test('musl-check-linux-arm64 compiles inside the test-elastos memory cap', () => {
   assertMuslMemoryCap(muslArm, MUSL_ARM_CAPPED);
   const fence = stepsNamed(muslArm, 'start musl helpers under the fence')[0];
-  // 40 is the backstop; the script stops itself at 39 minutes.
-  assert.match(fence, /timeout-minutes: 40\n/);
-  assert.doesNotMatch(fence, /timeout-minutes: 45/);
+  // 65 is the backstop; the script stops itself at 64 minutes.
+  assert.match(fence, /timeout-minutes: 65\n/);
+  assert.doesNotMatch(fence, /timeout-minutes: 40\n/);
   assert.doesNotMatch(fence, /MUSL_FENCE_LIMIT/);
 });
 
