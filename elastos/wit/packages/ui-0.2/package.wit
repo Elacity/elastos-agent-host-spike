@@ -40,6 +40,7 @@ interface ui {
     tabs(list<tab>),
     modal-confirm(confirmation),
     choice(choice),
+    file-picker-intent(button),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

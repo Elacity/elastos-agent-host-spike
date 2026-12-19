@@ -1759,6 +1759,247 @@ async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str
 
 #[cfg(unix)]
 #[tokio::test]
+async fn gateway_picker_forwards_the_home_choice_to_the_managed_runtime() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    managed_picker_journey(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resident_picker_uses_parent_files_and_revokes_the_named_apps_read() {
+    managed_picker_journey(false).await;
+}
+
+#[cfg(unix)]
+async fn managed_picker_journey(gateway: bool) {
+    use crate::api::server;
+    use elastos_compute::providers::{bus2_ui::Block, ComponentProvider};
+    use elastos_runtime::capability::Action;
+
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path();
+    let owner = passkey_authority(parent);
+    let principal = owner.principal_id.as_str();
+    let root = crate::auth::store_test_principal_root_protection(parent, principal).localhost_root;
+    let child = crate::runtime_control::managed_home_child_data_dir(parent);
+    std::fs::create_dir_all(&child).unwrap();
+    // The current-thread executor keeps the trusted parent local to this test.
+    let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent);
+    let chosen = "Documents/Notes 1.md";
+    let other = "Pictures/private.png";
+    for name in [chosen, other] {
+        let uri = format!("{root}/{name}");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(
+            parent,
+            uri.strip_prefix("localhost://").unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            parent,
+            principal,
+            &root,
+            &uri,
+            &path,
+            name.as_bytes(),
+        )
+        .unwrap();
+    }
+
+    let provider = Arc::new(ComponentProvider::new());
+    let storage = elastos_storage::providers::LocalFSProvider::new(child.join("storage"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage),
+        vec![],
+        Some(provider.clone()),
+    ));
+    let mut config = server::tests::server_config(&home).await;
+    config.runtime = runtime.clone();
+    // Attach verifies the Home signature. Runtime storage stays under the child.
+    config.data_dir = Some(parent.to_owned());
+    let secret = "picker-fixture";
+    config.attach_secret = Some(secret.into());
+    let manager = config.capability_manager.clone();
+    let pending = config.pending_store.clone();
+    runtime
+        .set_provider_registry(
+            Arc::new(ProviderRegistry::new()),
+            manager.clone(),
+            pending.clone(),
+            child.clone(),
+        )
+        .await;
+    runtime
+        .configure_capsule_admission(&child, &[], true)
+        .await
+        .unwrap();
+    let name = "picker-reader";
+    let folder = child.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json(name)).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    manifest.asks = vec![elastos_common::ManifestAsk {
+        resource: "localhost://Users/self/Documents/*".into(),
+        actions: vec![elastos_common::AskAction::Read],
+    }];
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
+    let person = crate::resource_bridge::BridgePrincipal::for_test(principal);
+    let (handle, _) = runtime
+        .start_local_with_signer(&folder, vec![], Some(person), Some(name), None)
+        .await
+        .unwrap();
+    let id = handle.id.as_str();
+    assert_eq!(
+        crate::runtime::tests::wait_v2_status(&runtime, id, true)
+            .await
+            .status,
+        "running"
+    );
+    provider.testing_store_v2_frame(
+        id,
+        Some(principal),
+        vec![Block::FilePickerIntent {
+            action: "attach".into(),
+            spans: vec![],
+            grant: None,
+            disabled: false,
+        }],
+    );
+    let revision = provider
+        .read_v2_frame(Some(principal), id)
+        .await
+        .unwrap()
+        .revision;
+
+    let server = server::build_router(config).unwrap();
+    let attach = Request::post("/api/auth/attach")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "scope":"shell", "secret":secret, "home_token":owner.home_token
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let reply = server.clone().oneshot(attach).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+    let attached: Value = serde_json::from_slice(&body).unwrap();
+    let bearer = format!("Bearer {}", attached["token"].as_str().unwrap());
+    let (app, task) = if gateway {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        write_frame_coords(parent, &url, secret);
+        let api = server.clone();
+        let task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        (gateway_router(test_state(parent)), Some(task))
+    } else {
+        (server.clone(), None)
+    };
+    let pick = |target: &str, choice: Value| {
+        let request = if gateway {
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/frame/picker")
+                .header("x-elastos-home-token", &owner.home_token)
+        } else {
+            Request::post("/api/residents/frame/picker").header(AUTHORIZATION, &bearer)
+        };
+        let request = request
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"app":target,"revision":revision,"action":"attach","choice":choice})
+                    .to_string(),
+            ))
+            .unwrap();
+        let router = app.clone();
+        async move {
+            let reply = router.oneshot(request).await.unwrap();
+            let status = reply.status();
+            let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let browse = json!({"kind":"browse","directory":"Documents"});
+    let (status, body) = pick(if gateway { name } else { id }, browse).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({
+            "entries":[{"name":"Notes 1.md","uri":chosen,"directory":false}],"next":null
+        })
+    );
+    let select = |uri: &str| json!({"kind":"selected","uri":uri});
+    assert_eq!(
+        pick(name, select(other)).await,
+        (StatusCode::CONFLICT, "the app cannot read this file".into())
+    );
+    assert!(pending.list_requests().await.is_empty());
+    assert_eq!(
+        pick(name, select(chosen)).await,
+        (StatusCode::OK, r#"{"answered":true}"#.into())
+    );
+    let rows = pending.list_requests().await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.session_id.as_str(), id);
+    assert_eq!(row.action, Action::Read);
+    assert_eq!(row.resource.as_str(), format!("{root}/{chosen}"));
+    let token = row.granted_token().unwrap();
+    assert_eq!(token.capsule(), id);
+    assert_eq!(token.resource(), &row.resource);
+    assert_eq!(token.action(), Action::Read);
+    assert!(manager.can_still_validate(token).await);
+    let grant = token.to_base64().unwrap();
+    let read = || provider.testing_picker_read(&handle.id, &grant, "elastos://picker/selection");
+    assert_eq!(read().await.unwrap(), chosen.as_bytes());
+    assert_eq!(
+        provider
+            .testing_picker_read(&handle.id, &grant, row.resource.as_str())
+            .await,
+        Err("denied: the grant does not read that resource".into())
+    );
+
+    let answer = server
+        .oneshot(
+            Request::delete(format!("/api/capability/{}", row.id))
+                .header(AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(pending
+        .get_request(row.id.as_str())
+        .await
+        .unwrap()
+        .is_denied());
+    assert!(!manager.can_still_validate(token).await);
+    assert_eq!(read().await, Err("denied: the grant is closed".into()));
+    assert!(!child.join("localhost").exists());
+    runtime.stop_capsule_by_id(id).await.unwrap();
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn guest_reads_and_presses_their_own_documents_frame() {
     use elastos_compute::providers::bus2_ui::{Block, Span};
     use elastos_compute::ComputeProvider;

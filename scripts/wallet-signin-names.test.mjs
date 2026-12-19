@@ -66,7 +66,14 @@ test('Home and System load the current sign-in module graph after an update',asy
   const homePage=await readFile(new URL('index.html',home),'utf8');
   const host=await readFile(new URL('home-shell-host.js',home),'utf8');
   const systemPage=await readFile(new URL('../capsules/system/browser/index.html',import.meta.url),'utf8');
-  assert.match(homePage,/home-shell-host\.js\?v=home-frame-press-documents-submit-choice-1/);
+  const pickerVersion = 'home-frame-press-documents-submit-choice-picker-2';
+  const loadsPicker = (page, shell) =>
+    page.includes(`./home-shell-host.js?v=${pickerVersion}"`) &&
+    shell.includes(`./home-frame.js?v=${pickerVersion}"`);
+  const stale = (source) => source.replaceAll(pickerVersion, 'home-frame-press-documents-submit-choice-picker-1');
+  assert.equal(loadsPicker(homePage, host), true);
+  assert.equal(loadsPicker(stale(homePage), host), false);
+  assert.equal(loadsPicker(homePage, stale(host)), false);
   assert.match(host,/shell-auth\.js\?v=home-sync202-2/);
   assert.match(systemPage,/system\.js\?v=wallet-signin-2/);
 });

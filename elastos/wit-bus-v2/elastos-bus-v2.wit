@@ -30,6 +30,8 @@ interface types {
     confirmed(string), // declared confirmation action
     toggle-changed(tuple<string, bool>),
     select-changed(tuple<string, string>),
+    cancelled(string), // file-picker action
+    file-picked(tuple<string, grant-id>), // action, grant; read via elastos://picker/selection
   }
 }
 interface capabilities {
@@ -81,6 +83,7 @@ interface ui {
     tabs(list<tab>),
     modal-confirm(confirmation),
     choice(choice),
+    file-picker-intent(button),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

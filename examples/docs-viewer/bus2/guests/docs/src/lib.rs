@@ -349,7 +349,8 @@ impl Room {
             | UiBlock::Composer(_)
             | UiBlock::Choice(_)
             | UiBlock::Tabs(_)
-            | UiBlock::ModalConfirm(_) => {
+            | UiBlock::ModalConfirm(_)
+            | UiBlock::FilePickerIntent(_) => {
                 self.cut = true;
                 return None;
             }
@@ -415,7 +416,7 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) | UiBlock::FilePickerIntent(_) => {
             unreachable!("Docs uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -675,7 +676,9 @@ mod tests {
                 let control = &choice.control;
                 control.action.len() + control.label.iter().map(span_len).sum::<usize>()
             }
-            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => unreachable!("Docs uses static blocks"),
+            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) | UiBlock::FilePickerIntent(_) => {
+                unreachable!("Docs uses static blocks")
+            }
             Rule => 0,
         }
     }
@@ -773,7 +776,9 @@ mod tests {
                         UiBlock::Choice(choice) => {
                             text(&Paragraph(choice.control.label.clone()), out)
                         }
-                        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+                        UiBlock::Tabs(_)
+                        | UiBlock::ModalConfirm(_)
+                        | UiBlock::FilePickerIntent(_) => {
                             unreachable!("Docs uses static blocks")
                         }
                         Rule => {}
