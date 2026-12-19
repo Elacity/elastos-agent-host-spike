@@ -11044,7 +11044,7 @@ async fn program_may_pin_optional_provider_and_refuses_content_or_page() {
         .unwrap_err();
     assert_eq!(
         nested_err.to_string(),
-        "bundle_member_kind_refused: that pinned kind pins nothing (requirement pinning-provider)"
+        "bundle_member_kind_refused: a provider pins nothing (requirement pinning-provider)"
     );
 
     let core = home
@@ -11103,4 +11103,250 @@ async fn program_may_pin_optional_provider_and_refuses_content_or_page() {
             )
         );
     }
+}
+
+/// A nested program may not pin a provider. Deleting `depth == 2` from the
+/// root-only provider rule makes this start succeed.
+#[tokio::test]
+async fn nested_program_pinning_a_provider_is_refused() {
+    let publisher = key(164);
+    let home = Home::trusting(&[&publisher]).await;
+    let quiet = quiet_component();
+    let provider = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let nested = home
+        .staged(
+            "nested",
+            &manifest_pinning("nested", &[("example-provider", &provider)]),
+            &quiet,
+            &publisher,
+        )
+        .await;
+    assert_eq!(home.run(&nested, None).await.unwrap().0, "nested");
+    let root = home
+        .staged(
+            "root",
+            &manifest_pinning("root", &[("nested", &nested)]),
+            &quiet,
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&root, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a provider is pinned where a program must be (requirement example-provider)"
+    );
+}
+
+/// The program under a content launch may not pin a provider. That pin sits
+/// below the viewer, so the refusal names the program's place, not the core.
+#[tokio::test]
+async fn content_core_pinning_a_provider_is_refused() {
+    let publisher = key(165);
+    let home = Home::trusting(&[&publisher]).await;
+    let provider = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let core = home
+        .staged(
+            "core",
+            &manifest_pinning("core", &[("example-provider", &provider)]),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let page = home
+        .staged(
+            "page",
+            &page_manifest("page", &[("core", &core)]).to_string(),
+            b"page",
+            &publisher,
+        )
+        .await;
+    let content = home
+        .staged(
+            "content",
+            &content_manifest("content", &[("page", &page)]).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&content, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a provider is pinned where a program must be (requirement example-provider)"
+    );
+}
+
+/// The same diamond must refuse in both `requires` orders. A revisit of a
+/// provider already admitted at the root must not skip the depth-3 kind check.
+#[tokio::test]
+async fn diamond_provider_pin_is_refused_in_both_require_orders() {
+    let publisher = key(166);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let provider = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let nested = home
+        .staged(
+            "nested",
+            &manifest_pinning("nested", &[("example-provider", &provider)]),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let refused = "bundle_member_kind_refused: a provider is pinned where a program must be (requirement example-provider)";
+    for (name, pins) in [
+        (
+            "diamond-provider-first",
+            serde_json::json!([
+                {"name": "example-provider", "kind": "capsule", "cid": provider},
+                {"name": "nested", "kind": "capsule", "cid": nested}
+            ]),
+        ),
+        (
+            "diamond-program-first",
+            serde_json::json!([
+                {"name": "nested", "kind": "capsule", "cid": nested},
+                {"name": "example-provider", "kind": "capsule", "cid": provider}
+            ]),
+        ),
+    ] {
+        let mut app: serde_json::Value =
+            serde_json::from_str(&v2_manifest(name, serde_json::json!([]))).unwrap();
+        app["requires"] = pins;
+        let cid = home
+            .staged(name, &app.to_string(), &v2_bytes, &publisher)
+            .await;
+        let err = home
+            .runtime
+            .start_resident_by_bundle(&home.data(), &cid, person())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), refused, "{name}");
+        assert!(home.calls().is_empty(), "{name}");
+        let listed = home.runtime.list_capsules().await;
+        assert!(
+            listed.iter().all(|entry| entry.name != "example-provider"),
+            "{name}: {listed:?}"
+        );
+    }
+}
+
+/// A root program may pin a program and a provider together, in either order.
+#[tokio::test]
+async fn program_may_pin_a_program_and_a_provider_in_either_order() {
+    let publisher = key(167);
+    let home = Home::trusting(&[&publisher]).await;
+    let quiet = quiet_component();
+    let provider = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let helper = home
+        .staged("helper", &manifest("helper"), &quiet, &publisher)
+        .await;
+    for (name, pins) in [
+        (
+            "both-provider-first",
+            [
+                ("example-provider", provider.as_str()),
+                ("helper", helper.as_str()),
+            ],
+        ),
+        (
+            "both-program-first",
+            [
+                ("helper", helper.as_str()),
+                ("example-provider", provider.as_str()),
+            ],
+        ),
+    ] {
+        let cid = home
+            .staged(name, &manifest_pinning(name, &pins), &quiet, &publisher)
+            .await;
+        assert_eq!(home.run(&cid, None).await.unwrap().0, name);
+        assert!(home.calls().is_empty(), "{name}");
+    }
+}
+
+/// `pinned_provider_cids` uses the same closed manifest checks as admission.
+#[test]
+fn pinned_provider_cids_refuses_unpinned_requirement_and_unknown_key() {
+    use crate::bundle_admission::{pinned_provider_cids, BundleRefusal};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+
+    let write = |manifest: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("capsule.json"), manifest).unwrap();
+        fs::write(dir.path().join(ENTRYPOINT), quiet_component()).unwrap();
+        let walked = walk(dir.path(), BUNDLE_WALK_BUDGET).unwrap();
+        (dir, walked)
+    };
+
+    let pinned = manifest_pinning("pinning", &[("needed", ASKS_NOTHING_CID)]);
+    let (_dir, walked) = write(&pinned);
+    assert_eq!(
+        pinned_provider_cids(&walked).unwrap(),
+        vec![ASKS_NOTHING_CID.to_string()]
+    );
+
+    let both = manifest_pinning(
+        "both",
+        &[
+            ("helper", ASKS_NOTHING_CID),
+            ("example-provider", crate::bundle_admission::tests::CID_B),
+        ],
+    );
+    let (_dir, walked) = write(&both);
+    assert_eq!(
+        pinned_provider_cids(&walked).unwrap(),
+        vec![
+            ASKS_NOTHING_CID.to_string(),
+            crate::bundle_admission::tests::CID_B.to_string()
+        ]
+    );
+
+    let unpinned = manifest_with(
+        "loose-root",
+        "requires",
+        serde_json::json!([{"name": "loose", "kind": "capsule"}]),
+    );
+    let (_dir, walked) = write(&unpinned);
+    assert_eq!(
+        pinned_provider_cids(&walked).unwrap_err(),
+        BundleRefusal::RequirementUnpinned("loose".to_string())
+    );
+
+    let mut unknown: serde_json::Value = serde_json::from_str(&manifest("odd-key")).unwrap();
+    unknown["capabilities"] = serde_json::json!([]);
+    let (_dir, walked) = write(&unknown.to_string());
+    assert_eq!(
+        pinned_provider_cids(&walked).unwrap_err(),
+        BundleRefusal::ManifestFieldRefused("capabilities".to_string())
+    );
 }
