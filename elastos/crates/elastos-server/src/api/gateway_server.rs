@@ -120,6 +120,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     };
     super::gateway_frontdoor::GatewayFrontDoor::load(&data_dir, &gateway_api_url)?;
     let browser_internet = browser_internet_service(&collaboration);
+    let shutdown_registry = provider_registry.clone();
     let state = GatewayState {
         carrier_endpoint: collaboration.carrier_endpoint,
         provider_registry,
@@ -256,10 +257,6 @@ pub(super) async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
-    #[cfg(unix)]
-    if let Err(error) = crate::lock_home_wallet(&data_dir, None).await {
-        eprintln!("[gateway] Home wallet stayed unlocked: {error}");
-    }
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
@@ -273,6 +270,12 @@ pub(super) async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    #[cfg(unix)]
+    if let Err(error) = crate::lock_home_wallet(&data_dir, shutdown_registry.as_deref()).await {
+        eprintln!("[gateway] Home wallet stayed unlocked: {error}");
+    }
+    #[cfg(not(unix))]
+    let _ = shutdown_registry;
     update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;
@@ -1509,5 +1512,77 @@ mod trusted_gateway_tests {
             after_start == before && after_stop == before,
             "a refused prepare start changed inspect-actions/"
         );
+    }
+
+    #[test]
+    fn gateway_shutdown_locks_home_after_http_connections_drain() {
+        let src = include_str!("gateway_server.rs");
+        let production = src
+            .split("mod trusted_gateway_tests")
+            .next()
+            .expect("production gateway server");
+        let drain = production
+            .find("while connections.connection_count() != 0")
+            .expect("HTTP drain");
+        let lock = production
+            .find("lock_home_wallet(&data_dir, shutdown_registry.as_deref())")
+            .expect("Home wallet lock");
+        assert!(
+            lock > drain,
+            "Home wallet lock must run after HTTP connections drain"
+        );
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn gateway_shutdown_locks_the_home_wallet() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().to_path_buf();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        elastos_identity::load_or_create_did(&data).unwrap();
+        crate::home_key_custody::HomeKeyVault::unlock_with_kek(
+            &data,
+            zeroize::Zeroizing::new("test Home passphrase".into()),
+        )
+        .unwrap();
+        assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
+        let addr = unused_localhost_address();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let task_addr = addr.clone();
+        let task_data = data.clone();
+        let server = tokio::spawn(async move {
+            start_gateway_server_with_shutdown(
+                &task_addr,
+                Some(Arc::new(ProviderRegistry::new())),
+                GatewayCollaborationContext::default(),
+                task_data.join("cache"),
+                task_data,
+                None,
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "gateway did not listen on {addr}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
     }
 }

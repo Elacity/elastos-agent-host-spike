@@ -5,9 +5,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 #[cfg(unix)]
+use std::sync::LazyLock;
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
 use super::GatewayState;
+
+#[cfg(unix)]
+static KDF: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +83,15 @@ async fn unix_home_unlock(
             },
         );
     }
+    let permit = match KDF.acquire().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Home unlock is unavailable",
+            )
+        }
+    };
     let dir = state.data_dir.clone();
     let unlocked = match tokio::task::spawn_blocking(move || {
         crate::home_key_custody::HomeKeyVault::unlock_with_kek(&dir, passphrase)
@@ -87,6 +101,7 @@ async fn unix_home_unlock(
         Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!("Home unlock failed")),
     };
+    drop(permit);
     if let Err(err) = unlocked {
         return home_error(err);
     }
@@ -155,18 +170,52 @@ fn no_store(mut response: Response) -> Response {
 
 #[cfg(unix)]
 fn home_error(err: anyhow::Error) -> Response {
+    if err.is::<crate::home_key_custody::HomeLockedError>() {
+        return text(StatusCode::UNAUTHORIZED, "home_locked");
+    }
+    if err.is::<crate::home_key_custody::PassphraseUnlockDisabled>() {
+        return text(
+            StatusCode::NOT_IMPLEMENTED,
+            crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED,
+        );
+    }
+    if err.is::<crate::home_key_custody::UnsupportedHomePassphraseSettings>() {
+        return text(StatusCode::CONFLICT, "unsupported Home passphrase settings");
+    }
     let raw = err.to_string();
+    if raw == crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED {
+        return text(StatusCode::NOT_IMPLEMENTED, &raw);
+    }
+    if raw == "unsupported Home passphrase settings" {
+        return text(StatusCode::CONFLICT, &raw);
+    }
+    if raw == "use at least 12 characters" || raw == "Home passphrase is too long" {
+        return text(StatusCode::BAD_REQUEST, &raw);
+    }
+    if raw.contains("wrong Home passphrase") {
+        return text(StatusCode::UNAUTHORIZED, &raw);
+    }
     let message = if raw.contains('/') || raw.len() > 160 {
         "Home unlock failed".to_string()
     } else {
         raw
     };
-    let status = if message.starts_with("use at") || message.ends_with("too long") {
-        StatusCode::BAD_REQUEST
-    } else if message.contains("passphrase") || message == "home_locked" {
-        StatusCode::UNAUTHORIZED
-    } else {
-        StatusCode::CONFLICT
-    };
-    text(status, &message)
+    text(StatusCode::CONFLICT, &message)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn home_unlock_holds_at_most_two_kdf_permits() {
+        let src = include_str!("home_lock_gateway.rs");
+        let production = src.split("mod tests").next().expect("production unlock");
+        assert!(
+            production.contains("Semaphore::new(2)"),
+            "Home unlock must bound concurrent Argon2id to two"
+        );
+        assert!(
+            production.contains("KDF.acquire()"),
+            "Home unlock must take a KDF permit before Argon2id"
+        );
+    }
 }

@@ -912,7 +912,7 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
         )
         .route(
             "/api/auth/home/unlock",
-            post(home_lock_gateway::home_unlock),
+            post(home_lock_gateway::home_unlock).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route("/api/auth/home/lock", post(home_lock_gateway::home_lock))
         .route(

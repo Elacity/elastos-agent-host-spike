@@ -61,6 +61,35 @@ impl Provider for FailingUnlock {
     }
 }
 
+struct DeadAfterFailedLock {
+    lock_failed: AtomicBool,
+}
+
+#[async_trait]
+impl Provider for DeadAfterFailedLock {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+    fn name(&self) -> &'static str {
+        "dead-after-failed-lock"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        match request.get("op").and_then(Value::as_str) {
+            Some("unlock") if !self.lock_failed.load(Ordering::SeqCst) => {
+                Ok(json!({"status": "ok"}))
+            }
+            Some("lock") => {
+                self.lock_failed.store(true, Ordering::SeqCst);
+                Err(ProviderError::Provider("wallet provider is down".into()))
+            }
+            _ => Err(ProviderError::Provider("wallet provider is down".into())),
+        }
+    }
+}
+
 struct BlockingUnlock {
     started: Arc<Notify>,
     release: Arc<Notify>,
@@ -713,4 +742,254 @@ async fn home_unlock_migrates_wallet_key_and_lock_refuses_signing() {
     crate::test_support::on_provider_runtime(running.bridge.shutdown())
         .await
         .expect("wallet shutdown");
+}
+
+#[tokio::test]
+async fn home_unlock_is_rate_limited() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for _ in 0..3 {
+        let (status, body) = status_body(
+            app.clone()
+                .oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = status_body(
+        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("Home unlock"), "{body}");
+}
+
+#[tokio::test]
+async fn home_unlock_rejects_an_oversized_body() {
+    let (_dir, root) = home();
+    let (app, _) = router(&root);
+    let huge = format!("{{\"passphrase\":\"{}\"}}", "a".repeat(9000));
+    let (status, _) = status_body(
+        app.oneshot(post_json("/api/auth/home/unlock", &huge, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn missing_hex_with_existing_wallet_state_does_not_write_a_fresh_wrap() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/lock",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let enc_path = root.join("ElastOS/SystemServices/Wallet/wallet-key.enc");
+    std::fs::remove_file(&enc_path).unwrap();
+    let wallet = root.join("ElastOS/SystemServices/Wallet");
+    std::fs::write(
+        wallet.join("wallet-state.json"),
+        br#"{"managed_wallets":[{}],"recovery_check":{"nonce":[0,0,0,0,0,0,0,0,0,0,0,0],"tag":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#,
+    )
+    .unwrap();
+    let (status, body) = status_body(
+        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(!enc_path.exists());
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn failed_lock_unregisters_a_dead_wallet_provider() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    register(
+        &registry,
+        Arc::new(DeadAfterFailedLock {
+            lock_failed: AtomicBool::new(false),
+        }),
+    )
+    .await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/lock",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    let (status, body) = status_body(
+        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn revoke_session_of_the_last_human_locks_the_wallet() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = format!("/api/auth/sessions/{}/revoke", owner.session_id);
+    let (status, body) = status_body(
+        app.oneshot(post_json(&path, "{}", Some(&owner.home_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn passkey_revoke_of_the_last_human_locks_the_wallet() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    super::add_second_active_passkey(
+        &root,
+        &owner.principal_id,
+        crate::auth::RuntimePrincipalRole::Admin,
+    );
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id);
+    let (status, body) = status_body(
+        app.oneshot(post_json(&path, "", Some(&owner.home_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn unsupported_passphrase_settings_are_not_unauthorized() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/lock",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let enc = archive_enc(&root);
+    let mut envelope: Value = serde_json::from_slice(&std::fs::read(&enc).unwrap()).unwrap();
+    envelope["kdf_params"] = json!("argon2id:v=19,m=1,t=1,p=1,len=32");
+    std::fs::write(&enc, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let (status, body) = status_body(
+        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, "unsupported Home passphrase settings");
 }

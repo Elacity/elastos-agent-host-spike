@@ -28,6 +28,12 @@ const ARCHIVE_PURPOSE: &str = "recovery-archive";
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const LEGACY_KEY: &str = "the wallet key file is not a 32-byte hex key";
 const MISMATCH: &str = "the wallet key does not match the wrapped key";
+const SYMLINK: &str = "the wallet key file is a symlink";
+const NOT_REGULAR: &str = "the wallet key file is not a regular file";
+const PERMISSIONS: &str = "the wallet key file permissions must be 0600";
+const OWNER: &str = "another user owns the wallet key file";
+const LINKS: &str = "the wallet key file must have one link";
+const STORE_NEEDS_KEY: &str = "the wallet store needs its existing key";
 static BRIDGES: LazyLock<Mutex<std::collections::HashMap<PathBuf, Arc<ProviderBridge>>>> =
     LazyLock::new(Mutex::default);
 static MIGRATIONS: HomeMutexes = OnceLock::new();
@@ -110,7 +116,7 @@ pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
     let did = elastos_identity::load_existing_did(dir)?.1;
     let kek = HomeKeyVault::passphrase_kek(dir)?;
     let legacy = open_legacy(&hex_path)?;
-    let wrapped = present(&enc_path)?
+    let wrapped = present_wallet_key(&enc_path)?
         .then(|| WrappedHomeKeyEnvelopeV1::read(&enc_path, PURPOSE))
         .transpose()?;
     match (legacy, wrapped) {
@@ -136,7 +142,19 @@ pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
             heal_salt(&enc_path, dir, &did, &kek, &opened, envelope.salt)?;
             Ok(opened)
         }
-        (None, None) => store_key(&enc_path, dir, &did, &kek, &fresh_key()),
+        (None, None) => {
+            refuse_fresh_key_when_store_exists(dir)?;
+            store_key(&enc_path, dir, &did, &kek, &fresh_key())
+        }
+    }
+}
+
+fn refuse_fresh_key_when_store_exists(dir: &Path) -> Result<()> {
+    let path = dir.join("ElastOS/SystemServices/Wallet/wallet-state.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(_) => anyhow::bail!("{STORE_NEEDS_KEY}"),
     }
 }
 
@@ -159,9 +177,36 @@ fn archive_salt(dir: &Path) -> Result<[u8; 16]> {
 }
 
 fn present(path: &Path) -> Result<bool> {
+    inspect_present(path, false)
+}
+
+fn present_wallet_key(path: &Path) -> Result<bool> {
+    inspect_present(path, true)
+}
+
+fn inspect_present(path: &Path, wallet_key: bool) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            anyhow::bail!("{LEGACY_KEY}")
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if wallet_key {
+                anyhow::bail!("{SYMLINK}")
+            } else {
+                anyhow::bail!("the recovery archive key file is a symlink")
+            }
+        }
+        Ok(meta) if !meta.is_file() => {
+            if wallet_key {
+                anyhow::bail!("{NOT_REGULAR}")
+            } else {
+                anyhow::bail!("the recovery archive key file is not a regular file")
+            }
+        }
+        Ok(meta) if wallet_key => {
+            // SAFETY: geteuid reads the process credential and takes no pointer.
+            let uid = unsafe { libc::geteuid() };
+            ensure!(meta.nlink() == 1, "{LINKS}");
+            ensure!(meta.uid() == uid, "{OWNER}");
+            ensure!(meta.mode() & 0o777 == 0o600, "{PERMISSIONS}");
+            Ok(true)
         }
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -187,7 +232,7 @@ struct OpenLegacy {
 }
 
 fn open_legacy(path: &Path) -> Result<Option<OpenLegacy>> {
-    if !present(path)? {
+    if !present_wallet_key(path)? {
         return Ok(None);
     }
     let parent = path
@@ -205,12 +250,22 @@ fn open_legacy(path: &Path) -> Result<Option<OpenLegacy>> {
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|_| anyhow!("{LEGACY_KEY}"))?;
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                anyhow!("{SYMLINK}")
+            } else {
+                anyhow!("{LEGACY_KEY}")
+            }
+        })?;
     let meta = file.metadata().map_err(|_| anyhow!("{LEGACY_KEY}"))?;
     // SAFETY: geteuid reads the process credential and takes no pointer.
     let uid = unsafe { libc::geteuid() };
+    ensure!(meta.is_file(), "{NOT_REGULAR}");
+    ensure!(meta.nlink() == 1, "{LINKS}");
+    ensure!(meta.uid() == uid, "{OWNER}");
     let mode = check_secret_key_metadata(&meta, uid).map_err(|_| anyhow!("{LEGACY_KEY}"))?;
-    ensure!(mode == 0o600 && meta.len() <= 128, "{LEGACY_KEY}");
+    ensure!(mode == 0o600, "{PERMISSIONS}");
+    ensure!(meta.len() <= 128, "{LEGACY_KEY}");
     let material = classify_legacy(&mut file, meta.len())?;
     Ok(Some(OpenLegacy {
         held: HeldLegacy {
@@ -392,7 +447,12 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
         }
         return Ok(());
     }
-    if shutdown_remembered(dir).await {
+    let stopped = shutdown_remembered(dir).await;
+    if let Some(registry) = registry {
+        let _ = registry.unregister_sub_provider("wallet").await;
+    }
+    bridges().remove(&home_key(dir));
+    if stopped {
         return Ok(());
     }
     anyhow::bail!("wallet provider did not acknowledge lock")
@@ -401,7 +461,16 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
 async fn shutdown_remembered(dir: &Path) -> bool {
     let bridge = bridges().remove(&home_key(dir));
     match bridge {
-        Some(bridge) => bridge.shutdown().await.is_ok(),
+        Some(bridge) => {
+            // A confined shutdown waits until the child is reaped. The first
+            // result can still be Timeout after that reap; a second call then
+            // reports the completed stop.
+            if bridge.shutdown().await.is_ok() {
+                true
+            } else {
+                bridge.shutdown().await.is_ok()
+            }
+        }
         None => false,
     }
 }
@@ -541,5 +610,57 @@ mod tests {
         HomeKeyVault::unlock_with_kek(&dir, Zeroizing::new(PHRASE.into())).unwrap();
         let again = load_or_create_wallet_storage_key(&dir).unwrap();
         assert!(bool::from(opened.ct_eq(&*again)));
+    }
+
+    #[test]
+    fn missing_wallet_key_with_existing_store_does_not_write_a_fresh_wrap() {
+        let (_home, dir) = unlocked_home();
+        let wallet = dir.join("ElastOS/SystemServices/Wallet");
+        std::fs::create_dir_all(&wallet).unwrap();
+        std::fs::write(
+            wallet.join("wallet-state.json"),
+            br#"{"managed_wallets":[{}],"recovery_check":{"nonce":[0,0,0,0,0,0,0,0,0,0,0,0],"tag":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#,
+        )
+        .unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_NEEDS_KEY);
+        assert!(!wallet.join("wallet-key.enc").exists());
+        let legacy = "44".repeat(32);
+        write_hex(&dir, &format!("{legacy}\n"));
+        let opened = load_or_create_wallet_storage_key(&dir).unwrap();
+        let raw: [u8; 32] = hex::decode(&legacy).unwrap().try_into().unwrap();
+        assert!(bool::from(opened.ct_eq(&*Zeroizing::new(raw))));
+        assert!(!wallet.join("wallet-key.hex").exists());
+    }
+
+    #[test]
+    fn symlink_and_loose_wallet_key_refusals_name_the_cause() {
+        let (_home, dir) = unlocked_home();
+        let wallet = dir.join("ElastOS/SystemServices/Wallet");
+        std::fs::create_dir_all(&wallet).unwrap();
+        let target = wallet.join("wallet-key.real");
+        std::fs::write(&target, format!("{}\n", "55".repeat(32))).unwrap();
+        std::os::unix::fs::symlink(&target, wallet.join("wallet-key.hex")).unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, SYMLINK);
+        std::fs::remove_file(wallet.join("wallet-key.hex")).unwrap();
+        let hex_path = write_hex(&dir, &format!("{}\n", "55".repeat(32)));
+        std::fs::set_permissions(&hex_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, PERMISSIONS);
+        std::fs::remove_file(&hex_path).unwrap();
+        load_or_create_wallet_storage_key(&dir).unwrap();
+        let enc_path = wallet_paths(&dir).unwrap().1;
+        std::fs::set_permissions(&enc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, PERMISSIONS);
     }
 }
