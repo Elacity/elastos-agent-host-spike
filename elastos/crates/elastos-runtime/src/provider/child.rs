@@ -24,6 +24,7 @@ pub struct ChildSpec<'a> {
     pub(super) executable: CheckedExecutable,
     pub(super) args: Vec<std::ffi::CString>,
     pub(super) stdio: ChildStdio,
+    pub(super) helper: Option<&'a super::helper_plan::HelperPlan>,
 }
 
 pub(super) struct Started {
@@ -444,6 +445,7 @@ int main(int argc, char **argv) {
                 })
                 .collect(),
                 stdio: stdio(),
+                helper: None,
             }
         }
     }

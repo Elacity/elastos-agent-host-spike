@@ -667,6 +667,7 @@ fn start_witness_child(
             to_child,
             from_child,
         },
+        helper: None,
     });
     (result, observer)
 }
@@ -1142,6 +1143,7 @@ async fn provider_probe(
             to_child,
             from_child,
         },
+        helper: None,
     };
     let mut provider = child::start(spec).unwrap();
     let mut output = String::new();

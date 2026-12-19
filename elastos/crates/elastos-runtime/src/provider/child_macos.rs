@@ -108,6 +108,9 @@ fn apply_payload_timing(command: &mut Command) {
 }
 
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
+    if let Some(plan) = spec.helper {
+        return helper_macos_start(plan, spec);
+    }
     let root = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -292,6 +295,58 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         network: Default::default(),
         owner,
     })
+}
+
+fn helper_macos_start(
+    plan: &super::super::helper_plan::HelperPlan,
+    spec: ChildSpec<'_>,
+) -> Result<Started, String> {
+    let prepared = spec.executable.verify_at_spawn()?;
+    let copy = spec.executable.verify_at_spawn()?;
+    let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| error.to_string())?;
+    let profile = super::super::helper_plan::seatbelt(plan, &binary)?;
+    let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
+    let defines: &[(&str, &Path)] = &[];
+    let mut command = os_entry::macos_sandbox_command(
+        Path::new("/usr/bin/sandbox-exec"),
+        &profile,
+        &binary,
+        defines,
+        None,
+        &args,
+    )?;
+    for (key, value) in &plan.env {
+        command.env(key, value);
+    }
+    let launched = os_entry::macos_launch(command, spec.stdio, prepared, Vec::new(), false)?;
+    let birth = match process_birth(launched.pid as u32) {
+        Some(birth) => birth,
+        None => {
+            reap_payload(launched.pid);
+            return Err("helper start refused: payload generation unavailable".into());
+        }
+    };
+    let Some(pid) = elastos_provider_fence::ProviderPid::new(launched.pid) else {
+        reap_payload(launched.pid);
+        return Err("helper start refused: payload generation unavailable".into());
+    };
+    Ok(Started {
+        launched,
+        network: Default::default(),
+        owner: OwnerGuard {
+            pipe: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            child: Some((pid, birth)),
+            _copy: copy,
+        },
+    })
+}
+
+fn reap_payload(pid: i32) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+    {}
 }
 
 // Inspect the fork's stable descriptor table, including descriptors above a

@@ -567,6 +567,7 @@ fn launch(
             to_child,
             from_child,
         },
+        helper: None,
     };
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("engine ensure refused: launch cancelled".into());

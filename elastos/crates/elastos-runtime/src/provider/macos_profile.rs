@@ -16,7 +16,7 @@ use super::{rights::AdmittedRights, rights_table::RuntimeProviderId};
         )
     )
 ))]
-const HEAD: &[&str] = &["(version 1)", "(deny default)", "(deny network*)"];
+pub(super) const HEAD: &[&str] = &["(version 1)", "(deny default)", "(deny network*)"];
 
 /// The watcher owns process lifetime only; the child installs its admitted profile.
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]

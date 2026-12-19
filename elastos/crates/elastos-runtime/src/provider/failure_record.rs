@@ -242,7 +242,13 @@ pub(super) fn start_generic(
         executable,
         args,
         stdio,
+        helper,
     } = spec;
+    if helper.is_some() {
+        return Err(LaunchError::BeforeFork(
+            "helper start refused: Linux helper confinement is unavailable".into(),
+        ));
+    }
     let mut env = None;
     let (prepared, verified) = match engine {
         Some((authority, inputs, staged, weight_fd)) => {

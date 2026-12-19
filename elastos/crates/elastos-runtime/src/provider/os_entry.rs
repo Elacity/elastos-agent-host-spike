@@ -272,7 +272,9 @@ pub(super) async fn start_provider(
 pub(super) fn start_generic_child(
     spec: super::child::ChildSpec<'_>,
 ) -> Result<super::child::Started, String> {
-    require_grant(&spec.admitted)?;
+    if spec.helper.is_none() {
+        require_grant(&spec.admitted)?;
+    }
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -698,7 +700,7 @@ fn macos_start(
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
-fn macos_launch(
+pub(super) fn macos_launch(
     mut command: std::process::Command,
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,

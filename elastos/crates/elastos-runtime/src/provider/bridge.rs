@@ -2023,6 +2023,7 @@ impl ProviderBridge {
                 executable,
                 args: Vec::new(),
                 stdio,
+                helper: None,
             })
         })
         .await
