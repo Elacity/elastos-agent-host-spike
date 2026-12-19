@@ -15,6 +15,13 @@ fn runtime_peer(pid: libc::pid_t, expected: u32) -> bool {
     pid > 0 && pid as u32 == expected
 }
 
+/// Linux `SO_PEERCRED` reports the connecting uid. A second process cannot
+/// share this Runtime's pid, so the uid rule is checked on its own.
+#[cfg(any(test, target_os = "linux"))]
+fn runtime_user(uid: u32) -> bool {
+    uid == unsafe { libc::geteuid() }
+}
+
 fn socket_error(kind: io::ErrorKind, cause: &'static str) -> io::Error {
     io::Error::new(kind, cause)
 }
@@ -89,7 +96,7 @@ impl WwwChainListener {
         #[cfg(target_os = "linux")]
         let pid = {
             let cred = stream.peer_cred()?; // SO_PEERCRED
-            if cred.uid() != unsafe { libc::geteuid() } {
+            if !runtime_user(cred.uid()) {
                 return Err(socket_error(
                     io::ErrorKind::PermissionDenied,
                     "www-chain socket: foreign peer",
@@ -145,6 +152,16 @@ mod tests {
         assert!(runtime_peer(1, 1));
         assert!(!runtime_peer(42, 43));
         assert!(runtime_peer(42, 42));
+    }
+
+    /// The Runtime pid with another uid is refused. The foreign-process row
+    /// uses a different pid, so it cannot stand in for this uid rule.
+    #[test]
+    fn www_chain_requires_the_runtime_user() {
+        let uid = unsafe { libc::geteuid() };
+        assert!(runtime_user(uid));
+        assert!(!runtime_user(uid ^ 1));
+        assert!(!runtime_user(uid.wrapping_add(1)));
     }
 
     #[tokio::test]

@@ -1777,7 +1777,9 @@ mod tests {
             );
             return;
         }
-        for sweep in [false, true] {
+        // Keep the unswept control, the original sweep with no kept
+        // descriptor, and the Chain sweep that keeps one descriptor.
+        for case in ["unswept", "sweep", "keep"] {
             let (read, write) = pipe_pair();
             let read = unsafe { OwnedFd::from_raw_fd(read) };
             let write = unsafe { OwnedFd::from_raw_fd(write) };
@@ -1795,11 +1797,17 @@ mod tests {
                 .env("ELASTOS_DESCRIPTOR_FIXTURE", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
-            if sweep {
-                assert!(macos_close_descriptors_except(&mut command, Some(i32::MAX)).is_err());
-                let keep = read.as_raw_fd();
-                command.env("KEPT_FD", keep.to_string());
-                macos_close_descriptors_except(&mut command, Some(keep)).unwrap();
+            match case {
+                "sweep" => {
+                    macos_close_descriptors_except(&mut command, None).unwrap();
+                }
+                "keep" => {
+                    assert!(macos_close_descriptors_except(&mut command, Some(i32::MAX)).is_err());
+                    let keep = read.as_raw_fd();
+                    command.env("KEPT_FD", keep.to_string());
+                    macos_close_descriptors_except(&mut command, Some(keep)).unwrap();
+                }
+                _ => {}
             }
             let mut child = command.spawn().unwrap();
             assert_eq!(
@@ -1833,11 +1841,11 @@ mod tests {
                 ready && status.success(),
                 "descriptor fixture failed: {status}"
             );
-            if sweep {
-                assert_eq!(observed, 0, "inherited write end remains open");
-            } else {
+            if case == "unswept" {
                 assert_eq!(observed, -1);
                 assert_eq!(error, Some(libc::EAGAIN));
+            } else {
+                assert_eq!(observed, 0, "inherited write end remains open");
             }
         }
     }

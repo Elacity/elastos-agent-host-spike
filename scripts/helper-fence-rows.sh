@@ -98,6 +98,7 @@ esac
 names+=(
   provider::bridge::tests::www_chain_confined_child_gets_only_the_connected_fd
   provider::chain_socket::tests::www_chain_requires_a_valid_matching_pid
+  provider::chain_socket::tests::www_chain_requires_the_runtime_user
   provider::chain_socket::tests::www_chain_private_until_runtime_connects
   provider::chain_socket::tests::www_chain_skips_foreign_peers_for_at_most_eight_accepts
   provider::chain_socket::tests::www_chain_refuses_another_process
