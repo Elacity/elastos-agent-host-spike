@@ -39,6 +39,33 @@ class MeasurementError(RuntimeError):
     """A memory sample or budget cannot be trusted."""
 
 
+class _RepeatedKey(ValueError):
+    """A JSON object names one key twice."""
+
+
+def _unique_object(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise _RepeatedKey(key)
+        seen[key] = value
+    return seen
+
+
+def _refuse_constant(_name):
+    raise ValueError("non-finite number")
+
+
+def strict_json_loads(text, subject):
+    """Parse a receipt or budget. A repeated key or NaN is refused, never resolved."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_refuse_constant)
+    except _RepeatedKey as error:
+        raise MeasurementError(f"{subject} repeats a key") from error
+    except (TypeError, ValueError, RecursionError) as error:
+        raise MeasurementError(f"{subject} is unreadable") from error
+
+
 def default_budget_path():
     return Path(__file__).resolve().parents[1] / "elastos" / "perf-budgets.json"
 
@@ -50,10 +77,7 @@ def home_idle_budget_bytes(path=None, text=None):
             text = source.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
             raise MeasurementError("performance budget file is unreadable") from error
-    try:
-        parsed = json.loads(text)
-    except (TypeError, json.JSONDecodeError) as error:
-        raise MeasurementError("performance budget file is unreadable") from error
+    parsed = strict_json_loads(text, "performance budget file")
     value = parsed.get("home_idle_ram_mib") if isinstance(parsed, dict) else None
     if type(value) is not int or value <= 0:
         raise MeasurementError("performance budget has no home idle memory limit")
@@ -396,17 +420,24 @@ def _binary_provenance_error(name, suffix):
 
 
 def _read_build_provenance(root):
-    """Per-binary build provenance recorded by setup-source-home.sh."""
+    """Per-binary build provenance written by the Home installer (its own review unit)."""
     path = Path(root) / "receipts" / "source-home-build-provenance.json"
+    try:
+        path.lstat()
+    except FileNotFoundError as error:
+        raise MeasurementError("build provenance receipt is missing") from error
+    except OSError as error:
+        raise MeasurementError("build provenance receipt is unreadable") from error
     descriptor, size = _open_regular_file(path, MAX_PROVENANCE_BYTES, "build provenance receipt")
     try:
         raw = b"".join(_read_bounded(descriptor, size, BINARY_CHUNK, "build provenance receipt"))
     finally:
         os.close(descriptor)
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as error:
+        text = raw.decode("utf-8")
+    except UnicodeError as error:
         raise MeasurementError("build provenance receipt is unreadable") from error
+    parsed = strict_json_loads(text, "build provenance receipt")
     if (not isinstance(parsed, dict)
             or parsed.get("schema") != PROVENANCE_SCHEMA
             or not isinstance(parsed.get("binaries"), dict)
@@ -430,9 +461,10 @@ def _check_installation_receipt_conflict(root, runtime_digest):
     finally:
         os.close(descriptor)
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as error:
+        text = raw.decode("utf-8")
+    except UnicodeError as error:
         raise MeasurementError("installation receipt is unreadable") from error
+    parsed = strict_json_loads(text, "installation receipt")
     if not isinstance(parsed, dict) or not set(parsed).issubset(INSTALL_KEYS):
         raise MeasurementError("installation receipt conflicts with release build provenance")
     if "schema" in parsed and parsed.get("schema") != INSTALL_SCHEMA:

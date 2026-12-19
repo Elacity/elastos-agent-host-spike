@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run journeys against this job's installed Home; save only public proof."""
 import argparse
+import ast
 import base64
 import errno
 from contextlib import ExitStack, contextmanager
@@ -3412,6 +3413,57 @@ def require_idle_providers(owned, data, platform):
         raise RuntimeError("installed provider did not start: " + ", ".join(stopped))
 
 
+MAX_COMPONENT_MANIFEST_BYTES = 16 * 1024 * 1024
+HOME_COMPONENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def home_installation_binaries(data, platform, measure):
+    """Refuse a Home missing any Home-profile component; return its native bin/ names."""
+    path = Path(data) / "components.json"
+    try:
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+                or info.st_size > MAX_COMPONENT_MANIFEST_BYTES):
+            raise RuntimeError("installed component manifest is unreadable")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise RuntimeError("installed component manifest is unreadable") from error
+    manifest = measure["strict_json_loads"](text, "installed component manifest")
+    profiles = manifest.get("profiles") if isinstance(manifest, dict) else None
+    profile = profiles.get("home") if isinstance(profiles, dict) else None
+    names = profile.get("components") if isinstance(profile, dict) else None
+    external = manifest.get("external") if isinstance(manifest, dict) else None
+    if not isinstance(names, list) or not names or not isinstance(external, dict):
+        raise RuntimeError("installed component manifest has no Home profile")
+    missing, native = [], []
+    for name in names:
+        if not isinstance(name, str) or len(name) > 64 or not HOME_COMPONENT_NAME.fullmatch(name):
+            raise RuntimeError("installed component manifest is invalid")
+        component = external.get(name)
+        platforms = component.get("platforms") if isinstance(component, dict) else None
+        entry = None
+        if isinstance(platforms, dict):
+            entry = platforms.get(platform, platforms.get("*"))
+        relative = entry.get("install_path", component.get("install_path")) if isinstance(entry, dict) else None
+        if (not isinstance(relative, str) or not relative or relative.startswith("/")
+                or any(part in ("", ".", "..") for part in relative.split("/"))):
+            raise RuntimeError("installed component manifest is invalid")
+        is_binary = relative == f"bin/{name}"
+        try:
+            mode = (Path(data) / relative).lstat().st_mode
+        except OSError:
+            missing.append(name)
+            continue
+        if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) if is_binary else stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            missing.append(name)
+            continue
+        if is_binary:
+            native.append(name)
+    if missing:
+        raise RuntimeError("installed Home component is missing: " + ", ".join(missing))
+    return native
+
+
 def perf_module():
     global _PERF
     if _PERF is None:
@@ -3442,15 +3494,32 @@ def _browser_process_rows():
         raise RuntimeError("the browser process could not be checked") from error
     rows = {}
     for line in output.splitlines():
+        if not line.strip():
+            continue
         fields = line.strip().split(None, 8)
-        if len(fields) == 9 and fields[0].isdigit() and fields[1].isdigit() and fields[2].isdigit():
-            rows[int(fields[0])] = {
-                "ppid": int(fields[1]),
-                "uid": int(fields[2]),
-                "start": " ".join(fields[3:8]),
-                "command": fields[8],
-            }
+        if not (len(fields) == 9 and fields[0].isdigit() and fields[1].isdigit() and fields[2].isdigit()):
+            # A row we cannot read could be the browser. Never treat it as absent.
+            raise RuntimeError("the browser process could not be checked")
+        rows[int(fields[0])] = {
+            "ppid": int(fields[1]),
+            "uid": int(fields[2]),
+            "start": " ".join(fields[3:8]),
+            "command": fields[8],
+        }
     return rows
+
+
+# A process is the same process while its pid, UID and start time hold.
+# Chromium rewrites its own command line, so the command is never identity.
+BROWSER_IDENTITY = ("uid", "start")
+
+
+def _same_browser_process(row, old):
+    return all(row.get(key) == old.get(key) for key in BROWSER_IDENTITY)
+
+
+def _defunct(command):
+    return command == "<defunct>" or command.endswith(" <defunct>")
 
 
 def _protected_pids(rows):
@@ -3468,13 +3537,16 @@ def _protected_pids(rows):
 def _remember_owned_browser_processes(known, *, owner_proc=None, marker=None, rows=None):
     """Track only same-UID processes proved owned by this passkey registration harness."""
     all_rows = _browser_process_rows() if rows is None else rows
+    # The census always holds this harness. Without it, an empty or partial
+    # census would prove nothing about the browser.
+    if not isinstance(all_rows, dict) or os.getpid() not in all_rows:
+        raise RuntimeError("the browser process could not be checked")
     protected = _protected_pids(all_rows)
     uid = os.geteuid()
     live = {pid: row for pid, row in all_rows.items()
             if pid not in protected and row.get("uid") == uid
-            and not row["command"].endswith(" <defunct>")}
-    roots = {pid for pid, old in known.items() if pid in live
-             and all(live[pid][key] == old[key] for key in ("uid", "start", "command"))}
+            and not _defunct(row["command"])}
+    roots = {pid for pid, old in known.items() if pid in live and _same_browser_process(live[pid], old)}
     if owner_proc is not None and owner_proc.poll() is None and owner_proc.pid in live:
         roots.add(owner_proc.pid)
     if isinstance(marker, str) and _PASSKEY_MARKER_RE.fullmatch(marker):
@@ -3488,8 +3560,7 @@ def _remember_owned_browser_processes(known, *, owner_proc=None, marker=None, ro
             parent = live[parent]["ppid"]
         if parent in roots:
             known[pid] = row
-    return {pid: row for pid, row in known.items() if pid in live
-            and all(live[pid][key] == row[key] for key in ("uid", "start", "command"))}
+    return {pid: row for pid, row in known.items() if pid in live and _same_browser_process(live[pid], row)}
 
 
 def stop_owned_browser_processes(known, *, marker=None, wait_s=None):
@@ -3503,7 +3574,7 @@ def stop_owned_browser_processes(known, *, marker=None, wait_s=None):
         current = _browser_process_rows()
         for pid, row in list(remaining.items()):
             latest = current.get(pid)
-            if latest and all(latest[key] == row[key] for key in ("uid", "start", "command")):
+            if latest and _same_browser_process(latest, row):
                 try:
                     os.kill(pid, sig)
                 except OSError:
@@ -3675,11 +3746,27 @@ IDLE_PUBLIC_CAUSES = frozenset({
     "installed binary is not a release build",
     "installed binary did not use shipped release settings",
     "installed binary is not a regular file",
+    # Causes built from a subject or passed as an argument, not raised as one literal.
+    "process memory sample has no resident total",
+    "process memory sample has no proportional total",
+    "installed release binary is missing",
+    "build provenance receipt is missing",
+    "build provenance receipt is not a regular file",
+    "build provenance receipt repeats a key",
+    "installation receipt repeats a key",
+    "installation receipt is not a regular file",
+    "performance budget file repeats a key",
+    "installed component manifest repeats a key",
+    "installed component manifest is unreadable",
+    "installed Home health deadline",
 })
 IDLE_PUBLIC_PREFIXES = (
     "installed provider is missing: ",
     "installed provider did not start: ",
+)
+IDLE_NAMED_PREFIXES = (
     "installed release binary is missing: ",
+    "installed Home component is missing: ",
 )
 IDLE_PUBLIC_BINARIES = frozenset({
     "elastos", "shell", *IDLE_PROVIDERS, IDLE_BROWSER_PROVIDER, "browser-vz-engine-supervisor",
@@ -3692,11 +3779,42 @@ IDLE_NAMED_BINARY_CAUSE = re.compile(
     r"is a debug build|is not a release build|did not use shipped release settings|"
     r"has no build provenance|does not match its build provenance|"
     r"is not a regular file|is unreadable)$")
+# The health wait appends a private failure suffix and evidence path. Keep
+# only the fixed sentence and its exit status or signal number.
+IDLE_HEALTH_CAUSE = re.compile(r"^installed Home did not become healthy(?: \((?:exit -?[0-9]+|signal [0-9]+)\))?")
+_IDLE_RAISED_LITERALS = None
 
 
-def _validated_idle_names(text):
+def _raised_literals():
+    """Every fixed sentence this journey raises. Fixed repo text holds no private data."""
+    global _IDLE_RAISED_LITERALS
+    if _IDLE_RAISED_LITERALS is None:
+        found = set()
+        here = Path(__file__)
+        for source in (here, here.with_name("perf_measure.py")):
+            try:
+                tree = ast.parse(source.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, SyntaxError):
+                continue
+            for node in ast.walk(tree):
+                call = node.exc if isinstance(node, ast.Raise) else None
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+                first = call.args[0]
+                if (name in ("RuntimeError", "AssertionError", "MeasurementError")
+                        and isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                    found.add(first.value)
+        _IDLE_RAISED_LITERALS = frozenset(found)
+    return _IDLE_RAISED_LITERALS
+
+
+def _validated_idle_names(text, allowed=None):
     names = [part.strip() for part in text.split(",") if part.strip()]
-    return bool(names) and all(name in IDLE_PUBLIC_BINARIES for name in names)
+    if allowed is None:
+        return bool(names) and all(
+            len(name) <= 64 and HOME_COMPONENT_NAME.fullmatch(name) is not None for name in names)
+    return bool(names) and all(name in allowed for name in names)
 
 
 def _idle_failure_cause(error):
@@ -3705,14 +3823,20 @@ def _idle_failure_cause(error):
         marker = "; evidence:"
         if marker in text:
             text = text.split(marker, 1)[0].strip()
-        if text in IDLE_PUBLIC_CAUSES:
+        if text in IDLE_PUBLIC_CAUSES or text in _raised_literals():
             return text
         if IDLE_BUDGET_CAUSE.fullmatch(text) or IDLE_PLATFORM_CAUSE.fullmatch(text):
             return text
+        health = IDLE_HEALTH_CAUSE.match(text)
+        if health:
+            return health.group(0)
         named = IDLE_NAMED_BINARY_CAUSE.fullmatch(text)
-        if named and named.group(1) in IDLE_PUBLIC_BINARIES:
+        if named and perf_module()["_public_binary_name"](named.group(1)):
             return text
         for prefix in IDLE_PUBLIC_PREFIXES:
+            if text.startswith(prefix) and _validated_idle_names(text[len(prefix):], IDLE_PUBLIC_BINARIES):
+                return text
+        for prefix in IDLE_NAMED_PREFIXES:
             if text.startswith(prefix) and _validated_idle_names(text[len(prefix):]):
                 return text
     return "idle memory journey failed"
@@ -3753,9 +3877,10 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         data = fresh_fixture(home, data, destination, include_engine=False)
         home = destination
         try:
-            installation = json.loads((data / "receipts/source-home-installation.json").read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            installation_text = (data / "receipts/source-home-installation.json").read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
             raise RuntimeError("installation receipt is unreadable") from error
+        installation = measure["strict_json_loads"](installation_text, "installation receipt")
         candidate = git_rev("HEAD")
         tree = git_rev("HEAD^{tree}")
         try:
@@ -3766,10 +3891,13 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         _budget_bytes, budget_text = require_candidate_idle_budget(candidate)
         binary = measure["runtime_sha256"](data / "bin/elastos", installation)
         if release_gate:
-            required = ["elastos", "shell", *idle_provider_names(platform)]
+            # Completeness comes from the Home profile, not from what runs at idle.
+            installed = home_installation_binaries(data, platform, measure)
+            required = ["elastos", "shell", *idle_provider_names(platform),
+                        *(name for name in installed if measure["_release_binary_name"](name))]
             if platform in IDLE_BROWSER_PLATFORMS:
                 required.append("browser-vz-engine-supervisor")
-            measure["assert_release_binaries"](data, required_binaries=tuple(required))
+            measure["assert_release_binaries"](data, required_binaries=tuple(dict.fromkeys(required)))
         # Native providers start only from a signed release digest, also in dev_mode.
         sign_fixture_install(home, data)
         number = free_port()

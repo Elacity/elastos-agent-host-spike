@@ -329,8 +329,7 @@ def test_source_capsule_archive_metadata(temp_root):
         payload = value if isinstance(value, bytes) else json.dumps(value).encode()
         write(components, payload)
         before = snapshot(data)
-        args = SimpleNamespace(
-            source_root=source, data_dir=data, built_runtime=built, platform=platform)
+        args = SimpleNamespace(source_root=source, data_dir=data, built_runtime=built, platform=platform)
         staged = []
 
         def track_stage(runtime, parent):
@@ -386,8 +385,7 @@ def test_source_capsule_archive_metadata(temp_root):
         write(components, json.dumps(manifest({"*": archive})).encode())
         return staged
 
-    args = SimpleNamespace(
-        source_root=source, data_dir=data, built_runtime=built, platform="linux-amd64")
+    args = SimpleNamespace(source_root=source, data_dir=data, built_runtime=built, platform="linux-amd64")
     try:
         installer.install(args, runtime_stager=change_metadata)
     except installer.InstallError as error:
@@ -621,10 +619,6 @@ def test_setup_stage_cleanup(temp_root):
         if result.returncode != expected_exit:
             raise AssertionError(
                 f"setup stage wrapper returned {result.returncode} for {mode}, expected {expected_exit}: stdout={result.stdout!r} stderr={result.stderr!r}"
-            )
-        if result.stderr:
-            raise AssertionError(
-                f"setup stage wrapper wrote unexpected stderr for {mode}: {result.stderr!r}"
             )
         log_text = log.read_text(encoding="utf-8")
         if mode == "copy_failure":

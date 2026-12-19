@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -785,6 +786,7 @@ class IdleRamJourneyTest(unittest.TestCase):
             506: {"ppid": 1, "uid": uid, "start": "t0", "command": f"chromium {marker.upper()}"},
             507: {"ppid": 1, "uid": uid, "start": "t0", "command": "node idle-passkey.private.mjs"},
             508: {"ppid": 507, "uid": uid, "start": "t0", "command": "detached-browser"},
+            os.getpid(): {"ppid": 1, "uid": uid, "start": "t0", "command": "python3 harness"},
         }
         owner = mock.Mock(pid=507)
         owner.poll.return_value = None
@@ -1542,7 +1544,9 @@ class IdleRamJourneyTest(unittest.TestCase):
         uid = os.geteuid()
         row = {"ppid": 1, "uid": uid, "start": "t0", "command": "chromium"}
         known = {999999: row}
-        with mock.patch.object(self.journey, "_browser_process_rows", return_value={999999: row}):
+        harness = {"ppid": 1, "uid": uid, "start": "t0", "command": "python3 harness"}
+        census = {999999: row, os.getpid(): harness}
+        with mock.patch.object(self.journey, "_browser_process_rows", return_value=census):
             with mock.patch.object(self.journey.os, "kill", side_effect=PermissionError()):
                 with mock.patch.object(self.journey.time, "sleep"):
                     with self.assertRaises(RuntimeError) as caught:
@@ -1806,6 +1810,194 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertEqual(published["peak_bytes"], budget + 1)
         roles = sorted(row["role"] for row in published["peak_processes"])
         self.assertEqual(roles, ["model_provider", "runtime"])
+
+
+    def test_browser_identity_survives_a_command_change_and_refuses_an_empty_census(self):
+        uid = os.geteuid()
+        harness = {"ppid": 1, "uid": uid, "start": "t0", "command": "python3 harness"}
+        known = {600: {"ppid": 599, "uid": uid, "start": "t1", "command": "chromium --type=renderer"},
+                 601: {"ppid": 600, "uid": uid, "start": "t1", "command": "chromium --type=gpu-process"}}
+        # The parent exited and the child rewrote its title; pid, UID and start hold.
+        rows = {os.getpid(): harness,
+                600: {"ppid": 1, "uid": uid, "start": "t1", "command": "Chromium Helper (Renderer)"},
+                601: {"ppid": 600, "uid": uid, "start": "t1", "command": "Chromium Helper (GPU)"}}
+        matched = self.journey._remember_owned_browser_processes(dict(known), rows=rows)
+        self.assertEqual(set(matched), {600, 601})
+        # A reused pid has another start time: it is not the tracked browser.
+        reused = {os.getpid(): harness,
+                  600: {"ppid": 1, "uid": uid, "start": "t9", "command": "chromium --type=renderer"}}
+        self.assertEqual(self.journey._remember_owned_browser_processes(dict(known), rows=reused), {})
+        # An empty or partial census proves nothing about the browser.
+        for census in ({}, {600: rows[600]}):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey._remember_owned_browser_processes(dict(known), rows=census)
+            self.assertEqual(str(caught.exception), "the browser process could not be checked")
+        for output in ("", "garbage line\n"):
+            with mock.patch.object(self.journey.subprocess, "check_output", return_value=output):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey._remember_owned_browser_processes(dict(known))
+            self.assertEqual(str(caught.exception), "the browser process could not be checked")
+        # A survivor whose command changed is still stopped and still refused.
+        killed = []
+        with mock.patch.object(self.journey, "_browser_process_rows", return_value=rows):
+            with mock.patch.object(self.journey.os, "kill", side_effect=lambda pid, sig: killed.append(pid)):
+                with mock.patch.object(self.journey.time, "sleep"):
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.stop_owned_browser_processes(dict(known), wait_s=0)
+        self.assertEqual(str(caught.exception), "the browser process is still running")
+        self.assertEqual(sorted(set(killed)), [600, 601])
+
+    def _home_profile_fixture(self, dest, commit, tree, platform, omit=()):
+        """An installed Home holding every Home-profile component except `omit`."""
+        measure = self.journey.perf_module()
+        copied = dest / "data"
+        (copied / "bin").mkdir(parents=True)
+        (copied / "receipts").mkdir(parents=True)
+        manifest = json.loads((REPO / "components.json").read_text(encoding="utf-8"))
+        names = ["elastos", "browser-vz-engine-supervisor"]
+        for name in manifest["profiles"]["home"]["components"]:
+            component = manifest["external"][name]
+            entry = component["platforms"].get(platform, component["platforms"].get("*"))
+            relative = entry.get("install_path", component.get("install_path"))
+            if name in omit:
+                continue
+            if relative == f"bin/{name}":
+                names.append(name)
+            else:
+                (copied / relative).mkdir(parents=True, exist_ok=True)
+        binaries = {}
+        for name in names:
+            path = copied / "bin" / name
+            path.write_bytes(name.encode() + b"-release")
+            path.chmod(0o700)
+            if measure["_release_binary_name"](name):
+                binaries[name] = {"sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                                  "cargo_profile": "release", "release_settings": "shipped",
+                                  "profile_overrides": []}
+        (copied / "receipts/source-home-build-provenance.json").write_text(
+            json.dumps({"schema": measure["PROVENANCE_SCHEMA"], "binaries": binaries}), encoding="utf-8")
+        shutil.copyfile(REPO / "components.json", copied / "components.json")
+        runtime_sha = "sha256:" + hashlib.sha256((copied / "bin/elastos").read_bytes()).hexdigest()
+        comp_sha = "sha256:" + hashlib.sha256((copied / "components.json").read_bytes()).hexdigest()
+        (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+            "source": {"commit": commit, "tree": tree, "clean": True},
+            "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+            "components_sha256": comp_sha,
+            "platform": platform,
+        }) + "\n", encoding="utf-8")
+        return copied
+
+    def test_release_gate_requires_the_whole_home_profile(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        omitted = ("localhost-provider", "browser-local-exit")
+        for platform in ("darwin-arm64", "linux-amd64", "linux-arm64"):
+            with self.subTest(platform=platform):
+                root = self.root / f"inventory-{platform}"
+                partial = self._home_profile_fixture(root / "partial", commit, tree, platform, omit=omitted)
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.home_installation_binaries(partial, platform, measure)
+                self.assertEqual(str(caught.exception),
+                                 "installed Home component is missing: localhost-provider, browser-local-exit")
+                whole = self._home_profile_fixture(root / "whole", commit, tree, platform)
+                native = self.journey.home_installation_binaries(whole, platform, measure)
+                for name in (*omitted, "shell", "kubo", "did-provider"):
+                    self.assertIn(name, native)
+                (whole / "capsules/home-gui").rmdir()
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.home_installation_binaries(whole, platform, measure)
+                self.assertEqual(str(caught.exception), "installed Home component is missing: home-gui")
+        # End to end: the release gate refuses the partial Home before Home starts.
+        for omit, expected in ((omitted, "installed Home component is missing: localhost-provider, browser-local-exit"),
+                               ((), "installed Home health deadline")):
+            with self.subTest(omit=omit):
+                run_root = self.root / ("gate-partial" if omit else "gate-whole")
+                run_home, run_ev = run_root / "home", run_root / "evidence"
+                run_home.mkdir(parents=True)
+                run_ev.mkdir()
+                required = []
+                gate = dict(measure)
+
+                def capture(data, required_binaries=None):
+                    required.append(tuple(required_binaries or ()))
+                    return measure["assert_release_binaries"](data, required_binaries=required_binaries)
+
+                gate["assert_release_binaries"] = capture
+
+                def fake_fresh(_home, _data, dest, include_engine=False, omit=omit):
+                    return self._home_profile_fixture(
+                        dest, commit, tree, self.journey.host_install_platform(), omit=omit)
+
+                patches = (
+                    mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+                    mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+                    mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+                    mock.patch.object(self.journey, "sign_fixture_install"),
+                    mock.patch.object(self.journey, "free_port", return_value=12345),
+                    mock.patch.object(self.journey, "wait_healthy",
+                                      side_effect=RuntimeError("installed Home health deadline")),
+                    mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+                    mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid() + 100000)),
+                    mock.patch.object(self.journey.sys, "platform", "darwin"),
+                    mock.patch.object(self.journey.host_platform, "machine", return_value="arm64"),
+                )
+                with ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, True, gate)
+                self.assertEqual(str(caught.exception), expected)
+                published = json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))
+                self.assertEqual(published["cause"], expected)
+                if not omit:
+                    self.assertEqual(len(required), 1)
+                    for name in (*omitted, "shell", "browser-vz-engine-supervisor", "model-provider"):
+                        self.assertIn(name, required[0])
+
+    def test_idle_failure_cause_keeps_actionable_causes(self):
+        measure = self.journey.perf_module()
+        cause = self.journey._idle_failure_cause
+        for text in (
+            "process memory sample has no proportional total",
+            "process memory sample has no resident total",
+            "installed binary localhost-provider is a debug build",
+            "installed binary browser-local-exit is not a release build",
+            "installed journey requires a 2 GiB free disk reserve",
+            "installed Home health deadline",
+            "installed Home component is missing: localhost-provider, kubo",
+            "installed release binary is missing: localhost-provider",
+            "build provenance receipt is missing",
+            "build provenance receipt repeats a key",
+            "installation receipt repeats a key",
+            "installed component manifest has no Home profile",
+            "finite journey kernel limits differ",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(cause(measure["MeasurementError"](text)), text)
+                self.assertEqual(cause(RuntimeError(text)), text)
+        private = "/Users/someone/Library/private-home"
+        unhealthy = AssertionError(
+            f"installed Home did not become healthy (exit 3) (start: OSError: {private}); evidence: {private}/x.json")
+        self.assertEqual(cause(unhealthy), "installed Home did not become healthy (exit 3)")
+        self.assertEqual(cause(AssertionError("installed Home did not become healthy; evidence: " + private)),
+                         "installed Home did not become healthy")
+        self.assertEqual(cause(RuntimeError("installed Home component is missing: Private Name")),
+                         "idle memory journey failed")
+        self.assertEqual(cause(RuntimeError(f"open {private}")), "idle memory journey failed")
+        # Every fixed sentence the journey or the sampler raises stays readable.
+        import ast
+        for source, names in ((REPO / "scripts/ci-installed-journeys.py", ("RuntimeError", "AssertionError")),
+                              (REPO / "scripts/perf_measure.py", ("MeasurementError",))):
+            literals = set()
+            for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                call = node.exc if isinstance(node, ast.Raise) else None
+                if (isinstance(call, ast.Call) and call.args
+                        and (getattr(call.func, "id", None) or getattr(call.func, "attr", None)) in names
+                        and isinstance(call.args[0], ast.Constant)):
+                    literals.add(call.args[0].value)
+            self.assertGreater(len(literals), 20)
+            for text in sorted(literals):
+                self.assertEqual(cause(RuntimeError(text)), text)
 
 
 if __name__ == "__main__":

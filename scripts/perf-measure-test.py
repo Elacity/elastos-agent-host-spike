@@ -463,7 +463,8 @@ class MeasureTest(unittest.TestCase):
         receipt_path.unlink()
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertIn("unreadable", str(caught.exception))
+        # An absent record names itself; the installer writes it in its own unit.
+        self.assertEqual(str(caught.exception), "build provenance receipt is missing")
         self._provenance_receipt()
         # A matching installation receipt passes, while one declaring cargo_profile or wrong hash fails.
         inst_path = self.root / "receipts" / "source-home-installation.json"
@@ -532,322 +533,6 @@ class MeasureTest(unittest.TestCase):
             measure.assert_release_binaries(self.root)
         self.assertIn("regular file", str(caught.exception))
 
-    def test_setup_source_home_stamps_per_binary_build_provenance(self):
-        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
-        main = setup.split('echo "[setup-source-home] repo:', 1)[1]
-        self.assertLess(
-            main.index("install_collaboration_startup_config\n"),
-            main.index("stamp_source_home_build_provenance\n"),
-        )
-        self.assertLess(
-            main.index("stamp_source_home_build_provenance\n"),
-            main.index('built_runtime="$(source_home_runtime_bin)"'),
-        )
-        start = setup.index("stamp_source_home_build_provenance() {")
-        end = setup.index("\ninstall_collaboration_startup_config", start)
-        function = setup[start:end]
-
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        (self.root / "receipts").mkdir()
-        runtime = self._release_file("elastos", b"runtime-bytes")
-        self._release_file("shell", b"shell-bytes")
-        self._release_file("did-provider", b"did-bytes")
-        self._release_file("ipfs-provider", b"ipfs-bytes")
-
-        cargo_home = self.root / "cargo-home"
-        cargo_home.mkdir()
-        stamp_home = self.root / "stamp-home"
-        stamp_home.mkdir()
-        fake_repo = self.root / "repo"
-        (fake_repo / ".cargo").mkdir(parents=True)
-        (fake_repo / ".cargo" / "config.toml").write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
-        (fake_repo / "elastos" / ".cargo").mkdir(parents=True)
-        (fake_repo / "elastos" / ".cargo" / "config.toml").write_text("[build]\n# default\n", encoding="utf-8")
-
-        def run_stamp(extra_env):
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith((
-                    "CARGO_PROFILE_RELEASE_",
-                    "CARGO_TARGET_",
-                    "CARGO_BUILD_",
-                    "CARGO_UNSTABLE_",
-                    "SETUP_SOURCE_HOME_",
-                ))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
-            }
-            env["CARGO_HOME"] = str(cargo_home)
-            env["HOME"] = str(stamp_home)
-            env.update(extra_env)
-            body = "\n".join((
-                "set -euo pipefail",
-                f'ROOT="{fake_repo}"',
-                f'DATA_DIR="{self.root}"',
-                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider","ipfs-provider"]\'',
-                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
-                function,
-                "stamp_source_home_build_provenance",
-            ))
-            return subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", body],
-                env=env, capture_output=True, text=True, check=False, timeout=15)
-
-        # Clean shipped environment passes the release gate.
-        self.assertEqual(run_stamp({}).returncode, 0)
-        measure.assert_release_binaries(self.root)
-        # Global CI warning flag (-D warnings) and explicit non-incremental flags keep shipped settings.
-        self.assertEqual(run_stamp({
-            "RUSTFLAGS": "-D warnings",
-            "CARGO_INCREMENTAL": "0",
-            "CARGO_BUILD_INCREMENTAL": "false",
-            "RUSTC_BOOTSTRAP": "0",
-        }).returncode, 0)
-        measure.assert_release_binaries(self.root)
-        # CI journey release profile overrides are recorded and rejected by the release gate.
-        self.assertEqual(run_stamp({
-            "CARGO_PROFILE_RELEASE_LTO": "false",
-            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
-        }).returncode, 0)
-        with self.assertRaises(measure.MeasurementError) as caught:
-            measure.assert_release_binaries(self.root)
-        self.assertIn("shipped release settings", str(caught.exception))
-        # CARGO_BUILD_RUSTFLAGS and other effective build-setting env overrides are rejected.
-        for override_env in (
-            {"CARGO_BUILD_RUSTFLAGS": "-C opt-level=0 -C debug-assertions=yes"},
-            {"CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=0"},
-            {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C opt-level=0"},
-            {"CARGO_INCREMENTAL": "1"},
-            {"CARGO_BUILD_INCREMENTAL": "true"},
-            {"CARGO_UNSTABLE_BUILD_STD": "core"},
-            {"RUSTC_BOOTSTRAP": "1"},
-            {"CARGO_BUILD_TARGET": "x86_64-unknown-linux-musl"},
-            {"RUSTFLAGS": "-D warnings -C opt-level=0"},
-        ):
-            with self.subTest(override_env=override_env):
-                self.assertEqual(run_stamp(override_env).returncode, 0)
-                with self.assertRaises(measure.MeasurementError) as caught:
-                    measure.assert_release_binaries(self.root)
-                self.assertIn("shipped release settings", str(caught.exception))
-        # Cargo config.toml build overrides in CARGO_HOME are rejected; benign config passes.
-        cargo_cfg = cargo_home / "config.toml"
-        for bad_toml in (
-            "[profile.release]\nopt-level = 0\n",
-            '[build]\nrustflags = ["-C", "opt-level=0"]\n',
-            "[build]\nincremental = true\n",
-            '[target.x86_64-unknown-linux-gnu]\nrustflags = ["-C", "debug-assertions=yes"]\n',
-            "[unstable]\nbuild-std = ['core']\n",
-        ):
-            with self.subTest(bad_toml=bad_toml):
-                cargo_cfg.write_text(bad_toml, encoding="utf-8")
-                self.assertEqual(run_stamp({}).returncode, 0)
-                with self.assertRaises(measure.MeasurementError) as caught:
-                    measure.assert_release_binaries(self.root)
-                self.assertIn("shipped release settings", str(caught.exception))
-        cargo_cfg.write_text('[target.x86_64-unknown-linux-musl]\nlinker = "musl-gcc"\n', encoding="utf-8")
-        self.assertEqual(run_stamp({}).returncode, 0)
-        measure.assert_release_binaries(self.root)
-        cargo_cfg.unlink()
-        cargo_cfg.symlink_to(cargo_home / "missing-config.toml")
-        self.assertEqual(run_stamp({}).returncode, 0)
-        with self.assertRaises(measure.MeasurementError) as caught:
-            measure.assert_release_binaries(self.root)
-        self.assertIn("shipped release settings", str(caught.exception))
-        cargo_cfg.unlink()
-        # Provider override marks only that provider as override and fails the release gate.
-        self.assertEqual(run_stamp({"SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN": str(bindir / "ipfs-provider")}).returncode, 0)
-        provenance = json.loads((self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-        self.assertEqual(provenance["binaries"]["elastos"]["cargo_profile"], "release")
-        self.assertEqual(provenance["binaries"]["ipfs-provider"]["cargo_profile"], "override")
-        with self.assertRaises(measure.MeasurementError) as caught:
-            measure.assert_release_binaries(self.root)
-        self.assertIn("ipfs-provider is not a release build", str(caught.exception))
-        # Runtime override fails the release gate.
-        self.assertEqual(run_stamp({"SETUP_SOURCE_HOME_RUNTIME_BIN": str(runtime)}).returncode, 0)
-        with self.assertRaises(measure.MeasurementError) as caught:
-            measure.assert_release_binaries(self.root)
-        self.assertIn("elastos is not a release build", str(caught.exception))
-        # Symlink at the provenance receipt destination is refused.
-        receipt_path = self.root / "receipts/source-home-build-provenance.json"
-        outside = self.root / "outside-target"
-        outside.write_text("keep", encoding="utf-8")
-        receipt_path.unlink()
-        receipt_path.symlink_to(outside)
-        failed = run_stamp({})
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("unsafe", failed.stderr)
-        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
-
-    def test_setup_source_home_refuses_quoted_and_spaced_release_profile(self):
-        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
-        start = setup.index("stamp_source_home_build_provenance() {")
-        end = setup.index("\ninstall_collaboration_startup_config", start)
-        function = setup[start:end]
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        (self.root / "receipts").mkdir()
-        runtime = self._release_file("elastos", b"runtime-bytes")
-        self._release_file("shell", b"shell-bytes")
-        self._release_file("did-provider", b"did-bytes")
-        cargo_home = self.root / "cargo-home"
-        cargo_home.mkdir()
-        stamp_home = self.root / "stamp-home"
-        stamp_home.mkdir()
-        fake_repo = self.root / "repo"
-        fake_repo.mkdir()
-        shadow = self.root / "no-tomllib"
-        shadow.mkdir()
-        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
-
-        def run_stamp():
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith((
-                    "CARGO_PROFILE_RELEASE_",
-                    "CARGO_TARGET_",
-                    "CARGO_BUILD_",
-                    "CARGO_UNSTABLE_",
-                    "SETUP_SOURCE_HOME_",
-                ))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
-            }
-            env["CARGO_HOME"] = str(cargo_home)
-            env["HOME"] = str(stamp_home)
-            env["PYTHONPATH"] = str(shadow)
-            body = "\n".join((
-                "set -euo pipefail",
-                f'ROOT="{fake_repo}"',
-                f'DATA_DIR="{self.root}"',
-                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
-                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
-                function,
-                "stamp_source_home_build_provenance",
-            ))
-            return subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", body],
-                env=env, capture_output=True, text=True, check=False, timeout=15)
-
-        cargo_cfg = cargo_home / "config.toml"
-        for bad_toml in (
-            '[profile."release"]\nopt-level = 0\ndebug-assertions = true\n',
-            "[profile . release]\nopt-level = 0\ndebug-assertions = true\n",
-            "[profile.'release']\nopt-level = 0\n",
-            'profile.release.opt-level = 0\n',
-        ):
-            with self.subTest(bad_toml=bad_toml):
-                cargo_cfg.write_text(bad_toml, encoding="utf-8")
-                stamped = run_stamp()
-                self.assertEqual(stamped.returncode, 0, stamped.stderr)
-                provenance = json.loads(
-                    (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-                overrides = provenance["binaries"]["elastos"]["profile_overrides"]
-                self.assertIn("cargo-config:profile.release", overrides)
-                self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
-                with self.assertRaises(measure.MeasurementError) as caught:
-                    measure.assert_release_binaries(self.root)
-                self.assertIn("shipped release settings", str(caught.exception))
-        cargo_cfg.write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
-        self.assertEqual(run_stamp().returncode, 0)
-        measure.assert_release_binaries(self.root)
-        cargo_cfg.write_text("[profile.dev]\nopt-level = 0\n", encoding="utf-8")
-        self.assertEqual(run_stamp().returncode, 0)
-        measure.assert_release_binaries(self.root)
-        cargo_cfg.write_text("[profile.Release]\nopt-level = 0\n", encoding="utf-8")
-        self.assertEqual(run_stamp().returncode, 0)
-        measure.assert_release_binaries(self.root)
-        for bad_header in ("[]\n", "[profile.]\n", "[profile.release\n"):
-            with self.subTest(bad_header=bad_header):
-                cargo_cfg.write_text(bad_header + "opt-level = 0\n", encoding="utf-8")
-                self.assertEqual(run_stamp().returncode, 0)
-                provenance = json.loads(
-                    (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-                self.assertIn("cargo-config:unreadable", provenance["binaries"]["elastos"]["profile_overrides"])
-                with self.assertRaises(measure.MeasurementError) as caught:
-                    measure.assert_release_binaries(self.root)
-                self.assertIn("shipped release settings", str(caught.exception))
-
-    def test_setup_source_home_refuses_escaped_and_inline_cargo_overrides(self):
-        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
-        start = setup.index("stamp_source_home_build_provenance() {")
-        end = setup.index("\ninstall_collaboration_startup_config", start)
-        function = setup[start:end]
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        (self.root / "receipts").mkdir()
-        runtime = self._release_file("elastos", b"runtime-bytes")
-        self._release_file("shell", b"shell-bytes")
-        self._release_file("did-provider", b"did-bytes")
-        cargo_home = self.root / "cargo-home"
-        cargo_home.mkdir()
-        stamp_home = self.root / "stamp-home"
-        stamp_home.mkdir()
-        fake_repo = self.root / "repo"
-        fake_repo.mkdir()
-        shadow = self.root / "no-tomllib"
-        shadow.mkdir()
-        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
-
-        def run_stamp():
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith((
-                    "CARGO_PROFILE_RELEASE_",
-                    "CARGO_TARGET_",
-                    "CARGO_BUILD_",
-                    "CARGO_UNSTABLE_",
-                    "SETUP_SOURCE_HOME_",
-                ))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
-            }
-            env["CARGO_HOME"] = str(cargo_home)
-            env["HOME"] = str(stamp_home)
-            env["PYTHONPATH"] = str(shadow)
-            body = "\n".join((
-                "set -euo pipefail",
-                f'ROOT="{fake_repo}"',
-                f'DATA_DIR="{self.root}"',
-                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
-                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
-                function,
-                "stamp_source_home_build_provenance",
-            ))
-            return subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", body],
-                env=env, capture_output=True, text=True, check=False, timeout=15)
-
-        cargo_cfg = cargo_home / "config.toml"
-        for bad_toml, needle in (
-            ('[profile."rele\\u0061se"]\nopt-level = 0\n', "cargo-config:profile.release"),
-            ('[profile."\\u0072elease"]\nopt-level = 0\ndebug-assertions = true\n', "cargo-config:profile.release"),
-            ('target.x86_64-unknown-linux-gnu = { rustflags = ["-C", "opt-level=0"] }\n',
-             "cargo-config:target.rustflags"),
-            ('target.aarch64-apple-darwin = { rustflags = ["-C", "link-arg=-fuse-ld=lld"] }\n',
-             "cargo-config:target.rustflags"),
-        ):
-            with self.subTest(bad_toml=bad_toml):
-                cargo_cfg.write_text(bad_toml, encoding="utf-8")
-                stamped = run_stamp()
-                self.assertEqual(stamped.returncode, 0, stamped.stderr)
-                provenance = json.loads(
-                    (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-                overrides = provenance["binaries"]["elastos"]["profile_overrides"]
-                self.assertTrue(
-                    needle in overrides or "cargo-config:unreadable" in overrides,
-                    overrides)
-                self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
-                with self.assertRaises(measure.MeasurementError) as caught:
-                    measure.assert_release_binaries(self.root)
-                self.assertIn("shipped release settings", str(caught.exception))
-        cargo_cfg.write_text(
-            'target.x86_64-unknown-linux-musl = { linker = "musl-gcc" }\n', encoding="utf-8")
-        self.assertEqual(run_stamp().returncode, 0)
-        measure.assert_release_binaries(self.root)
-        cargo_cfg.write_text('[profile."rele\\u0061se"\nopt-level = 0\n', encoding="utf-8")
-        self.assertEqual(run_stamp().returncode, 0)
-        provenance = json.loads(
-            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-        self.assertIn("cargo-config:unreadable", provenance["binaries"]["elastos"]["profile_overrides"])
-
     def test_release_gate_requires_every_provenance_binary_on_disk(self):
         bindir = self.root / "bin"
         bindir.mkdir()
@@ -875,96 +560,6 @@ class MeasureTest(unittest.TestCase):
         runtime_sha = "sha256:" + hashlib.sha256(runtime.read_bytes()).hexdigest()
         self.assertEqual(measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": runtime_sha}}), runtime_sha)
         self.assertTrue(provider.is_file())
-
-    def test_setup_source_home_refuses_escaped_inline_profile_and_invocation_config(self):
-        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
-        start = setup.index("stamp_source_home_build_provenance() {")
-        end = setup.index("\ninstall_collaboration_startup_config", start)
-        function = setup[start:end]
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        (self.root / "receipts").mkdir()
-        runtime = self._release_file("elastos", b"runtime-bytes")
-        self._release_file("shell", b"shell-bytes")
-        self._release_file("did-provider", b"did-bytes")
-        cargo_home = self.root / "cargo-home"
-        cargo_home.mkdir()
-        stamp_home = self.root / "stamp-home"
-        stamp_home.mkdir()
-        fake_repo = self.root / "repo"
-        fake_repo.mkdir()
-        invoke = self.root / "invoke-dir"
-        invoke.mkdir()
-        (invoke / ".cargo").mkdir()
-        shadow = self.root / "no-tomllib"
-        shadow.mkdir()
-        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
-
-        def run_stamp(cwd=None):
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith((
-                    "CARGO_PROFILE_RELEASE_",
-                    "CARGO_TARGET_",
-                    "CARGO_BUILD_",
-                    "CARGO_UNSTABLE_",
-                    "SETUP_SOURCE_HOME_",
-                ))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
-            }
-            env["CARGO_HOME"] = str(cargo_home)
-            env["HOME"] = str(stamp_home)
-            env["PYTHONPATH"] = str(shadow)
-            body = "\n".join((
-                "set -euo pipefail",
-                f'ROOT="{fake_repo}"',
-                f'DATA_DIR="{self.root}"',
-                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
-                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
-                function,
-                "stamp_source_home_build_provenance",
-            ))
-            return subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", body],
-                env=env, capture_output=True, text=True, check=False, timeout=15, cwd=cwd)
-
-        cargo_cfg = cargo_home / "config.toml"
-        for bad_toml, needle in (
-            ('profile = { "rele\\u0061se" = { opt-level = 0 } }\n', "cargo-config:profile.release"),
-            ('profile = { "rele\\u0061se" = { debug-assertions = true } }\n', "cargo-config:profile.release"),
-            ('build = { "rust\\u0066lags" = ["-C", "opt-level=0"] }\n', "cargo-config:build.rustflags"),
-            ('target.x86_64-unknown-linux-gnu = { "rust\\u0066lags" = ["-C"] }\n',
-             "cargo-config:target.rustflags"),
-        ):
-            with self.subTest(bad_toml=bad_toml):
-                cargo_cfg.write_text(bad_toml, encoding="utf-8")
-                stamped = run_stamp()
-                self.assertEqual(stamped.returncode, 0, stamped.stderr)
-                provenance = json.loads(
-                    (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-                overrides = provenance["binaries"]["elastos"]["profile_overrides"]
-                self.assertTrue(
-                    needle in overrides or "cargo-config:unreadable" in overrides,
-                    overrides)
-                self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
-                with self.assertRaises(measure.MeasurementError) as caught:
-                    measure.assert_release_binaries(self.root)
-                self.assertIn("shipped release settings", str(caught.exception))
-        cargo_cfg.write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
-        invoke_cfg = invoke / ".cargo" / "config.toml"
-        invoke_cfg.write_text("[profile.release]\nopt-level = 0\n", encoding="utf-8")
-        stamped = run_stamp(cwd=str(invoke))
-        self.assertEqual(stamped.returncode, 0, stamped.stderr)
-        provenance = json.loads(
-            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-        overrides = provenance["binaries"]["elastos"]["profile_overrides"]
-        self.assertTrue(
-            "cargo-config:profile.release" in overrides or "cargo-config:unreadable" in overrides,
-            overrides)
-        self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
-        invoke_cfg.write_text('[build]\nbuild-dir = "ok"\n', encoding="utf-8")
-        self.assertEqual(run_stamp(cwd=str(invoke)).returncode, 0)
-        measure.assert_release_binaries(self.root)
 
     def test_release_gate_keeps_private_binary_names_out_of_errors(self):
         bindir = self.root / "bin"
@@ -1004,94 +599,6 @@ class MeasureTest(unittest.TestCase):
         self.assertIn("model-provider", str(caught.exception))
         self.assertTrue(public.is_file())
 
-    def test_setup_source_home_refuses_cargo_config_include(self):
-        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
-        start = setup.index("stamp_source_home_build_provenance() {")
-        end = setup.index("\ninstall_collaboration_startup_config", start)
-        function = setup[start:end]
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        (self.root / "receipts").mkdir()
-        runtime = self._release_file("elastos", b"runtime-bytes")
-        self._release_file("shell", b"shell-bytes")
-        self._release_file("did-provider", b"did-bytes")
-        cargo_home = self.root / "cargo-home"
-        cargo_home.mkdir()
-        stamp_home = self.root / "stamp-home"
-        stamp_home.mkdir()
-        fake_repo = self.root / "repo"
-        fake_repo.mkdir()
-        included = cargo_home / "included.toml"
-        included.write_text("[profile.release]\nopt-level = 0\n", encoding="utf-8")
-        shadow = self.root / "no-tomllib"
-        shadow.mkdir()
-        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
-
-        def run_stamp(force_fallback):
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith((
-                    "CARGO_PROFILE_RELEASE_",
-                    "CARGO_TARGET_",
-                    "CARGO_BUILD_",
-                    "CARGO_UNSTABLE_",
-                    "SETUP_SOURCE_HOME_",
-                ))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
-            }
-            env["CARGO_HOME"] = str(cargo_home)
-            env["HOME"] = str(stamp_home)
-            if force_fallback:
-                env["PYTHONPATH"] = str(shadow)
-            body = "\n".join((
-                "set -euo pipefail",
-                f'ROOT="{fake_repo}"',
-                f'DATA_DIR="{self.root}"',
-                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
-                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
-                function,
-                "stamp_source_home_build_provenance",
-            ))
-            return subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", body],
-                env=env, capture_output=True, text=True, check=False, timeout=15)
-
-        cargo_cfg = cargo_home / "config.toml"
-        for force_fallback in (True, False):
-            for bad_toml in (
-                'include = ["included.toml"]\n',
-                'include = [{ path = "included.toml" }]\n',
-                '"include" = ["included.toml"]\n',
-                'Include = ["included.toml"]\n',
-                'INCLUDE = ["included.toml"]\n',
-            ):
-                with self.subTest(fallback=force_fallback, bad_toml=bad_toml):
-                    cargo_cfg.write_text(bad_toml, encoding="utf-8")
-                    stamped = run_stamp(force_fallback)
-                    self.assertEqual(stamped.returncode, 0, stamped.stderr)
-                    provenance = json.loads(
-                        (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-                    overrides = provenance["binaries"]["elastos"]["profile_overrides"]
-                    self.assertIn("cargo-config:include", overrides)
-                    self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
-                    with self.assertRaises(measure.MeasurementError) as caught:
-                        measure.assert_release_binaries(self.root)
-                    self.assertIn("shipped release settings", str(caught.exception))
-            cargo_cfg.write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
-            self.assertEqual(run_stamp(force_fallback).returncode, 0)
-            measure.assert_release_binaries(self.root)
-        supervisor = self._release_file("browser-vz-engine-supervisor", b"supervisor-bytes")
-        (self.root / "receipts/browser-vz-engine-supervisor.cargo-profile").write_text(
-            "release\n", encoding="utf-8")
-        self.assertEqual(run_stamp(False).returncode, 0)
-        stamped = json.loads(
-            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-        self.assertIn("browser-vz-engine-supervisor", stamped["binaries"])
-        self.assertEqual(
-            stamped["binaries"]["browser-vz-engine-supervisor"]["sha256"],
-            "sha256:" + hashlib.sha256(b"supervisor-bytes").hexdigest())
-        self.assertTrue(supervisor.is_file())
-
     def test_release_gate_refuses_debug_browser_vz_engine_supervisor(self):
         bindir = self.root / "bin"
         bindir.mkdir()
@@ -1118,105 +625,86 @@ class MeasureTest(unittest.TestCase):
             str(missing.exception),
             "installed release binary is missing: browser-vz-engine-supervisor")
 
-    def test_setup_stamps_recorded_debug_supervisor_profile(self):
-        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
-        start = setup.index("stamp_source_home_build_provenance() {")
-        end = setup.index("\ninstall_collaboration_startup_config", start)
-        function = setup[start:end]
+
+    def test_receipts_and_budget_refuse_repeated_keys(self):
+        # A repeated key must never be resolved to its last value.
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.home_idle_budget_bytes(text='{"home_idle_ram_mib": 1, "home_idle_ram_mib": 250}')
+        self.assertEqual(str(caught.exception), "performance budget file repeats a key")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.home_idle_budget_bytes(text='{"home_idle_ram_mib": NaN}')
+        self.assertEqual(str(caught.exception), "performance budget file is unreadable")
         bindir = self.root / "bin"
         bindir.mkdir()
-        (self.root / "receipts").mkdir()
-        runtime = self._release_file("elastos", b"runtime-bytes")
-        self._release_file("shell", b"shell-bytes")
-        self._release_file("did-provider", b"did-bytes")
-        supervisor = self._release_file("browser-vz-engine-supervisor", b"debug-supervisor")
-        cargo_home = self.root / "cargo-home"
-        cargo_home.mkdir()
-        stamp_home = self.root / "stamp-home"
-        stamp_home.mkdir()
-        fake_repo = self.root / "repo"
-        fake_repo.mkdir()
-        profile_path = self.root / "receipts/browser-vz-engine-supervisor.cargo-profile"
+        self._release_file("elastos", b"release-bytes")
+        provider = self._release_file("did-provider", b"did-bytes")
+        path = self._provenance_receipt()
+        measure.assert_release_binaries(self.root)
+        sha = "sha256:" + hashlib.sha256(provider.read_bytes()).hexdigest()
+        runtime_sha = "sha256:" + hashlib.sha256(b"release-bytes").hexdigest()
 
-        def run_stamp():
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith((
-                    "CARGO_PROFILE_RELEASE_",
-                    "CARGO_TARGET_",
-                    "CARGO_BUILD_",
-                    "CARGO_UNSTABLE_",
-                    "SETUP_SOURCE_HOME_",
-                ))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
-            }
-            env["CARGO_HOME"] = str(cargo_home)
-            env["HOME"] = str(stamp_home)
-            body = "\n".join((
-                "set -euo pipefail",
-                f'ROOT="{fake_repo}"',
-                f'DATA_DIR="{self.root}"',
-                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
-                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
-                function,
-                "stamp_source_home_build_provenance",
-            ))
-            return subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", body],
-                env=env, capture_output=True, text=True, check=False, timeout=15)
+        def record(profile, digest):
+            return json.dumps({"sha256": digest, "cargo_profile": profile,
+                               "release_settings": "shipped", "profile_overrides": []})
 
-        profile_path.write_text("dev\n", encoding="utf-8")
-        stamped = run_stamp()
-        self.assertEqual(stamped.returncode, 0, stamped.stderr)
-        provenance = json.loads(
-            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-        self.assertEqual(
-            provenance["binaries"]["browser-vz-engine-supervisor"]["cargo_profile"], "dev")
+        # The reviewer's case: did-provider recorded twice, dev first and release second.
+        path.write_text(
+            '{"schema": "%s", "binaries": {"elastos": %s, "did-provider": %s, "did-provider": %s}}'
+            % (measure.PROVENANCE_SCHEMA, record("release", runtime_sha), record("dev", sha), record("release", sha)),
+            encoding="utf-8")
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertEqual(
-            str(caught.exception),
-            "installed binary browser-vz-engine-supervisor is a debug build")
-        self.assertTrue(supervisor.is_file())
-
-        profile_path.write_text("release\n", encoding="utf-8")
-        self.assertEqual(run_stamp().returncode, 0)
+        self.assertEqual(str(caught.exception), "build provenance receipt repeats a key")
+        path.write_text(
+            '{"schema": "%s", "schema": "%s", "binaries": {"elastos": %s, "did-provider": %s}}'
+            % ("wrong/v0", measure.PROVENANCE_SCHEMA, record("release", runtime_sha), record("release", sha)),
+            encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(str(caught.exception), "build provenance receipt repeats a key")
+        self._provenance_receipt()
         measure.assert_release_binaries(self.root)
-        provenance = json.loads(
-            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
-        self.assertEqual(
-            provenance["binaries"]["browser-vz-engine-supervisor"]["cargo_profile"], "release")
+        install = self.root / "receipts" / "source-home-installation.json"
+        runtime = json.dumps({"built_sha256": runtime_sha, "installed_sha256": runtime_sha, "parity": True})
+        install.write_text('{"runtime": %s, "runtime": %s}' % (runtime, runtime), encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(str(caught.exception), "installation receipt repeats a key")
+        install.write_text('{"runtime": %s}' % runtime, encoding="utf-8")
+        measure.assert_release_binaries(self.root)
+        nested = '{"a": {"b": 1, "b": 2}}'
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.strict_json_loads(nested, "installation receipt")
+        self.assertEqual(str(caught.exception), "installation receipt repeats a key")
+        self.assertEqual(measure.strict_json_loads('{"a": {"b": 1}}', "x"), {"a": {"b": 1}})
 
-        for bad in ("Dev", "DEBUG", "Release", "", "dev ", "debug", "dev\nrelease"):
-            with self.subTest(profile=bad):
-                profile_path.write_text(bad, encoding="utf-8")
-                refused = run_stamp()
-                self.assertNotEqual(refused.returncode, 0, refused.stderr)
-                self.assertIn("Browser supervisor build profile", refused.stderr)
-        profile_path.unlink()
-        missing = run_stamp()
-        self.assertNotEqual(missing.returncode, 0, missing.stderr)
-        self.assertIn("Browser supervisor build profile", missing.stderr)
-        target = self.root / "receipts/profile-target"
-        target.write_text("release\n", encoding="utf-8")
-        profile_path.symlink_to(target)
-        linked = run_stamp()
-        self.assertNotEqual(linked.returncode, 0, linked.stderr)
-        self.assertIn("Browser supervisor build profile", linked.stderr)
-
-        install = setup.split(
-            'local vz_supervisor="${DATA_DIR}/bin/browser-vz-engine-supervisor"', 1)[1]
-        install = install.split("setup-source-home-browser-artifacts.sh", 1)[0]
-        for word in (
-            "browser-vz-engine-supervisor.cargo-profile",
-            'printf \'dev\\n\'',
-            'printf \'release\\n\'',
-        ):
-            self.assertIn(word, install)
-            missing_word = install.replace(word, "")
-            self.assertNotIn(word, missing_word)
-            with self.assertRaises(AssertionError):
-                self.assertIn(word, missing_word)
+    def test_every_measurement_error_is_a_fixed_or_vetted_sentence(self):
+        """A new MeasurementError form must be reviewed before it reaches a receipt."""
+        import ast
+        tree = ast.parse((REPO / "scripts" / "perf_measure.py").read_text(encoding="utf-8"))
+        vetted_calls = {"_missing_release_binaries", "_binary_provenance_error", "_idle_cause"}
+        forms = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "MeasurementError"):
+                continue
+            self.assertEqual(len(node.args), 1, ast.dump(node))
+            first = node.args[0]
+            if isinstance(first, ast.Constant):
+                self.assertIsInstance(first.value, str)
+                forms.append("constant")
+            elif isinstance(first, ast.Name):
+                self.assertEqual(first.id, "cause", ast.dump(node))
+                forms.append("cause")
+            elif isinstance(first, ast.Call):
+                self.assertIn(getattr(first.func, "id", None), vetted_calls, ast.dump(node))
+                forms.append("call")
+            else:
+                self.assertIsInstance(first, ast.JoinedStr, ast.dump(node))
+                names = {value.value.id for value in first.values if isinstance(value, ast.FormattedValue)}
+                self.assertLessEqual(names, {"subject"}, ast.dump(node))
+                forms.append("subject")
+        self.assertIn("constant", forms)
+        self.assertIn("subject", forms)
 
 
 if __name__ == "__main__":
