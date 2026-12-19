@@ -48,9 +48,30 @@ mod managed_tests {
         )
         .await?;
         let gossip = Arc::new(CarrierGossipProvider::new(node.gossip_state.clone()));
-        registry.register_sub_provider("peer", gossip).await?;
+        registry
+            .register_sub_provider("peer", gossip.clone())
+            .await?;
         let mut service = CarrierRuntimeService::new(node);
         carrier::observe(&service, &registry).await;
+        #[cfg(test)]
+        if root
+            .join(crate::collaboration_startup::COLLABORATION_STARTUP_CONFIG_FILE)
+            .exists()
+        {
+            let mut worker = crate::collaboration_startup::start_collaboration_runtime_service(
+                &root,
+                signer,
+                config,
+                Some(gossip),
+                registry.clone(),
+                Some(fixture_capabilities()),
+            )
+            .await?
+            .unwrap();
+            worker.configure_browser_exit_carrier(&service).await;
+            collaboration::observe_home(&registry, &worker, service.endpoint().unwrap()).await;
+            worker.shutdown().await?;
+        }
         service.shutdown().await
     }
 

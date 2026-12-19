@@ -846,13 +846,27 @@ impl CarrierRuntimeService {
             .clone()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn browser_exit_configured(&self) -> bool {
+        let Some(node) = &self.node else {
+            return false;
+        };
+        node.gossip_state
+            .lock()
+            .await
+            .browser_exit_network
+            .is_some()
+    }
+
     pub(crate) async fn configure_browser_exit_network(
         &self,
         network: crate::collaboration_network::VerifiedCollaborationNetworkProfile,
-    ) {
-        if let Some(node) = self.node.as_ref() {
-            node.gossip_state.lock().await.browser_exit_network = Some(network);
-        }
+    ) -> bool {
+        let Some(node) = &self.node else {
+            return false;
+        };
+        node.gossip_state.lock().await.browser_exit_network = Some(network);
+        true
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {

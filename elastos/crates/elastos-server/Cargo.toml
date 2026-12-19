@@ -189,8 +189,8 @@ dispatch2 = "0.3"
 objc2 = "0.6"
 
 [target.'cfg(unix)'.dev-dependencies]
-# The workspace Runtime tests enable these hooks. Keep fixture builds identical.
-elastos-provider-fence = { path = "../elastos-provider-fence", features = ["test-hooks"] }
+# CLI tests link the library without cfg(test).
+elastos-server = { path = ".", default-features = false, features = ["test-hooks"] }
 
 [target.'cfg(unix)'.dependencies]
 elastos-crosvm = { path = "../elastos-crosvm" }
@@ -200,6 +200,7 @@ localhost-provider = { path = "../../capsules/localhost-provider" }
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
 
 [features]
+test-hooks = []
 default = ["product-bundle"]
 product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
