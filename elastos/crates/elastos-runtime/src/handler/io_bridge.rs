@@ -305,6 +305,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frame_limit_stops_an_infinite_reader() {
+        struct CountingBufReader(usize);
+        impl std::io::Read for CountingBufReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 + buf.len() > MAX_LINE_BYTES + 65_536 {
+                    return Err(std::io::Error::other("read past guard"));
+                }
+                buf.fill(b'a');
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+        }
+
+        let (bridge, _) = create_test_bridge().await;
+        let mut source = CountingBufReader(0);
+        let mut output = Vec::new();
+        bridge
+            .process_lines(BufReader::with_capacity(8192, &mut source), &mut output)
+            .await;
+        assert!(source.0 <= MAX_LINE_BYTES + 8192, "read {} bytes", source.0);
+        let reply = String::from_utf8(output).unwrap();
+        assert!(reply.contains("request_too_large"), "{reply}");
+        assert_eq!(reply.lines().count(), 1);
+    }
+
+    #[tokio::test]
     async fn test_process_lines() {
         let (bridge, _) = create_test_bridge().await;
 

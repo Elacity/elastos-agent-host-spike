@@ -472,6 +472,67 @@ printf '%s\n' '{"status":"ok"}'
         )
     }
 
+    async fn check_frame_refusal(script: &[u8], expected: &str) {
+        let (_root, data) = home();
+        let binary = install_signed(&data, script);
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        let start = std::time::Instant::now();
+        let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < super::CARRIER_SERVICE_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "read took {elapsed:?}"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(service.bridge.io.lock().unwrap().is_none());
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A live child returns 0 and a zombie returns its PID. Only a reaped child is gone.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_stops_oversized_init_before_eof() {
+        check_frame_refusal(
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '%1048577s' ''
+exec sleep 21
+"#,
+            "too large",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn frame_limit_times_out_during_partial_reply() {
+        check_frame_refusal(
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf 'ready\n{"status":"ok"}\n'
+read -r request
+printf '{"status":"ok"}'
+exec sleep 21
+"#,
+            "timed out",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn swapped_bytes_after_admission_make_zero_service_requests() {
         let (_root, data) = home();
