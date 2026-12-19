@@ -143,15 +143,9 @@ pub(crate) struct ResidentFrameQuery {
 /// One stored frame. The shell token returns the frame for the principal
 /// stored when it was minted. The query principal is ignored.
 ///
-/// The holder of the attach secret can POST any principal to
-/// `/api/auth/attach`. The gateway mint, `home_attach_frame_shell`, posts only
-/// the principal on the verified Home launch context. A presenter of the
-/// resulting shell token reads that stored principal's frame. Home launch
-/// records do not reach attach: AttachState has the session registry, the
-/// secret, and the shell notes, and the session is owned by the device DID.
-/// A second process that holds the secret can still name a principal those
-/// records do not. A guest session, a Home app session, and no session are
-/// refused by name.
+/// Runtime verifies the Home launch token before binding a signed-in
+/// person to a frame shell. The shell keeps that principal for each read
+/// and press. An ordinary device shell has no frame principal.
 pub(crate) async fn resident_frame(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
@@ -199,12 +193,9 @@ pub(crate) async fn resident_press(
     let Some(provider) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
-        return (
-            StatusCode::CONFLICT,
-            "the app has stopped or has multiple activations",
-        )
-            .into_response();
+    let app = match resolve_app(&runtime, &request.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match provider
         .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
@@ -328,10 +319,14 @@ pub(crate) async fn resident_frame_submit(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &submit.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
         .submit_v2_frame(
             Some(&principal),
-            &submit.app,
+            &app,
             submit.revision,
             &submit.action,
             &submit.text,
@@ -382,10 +377,14 @@ pub(crate) async fn resident_frame_change(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &change.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
         .change_v2_frame(
             Some(&principal),
-            &change.app,
+            &app,
             change.revision,
             &change.action,
             &change.value,
@@ -418,8 +417,12 @@ pub(crate) async fn resident_frame_press(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &press.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
-        .press_v2_frame(Some(&principal), &press.app, press.revision, &press.action)
+        .press_v2_frame(Some(&principal), &app, press.revision, &press.action)
         .await
     {
         Ok(()) => Json(serde_json::json!({ "pressed": true })).into_response(),
@@ -471,18 +474,40 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
-/// The public Documents name selects exactly one live activation owned by this principal.
 async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
-    if app != "documents" {
-        return Some(app.to_string());
+    resolve_app(runtime, app, principal).await.ok()
+}
+
+/// A public name selects one live activation. An exact id still requires ownership.
+async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<String, &'static str> {
+    let capsules = runtime.list_capsules().await;
+    let live = |c: &crate::runtime::RunningCapsuleInfo| {
+        c.ended_at.is_none()
+            && matches!(c.status.as_str(), "starting" | "running")
+            && !runtime.activation_is_stopping(&c.id)
+    };
+    let mut named = capsules
+        .iter()
+        .filter(|c| c.name == app && c.principal.as_deref() == Some(caller) && live(c));
+    if let Some(first) = named.next() {
+        if named.next().is_some() {
+            return Err("the app has multiple activations");
+        }
+        return Ok(first.id.clone());
     }
-    let mut owned = runtime.list_capsules().await.into_iter().filter(|capsule| {
-        capsule.name == "documents"
-            && capsule.principal.as_deref() == Some(principal)
-            && matches!(capsule.status.as_str(), "starting" | "running")
-    });
-    let id = owned.next()?.id;
-    owned.next().is_none().then_some(id)
+    if let Some(exact) = capsules.iter().find(|c| c.id == app) {
+        if exact.principal.as_deref() != Some(caller) {
+            return Err("the frame belongs to another principal");
+        }
+        if !live(exact) {
+            return Err("the app is not running");
+        }
+        return Ok(exact.id.clone());
+    }
+    // A component started directly by the provider has only its bound frame.
+    let host = runtime.host_state();
+    host.try_read_v2_frame(Some(caller), app)?;
+    Ok(app.to_owned())
 }
 
 async fn resident_frame_body(
@@ -704,6 +729,14 @@ pub async fn launch_capsule(
 
     match started {
         Ok((handle, signer)) => {
+            if let crate::runtime::Signer::Reused(status) = signer {
+                return Ok(Json(LaunchResponse {
+                    id: handle.id.0.clone(),
+                    name: handle.manifest.name,
+                    status,
+                    session_id: handle.id.0,
+                }));
+            }
             let status = if handle.manifest.is_component_capsule() {
                 crate::runtime::CAPSULE_STARTING
             } else {
@@ -895,16 +928,12 @@ fn prepare_launch_principal(
             ))
         }
     };
-    // A grantless start refuses a pin before the launch entry.
-    if launch_grant.is_none() {
-        if let Err(err) =
-            serde_json::from_slice::<elastos_common::CapsuleManifest>(walked.manifest_bytes())
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("launch_name_not_walked: parse the launching capsule's manifest: {err}"),
-            ));
-        }
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(walked.manifest_bytes())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
     }
     let capsule_name = walked.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
@@ -928,6 +957,13 @@ fn archive_launch_principal(
                 format!("launch_name_not_walked: {error:#}"),
             )
         })?;
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(&verified.manifest_bytes)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
+    }
     let capsule_name = verified.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
     Ok((principal, Some(capsule_name), document))
@@ -1645,6 +1681,84 @@ pub(crate) mod tests {
     use crate::api::gateway;
     use std::future::Future;
 
+    pub(crate) const PEOPLE_INPUTS: [(&str, &str); 3] = [
+        (
+            "submit",
+            r#"{"app":"people","revision":1,"action":"submit","text":"Kim"}"#,
+        ),
+        ("press", r#"{"app":"people","revision":1,"action":"press"}"#),
+        (
+            "change",
+            r#"{"app":"people","revision":1,"action":"change","value":true}"#,
+        ),
+    ];
+
+    #[tokio::test]
+    async fn people_guest_resolves_only_owned_live_activations() {
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::ComponentProvider;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(dir.path())
+            .await
+            .unwrap();
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            Arc::new(storage),
+            Vec::new(),
+            Some(Arc::new(ComponentProvider::new())),
+        ));
+        let guest = "person:guest";
+        let resolve = |app| resident_app_id(&runtime, app, guest);
+        let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: "people".into(),
+            status: status.into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(principal.into()),
+            cause: None,
+            ended_at: None,
+        };
+        for row in [
+            entry("foreign", "owner", "running"),
+            entry("foreign-ended", "owner", "stopped"),
+            entry("ended", guest, "stopped"),
+            entry("mine", guest, "running"),
+        ] {
+            runtime.register_capsule(row).await;
+        }
+        assert_eq!(resolve("people").await.as_deref(), Some("mine"));
+        assert_eq!(resolve("mine").await.as_deref(), Some("mine"));
+        for app in ["foreign", "foreign-ended", "ended", "unknown"] {
+            assert_eq!(resolve(app).await, None);
+        }
+
+        // A press must report ownership before it reports the stopped state.
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, guest);
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let request = Request::post("/api/residents/frame/press")
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"app":"foreign-ended","revision":1,"action":"press"}"#,
+            ))
+            .unwrap();
+        let reply = app.oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(reply.into_body(), 256).await.unwrap();
+        assert_eq!(body, "the frame belongs to another principal");
+
+        let starting = entry("new", guest, "starting");
+        runtime.register_capsule(starting).await;
+        assert_eq!(resolve("people").await, None);
+    }
+
     #[tokio::test]
     async fn documents_public_name_selects_only_one_live_owner_activation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1891,6 +2005,49 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn people_launch_route_reuses_the_running_session_and_audits_once() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let audit = Arc::new(AuditLog::new());
+        let data = dir.path();
+        let context = gateway::bind_device_session_grant(data, &["people"]).unwrap();
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(data.to_owned())))
+            .layer(Extension(audit.clone()))
+            .layer(Extension(runtime.clone()));
+        let launch = async || {
+            let grant =
+                gateway::issue_home_launch_token_with_context(data, "people", &context).unwrap();
+            let body = serde_json::json!({"path": data.join("people"), "launch_grant": grant});
+            let request = Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, text) = answer_of(app.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let first = launch().await;
+        let id = first["id"].as_str().unwrap();
+        assert_eq!(first["status"], "starting");
+        assert_eq!(first["session_id"], id);
+        assert_eq!(wait_v2_status(&runtime, id, true).await.status, "running");
+        let reused = launch().await;
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        assert_eq!(reused["status"], "running");
+        assert_eq!(reused["id"], id);
+        assert_eq!(reused["session_id"], id);
+        assert!(matches!(audit.recent_events(2).as_slice(),
+            [AuditEvent::CapsuleLaunch { capsule_id, .. }] if capsule_id == id));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn launch_route_passes_the_authorized_name_to_runtime() {
         use std::future::Future;
@@ -2087,8 +2244,7 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected =
-            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
+        let expected = "launch_name_not_walked: pinned requirements need a launch grant";
         assert!(message.starts_with(expected), "{message}");
         assert!(audit_log.recent_events(2).is_empty());
     }
@@ -8589,10 +8745,7 @@ pub(crate) mod tests {
         // The real strict parser accepts the older shape.
         crate::agents::parse_strict(&bytes)
             .expect("an older record parses as this Runtime writes it");
-        let owner = gateway::local_home_launch_token_context(&home.data_dir)
-            .unwrap()
-            .principal_id()
-            .to_string();
+        let owner = home.owner.clone();
         let loaded = crate::agents::stored_agent(&home.data_dir, &owner, &agent)
             .expect("the older record still loads");
         assert!(loaded
@@ -8655,12 +8808,11 @@ pub(crate) mod tests {
         // A Home whose owner has a stored agent, so the launch reaches the
         // manifest rule instead of stopping at the lookup.
         let home = ProbeLaunch::new(&["a"]).await;
-        let context = gateway::local_home_launch_token_context(&home.data_dir).unwrap();
         let agent = home.agents.first().expect("one agent").clone();
         let error = admit_agent_launch(
             Some(home.data_dir.as_path()),
             walked,
-            Some(context.principal_id()),
+            Some(&home.owner),
             &agent,
         )
         .unwrap_err();

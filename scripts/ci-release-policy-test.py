@@ -51,22 +51,22 @@ HOSTED_REDTEAM_STEP = (
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos-shard", "test-capsules"}
-SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
+SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
-JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that carry only the journey release profile (the per-arch musl release checks).
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos-shard", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
-    "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux",
+    "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64",
 }
 # Jobs that build and drive the whole installed app. A pull request that changes only
 # notes and lab files skips them: installed-app-paths decides, and answers run otherwise.
-INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                       "musl-check-linux", "musl-check-linux-arm64"}
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
@@ -79,7 +79,7 @@ REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", 
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos-shard", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux", "musl-check-linux", "musl-check-linux-arm64")
+                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -278,7 +278,7 @@ NON_WRITER_CASES = [
 ]
 # Linux journey jobs build the PR profile on the nightly too, so its caches match PR runs;
 # macOS, which no PR runs, keeps the shipped profile on every push and nightly.
-NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                            "musl-check-linux", "musl-check-linux-arm64"}
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
 # The shared-key input both x64 journey Swatinem caches set, replacing the action's
@@ -1003,7 +1003,7 @@ def validate_journey_builds(source, release_source):
         if environment and re.search(r"CARGO_(?:TARGET_DIR|BUILD_BUILD_DIR):|runner\.temp", environment[1]):
             raise AssertionError(f"runner build paths belong in the first step: {job}")
         step_source = "\n".join(job_steps)
-        directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
+        directory_job = "source-home-linux" if job in JOURNEY_CACHE_JOBS else job
         paths, = [step for step in job_steps if step.startswith("name: set job build directories\n")]
         if paths != job_steps[0] or re.search(r"(?m)^        if:", paths):
             raise AssertionError(f"build paths must be set by the first unconditional step: {job}")
@@ -1093,7 +1093,7 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
 
     def test_installed_home_hosted_dependencies(self):
-        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
+        for job in sorted(JOURNEY_CACHE_JOBS):
             with self.subTest(job=job):
                 job_steps = steps(job)
                 guard = "runner.environment == 'github-hosted'"
@@ -1103,7 +1103,9 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertEqual(field(install, 'if'), guard)
                 self.assertEqual(field(parity, 'if'), guard)
                 self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
-                if job == 'update-hop-linux':
+                if job == 'update-hop-linux-arm64':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04 }}', install)
+                elif job == 'update-hop-linux':
                     self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
                 else:
                     self.assertEqual(field(install, 'timeout-minutes'), '13')
@@ -2157,7 +2159,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     subprocess.run(["bash", "-e", "-c", exports], env=env, check=True)
                     env.update(dict(line.split("=", 1) for line in (root / "env").read_text().splitlines()))
                     target, build = Path(env["CARGO_TARGET_DIR"]), Path(env["CARGO_BUILD_BUILD_DIR"])
-                    directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
+                    directory_job = "source-home-linux" if job in JOURNEY_CACHE_JOBS else job
                     self.assertEqual(target, root / (directory_job + "-target"))
                     self.assertEqual(build, root / (directory_job + "-build"))
                     self.assertFalse(target.exists())
@@ -2332,7 +2334,8 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(len(caches), 37)
+        self.assertEqual(sum(job != "update-hop-linux-arm64" for job, _ in caches), 37)
+        self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
             with self.subTest(event=event, ref=ref, override=override):
                 context = event_context(event, ref, ref_type, override)
@@ -2553,6 +2556,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-linux": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
             "source-home-linux-arm64": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
             "update-hop-linux": "${{ " + NIGHTLY_WRITER + " }}",
+            "update-hop-linux-arm64": "${{ " + NIGHTLY_WRITER + " }}",
         }
         for job in JOBS:
             for step in steps(job):
@@ -3016,6 +3020,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
             # Anders decides whether this becomes a required check (#320).
             "update-hop-linux": ("update-hop-linux", "ubuntu-24.04"),
+            "update-hop-linux-arm64": ("update-hop-linux-arm64", "ubuntu-22.04-arm"),
             "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
             # Anders decides whether this becomes a required check (#311 D2).
@@ -3086,12 +3091,13 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
             "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "cancel-on-failure": None,
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos-shard, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, musl-check-linux, musl-check-linux-arm64]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
@@ -3567,11 +3573,43 @@ class ReleasePolicyTests(unittest.TestCase):
                       "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
         self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
-        # The filter names the verdict step, which only runs --check; measuring, with --base, comes first.
+        # The filter names the verdict step. On a pull request that step passes --base into --check.
         names = [step.splitlines()[0] for step in steps("core-size")]
         self.assertEqual(names[-2:], ["name: measure the core", f"name: {verdict}"])
-        self.assertEqual(field(steps("core-size")[-1], "run"), "python3 -I scripts/core-size.py --check")
+        verdict_run = (
+            'base=(); [[ "$GITHUB_EVENT_NAME" != pull_request ]] || base=(--base "origin/$BASE_REF"); '
+            'python3 -I scripts/core-size.py --check ${base[@]+"${base[@]}"}'
+        )
+        self.assertEqual(field(steps("core-size")[-1], "run"), verdict_run)
+        planted = SOURCE.replace(verdict_run, verdict_run + " || true")
+        self.assertNotEqual(field(steps("core-size", jobs(planted))[-1], "run"), verdict_run)
         self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
+
+    def test_upg1_requires_all_three_native_update_results(self):
+        arm = "update-hop-linux-arm64"
+        self.assertIn(arm, set(JOBS))
+        self.assertEqual(field(JOBS[arm], "runs-on"), "ubuntu-22.04-arm")
+        required = field(JOBS["required"], "needs").strip("[]").split(", ")
+        command = 'python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"'
+        for job in ("source-home-macos", "update-hop-linux", arm):
+            with self.subTest(job=job):
+                self.assertIn(job, required)
+                header = JOBS[job].split("    steps:", 1)[0]
+                self.assertNotIn("continue-on-error:", header)
+                self.assertEqual(field(header, "ELASTOS_UPDATE_HOP_TARGET_VERSION"), '"3.0.0"')
+                verdicts = [step for step in steps(job) if command in step]
+                self.assertEqual(len(verdicts), 1)
+                verdict = verdicts[0]
+                self.assertNotRegex(verdict, r"(?m)^        (if|continue-on-error):")
+                if job == "source-home-macos":
+                    self.assertEqual(field(verdict, "run"), command)
+                else:
+                    self.assertEqual(textwrap.dedent(verdict.partition("        run: |\n")[2]).strip(),
+                                     'set -euo pipefail\n' + command + ' | tee -a "$GITHUB_STEP_SUMMARY"')
+        pr = event_context("pull_request", "refs/pull/9/merge")
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertEqual(self.run_required(pr, {arm: result}), 1)
 
     def test_live_update_jobs_bind_the_v3_target_across_steps(self):
         for job in ("source-home-macos", "update-hop-linux"):
@@ -3640,7 +3678,15 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("shutil.rmtree(root)", cleanup)
 
     def test_linux_hop_installs_the_pinned_release_and_proves_update_refusals_and_undo(self):
-        linux_steps = steps("update-hop-linux")
+        for job, arch in (("update-hop-linux", "amd64"), ("update-hop-linux-arm64", "arm64")):
+            with self.subTest(job=job):
+                self.check_linux_hop(job, arch)
+
+    def check_linux_hop(self, job, arch):
+        linux_steps = steps(job)
+        self.assertIn(f'ci-kubo-cache.py key linux-{arch} ', JOBS[job])
+        self.assertIn(f'ci-kubo-cache.py fetch linux-{arch} ', JOBS[job])
+        self.assertIn(f'name: {job}-logs', JOBS[job])
         names = [step.splitlines()[0] for step in linux_steps]
         order = [names.index("name: " + name) for name in (
             "source-home into isolated HOME", "prepare installed Home browser", "install the pinned published release",
@@ -3650,6 +3696,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertEqual(order[2:], list(range(order[2], order[2] + 5)))
         source_home, _, install, build, generate, prove, verdict = (linux_steps[index] for index in order)
+        for step, command in ((install, "install-previous-release"), (build, "build-ci-hop"),
+                              (generate, "generate-ci-hop"), (prove, "inspect"), (prove, "run")):
+            self.assertIn(f"\n          python3 scripts/update-hop-compare.py {command} ", step)
+            self.assertNotIn("continue-on-error:", step)
         # The seed's HTTP route does not serve the Linux Runtime; a Home installs the pin over Carrier.
         self.assertIn('install-previous-release \\\n            "$RUNNER_TEMP/previous-release-home" "$RUNNER_TEMP/previous-release"', install)
         self.assertIn('export XDG_DATA_HOME="${SOURCE_HOME}/.local/share"', source_home)
@@ -3664,7 +3714,8 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"FIXTURE_ARTIFACT_ID|GH_TOKEN|inputs\.")
         upload = linux_steps[names.index("name: retain the safe CI hop receipt")]
         self.assertIn("if: always()", upload)
-        self.assertIn("name: linux-cli-update-hop-receipt", upload)
+        platform = "linux" if arch == "amd64" else "linux-arm64"
+        self.assertIn(f"name: {platform}-cli-update-hop-receipt", upload)
 
     def test_engine_cache_has_exact_recipe_key_and_trusted_writers_only(self):
         restore, = [step for step in steps("engine-llama-arm64")

@@ -355,11 +355,49 @@ pub fn validate_model_content_path(path: &str) -> Result<(), String> {
 }
 
 /// A single typed capsule requirement.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CapsuleRequirement {
     pub name: String,
     pub kind: RequirementKind,
+    /// A content ID identifies the requested bytes. Admission verifies the bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+}
+
+// Serde also decodes a derived struct from positional fields. Admission reads
+// named fields, so require a map before delegating to the strict field decoder.
+impl<'de> Deserialize<'de> for CapsuleRequirement {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        struct RequirementMap;
+        impl<'de> serde::de::Visitor<'de> for RequirementMap {
+            type Value = CapsuleRequirement;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a requirement object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(remote = "CapsuleRequirement", deny_unknown_fields)]
+                struct Fields {
+                    name: String,
+                    kind: RequirementKind,
+                    #[serde(default, deserialize_with = "declared_cid")]
+                    cid: Option<String>,
+                }
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        reader.deserialize_map(RequirementMap)
+    }
+}
+
+// An absent pin is optional. An explicit null must not turn into a name-only dependency.
+fn declared_cid<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(reader).map(Some)
 }
 
 /// Requirement kind for manifest `requires`.
@@ -566,6 +604,11 @@ impl CapsuleManifest {
         bounds.into_iter().map(AuthorityBound::from).collect()
     }
 
+    /// Name-only launch paths cannot establish the identity of a pinned dependency.
+    pub fn has_pinned_requirements(&self) -> bool {
+        self.requires.iter().any(|req| req.cid.is_some())
+    }
+
     /// Validate manifest fields after deserialization.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(model) = &self.model_content {
@@ -738,11 +781,17 @@ impl CapsuleManifest {
             }
         }
 
-        for req in &self.requires {
-            if req.name.trim().is_empty() {
-                return Err("requirement name must not be empty".to_string());
-            }
+        if self.requires.iter().any(|req| req.name.trim().is_empty()) {
+            return Err("requirement name must not be empty".to_string());
         }
+        crate::pinned_manifest::validate_pins(self.requires.iter().map(|req| {
+            (
+                req.name.as_str(),
+                req.kind == RequirementKind::Capsule,
+                req.cid.as_deref(),
+            )
+        }))
+        .map_err(|(code, name)| format!("{code}: {name}"))?;
 
         if let Some(provides) = &self.provides {
             if !is_allowed_uri_scheme(provides) {
@@ -2428,6 +2477,54 @@ mod tests {
         assert!(error.contains(&elastos_bus_v1_wit_sha256()), "{error}");
     }
 
+    /// BUS-1 unit 1A: modular WIT packages exist with independent digests.
+    #[test]
+    fn modular_wit_packages_exist_with_distinct_digests() {
+        fn first_package_line(bytes: &[u8]) -> String {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//"))
+                .unwrap_or("")
+                .to_string()
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/packages");
+        let core_path = root.join("core-0.1/package.wit");
+        let ui_path = root.join("ui-0.2/package.wit");
+        assert!(
+            core_path.is_file(),
+            "missing modular core package at {}",
+            core_path.display()
+        );
+        assert!(
+            ui_path.is_file(),
+            "missing modular ui package at {}",
+            ui_path.display()
+        );
+        let core_bytes = std::fs::read(&core_path).expect("read core package.wit");
+        let ui_bytes = std::fs::read(&ui_path).expect("read ui package.wit");
+        assert_eq!(
+            first_package_line(&core_bytes),
+            "package elastos:core@0.1.0;"
+        );
+        assert_eq!(first_package_line(&ui_bytes), "package elastos:ui@0.2.0;");
+        let core_digest = hex::encode(Sha256::digest(&core_bytes));
+        let ui_digest = hex::encode(Sha256::digest(&ui_bytes));
+        assert_ne!(core_digest, ui_digest);
+        assert_ne!(core_digest, elastos_bus_v2_wit_sha256());
+        assert_ne!(ui_digest, elastos_bus_v2_wit_sha256());
+        assert_eq!(
+            crate::wit_interface_sha256("elastos:core@0.1").as_deref(),
+            Some(core_digest.as_str())
+        );
+        assert_eq!(
+            crate::wit_interface_sha256("elastos:ui@0.2").as_deref(),
+            Some(ui_digest.as_str())
+        );
+        assert!(crate::wit_interface_sha256("elastos:unknown@0.1").is_none());
+    }
+
     #[test]
     fn capsule_authoring_templates_validate() {
         for json in [
@@ -3323,6 +3420,70 @@ mod tests {
     }
 
     #[test]
+    fn content_manifest_validates_pinned_viewer_cid() {
+        const ROOT: &str = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+        const OTHER: &str = "bafybeialfcatqw2f3lxgz7epy2jarcfbv6sdz3kwmiurhjm3khj4lvtwdm";
+        const RAW: &str = "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa";
+        let mut value = serde_json::json!({
+            "schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "gba-ucity", "role": "content", "type": "data",
+            "entrypoint": "ucity.gba", "viewer": "gba-emulator",
+            "requires": [{"name": "gba-emulator", "kind": "capsule", "cid": ROOT}]
+        });
+        let parsed = serde_json::from_value::<CapsuleManifest>(value.clone());
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let manifest = parsed.unwrap();
+        assert!(manifest.validate().is_ok(), "{manifest:?}");
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap()["requires"],
+            value["requires"]
+        );
+
+        for cid in [
+            "not-a-cid",
+            RAW,
+            "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxb",
+        ] {
+            value["requires"][0]["cid"] = serde_json::json!(cid);
+            let invalid: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
+            let err = invalid.validate().unwrap_err();
+            assert!(err.contains("pin_form_invalid"), "{cid}: {err}");
+        }
+
+        // A content role refuses `external` before the pin rule. A shell
+        // reaches that rule, so dropping the kind check lets this pin through.
+        let shell = serde_json::json!({
+            "schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "shell-pin", "role": "shell", "type": "data",
+            "entrypoint": "index.html",
+            "requires": [{"name": "tool", "kind": "external", "cid": ROOT}]
+        });
+        let external: CapsuleManifest = serde_json::from_value(shell).unwrap();
+        let err = external.validate().unwrap_err();
+        assert!(err.contains("pin_form_invalid"), "{err}");
+
+        value["requires"][0]["cid"] = serde_json::json!(ROOT);
+        value["requires"] = serde_json::json!([
+            {"name": "gba-emulator", "kind": "capsule", "cid": ROOT},
+            {"name": "gba-emulator", "kind": "capsule", "cid": OTHER}
+        ]);
+        let named: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
+        let err = named.validate().unwrap_err();
+        assert!(err.contains("requirement_duplicate"), "{err}");
+
+        value["requires"] = serde_json::json!([
+            {"name": "gba-emulator", "kind": "capsule", "cid": ROOT},
+            {"name": "other-viewer", "kind": "capsule", "cid": ROOT}
+        ]);
+        let same_cid: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
+        let err = same_cid.validate().unwrap_err();
+        assert!(err.contains("requirement_duplicate"), "{err}");
+
+        value["requires"][0]["cid"] = Value::Null;
+        assert!(serde_json::from_value::<CapsuleManifest>(value).is_err());
+    }
+
+    #[test]
     fn test_parse_data_capsule_with_viewer() {
         let json = r#"{
             "schema": "elastos.capsule/v1",
@@ -3529,7 +3690,8 @@ mod tests {
             manifest.requires,
             vec![CapsuleRequirement {
                 name: "kubo".to_string(),
-                kind: RequirementKind::External
+                kind: RequirementKind::External,
+                cid: None,
             }]
         );
         assert_eq!(manifest.provides, Some("elastos://ipfs/*".to_string()));

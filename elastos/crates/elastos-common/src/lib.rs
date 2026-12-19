@@ -34,6 +34,7 @@ mod pinned_manifest;
 pub mod process_identity;
 #[cfg(unix)]
 pub mod process_lifetime;
+pub mod wit_pins;
 #[cfg(unix)]
 #[rustfmt::skip]
 pub mod resolv;
@@ -65,6 +66,9 @@ pub use pinned_manifest::{
 use sha2::{Digest, Sha256};
 pub use timestamp::{SecureTimestamp, CLOCK_SKEW_TOLERANCE_SECS};
 pub use types::{CapsuleId, CapsuleStatus};
+pub use wit_pins::{
+    pinned_wit_package, wit_interface_sha256, PinnedWitPackage, PINNED_WIT_PACKAGES,
+};
 
 /// Largest single file moved whole through memory: one ipfs-provider whole
 /// read, one Carrier `content_fetch` download (release components, binaries and
