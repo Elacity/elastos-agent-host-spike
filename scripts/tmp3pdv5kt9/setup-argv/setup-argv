@@ -1,0 +1,1 @@
+setup --profile home --with protected-content-protect-provider,protected-content-decrypt-provider,custody-provider

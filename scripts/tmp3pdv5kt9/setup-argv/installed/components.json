@@ -1,0 +1,197 @@
+{
+  "capsules": {},
+  "external": {
+    "custody-provider": {
+      "install_path": "bin/custody-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:053f2680a9a655fedfdbd572cf0a563d71e9222c51cbc3369f46f9eaffffccb7",
+          "cid": "QmRWY3xeLkpj9m3k6KAaVC2MmVhikd6xDfscfpeWy7Fk6z",
+          "install_path": "bin/custody-provider",
+          "release_path": "custody-provider-linux-amd64",
+          "size": 23
+        }
+      }
+    },
+    "home": {
+      "install_path": "capsules/home",
+      "platforms": {
+        "*": {
+          "checksum": "sha256:80831ca6fb46d3816c779269ab5a32257de4bc97783a8d292affdc26c549f41c",
+          "cid": "QmQo199c48C4kxUK61Qg5uScSngSNWBhNTU9wpD47BwwuR",
+          "extract_path": "home",
+          "install_path": "capsules/home",
+          "release_path": "home.tar.gz",
+          "size": 10263
+        }
+      }
+    },
+    "home-gui": {
+      "install_path": "capsules/home-gui",
+      "platforms": {
+        "*": {
+          "checksum": "sha256:4f0469170e9e145ea8c7393eefd816dc9778ec78bfe711eee7107ed14f48dc98",
+          "cid": "QmSfVBj8XB9gnwvy9BVY3b3GbijVjHhtmRg9FiPVoFXm9Y",
+          "extract_path": "home-gui",
+          "install_path": "capsules/home-gui",
+          "release_path": "home-gui.tar.gz",
+          "size": 10263
+        }
+      }
+    },
+    "ipfs-provider": {
+      "install_path": "bin/ipfs-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:2be6b782b4a1247a5d202bfdcf300c2580394257ca7fc7bf0b0935f74338d6fc",
+          "cid": "QmaQHzw5dZ1iWSJhcfKgzQ5kvfwGG8bGfy66otYaoRB6YQ",
+          "install_path": "bin/ipfs-provider",
+          "release_path": "ipfs-provider-linux-amd64",
+          "size": 20
+        }
+      }
+    },
+    "kubo": {
+      "capsule_metadata": {
+        "install_path": "capsules/kubo",
+        "platforms": {
+          "linux-amd64": {
+            "checksum": "sha256:03d7c1459318fdb85775ec9a23a3baecaa9f0dff8872a3a3620a07ebcc0ecae1",
+            "cid": "QmPL37Xj5gFakSAniCQRKqbqosKq2srmGcek9NTwQJZsQQ",
+            "extract_path": "kubo",
+            "install_path": "capsules/kubo",
+            "release_path": "kubo-linux-amd64.tar.gz",
+            "size": 21
+          }
+        }
+      },
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:03d7c1459318fdb85775ec9a23a3baecaa9f0dff8872a3a3620a07ebcc0ecae1",
+          "cid": "QmPL37Xj5gFakSAniCQRKqbqosKq2srmGcek9NTwQJZsQQ",
+          "extract_path": "kubo/ipfs",
+          "install_path": "bin/kubo",
+          "release_path": "kubo-linux-amd64.tar.gz",
+          "size": 21
+        }
+      }
+    },
+    "library": {
+      "install_path": "capsules/library",
+      "platforms": {
+        "*": {
+          "checksum": "sha256:7ca97d45cd458da8557da3ea1f63b8e3ebb87b589af4a46665e8233a8597827a",
+          "cid": "QmaG2GuPgZyTcd1dzAvAXNzPApQBxxHUuXxnNywjoCgegc",
+          "extract_path": "library",
+          "install_path": "capsules/library",
+          "release_path": "library.tar.gz",
+          "size": 10263
+        }
+      }
+    },
+    "localhost-provider": {
+      "capsule_metadata": {
+        "install_path": "capsules/localhost-provider",
+        "platforms": {
+          "*": {
+            "checksum": "sha256:01879db05f86d10b3aaaaeeb57c83556591f8b5dce22b62e46322a6866631b62",
+            "cid": "QmdGPBMZs5row14MfQCtJiAWeL3GCJYeNFEZ28yJFp6hEd",
+            "extract_path": "localhost-provider",
+            "install_path": "capsules/localhost-provider",
+            "release_path": "localhost-provider-capsule-metadata.tar.gz",
+            "size": 10263
+          }
+        }
+      },
+      "install_path": "bin/localhost-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:25e1aad65ea58e91b3d2d6f98fd9ac91edd7adef0dc234a65e4fc8cb920a83fb",
+          "cid": "QmXqFBfSswGP3d7FQEsJDuahViyBwsGm1h6CHHpKdEcqb1",
+          "install_path": "bin/localhost-provider",
+          "release_path": "localhost-provider-linux-amd64",
+          "size": 25
+        }
+      }
+    },
+    "object-provider": {
+      "install_path": "bin/object-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:1a006f31aaf8ecb603c7f451dfef4a8a226e864b74004e79b4af46408c3dda16",
+          "cid": "QmdcvAhbepdbTvURpvHrCJysq1m8b38Wi3gxhUk8AUKFmi",
+          "install_path": "bin/object-provider",
+          "release_path": "object-provider-linux-amd64",
+          "size": 22
+        }
+      }
+    },
+    "protected-content-decrypt-provider": {
+      "install_path": "bin/protected-content-decrypt-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:3ec6c4819de8b8b875fc44e8aaa7dabad8efc2b9effdda4e65d0539ef371a3e5",
+          "cid": "QmbD7oyRfFrjFXPkCp4SyKDCMgXZQ1hf3qEkVByC3nFu5g",
+          "install_path": "bin/protected-content-decrypt-provider",
+          "release_path": "protected-content-decrypt-provider-linux-amd64",
+          "size": 41
+        }
+      }
+    },
+    "protected-content-protect-provider": {
+      "install_path": "bin/protected-content-protect-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:2a220e90fc1d977fdbd0b63f59d4467f4854ab8c37583a7ac5cfaee1faa961cd",
+          "cid": "QmfSNuQiSz5VYTD42MEUZKphDpyMS2RkWHvDycdqqxuos1",
+          "install_path": "bin/protected-content-protect-provider",
+          "release_path": "protected-content-protect-provider-linux-amd64",
+          "size": 41
+        }
+      }
+    },
+    "system": {
+      "install_path": "capsules/system",
+      "platforms": {
+        "*": {
+          "checksum": "sha256:cffcc93bef6b8c3976af6d914c61c157189ee2154de6cecf7cfe925c7ea9bf7b",
+          "cid": "QmYFykk3DQLgtXMbwFUVHd9ANHtNgoFEfvrHjwFg5gbhiV",
+          "extract_path": "system",
+          "install_path": "capsules/system",
+          "release_path": "system.tar.gz",
+          "size": 10263
+        }
+      }
+    },
+    "wallet-provider": {
+      "install_path": "bin/wallet-provider",
+      "platforms": {
+        "linux-amd64": {
+          "checksum": "sha256:5009844199c3e51d5372a2d1cb1ebee9e8b616f8aa389b7af20ba373349e13a8",
+          "cid": "Qma9tQR3p6RG1MvMHXzAxjsGdr6ZQLZnF9kcqtxsz1dALS",
+          "install_path": "bin/wallet-provider",
+          "release_path": "wallet-provider-linux-amd64",
+          "size": 22
+        }
+      }
+    }
+  },
+  "profiles": {
+    "home": {
+      "components": [
+        "home",
+        "home-gui",
+        "system",
+        "library",
+        "ipfs-provider",
+        "kubo",
+        "localhost-provider",
+        "object-provider",
+        "wallet-provider",
+        "protected-content-protect-provider",
+        "protected-content-decrypt-provider"
+      ]
+    }
+  },
+  "schema": "elastos.components/v1"
+}

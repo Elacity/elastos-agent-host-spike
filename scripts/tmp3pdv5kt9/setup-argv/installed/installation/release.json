@@ -1,0 +1,27 @@
+{
+  "payload": {
+    "channel": "canary",
+    "platforms": {
+      "x86_64-linux": {
+        "binary": {
+          "cid": "QmXZUChLFg46Z42trSxsaP4iWVKHmwE84vWCZHgnG4AFgn",
+          "sha256": "fd3813addff1f951b69bbb923cac68cc751aaa22a9f8c5c919a2b8279988e37a",
+          "size": 31
+        },
+        "components": {
+          "cid": "QmNwawc2j16Ecz4S9dL5qqBX6hFG5EmDLvEvW8tNJchn1F",
+          "sha256": "5ec9ca5efac26c7ef7d469c44d12f960f86901a44e1112ac8b6cf5283d3ba70d",
+          "size": 6755
+        }
+      }
+    },
+    "schema": "elastos.release/v1",
+    "source": {
+      "commit": "279fa114bb9617cc256c2a17b844ae43d06d01e3",
+      "tree": "d425d60528d027d894cf2b5c23933f6fdeb46480"
+    },
+    "version": "0.8.0-alpha.8"
+  },
+  "signature": "a9c64a54749c2eb0cc79b469b85127e5d6fa6118c6639d2313ff5557473beb5f574b2429df2f02ff9b5b3ec543503ed2dcce4e6556ca6d71f4e80986aeddb00b",
+  "signer_did": "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z"
+}
