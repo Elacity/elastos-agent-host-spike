@@ -1484,8 +1484,9 @@ fn handle_library_request_in_context(
         } => {
             let root = context.root().to_string();
             let uri = uri.unwrap_or_else(|| root.clone());
+            // Keep the cause in the message so a refused list says why.
             let target = library_target_from_root(data_dir, &root, &uri)
-                .with_context(|| format!("Library list at {uri}"))?;
+                .map_err(|err| anyhow!("Library list at {uri}: {err:#}"))?;
             if !target.path.exists() {
                 return Ok(json!({ "uri": target.uri, "objects": [] }));
             }
@@ -1761,8 +1762,6 @@ fn handle_library_request_in_context(
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
             let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
             refuse_signing_custody_library_destination(
-                &parent.uri,
-                &parent.localhost_root,
                 &new_uri,
                 "This folder holds an agent's signing key and cannot be moved",
             )?;
@@ -1813,14 +1812,13 @@ fn handle_library_request_in_context(
                 .ok_or_else(|| anyhow!("library copy target has no name"))?;
             let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
             // The agent root is an ancestor because a recursive copy of that
-            // folder would take the signing key. A file copied into the root
-            // lands beside Documents, outside custody. Copying into `.AppData`
-            // or `.AppData/ElastOS` still places the file beside the key folder.
+            // folder would take the signing key. A file copied into the root,
+            // `.AppData`, or `.AppData/ElastOS` lands beside the key folder.
             // Test `library_copy_still_allows_ordinary_files_into_the_agent_root`
             // fails if copy into the agent root is refused.
+            // Test `library_ordinary_files_can_land_beside_signing_key_ancestors`
+            // fails if a sibling file in `.AppData` is refused.
             refuse_signing_custody_library_destination(
-                &parent.uri,
-                &parent.localhost_root,
                 &new_uri,
                 "This folder holds an agent's signing key and cannot be copied",
             )?;
@@ -1924,14 +1922,7 @@ fn handle_library_request_in_context(
             if is_trash_uri(&restore_target.localhost_root, &restore_target.uri) {
                 bail!("library restore target cannot be inside Trash");
             }
-            let restore_parent = restore_target
-                .uri
-                .rsplit_once('/')
-                .map(|(parent, _)| parent)
-                .unwrap_or(restore_target.localhost_root.as_str());
             refuse_signing_custody_library_destination(
-                restore_parent,
-                &restore_target.localhost_root,
                 &restore_target.uri,
                 "This folder holds an agent's signing key and cannot be a restore target",
             )?;
@@ -7425,11 +7416,19 @@ fn selected_archive_conflict_uri(
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<Option<String>> {
     let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
-    if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
-        bail!("This folder holds an agent's signing key and cannot be replaced");
-    }
+    let ancestor = crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri);
     if !target.path.exists() {
+        // Creating a file on the ancestor path would occupy the folder that
+        // holds the signing key. Skip and KeepBoth only apply once it exists.
+        // Test `library_archive_skip_and_keep_both_preserve_signing_key_ancestors`
+        // fails if Replace of an existing ancestor is allowed.
+        if ancestor {
+            bail!("This folder holds an agent's signing key and cannot be replaced");
+        }
         return Ok(Some(candidate_uri.to_string()));
+    }
+    if ancestor && matches!(policy, ArchiveConflictPolicy::Replace) {
+        bail!("This folder holds an agent's signing key and cannot be replaced");
     }
     match policy {
         ArchiveConflictPolicy::Skip => {
@@ -9407,20 +9406,16 @@ fn check_revision_in_context(
     Ok(())
 }
 
-/// Copy, move and restore may land an ordinary file in the agent root.
-/// They may not land it in `.AppData` or `.AppData/ElastOS`, or on a
-/// custody URI. Test `library_copy_still_allows_ordinary_files_into_the_agent_root`
-/// fails if a destination in those folders is accepted.
-fn refuse_signing_custody_library_destination(
-    parent_uri: &str,
-    localhost_root: &str,
-    new_uri: &str,
-    refusal: &str,
-) -> anyhow::Result<()> {
+/// Copy, move and restore may land an ordinary file in the agent root,
+/// `.AppData`, or `.AppData/ElastOS`. They may not land on an ancestor
+/// folder itself or inside the signing-key directory.
+/// Test `library_ordinary_files_can_land_beside_signing_key_ancestors`
+/// fails if a sibling destination is refused.
+/// Test `library_refuses_archive_replace_and_mutations_on_agent_signing_custody_ancestors`
+/// fails if restore onto an ancestor path is accepted.
+fn refuse_signing_custody_library_destination(new_uri: &str, refusal: &str) -> anyhow::Result<()> {
     if crate::provider_resource::is_agent_signing_custody_ancestor(new_uri)
         || crate::provider_resource::in_agent_signing_custody(new_uri)
-        || (crate::provider_resource::is_agent_signing_custody_ancestor(parent_uri)
-            && parent_uri != localhost_root)
     {
         bail!("{refusal}");
     }
@@ -15800,11 +15795,11 @@ mod r5a_tests {
                 assert_eq!(reply["status"], "error", "{op} {uri}: {reply}");
                 let message = reply["message"].as_str().unwrap_or("");
                 if op == "list" {
-                    // List wraps the custody refusal, so the public sentence
-                    // is the list wrapper. The protected file must stay put.
+                    // List keeps the custody reason after its wrapper. On
+                    // the parent the message stops at the wrapper and fails.
                     assert_eq!(
                         message,
-                        format!("Library list at {uri}"),
+                        format!("Library list at {uri}: Library cannot use an agent's signing key"),
                         "{op} {uri}: {reply}"
                     );
                 } else {
@@ -16144,13 +16139,29 @@ mod r5a_tests {
                 "target_parent_uri": format!("{root}/.AppData"),
             }),
         );
-        assert_eq!(copy_into["status"], "error", "{copy_into}");
+        assert_eq!(copy_into["status"], "ok", "{copy_into}");
         assert!(
-            copy_into["message"]
+            !crate::provider_resource::in_agent_signing_custody(
+                copy_into["data"]["object"]["uri"].as_str().unwrap()
+            ),
+            "{copy_into}"
+        );
+        let copy_into_custody = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "copy",
+                "principal_id": principal,
+                "uri": format!("{root}/Documents/hostile.zip"),
+                "target_parent_uri": format!("{root}/.AppData/ElastOS/Agent"),
+            }),
+        );
+        assert_eq!(copy_into_custody["status"], "error", "{copy_into_custody}");
+        assert!(
+            copy_into_custody["message"]
                 .as_str()
                 .unwrap_or("")
-                .contains("This folder holds an agent's signing key and cannot be copied"),
-            "{copy_into}"
+                .contains("signing key"),
+            "{copy_into_custody}"
         );
         let downloaded = super::handle_object_provider_raw_request(
             dir.path(),
@@ -16223,8 +16234,10 @@ mod r5a_tests {
     }
 
     /// Copying an ordinary document into the agent root lands beside Documents,
-    /// outside the signing-key folder. Copying that folder, or copying into
-    /// `.AppData`, stays refused. On the parent, copy into the agent root fails.
+    /// outside the signing-key folder. Copying that folder stays refused.
+    /// Sibling files in `.AppData` are covered by
+    /// `library_ordinary_files_can_land_beside_signing_key_ancestors`.
+    /// On the parent, copy into the agent root fails.
     #[cfg(unix)]
     #[test]
     fn library_copy_still_allows_ordinary_files_into_the_agent_root() {
@@ -16287,33 +16300,19 @@ mod r5a_tests {
             b"ordinary note"
         );
 
-        for parent in [
-            format!("{root}/.AppData"),
-            format!("{root}/.appdata"),
-            format!("{root}/.AppData/ElastOS"),
-            format!("{root}/.appdata/ELASTOS"),
-        ] {
-            let copy_into = super::handle_object_provider_raw_request(
-                dir.path(),
-                &serde_json::json!({
-                    "op": "copy",
-                    "principal_id": principal,
-                    "uri": note_uri,
-                    "target_parent_uri": parent,
-                }),
-            );
-            assert_eq!(
-                copy_into["status"], "error",
-                "copy into {parent}: {copy_into}"
-            );
-            assert!(
-                copy_into["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("This folder holds an agent's signing key and cannot be copied"),
-                "copy into {parent}: {copy_into}"
-            );
-        }
+        let copy_into_custody = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "copy",
+                "principal_id": principal,
+                "uri": note_uri,
+                "target_parent_uri": format!("{root}/.AppData/ElastOS/Agent"),
+            }),
+        );
+        assert_eq!(
+            copy_into_custody["status"], "error",
+            "copy into custody: {copy_into_custody}"
+        );
 
         let moved = super::handle_object_provider_raw_request(
             dir.path(),
@@ -16335,22 +16334,22 @@ mod r5a_tests {
             }),
         );
         assert_eq!(moved_back["status"], "ok", "{moved_back}");
-        let move_into_appdata = super::handle_object_provider_raw_request(
+        let move_onto_appdata = super::handle_object_provider_raw_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
                 "principal_id": principal,
-                "uri": moved_back["data"]["object"]["uri"],
-                "target_parent_uri": format!("{root}/.AppData"),
+                "uri": format!("{root}/.AppData"),
+                "target_parent_uri": format!("{root}/Documents"),
             }),
         );
-        assert_eq!(move_into_appdata["status"], "error", "{move_into_appdata}");
+        assert_eq!(move_onto_appdata["status"], "error", "{move_onto_appdata}");
         assert!(
-            move_into_appdata["message"]
+            move_onto_appdata["message"]
                 .as_str()
                 .unwrap_or("")
                 .contains("This folder holds an agent's signing key and cannot be moved"),
-            "{move_into_appdata}"
+            "{move_onto_appdata}"
         );
 
         let trashed = super::handle_object_provider_raw_request(
@@ -16381,27 +16380,27 @@ mod r5a_tests {
             }),
         );
         assert_eq!(trashed_again["status"], "ok", "{trashed_again}");
-        let restore_into_appdata = super::handle_object_provider_raw_request(
+        let restore_onto_appdata = super::handle_object_provider_raw_request(
             dir.path(),
             &serde_json::json!({
                 "op": "restore",
                 "principal_id": principal,
                 "uri": trashed_again["data"]["object"]["uri"],
-                "target_uri": format!("{root}/.AppData/ordinary note restored:1.txt"),
+                "target_uri": format!("{root}/.AppData"),
             }),
         );
         assert_eq!(
-            restore_into_appdata["status"], "error",
-            "{restore_into_appdata}"
+            restore_onto_appdata["status"], "error",
+            "{restore_onto_appdata}"
         );
         assert!(
-            restore_into_appdata["message"]
+            restore_onto_appdata["message"]
                 .as_str()
                 .unwrap_or("")
                 .contains(
                     "This folder holds an agent's signing key and cannot be a restore target"
                 ),
-            "{restore_into_appdata}"
+            "{restore_onto_appdata}"
         );
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
     }
@@ -16465,6 +16464,281 @@ mod r5a_tests {
             }),
         );
         assert_eq!(copied["status"], "ok", "{copied}");
+    }
+
+    /// Ordinary files may land beside the signing-key folder, including in
+    /// `.AppData` and `.AppData/ElastOS`. Landing on the custody directory
+    /// itself stays refused. On the parent, copy into `.AppData` fails.
+    #[cfg(unix)]
+    #[test]
+    fn library_ordinary_files_can_land_beside_signing_key_ancestors() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::r4_fixture::store(dir.path(), crate::auth::PrincipalKind::Agent);
+        let principal = crate::auth::r4_fixture::AGENT_ID;
+        let root = crate::auth::r4_fixture::AGENT_ROOT;
+        let key_uri = format!("{root}/.AppData/ElastOS/Agent/signing-key.json");
+        let key_path =
+            elastos_common::localhost::rooted_localhost_fs_path(dir.path(), &key_uri).unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        std::fs::write(&key_path, b"sealed-key-sentinel").unwrap();
+
+        let note_uri = format!("{root}/Documents/ordinary sibling:1.txt");
+        let wrote = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": note_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"ordinary sibling"),
+            }),
+        );
+        assert_eq!(wrote["status"], "ok", "{wrote}");
+
+        for parent in [
+            format!("{root}/.AppData"),
+            format!("{root}/.appdata"),
+            format!("{root}/.AppData/ElastOS"),
+            format!("{root}/.appdata/ELASTOS"),
+        ] {
+            let copied = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "copy",
+                    "principal_id": principal,
+                    "uri": note_uri,
+                    "target_parent_uri": parent,
+                }),
+            );
+            assert_eq!(copied["status"], "ok", "copy into {parent}: {copied}");
+            let copied_uri = copied["data"]["object"]["uri"].as_str().unwrap();
+            assert!(
+                !crate::provider_resource::in_agent_signing_custody(copied_uri),
+                "copy landed in signing-key custody: {copied}"
+            );
+            let read = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "read",
+                    "principal_id": principal,
+                    "uri": copied_uri,
+                }),
+            );
+            assert_eq!(read["status"], "ok", "{read}");
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(read["data"]["data"].as_str().unwrap())
+                    .unwrap(),
+                b"ordinary sibling"
+            );
+        }
+
+        let moved = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "move",
+                "principal_id": principal,
+                "uri": note_uri,
+                "target_parent_uri": format!("{root}/.AppData"),
+            }),
+        );
+        assert_eq!(moved["status"], "ok", "{moved}");
+        let moved_uri = moved["data"]["object"]["uri"].as_str().unwrap().to_string();
+
+        let moved_elastos = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "move",
+                "principal_id": principal,
+                "uri": moved_uri,
+                "target_parent_uri": format!("{root}/.AppData/ElastOS"),
+            }),
+        );
+        assert_eq!(moved_elastos["status"], "ok", "{moved_elastos}");
+
+        let restore_src = format!("{root}/Documents/ordinary restore:1.txt");
+        let wrote_restore = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": restore_src,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"ordinary restore"),
+            }),
+        );
+        assert_eq!(wrote_restore["status"], "ok", "{wrote_restore}");
+        let trashed = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "trash",
+                "principal_id": principal,
+                "uri": restore_src,
+            }),
+        );
+        assert_eq!(trashed["status"], "ok", "{trashed}");
+        let restored = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "restore",
+                "principal_id": principal,
+                "uri": trashed["data"]["object"]["uri"],
+                "target_uri": format!("{root}/.AppData/ordinary restore:1.txt"),
+            }),
+        );
+        assert_eq!(restored["status"], "ok", "{restored}");
+
+        let custody_src = format!("{root}/Documents/ordinary custody:1.txt");
+        let wrote_custody = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": custody_src,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"ordinary custody"),
+            }),
+        );
+        assert_eq!(wrote_custody["status"], "ok", "{wrote_custody}");
+        let into_custody = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "copy",
+                "principal_id": principal,
+                "uri": custody_src,
+                "target_parent_uri": format!("{root}/.AppData/ElastOS/Agent"),
+            }),
+        );
+        assert_eq!(into_custody["status"], "error", "{into_custody}");
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    /// Skip and KeepBoth leave an existing ancestor folder in place. Replace
+    /// of that folder stays refused. On the parent, Skip fails before the
+    /// conflict policy runs.
+    #[cfg(unix)]
+    #[test]
+    fn library_archive_skip_and_keep_both_preserve_signing_key_ancestors() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::r4_fixture::store(dir.path(), crate::auth::PrincipalKind::Agent);
+        let principal = crate::auth::r4_fixture::AGENT_ID;
+        let root = crate::auth::r4_fixture::AGENT_ROOT;
+        let key_uri = format!("{root}/.AppData/ElastOS/Agent/signing-key.json");
+        let key_path =
+            elastos_common::localhost::rooted_localhost_fs_path(dir.path(), &key_uri).unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        std::fs::write(&key_path, b"sealed-key-sentinel").unwrap();
+        let appdata_path = elastos_common::localhost::rooted_localhost_fs_path(
+            dir.path(),
+            &format!("{root}/.AppData"),
+        )
+        .unwrap();
+        assert!(appdata_path.is_dir(), "fixture .AppData must stay a folder");
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(".AppData", options).unwrap();
+        writer.write_all(b"overwrite").unwrap();
+        writer
+            .start_file(".AppData/ordinary archive sibling:1.txt", options)
+            .unwrap();
+        writer.write_all(b"archive sibling").unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let archive_uri = format!("{root}/Documents/ancestor-conflict.zip");
+        let planted = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": archive_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(&zip_bytes),
+            }),
+        );
+        assert_eq!(planted["status"], "ok", "{planted}");
+
+        let skipped = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "archive_extract_entries",
+                "principal_id": principal,
+                "uri": archive_uri,
+                "destination_uri": root,
+                "entries": [".AppData"],
+                "conflict_policy": "skip",
+            }),
+        );
+        assert_eq!(skipped["status"], "ok", "{skipped}");
+        assert!(
+            skipped["data"]["skipped"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "skip must record the ancestor conflict: {skipped}"
+        );
+        assert!(appdata_path.is_dir(), "skip replaced .AppData: {skipped}");
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+
+        let kept = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "archive_extract_entries",
+                "principal_id": principal,
+                "uri": archive_uri,
+                "destination_uri": root,
+                "entries": [".AppData"],
+                "conflict_policy": "keep_both",
+            }),
+        );
+        assert_eq!(kept["status"], "ok", "{kept}");
+        assert!(
+            kept["data"]["written"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "keep_both must write a sibling of the ancestor: {kept}"
+        );
+        assert!(appdata_path.is_dir(), "keep_both replaced .AppData: {kept}");
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+
+        let replaced = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "archive_extract_entries",
+                "principal_id": principal,
+                "uri": archive_uri,
+                "destination_uri": root,
+                "entries": [".AppData"],
+                "conflict_policy": "replace",
+            }),
+        );
+        assert_eq!(replaced["status"], "error", "{replaced}");
+        assert!(
+            replaced["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("This folder holds an agent's signing key and cannot be replaced"),
+            "{replaced}"
+        );
+
+        let sibling = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "archive_extract_entries",
+                "principal_id": principal,
+                "uri": archive_uri,
+                "destination_uri": root,
+                "entries": [".AppData/ordinary archive sibling:1.txt"],
+                "conflict_policy": "skip",
+            }),
+        );
+        assert_eq!(sibling["status"], "ok", "{sibling}");
+        let sibling_path = elastos_common::localhost::rooted_localhost_fs_path(
+            dir.path(),
+            &format!("{root}/.AppData/ordinary archive sibling:1.txt"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&sibling_path).unwrap(), b"archive sibling");
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
     }
 }
 

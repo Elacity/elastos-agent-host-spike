@@ -8722,12 +8722,11 @@ pub(crate) mod tests {
         }
         let home = ProbeLaunch::new(&["a"]).await;
         let agent = home.agents.first().expect("one agent").clone();
-        let context = gateway::local_home_launch_token_context(&home.data_dir).unwrap();
         let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
         let admission = admit_agent_launch(
             Some(home.data_dir.as_path()),
             walked,
-            Some(context.principal_id()),
+            Some(&home.owner),
             &agent,
         )
         .expect("the stored agent is admitted");
@@ -8748,7 +8747,7 @@ pub(crate) mod tests {
         let error = admit_agent_launch(
             Some(home.data_dir.as_path()),
             walked,
-            Some(context.principal_id()),
+            Some(&home.owner),
             &agent,
         )
         .unwrap_err();

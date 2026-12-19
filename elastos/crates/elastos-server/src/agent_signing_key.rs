@@ -310,16 +310,15 @@ fn open_verified_signing_key(
             bundle.signing_seed_hex.zeroize();
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
         }
-        let decoded_hex = hex::decode(&bundle.signing_seed_hex);
-        bundle.signing_seed_hex.zeroize();
+        // Decode straight into the zeroizing array. A plain `[u8; 32]` would
+        // be copied, and that copy would not be erased.
+        let mut seed = Zeroizing::new([0u8; 32]);
         let decoded =
-            Zeroizing::new(decoded_hex.map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?);
-        let seed_bytes: [u8; 32] = decoded
-            .as_slice()
-            .try_into()
-            .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
-        drop(decoded);
-        let seed = Zeroizing::new(seed_bytes);
+            hex::decode_to_slice(bundle.signing_seed_hex.as_bytes(), seed.as_mut_slice()).is_ok();
+        bundle.signing_seed_hex.zeroize();
+        if !decoded {
+            return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
+        }
         let signing_key = SigningKey::from_bytes(&seed);
         let derived = crate::crypto::encode_signing_key_did(&signing_key);
         if derived != recorded_did {
