@@ -7117,6 +7117,35 @@ int main(void) {
             let code = match shutdown {
                 "hang" => code.replace("return 0; }", "for (;;) {} }"),
                 "nonzero" => code.replace("return 0; }", "return 23; }"),
+                "exit-after-init" => {
+                    // Stay up after the init reply so the parent can finish
+                    // registration, then exit. An immediate return can die
+                    // inside init and never become a running provider.
+                    let macos_hold_then_exit = concat!(
+                        r#"puts("{\"status\":\"ok\"}"); "#,
+                        "usleep(200000); return 0;",
+                    );
+                    let linux_hold_then_exit = concat!(
+                        r#"reply("{\"status\":\"ok\"}\n"); "#,
+                        "{ volatile unsigned pause = 0; ",
+                        "while (pause < 80000000u) pause++; } ",
+                        "return 0;",
+                    );
+                    let exited = code
+                        .replace(
+                            r#"puts("{\"status\":\"ok\"}"); continue;"#,
+                            macos_hold_then_exit,
+                        )
+                        .replace(
+                            r#"reply("{\"status\":\"ok\"}\n"); continue;"#,
+                            linux_hold_then_exit,
+                        );
+                    assert!(
+                        exited != code,
+                        "exit-after-init left the provider running after init"
+                    );
+                    exited
+                }
                 _ => code.to_string(),
             };
             fs::write(&source, code).unwrap();
@@ -7756,7 +7785,7 @@ int main(void) {
             let runtime = Arc::clone(&home.runtime);
             let registry = Arc::new(ProviderRegistry::new());
             let worker = install::watch_updates(&runtime, &registry, &home.data());
-            // The live worker only starts replacements, never an ordinary grant.
+            // Bytes that cannot run never leave a provider directory behind.
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
             assert!(!home.data().join(format!("provider-{old}")).exists());
             let new = update_manifest(&home, &old, "example", !same_asks, |m| {
@@ -7811,7 +7840,9 @@ int main(void) {
                 "failed worker retried without backoff"
             );
             drop(worker);
-            tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+            // The refused successor's watcher delay is 4s. Sleep past that
+            // wake so a worker that survived drop would change the grant file.
+            tokio::time::sleep(std::time::Duration::from_millis(4300)).await;
             assert_eq!(
                 fs::read(
                     home.data()
@@ -7827,6 +7858,190 @@ int main(void) {
             })
             .unwrap();
         }
+    }
+
+    async fn wait_for_live_starts(data: &Path, target: u64, limit: Duration) {
+        let result = tokio::time::timeout(limit, async {
+            while install::live_watch_starts(data) < target {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "live starts stayed at {} and did not reach {target}",
+            install::live_watch_starts(data)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn example_provider_registered(registry: &ProviderRegistry) -> bool {
+        registry.has_provider("example").await
+    }
+
+    /// Compiles on the parent (uses fixture + approve). Fails there because the
+    /// live watcher only started replacements; passes when ordinary grants start.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn newly_approved_provider_starts_while_home_is_running() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = fixture(true).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "live-provider")
+                .unwrap();
+        let runtime = Arc::clone(&home.runtime);
+        let data = home.data();
+        let worker = crate::test_support::on_provider_runtime({
+            let runtime = Arc::clone(&runtime);
+            let registry = Arc::clone(&registry);
+            let data = data.clone();
+            async move { install::watch_updates(&runtime, &registry, &data) }
+        })
+        .await;
+        approve(&home, &cid).await;
+        install::with_store(&data, false, |store| {
+            assert!(
+                store.replacements.is_empty(),
+                "a first approval is not a replacement"
+            );
+            assert!(store.grants.contains_key(&cid));
+            Ok(((), false))
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !example_provider_registered(&registry).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a newly approved provider starts while Home is running");
+        drop(worker);
+        crate::test_support::on_provider_runtime(install::shutdown_approved_providers(
+            &runtime, &registry,
+        ))
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_watcher_backs_off_stops_and_resets_a_broken_ordinary_grant() {
+        let (home, cid) = fixture(false).await;
+        approve(&home, &cid).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "broken-grant")
+                .unwrap();
+        let runtime = Arc::clone(&home.runtime);
+        let registry = Arc::new(ProviderRegistry::new());
+        let data = home.data();
+        let worker = install::watch_updates(&runtime, &registry, &data);
+        let limit = install::LIVE_START_ATTEMPTS as u64;
+        wait_for_live_starts(&data, 1, Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            install::live_watch_starts(&data),
+            1,
+            "a broken grant retried inside the backoff"
+        );
+        wait_for_live_starts(&data, limit, Duration::from_secs(120)).await;
+        assert_eq!(install::live_watch_starts(&data), limit);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            install::live_watch_starts(&data),
+            limit,
+            "a broken grant kept starting after the live start limit"
+        );
+        assert_eq!(
+            install::live_watch_exits(&data),
+            0,
+            "a start that never ran was counted as an exit"
+        );
+        // Same approval time after the grant was absent. A new time would also
+        // reset; this is the case that stays stopped when retain_live is gone.
+        let grant = install::with_store(&data, false, |store| {
+            let grant = store
+                .grants
+                .remove(&cid)
+                .expect("the broken grant is still stored");
+            Ok((grant, true))
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        install::with_store(&data, false, |store| {
+            store.grants.insert(cid.clone(), grant);
+            Ok(((), true))
+        })
+        .unwrap();
+        wait_for_live_starts(&data, limit + 1, Duration::from_secs(30)).await;
+        drop(worker);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn live_watcher_stops_respawn_after_a_provider_exits_following_init() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = fixture_with_shutdown(true, "exit-after-init").await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "exit-after-init")
+                .unwrap();
+        let runtime = Arc::clone(&home.runtime);
+        let data = home.data();
+        let worker = crate::test_support::on_provider_runtime({
+            let runtime = Arc::clone(&runtime);
+            let registry = Arc::clone(&registry);
+            let data = data.clone();
+            async move { install::watch_updates(&runtime, &registry, &data) }
+        })
+        .await;
+        wait_for_live_starts(&data, 1, Duration::from_secs(30)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while install::live_watch_exits(&data) < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the provider did not exit after init");
+        assert_eq!(
+            install::live_watch_starts(&data),
+            1,
+            "the provider respawned before its exit was observed"
+        );
+        assert!(
+            !example_provider_registered(&registry).await,
+            "the provider stayed registered after it exited"
+        );
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(
+            install::live_watch_starts(&data),
+            1,
+            "a provider that exits after init respawned inside the backoff"
+        );
+        let limit = install::LIVE_START_ATTEMPTS as u64;
+        wait_for_live_starts(&data, limit, Duration::from_secs(90)).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while install::live_watch_exits(&data) < limit {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the last live start did not exit");
+        assert_eq!(install::live_watch_starts(&data), limit);
+        assert!(!example_provider_registered(&registry).await);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            install::live_watch_starts(&data),
+            limit,
+            "a provider that exits after init kept respawning after the live start limit"
+        );
+        assert_eq!(install::live_watch_exits(&data), limit);
+        drop(worker);
+        crate::test_support::on_provider_runtime(install::shutdown_approved_providers(
+            &runtime, &registry,
+        ))
+        .await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -7911,19 +8126,13 @@ int main(void) {
                 install::watch_updates(&runtime, &registry, &home.data())
             })
             .await;
-            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
-            assert!(
-                !registry.has_provider("example").await,
-                "update worker started an ordinary grant"
-            );
-            crate::test_support::on_provider_runtime(start(
-                &home.runtime,
-                &registry,
-                &home.data(),
-                &old,
-            ))
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while !registry.has_provider("example").await {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
             .await
-            .unwrap();
+            .expect("a newly approved provider starts while Home is running");
             let pid = probe(&registry).await;
             let new = update(&home, &old, "example", !same_asks).await;
             if !same_asks {

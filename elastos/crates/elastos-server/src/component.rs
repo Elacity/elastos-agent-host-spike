@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use elastos_common::{
-    CapsuleManifest, ElastosError, Result, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
+    enforce_bus_v1_sunset_for_today, CapsuleManifest, ElastosError, Result,
+    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
 };
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
 
@@ -195,6 +196,9 @@ pub(crate) fn validate_component_imports_for_manifest(
         .bus_contract
         .as_deref()
         .unwrap_or(ELASTOS_BUS_V1_CONTRACT);
+    if contract == ELASTOS_BUS_V1_CONTRACT {
+        enforce_bus_v1_sunset_for_today()?;
+    }
     validate_component_imports_for_contract(bytes, contract)
 }
 
@@ -1543,6 +1547,84 @@ mod tests {
         ]);
 
         validate_component_imports(&bytes).unwrap();
+    }
+
+    fn bus_manifest(contract: Option<&str>) -> CapsuleManifest {
+        let mut value = serde_json::json!({
+            "schema": elastos_common::SCHEMA_V1,
+            "version": "0.1.0",
+            "name": "sunset-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "execution": "component",
+            "entrypoint": "main.component.wasm",
+        });
+        if let Some(contract) = contract {
+            value["bus_contract"] = contract.into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn validate_component_imports_for_manifest_admits_bus_v1_before_removal_and_refuses_on_or_after(
+    ) {
+        let v1_bytes = component_with_imports(&[
+            (
+                "elastos:bus/runtime@1.0.0",
+                EncodedComponentTypeRef::Instance(0),
+            ),
+            (
+                "elastos:bus/providers@1.0.0",
+                EncodedComponentTypeRef::Instance(0),
+            ),
+        ]);
+        let v2_bytes = component_with_imports(&[(
+            "elastos:bus/runtime@2.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        let explicit = bus_manifest(Some(ELASTOS_BUS_V1_CONTRACT));
+        let defaulted = bus_manifest(None);
+        for manifest in [&explicit, &defaulted] {
+            elastos_common::with_utc_ymd_override("2027-03-30", || {
+                validate_component_imports_for_manifest(&v1_bytes, manifest).unwrap();
+            });
+            for date in [elastos_common::BUS_V1_REMOVAL_DATE, "2027-04-01"] {
+                let err = elastos_common::with_utc_ymd_override(date, || {
+                    validate_component_imports_for_manifest(&v1_bytes, manifest).unwrap_err()
+                });
+                assert!(err.contains("was removed"), "{date}: {err}");
+                assert!(err.contains(elastos_common::BUS_V1_REMOVAL_DATE), "{err}");
+                assert!(err.contains(ELASTOS_BUS_V1_CONTRACT), "{err}");
+                assert!(err.contains(ELASTOS_BUS_V2_CONTRACT), "{err}");
+            }
+        }
+        let v2 = bus_manifest(Some(ELASTOS_BUS_V2_CONTRACT));
+        elastos_common::with_utc_ymd_override(elastos_common::BUS_V1_REMOVAL_DATE, || {
+            validate_component_imports_for_manifest(&v2_bytes, &v2).unwrap();
+        });
+    }
+
+    #[test]
+    fn validate_component_imports_for_manifest_refuses_bus_v1_when_the_clock_is_before_unix_epoch()
+    {
+        let bytes = component_with_imports(&[(
+            "elastos:bus/runtime@1.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        let before = std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before 1970-01-01");
+        for manifest in [
+            bus_manifest(Some(ELASTOS_BUS_V1_CONTRACT)),
+            bus_manifest(None),
+        ] {
+            let err = elastos_common::with_system_time_override(before, || {
+                validate_component_imports_for_manifest(&bytes, &manifest).unwrap_err()
+            });
+            assert!(err.contains("1970-01-01"), "{err}");
+            assert!(err.contains("refused"), "{err}");
+        }
     }
 
     #[test]

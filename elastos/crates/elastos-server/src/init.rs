@@ -74,6 +74,11 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
 
 fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
     validate_capsule_name(name)?;
+    if !bus2 {
+        // Refuse before any project files exist. The stdout notice below is
+        // only the pre-date sentence. Admission owns the once-per-process warning.
+        elastos_common::validate_bus_v1_sunset_for_today().map_err(anyhow::Error::msg)?;
+    }
     let dir = parent.join(name);
     if dir.exists() {
         anyhow::bail!("Directory '{}' already exists", name);
@@ -82,6 +87,9 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     write_component_capsule(&dir, name, bus2)?;
 
     let core_artifact = name.replace('-', "_");
+    if !bus2 {
+        println!("{}", elastos_common::bus_v1_deprecation_notice());
+    }
     if bus2 {
         println!("Bus v2 is a draft; a hash change needs a rebuild and reinstall");
         let sysroot = std::process::Command::new("rustc")
@@ -310,7 +318,7 @@ mod tests {
     fn generated_component_manifest_is_current_and_has_no_ambient_authority() {
         let value = component_manifest("sample-app");
         let manifest: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
-        manifest.validate().unwrap();
+        elastos_common::with_utc_ymd_override("2027-03-30", || manifest.validate().unwrap());
         assert_eq!(
             value["wit_world_sha256"],
             elastos_common::elastos_bus_v1_wit_sha256()
@@ -337,7 +345,7 @@ mod tests {
         let manifest: CapsuleManifest =
             serde_json::from_str(&std::fs::read_to_string(dir.join("capsule.json")).unwrap())
                 .unwrap();
-        manifest.validate().unwrap();
+        elastos_common::with_utc_ymd_override("2027-03-30", || manifest.validate().unwrap());
     }
 
     #[test]
@@ -436,6 +444,69 @@ mod tests {
         let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
         with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
         serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+    }
+
+    #[test]
+    fn init_refuses_bus_v1_scaffold_on_and_after_removal_date() {
+        let temp = tempfile::tempdir().unwrap();
+        for (date, name) in [
+            (elastos_common::BUS_V1_REMOVAL_DATE, "on-date"),
+            ("2027-04-01", "after-date"),
+        ] {
+            let error = elastos_common::with_utc_ymd_override(date, || {
+                init_component_capsule_in(temp.path(), name, false)
+                    .unwrap_err()
+                    .to_string()
+            });
+            assert!(error.contains("was removed"), "{date}: {error}");
+            assert!(
+                error.contains(elastos_common::BUS_V1_REMOVAL_DATE),
+                "{error}"
+            );
+            assert!(
+                error.contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+                "{error}"
+            );
+            assert!(
+                !error.contains("will be removed"),
+                "post-date init must not use the future-tense notice: {error}"
+            );
+            assert!(!temp.path().join(name).exists(), "{date} wrote a project");
+        }
+        let before = std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before 1970-01-01");
+        let clock_error = elastos_common::with_system_time_override(before, || {
+            init_component_capsule_in(temp.path(), "bad-clock", false)
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(clock_error.contains("1970-01-01"), "{clock_error}");
+        assert!(clock_error.contains("refused"), "{clock_error}");
+        assert!(!temp.path().join("bad-clock").exists());
+        elastos_common::with_utc_ymd_override("2027-03-30", || {
+            init_component_capsule_in(temp.path(), "before-date", false).unwrap();
+        });
+        assert!(temp.path().join("before-date/capsule.json").is_file());
+        let before_manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("before-date/capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            before_manifest["bus_contract"],
+            elastos_common::ELASTOS_BUS_V1_CONTRACT
+        );
+        elastos_common::with_utc_ymd_override(elastos_common::BUS_V1_REMOVAL_DATE, || {
+            init_component_capsule_in(temp.path(), "bus2-on-date", true).unwrap();
+        });
+        let bus2_manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("bus2-on-date/capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bus2_manifest["bus_contract"],
+            elastos_common::ELASTOS_BUS_V2_CONTRACT
+        );
     }
 
     #[test]
