@@ -159,6 +159,9 @@ mod imp {
         std::io::Error::last_os_error().to_string()
     }
     fn fill_random(buf: &mut [u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError> {
+        // Record the exact destination passed to the OS, without copying key bytes.
+        #[cfg(test)]
+        note_entropy_dest(buf);
         getrandom::getrandom(buf)
             .map_err(|err| EnclaveError::OsCallFailed("getrandom", err.to_string()))
     }
@@ -325,6 +328,25 @@ mod imp {
         static LAST_UNMAP: Cell<Option<(usize, usize, i32)>> = const { Cell::new(None) };
         static PRE_ZERO: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
         static WIPED: Cell<Option<bool>> = const { Cell::new(None) };
+        static ENTROPY_BYTES: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    #[cfg(test)]
+    fn clear_entropy_dest() {
+        ENTROPY_BYTES.with(|cell| cell.borrow_mut().clear());
+    }
+    #[cfg(test)]
+    fn note_entropy_dest(dest: &[u8]) {
+        let start = dest.as_ptr() as usize;
+        ENTROPY_BYTES.with(|cell| {
+            let mut bytes = cell.borrow_mut();
+            bytes.clear();
+            bytes.extend(start..start + dest.len());
+        });
+    }
+    #[cfg(test)]
+    fn entropy_byte_addrs() -> Vec<usize> {
+        ENTROPY_BYTES.with(|cell| cell.borrow().clone())
     }
 
     #[cfg(test)]
@@ -389,7 +411,13 @@ mod imp {
             let fail = |_: *const libc::c_void, _: usize| {
                 Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
             };
-            let err = EnclaveKey::generate_with_locker(fail, fill_random).unwrap_err();
+            let mut filled = false;
+            let err = EnclaveKey::generate_with_locker(fail, |buf| {
+                filled = true;
+                fill_random(buf)
+            })
+            .unwrap_err();
+            assert!(!filled, "key bytes were written without a locked page");
             assert!(
                 recorded_release(),
                 "failed lock did not release the mapping"
@@ -431,6 +459,37 @@ mod imp {
             haystack
                 .windows(needle.len())
                 .all(|window| window != needle)
+        }
+        #[test]
+        fn key_bytes_are_constructed_only_in_the_locked_page() {
+            let _g = lock();
+            clear_records();
+            clear_entropy_dest();
+            let key = gen();
+            let entropy = entropy_byte_addrs();
+            let (mapped, len) = LAST_MAP.with(|cell| cell.get()).expect("mmap recorded");
+            assert_eq!(
+                entropy.len(),
+                ENCLAVE_KEY_BYTES,
+                "entropy destination was not the whole key"
+            );
+            let filled = entropy[0];
+            assert_eq!(
+                filled, mapped,
+                "entropy destination starts outside the locked page"
+            );
+            assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
+            for (offset, addr) in entropy.iter().enumerate() {
+                assert!(
+                    *addr >= mapped && *addr < mapped + len,
+                    "entropy byte lies outside the locked page"
+                );
+                assert_eq!(*addr, filled + offset);
+            }
+            key.with_key_bytes(|bytes| {
+                assert_eq!(bytes.as_ptr() as usize, filled);
+                assert_eq!(bytes.len(), entropy.len());
+            });
         }
         #[test]
         fn drop_zeroizes_key_bytes_before_unmap() {

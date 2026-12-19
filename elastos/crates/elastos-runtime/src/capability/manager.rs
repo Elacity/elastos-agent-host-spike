@@ -488,8 +488,10 @@ impl CapabilityManager {
         requested_resource: &ResourceId,
         resource_classification: Option<u8>,
     ) -> Result<(), ValidationError> {
-        // 1. Version verification
-        if token.version != CapabilityToken::CURRENT_VERSION {
+        // 1. Version. 1 is an unbound token on the original wire. 2 signs
+        // principal_did. A version-1 token that carries a principal fails
+        // the signature check below, because that signature does not cover it.
+        if !token.version_is_live() {
             self.audit_validation_failure(token, caller_capsule_id, "invalid_version");
             return Err(ValidationError::InvalidVersion {
                 expected: CapabilityToken::CURRENT_VERSION,
@@ -744,7 +746,7 @@ impl CapabilityManager {
         expected_principal_did: Option<&str>,
     ) -> bool {
         token.principal_did.as_deref() == expected_principal_did
-            && token.version == CapabilityToken::CURRENT_VERSION
+            && token.version_is_live()
             && token.verify_signature(&self.verifying_key)
             && token.issuer == self.public_key_bytes()
             && token.capsule == caller_capsule_id
@@ -1929,22 +1931,66 @@ mod tests {
 
         let manager = create_test_manager();
         let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
-        let token = manager.grant(
+        let unbound = manager.grant(
             "test-capsule",
             resource.clone(),
             Action::Read,
             TokenConstraints::default(),
             None,
         );
-        let encoded = token.to_base64().expect("minted token encodes");
-        let bytes = BASE64.decode(&encoded).expect("minted token is base64");
-        let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .unwrap_or_else(|_| serde_json::to_value(&token).expect("token has a serde document"));
-        value["principal_did"] = serde_json::Value::String("did:key:z6MkForged".to_string());
-        let raw = serde_json::to_vec(&value).expect("forged document encodes");
-        let reencoded = BASE64.encode(raw);
-        let tampered = CapabilityToken::from_base64(&reencoded)
-            .unwrap_or_else(|_| serde_json::from_value(value).expect("forged document decodes"));
+        let unbound_encoded = unbound.to_base64().expect("unbound token encodes");
+        let unbound_bytes = BASE64
+            .decode(&unbound_encoded)
+            .expect("unbound token is base64");
+        assert_eq!(
+            unbound_bytes.first().copied(),
+            Some(1),
+            "an unbound token is stored as version 1"
+        );
+        let restored =
+            CapabilityToken::from_base64(&unbound_encoded).expect("version 1 bytes decode");
+        assert_eq!(restored.version(), 1);
+        assert_eq!(restored.principal_did(), None);
+        manager
+            .validate(&restored, "test-capsule", Action::Read, &resource, None)
+            .await
+            .expect("a stored unbound token still validates");
+
+        let person = "did:key:z6MkPersonBound";
+        let bound = manager.grant_for_principal_did(
+            "test-capsule",
+            Some(person.to_string()),
+            resource.clone(),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        );
+        let encoded = bound.to_base64().expect("bound token encodes");
+        let round_trip = CapabilityToken::from_base64(&encoded).expect("version 2 bytes decode");
+        assert_eq!(round_trip.version(), 2);
+        assert_eq!(round_trip.principal_did(), Some(person));
+        manager
+            .validate_for_principal(
+                &round_trip,
+                "test-capsule",
+                Some(person),
+                Action::Read,
+                &resource,
+                None,
+            )
+            .await
+            .expect("a stored bound token still validates");
+
+        let mut bytes = BASE64.decode(&encoded).expect("bound token is base64");
+        let did = person.as_bytes();
+        let pos = bytes
+            .windows(did.len())
+            .position(|window| window == did)
+            .expect("principal is on the bincode wire");
+        bytes[pos] ^= 0x01;
+        let tampered = CapabilityToken::from_base64(&BASE64.encode(&bytes))
+            .expect("a same-length principal still decodes");
+        assert_ne!(tampered.principal_did(), Some(person));
         let result = manager
             .validate(&tampered, "test-capsule", Action::Read, &resource, None)
             .await;
@@ -2039,10 +2085,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_version_one_token_is_refused() {
+    async fn a_persisted_version_one_token_stays_valid_and_an_unsigned_principal_is_refused() {
         let manager = create_test_manager();
         let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
-        let mut token = manager.grant(
+        let token = manager.grant(
             "test-capsule",
             resource.clone(),
             Action::Read,
@@ -2052,18 +2098,88 @@ mod tests {
             },
             None,
         );
-        token.version = 1;
-        token.sign(&manager.signing_key);
-        let result = manager
-            .validate(&token, "test-capsule", Action::Read, &resource, None)
+        let encoded = token.to_base64().expect("version 1 encodes");
+        let persisted = CapabilityToken::from_base64(&encoded).expect("version 1 decodes");
+        assert_eq!(persisted.version(), 1);
+        assert_eq!(persisted.principal_did(), None);
+
+        let as_other = manager
+            .validate_for_principal(
+                &persisted,
+                "test-capsule",
+                Some("did:key:z6MkOther"),
+                Action::Read,
+                &resource,
+                None,
+            )
             .await;
         assert_eq!(
-            result,
-            Err(ValidationError::InvalidVersion {
-                expected: 2,
-                got: 1
+            as_other,
+            Err(ValidationError::WrongPrincipalDid {
+                expected: Some("did:key:z6MkOther".to_string()),
+                got: None,
             })
         );
-        assert_eq!(manager.store.get_use_count(token.id()).await, 0);
+        assert_eq!(manager.store.get_use_count(persisted.id()).await, 0);
+
+        let mut unsigned = persisted.clone();
+        unsigned.principal_did = Some("did:key:z6MkForged".to_string());
+        let forged = manager
+            .validate_for_principal(
+                &unsigned,
+                "test-capsule",
+                Some("did:key:z6MkForged"),
+                Action::Read,
+                &resource,
+                None,
+            )
+            .await;
+        assert_eq!(forged, Err(ValidationError::InvalidSignature));
+        assert_eq!(manager.store.get_use_count(persisted.id()).await, 0);
+        assert!(
+            !manager
+                .can_still_validate_for_principal(
+                    &unsigned,
+                    "test-capsule",
+                    Some("did:key:z6MkForged"),
+                )
+                .await
+        );
+
+        manager
+            .validate(&persisted, "test-capsule", Action::Read, &resource, None)
+            .await
+            .expect("the owner of a stored version 1 token may spend it");
+        assert_eq!(manager.store.get_use_count(persisted.id()).await, 1);
+
+        let mut other_version = manager.grant(
+            "test-capsule",
+            resource.clone(),
+            Action::Read,
+            TokenConstraints {
+                max_uses: Some(1),
+                ..Default::default()
+            },
+            None,
+        );
+        other_version.version = 0;
+        other_version.sign(&manager.signing_key);
+        let refused = manager
+            .validate(
+                &other_version,
+                "test-capsule",
+                Action::Read,
+                &resource,
+                None,
+            )
+            .await;
+        assert_eq!(
+            refused,
+            Err(ValidationError::InvalidVersion {
+                expected: CapabilityToken::CURRENT_VERSION,
+                got: 0,
+            })
+        );
+        assert_eq!(manager.store.get_use_count(other_version.id()).await, 0);
     }
 }

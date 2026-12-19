@@ -137,6 +137,7 @@ fn gateway_local_control_router(
     let attach = Router::new()
         .route("/api/auth/attach", post(handlers::attach::attach))
         .with_state(handlers::attach::AttachState {
+            data_dir: None,
             session_registry: session_registry.clone(),
             secret: attach_secret,
             shells: handlers::attach::AttachShells::default(),

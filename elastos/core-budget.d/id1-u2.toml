@@ -1,0 +1,2 @@
+delta = 278
+reason = "ID-1 unit 2 signs principal_did into a capability token, keeps unbound grants on the version-1 wire, and stores that principal on a pending request"
