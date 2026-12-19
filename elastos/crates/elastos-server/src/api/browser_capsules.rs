@@ -619,38 +619,52 @@ pub(super) fn list_launchable_browser_capsules_for(
     capsules.into_values().collect()
 }
 
+fn viewer_bound_capsule(
+    data_dir: &Path,
+    dir: &Path,
+    manifest: CapsuleManifest,
+    viewer: &str,
+    viewer_manifest: &CapsuleManifest,
+) -> Option<ViewerBoundCapsule> {
+    let viewer_typed_frame = viewer_manifest.is_component_capsule();
+    if manifest.role != CapsuleRole::Content
+        || manifest.capsule_type != CapsuleType::Data
+        || manifest.viewer.as_deref() != Some(viewer)
+        || !dir.join(&manifest.entrypoint).is_file()
+    {
+        return None;
+    }
+    if viewer_typed_frame
+        && crate::setup::verify_installed_launch_closure_sync(data_dir, &manifest.name).is_err()
+    {
+        return None;
+    }
+    Some(ViewerBoundCapsule {
+        name: manifest.name,
+        window_policy: viewer_manifest.window_policy,
+        description: manifest.description,
+        viewer: viewer.to_string(),
+        viewer_typed_frame,
+        entrypoint: manifest.entrypoint,
+        storage: manifest.permissions.storage,
+        icon: manifest.icon,
+    })
+}
+
 pub(crate) fn list_viewer_bound_capsules(data_dir: &Path, viewer: &str) -> Vec<ViewerBoundCapsule> {
     let Some(viewer_manifest) = launchable_viewer_manifest(data_dir, viewer) else {
         return Vec::new();
     };
-    let window_policy = viewer_manifest.window_policy;
-    let viewer_typed_frame = viewer_manifest.is_component_capsule();
     let mut capsules = BTreeMap::new();
     let installed_root = installed_capsules_root(data_dir);
     for manifest in list_active_capsule_manifests(data_dir) {
         let dir = installed_root.join(&manifest.name);
-        if manifest.role != CapsuleRole::Content
-            || manifest.capsule_type != CapsuleType::Data
-            || manifest.viewer.as_deref() != Some(viewer)
-            || !dir.join(&manifest.entrypoint).is_file()
+        if let Some(capsule) =
+            viewer_bound_capsule(data_dir, &dir, manifest, viewer, &viewer_manifest)
         {
-            continue;
+            capsules.insert(capsule.name.clone(), capsule);
         }
-        capsules.insert(
-            manifest.name.clone(),
-            ViewerBoundCapsule {
-                name: manifest.name,
-                window_policy,
-                description: manifest.description,
-                viewer: viewer.to_string(),
-                viewer_typed_frame,
-                entrypoint: manifest.entrypoint,
-                storage: manifest.permissions.storage,
-                icon: manifest.icon,
-            },
-        );
     }
-
     capsules.into_values().collect()
 }
 
@@ -667,7 +681,6 @@ pub(crate) fn list_all_viewer_bound_capsules(data_dir: &Path) -> Vec<ViewerBound
                 .or_insert(capsule);
         }
     }
-
     capsules.into_values().collect()
 }
 
@@ -679,24 +692,7 @@ pub(crate) fn resolve_viewer_bound_capsule(
     let candidate = installed_active_capsule_dir(data_dir, name)?;
     let manifest = load_capsule_manifest(&candidate, name)?;
     let viewer_manifest = launchable_viewer_manifest(data_dir, viewer)?;
-    if manifest.role == CapsuleRole::Content
-        && manifest.capsule_type == CapsuleType::Data
-        && manifest.viewer.as_deref() == Some(viewer)
-        && candidate.join(&manifest.entrypoint).is_file()
-    {
-        return Some(ViewerBoundCapsule {
-            name: manifest.name,
-            window_policy: viewer_manifest.window_policy,
-            description: manifest.description,
-            viewer: viewer.to_string(),
-            viewer_typed_frame: viewer_manifest.is_component_capsule(),
-            entrypoint: manifest.entrypoint,
-            storage: manifest.permissions.storage,
-            icon: manifest.icon,
-        });
-    }
-
-    None
+    viewer_bound_capsule(data_dir, &candidate, manifest, viewer, &viewer_manifest)
 }
 
 pub(crate) fn is_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
@@ -3028,6 +3024,12 @@ mod tests {
         let data = dir.path();
         write_test_bus_v2_component(data, "bus-shell", "shell");
         write_test_bus_v2_component(data, "bus-viewer", "viewer");
+        // A leftover browser/index.html on a component is still refused.
+        let viewer_dir = data.join("capsules/bus-viewer");
+        let legacy = viewer_dir.join("browser");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("index.html"), "<!doctype html>").unwrap();
+        assert!(load_browser_capsule(&viewer_dir, "bus-viewer").is_none());
         write_test_bus_v2_component(data, "documents", "viewer");
         write_test_viewer_capsule(data, "bus-content", "bus-viewer", "game.gba", "Bound");
         write_test_viewer_capsule(data, "doc-content", "documents", "note.md", "Doc");
