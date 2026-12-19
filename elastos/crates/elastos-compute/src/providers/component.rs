@@ -737,6 +737,21 @@ impl ComponentProvider {
         hold
     }
 
+    /// Holds the one activation that is still loading, before its guest is published.
+    /// Selectors queued in that window stay unread until the test releases the hold.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_hold_loading_publish(
+        &self,
+    ) -> Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>> {
+        let mut instances = self.instances.write().await;
+        let instance = instances.values_mut().find(|instance| {
+            instance.status == CapsuleStatus::Loading && instance.publish_hold.is_none()
+        })?;
+        let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        instance.publish_hold = Some(Arc::clone(&hold));
+        Some(hold)
+    }
+
     /// Records `grant` on a loaded guest. A test uses this before the guest runs.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn testing_hold_grant(
@@ -1125,21 +1140,15 @@ impl ComponentProvider {
         message: Vec<u8>,
     ) -> Result<()> {
         let unavailable = || ElastosError::Compute("launch selector unavailable".into());
+        let refused = || ElastosError::Compute("launch selector refused".into());
         if principal_id.is_empty() {
-            return Err(unavailable());
+            return Err(refused());
         }
-        let bound = self
-            .bridge_principals
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .flatten();
-        if bound
-            .as_deref()
-            .is_some_and(|person| person != principal_id)
-        {
-            return Err(unavailable());
+        // `Some(None)` is an activation bound to nobody. Absence of a row is not.
+        match self.bridge_principals.read().await.get(id).cloned() {
+            Some(None) => return Err(refused()),
+            Some(Some(person)) if person != principal_id => return Err(refused()),
+            Some(Some(_)) | None => {}
         }
         let mut entries = self.instances.write().await;
         let instance = entries
@@ -1150,10 +1159,12 @@ impl ComponentProvider {
             .as_deref()
             .is_some_and(|person| person != principal_id)
         {
-            return Err(unavailable());
+            return Err(refused());
         }
-        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT)
-            || instance.stop_requested.load(Ordering::Acquire)
+        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+            return Err(refused());
+        }
+        if instance.stop_requested.load(Ordering::Acquire)
             || instance.cancel_requested.load(Ordering::Acquire)
             || instance.grants.lock().expect("grant book").closed
         {
@@ -5230,8 +5241,8 @@ mod tests {
             .deliver_launch_selector(&id, "person:b", b"{}".to_vec())
             .await;
         assert!(
-            wrong.is_err(),
-            "a selector for another person was delivered"
+            matches!(wrong, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "a selector for another person was not a refusal: {wrong:?}"
         );
         provider
             .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
@@ -5246,12 +5257,62 @@ mod tests {
         let second = provider
             .deliver_launch_selector(&id, "person:b", b"{}".to_vec())
             .await;
-        assert!(second.is_err(), "a second person reused the activation");
+        assert!(
+            matches!(second, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "a second person reused the activation: {second:?}"
+        );
         provider.testing_close_selector_grants(&id).await;
         let closed = provider
             .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
             .await;
-        assert!(closed.is_err(), "a closed grant book accepted a selector");
+        assert!(
+            matches!(closed, Err(ElastosError::Compute(ref reason)) if reason == "launch selector unavailable"),
+            "a closed grant book was not an unavailable resident: {closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_launch_selector_refuses_an_activation_bound_to_no_principal() {
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        provider.set_bridge_principal(&id, None).await;
+        let bound = provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(bound, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "an activation bound to no principal accepted a selector: {bound:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_launch_selector_refuses_an_empty_principal_and_a_non_v2_manifest() {
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        let empty = provider
+            .deliver_launch_selector(&id, "", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(empty, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "an empty principal was not a refusal: {empty:?}"
+        );
+        let provider = ComponentProvider::new();
+        let (path, manifest) = component_fixture();
+        let bytes = std::fs::read(path.join(&manifest.entrypoint)).expect("v1 entrypoint");
+        let handle = provider
+            .load_admitted(bytes, manifest)
+            .await
+            .expect("v1 load");
+        let manifest_refusal = provider
+            .deliver_launch_selector(&handle.id, "person:a", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(
+                manifest_refusal,
+                Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"
+            ),
+            "a non-v2 manifest was not a refusal: {manifest_refusal:?}"
+        );
     }
 
     /// The Wasm guest reports every Message in stream order, then ends on a
