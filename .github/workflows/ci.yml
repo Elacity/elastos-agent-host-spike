@@ -1006,6 +1006,10 @@ jobs:
             home_key_custody::macos_keychain_backend_does_not_require_passphrase_unlock \
             auth::recovery_archive_custody::tests::restart_after_item_insert_before_rename \
             auth::reads::locked_startup_requires_passphrase_support \
+            auth::reads::macos_keychain_startup_does_not_require_passphrase_unlock \
+            auth::reads::macos_keychain_gateway_reports_locked_start_without_paths \
+            auth::recovery_archive_custody::tests::pending_seal_lets_protected_home_start_locked \
+            auth::recovery_archive_custody::tests::stored_seal_lets_protected_home_start_locked \
             auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \

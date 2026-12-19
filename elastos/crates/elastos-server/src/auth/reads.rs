@@ -580,9 +580,8 @@ pub(crate) struct ArchiveKeyState {
 
 #[cfg(unix)]
 pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeyState> {
-    let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
     let wrapped_path =
-        observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path);
+        super::recovery_archive_custody::wrapped_recovery_archive_envelope_path(data_dir)?;
     Ok(ArchiveKeyState {
         locked: wrapped_path.is_some() && !crate::HomeKeyVault::is_unlocked(data_dir),
         wrapped_path,
@@ -600,15 +599,12 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
     if let Some(path) = key.wrapped_path {
         use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
 
-        anyhow::ensure!(
-            cfg!(feature = "passphrase-unlock"),
-            crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
-        );
         ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
         let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").context(
             "Home cannot read the wrapped recovery key. Check its format and permissions.",
         )?;
         envelope.validate_structure()?;
+        crate::home_key_custody::check_backend(None, envelope.backend_name())?;
         if key.locked {
             return Ok(PrincipalRootScanMode::LockedReadiness);
         }
@@ -830,6 +826,55 @@ fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
     let error = crate::gateway_cmd::verify_ready_after_prepare(dir)
         .expect_err("a wrapped Home requires passphrase unlock");
     assert_eq!(error.to_string(), PASSPHRASE_UNLOCK_DISABLED);
+    Ok(())
+}
+
+#[cfg(all(test, unix, not(feature = "passphrase-unlock")))]
+#[test]
+fn macos_keychain_startup_does_not_require_passphrase_unlock() -> anyhow::Result<()> {
+    use crate::home_key_custody::{Key, WrappedHomeKeyEnvelopeV1};
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    let id = "person:local:keychain-startup";
+    let root = store_test_principal_root_protection(dir, id).localhost_root;
+    let uri = format!("{root}/Documents/secret.md");
+    let path = rooted_localhost_fs_path(dir, &uri).unwrap();
+    write_principal_root_object(dir, id, &root, &uri, &path, b"protected")?;
+    let key = load_or_create_recovery_archive_key(dir)?;
+    let envelope = WrappedHomeKeyEnvelopeV1::wrap_named(
+        "macos-keychain",
+        ("recovery-archive", &did),
+        [5; 16],
+        &Key::new([9; 32]),
+        &key,
+    )?;
+    crate::auth_state_files::write_secret_json_atomic(
+        &recovery_archive_key_path(dir)?.with_extension("key.enc"),
+        &envelope,
+    )?;
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    Ok(())
+}
+
+#[cfg(all(test, unix, not(feature = "passphrase-unlock")))]
+#[test]
+fn macos_keychain_gateway_reports_locked_start_without_paths() -> anyhow::Result<()> {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "auth::reads::macos_keychain_startup_does_not_require_passphrase_unlock",
+            "--nocapture",
+        ])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "[gateway] Home is locked. Unlock Home to open protected files."
+    );
     Ok(())
 }
 

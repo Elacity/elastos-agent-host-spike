@@ -81,6 +81,16 @@ fn pending_envelope_path(enc: &Path) -> PathBuf {
     enc.with_file_name(".recovery-archive.key.enc.pending")
 }
 
+/// Finished `.enc`, or the pending envelope of an unfinished first seal.
+pub(crate) fn wrapped_recovery_archive_envelope_path(dir: &Path) -> Result<Option<PathBuf>> {
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    if observe_optional_regular_file_identity(&enc, "wrapped recovery key")?.is_some() {
+        return Ok(Some(enc));
+    }
+    let pending = pending_envelope_path(&enc);
+    Ok(observe_optional_regular_file_identity(&pending, "wrapped recovery key")?.map(|_| pending))
+}
+
 // The atomic writer can leave an unfinished write. Only the fixed pending
 // name is a transaction. Never interpret a scratch file as an archive key.
 fn clean_interrupted_writes(enc: &Path) -> Result<()> {

@@ -588,3 +588,61 @@ fn pending_authentication_error_preserves_both_files() -> Result<()> {
     ITEM.take();
     Ok(())
 }
+
+fn protected_home_with_encrypted_object(dir: &Path) -> Result<()> {
+    elastos_identity::load_or_create_did(dir)?;
+    let id = "person:local:pending-startup";
+    let root = store_test_principal_root_protection(dir, id).localhost_root;
+    let uri = format!("{root}/Documents/secret.md");
+    let path = rooted_localhost_fs_path(dir, &uri).unwrap();
+    write_principal_root_object(dir, id, &root, &uri, &path, b"protected")?;
+    Ok(())
+}
+
+fn check_interrupted_seal_starts_protected_home(point: SealPoint) -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    protected_home_with_encrypted_object(dir)?;
+    interrupt_next_seal(point);
+    let error = HomeKeyVault::unlock_with_kek(dir, StoredKey).unwrap_err();
+    assert!(error.to_string().starts_with("interrupted after"));
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let pending = pending_envelope_path(&enc);
+    assert!(pending.exists() && !enc.exists());
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert!(crate::auth::reads::archive_key_state(dir)?.locked);
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert!(pending.exists() && !enc.exists() && !HomeKeyVault::is_unlocked(dir));
+    ITEM.take();
+    Ok(())
+}
+
+#[test]
+fn pending_seal_lets_protected_home_start_locked() -> Result<()> {
+    check_interrupted_seal_starts_protected_home(SealPoint::Pending)
+}
+
+#[test]
+fn stored_seal_lets_protected_home_start_locked() -> Result<()> {
+    check_interrupted_seal_starts_protected_home(SealPoint::Stored)
+}
+
+#[test]
+fn pending_envelope_symlink_refuses_protected_home_startup() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    protected_home_with_encrypted_object(dir)?;
+    interrupt_next_seal(SealPoint::Pending);
+    assert!(HomeKeyVault::unlock_with_kek(dir, StoredKey).is_err());
+    let pending = pending_envelope_path(&recovery_archive_key_path(dir)?.with_extension("key.enc"));
+    let target = dir.join("pending-envelope");
+    fs::rename(&pending, &target)?;
+    symlink(&target, &pending)?;
+    let error = crate::gateway_cmd::verify_ready_after_prepare(dir).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("wrapped recovery key must be a regular non-symlink file"),
+        "{error:#}"
+    );
+    ITEM.take();
+    Ok(())
+}

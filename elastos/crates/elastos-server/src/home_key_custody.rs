@@ -124,7 +124,7 @@ pub(crate) fn sealing_kek_backend(availability: PlatformKekAvailability) -> &'st
     }
 }
 
-pub(crate) fn check_backend(stored: Option<&str>, requested: &'static str) -> Result<()> {
+pub(crate) fn check_backend(stored: Option<&str>, requested: &str) -> Result<()> {
     if let Some(name) = stored {
         ensure!(
             requested == name,
