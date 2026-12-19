@@ -570,6 +570,8 @@ jobs:
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported home_kek_platform::platform::unsupported_refuses_seal_and_unseal -- --exact 2>&1 | tee unsupported-os-home-kek.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-home-kek.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-agent-launch.log
       - name: Rust compile cache statistics
@@ -651,6 +653,44 @@ jobs:
             printf 'redteam: dirty tree under lab/redteam:\n%s\n' "$dirty" >&2
             exit 1
           fi
+
+      - name: macOS Home key module without a login session
+        # Each storage test creates and removes its own file Keychain.
+        # The signed child reopens its parent's unlocked fixture.
+        timeout-minutes: 45
+        working-directory: elastos
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/home-kek-macos-target
+          CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/home-kek-macos-target
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_TARGET_DIR"
+          log="${RUNNER_TEMP}/home-kek-platform-no-session.log"
+          cargo test --locked -p elastos-server --lib -- --exact --test-threads=1 \
+            auth::recovery_archive_custody::crash_after_keychain_store_before_envelope_rename_still_unlocks \
+            auth::recovery_archive_custody::crash_after_pending_envelope_before_keychain_store_still_unlocks \
+            auth::recovery_archive_custody::orphan_keychain_item_without_envelope_still_unlocks \
+            home_kek_platform::platform::tests::copied_password_wipes_valid_and_invalid_lengths_before_release \
+            home_kek_platform::platform::tests::existing_platform_kek_returns_the_keychain_read_error_once \
+            home_kek_platform::platform::tests::keychain_prompts_stay_off_only_during_the_call \
+            home_kek_platform::platform::tests::keychain_round_trip_isolates_homes_and_deletes_on_drop \
+            home_kek_platform::platform::tests::login_keychain_checks_session_result_before_open \
+            home_kek_platform::platform::tests::login_keychain_checks_status_for_each_access_mode \
+            home_kek_platform::platform::tests::login_keychain_path_uses_the_account_home \
+            home_kek_platform::platform::tests::login_keychain_refuses_locked_status_before_home_key_access \
+            home_kek_platform::platform::tests::login_keychain_requires_user_session_and_unlocked_access \
+            home_kek_platform::platform::tests::object_helper_refuses_probe_and_seal \
+            home_kek_platform::platform::tests::resume_keeps_prompt_free_decrypt_without_a_partition \
+            home_kek_platform::platform::tests::round_trip_rejects_unavailable_and_static_keys \
+            home_kek_platform::platform::tests::seal_rejects_invalid_and_noncanonical_dids_before_keychain \
+            home_kek_platform::platform::tests::store_home_key_returns_the_access_replacement_error \
+            home_kek_platform::platform::tests::stored_home_key_clears_the_partition_stamp \
+            home_kek_platform::platform::tests::successful_keychain_call_requires_an_item \
+            home_kek_platform::platform::tests::updated_binary_reads_the_keychain_item_with_prompts_disabled \
+            home_key_custody::macos_keychain_is_available \
+            | tee "$log"
+          grep -Eq '^test result: ok\. 21 passed; 0 failed;' "$log" \
+            || { echo "::error::Home key module selected no test or failed"; exit 1; }
 
   # The lab stand-in is a separate cargo project, outside the elastos workspace.
   # Without this job, tests/standin_contract.rs can stop compiling without a red check.
@@ -963,7 +1003,13 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           for name in \
+            home_key_custody::macos_keychain_backend_does_not_require_passphrase_unlock \
+            auth::recovery_archive_custody::tests::restart_after_item_insert_before_rename \
             auth::reads::locked_startup_requires_passphrase_support \
+            auth::reads::macos_keychain_startup_does_not_require_passphrase_unlock \
+            auth::reads::macos_keychain_gateway_reports_locked_start_without_paths \
+            auth::recovery_archive_custody::tests::pending_seal_lets_protected_home_start_locked \
+            auth::recovery_archive_custody::tests::stored_seal_lets_protected_home_start_locked \
             auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \

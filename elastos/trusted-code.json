@@ -53,6 +53,7 @@
     "elastos/crates/elastos-server/src/auth/setup_lifecycle.rs",
     "elastos/crates/elastos-server/src/auth/recovery_archive_custody.rs",
     "elastos/crates/elastos-server/src/home_key_custody.rs",
+    "elastos/crates/elastos-server/src/home_kek_platform.rs",
     "elastos/crates/elastos-server/src/auth/reads.rs",
     "elastos/crates/elastos-server/src/auth/wallet_signin.rs",
     "elastos/crates/elastos-server/src/auth_state_files.rs",
@@ -160,6 +161,10 @@
   ],
   "absent_candidates": [],
   "libraries": [
+    {"name": "security-framework"},
+    {"name": "security-framework-sys"},
+    {"name": "core-foundation"},
+    {"name": "core-foundation-sys"},
     {"name": "wasmtime", "issue_version": "36.0.18"},
     {"prefix": "cranelift-"},
     {"prefix": "pulley-"},

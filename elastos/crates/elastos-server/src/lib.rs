@@ -86,12 +86,17 @@ pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
+pub(crate) mod home_kek_platform;
+#[cfg(not(unix))]
+pub use home_kek_platform::{
+    probe_platform_kek, seal_or_unseal_platform_kek, PlatformKekAvailability,
+};
 #[cfg(unix)]
 pub(crate) mod home_key_custody;
 #[cfg(unix)]
 pub use home_key_custody::{
-    probe_platform_kek, HomeKekBackend, HomeKeyVault, HomeVaultPoisonedError,
-    PlatformKekAvailability,
+    probe_platform_kek, seal_or_unseal_platform_kek, HomeKekBackend, HomeKeyVault,
+    HomeVaultPoisonedError, MacosKeychainKek, PlatformKekAvailability,
 };
 pub mod host_lock;
 pub(crate) mod host_trust;
