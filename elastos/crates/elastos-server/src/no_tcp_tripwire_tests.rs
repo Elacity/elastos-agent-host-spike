@@ -91,6 +91,13 @@ fn direct_address_uris() -> &'static [&'static str] {
         "elastos://CARRIER/127.0.0.1:8080/echo",
         "elastos://peer/list_peers#http://127.0.0.1:8080",
         "elastos://peer/list_peers?127.0.0.1=x",
+        "elastos://peer/user@[::1]:443",
+        "elastos://carrier/user@[::1]:443/echo",
+        "elastos://peer/user@127.0.0.1",
+        "elastos://peer/127.0.0.1 ",
+        "elastos://peer/ [::1]:443",
+        "elastos://peer:8080",
+        "elastos://peer@127.0.0.1",
     ]
 }
 
@@ -179,6 +186,11 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         "elastos://peer/example.invalid:443",
         "elastos://carrier/127.0.0.1:8080/echo",
         "elastos://carrier/https://example.invalid/echo",
+        "elastos://peer/user@[::1]:443",
+        "elastos://carrier/user@[::1]:443/echo",
+        "elastos://peer/user@127.0.0.1",
+        "elastos://peer/127.0.0.1 ",
+        "elastos://peer/ [::1]:443",
     ] {
         let response =
             handle_component_resource_request(&peer_invoke_line(3, uri), bridge_context())
@@ -222,16 +234,15 @@ fn forbidden_manifest_needles() -> Vec<String> {
 }
 
 fn walk_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()));
+    for entry in entries {
+        let entry =
+            entry.unwrap_or_else(|err| panic!("read_dir entry in {}: {err}", dir.display()));
         let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => continue,
-        };
+        let file_type = entry
+            .file_type()
+            .unwrap_or_else(|err| panic!("file_type {}: {err}", path.display()));
         if file_type.is_dir() {
             let name = entry.file_name();
             if name == ".git" || name == "target" || name == "target-build" {
@@ -397,8 +408,14 @@ fn dependency_sections(manifest: &str) -> String {
 fn no_tcp_tripwire_source_census() {
     let crates = crates_dir();
     let mut paths = Vec::new();
-    walk_rust_files(&crates.join("elastos-compute/src"), &mut paths);
-    walk_rust_files(&crates.join("elastos-component-worker/src"), &mut paths);
+    for dir_name in ["elastos-compute/src", "elastos-component-worker/src"] {
+        let before = paths.len();
+        walk_rust_files(&crates.join(dir_name), &mut paths);
+        assert!(
+            paths.len() > before,
+            "{dir_name} must contain at least one Rust source file"
+        );
+    }
     for name in [
         "elastos-server/src/component.rs",
         "elastos-server/src/resource_bridge.rs",
@@ -433,6 +450,15 @@ fn no_tcp_tripwire_source_census() {
 }
 
 #[test]
+#[should_panic(expected = "read_dir")]
+fn walk_rust_files_panics_on_missing_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing-crate-src");
+    let mut paths = Vec::new();
+    walk_rust_files(&missing, &mut paths);
+}
+
+#[test]
 fn refuse_direct_tcp_addressing_unit_cases() {
     for uri in [
         "elastos://peer/list_peers",
@@ -443,6 +469,8 @@ fn refuse_direct_tcp_addressing_unit_cases() {
         "elastos://peer/invite?token=abc-123",
         "elastos://peer/listPeers",
         "elastos://peer/list peers",
+        "elastos://peer/room: general",
+        "elastos://peer/alice@example.invalid",
         "elastos://peer/invite?token=emoji-🎉",
         "elastos://peer/",
         "elastos://peer/.",
@@ -476,6 +504,20 @@ fn refuse_direct_tcp_addressing_unit_cases() {
         "elastos://peer/../127.0.0.1:9",
         "elastos://peer/http://example.invalid",
         "elastos://carrier/10.0.0.2:9/echo",
+        "elastos://peer/user@[::1]:443",
+        "elastos://carrier/user@[::1]:443/echo",
+        "elastos://peer/user@127.0.0.1",
+        "elastos://peer/user:pass@127.0.0.1:8080",
+        "elastos://peer/127.0.0.1 ",
+        "elastos://peer/ [::1]:443",
+        "elastos://peer/\t127.0.0.1\n",
+        "elastos://peer/did:key:abc@127.0.0.1",
+        "elastos://peer/did:key:abc 127.0.0.1",
+        "elastos://peer:8080",
+        "elastos://peer@127.0.0.1",
+        "elastos://carrier:443/echo",
+        "elastos://peer/list_peers?peers=127.0.0.1,10.0.0.1",
+        "elastos://peer/list_peers;127.0.0.1",
     ] {
         assert_eq!(
             refuse_direct_tcp_addressing(uri),
@@ -514,7 +556,8 @@ fn census_scan_sees_wasi_in_string_literals() {
 #[test]
 fn census_needles_each_fire() {
     for needle in forbidden_source_needles() {
-        let planted = if needle.contains(':') {
+        let is_wit = needle.starts_with("wasi:");
+        let planted = if is_wit {
             format!("fn link() {{ let _ = \"{needle}/tcp@0.2.0\"; }}\n")
         } else {
             format!("fn dial() {{ let _ = {needle}; }}\n")
@@ -524,6 +567,14 @@ fn census_needles_each_fire() {
             hits.iter().any(|hit| hit == &needle),
             "needle {needle} did not fire on {planted:?}, got {hits:?}"
         );
+        if !is_wit {
+            let literal_only = format!("fn note() {{ let _ = \"{needle}\"; }}\n");
+            let literal_hits = source_hits(&literal_only, &forbidden_source_needles());
+            assert!(
+                !literal_hits.iter().any(|hit| hit == &needle),
+                "Rust needle {needle} must scan code, not string literals: {literal_hits:?}"
+            );
+        }
     }
 }
 
@@ -611,7 +662,7 @@ fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
     let literals = comments_keep_strings(&production);
     let mut found = Vec::new();
     for needle in needles {
-        let haystack = if needle.contains(':') {
+        let haystack = if needle.starts_with("wasi:") {
             literals.as_str()
         } else {
             code.as_str()

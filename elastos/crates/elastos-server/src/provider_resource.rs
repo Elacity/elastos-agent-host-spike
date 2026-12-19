@@ -25,15 +25,23 @@ pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
     let Some(rest) = uri.strip_prefix("elastos://") else {
         return Ok(());
     };
-    let scheme_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let scheme_end = rest.find(is_scheme_delimiter).unwrap_or(rest.len());
     let scheme = &rest[..scheme_end];
     if !scheme.eq_ignore_ascii_case("peer") && !scheme.eq_ignore_ascii_case("carrier") {
         return Ok(());
     }
-    if remainder_has_direct_addressing(&rest[scheme_end..]) {
+    if remainder_has_direct_addressing(rest) {
         return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
     }
     Ok(())
+}
+
+fn is_scheme_delimiter(ch: char) -> bool {
+    matches!(ch, '/' | '?' | '#' | ':' | '@') || ch.is_whitespace()
+}
+
+fn is_address_delimiter(ch: char) -> bool {
+    matches!(ch, '/' | '?' | '#' | '&' | '=' | '@' | ',' | ';') || ch.is_whitespace()
 }
 
 fn remainder_has_direct_addressing(remainder: &str) -> bool {
@@ -47,7 +55,7 @@ fn remainder_has_direct_addressing(remainder: &str) -> bool {
         }
     }
     remainder
-        .split(['/', '?', '#', '&', '='])
+        .split(is_address_delimiter)
         .any(segment_is_direct_address)
 }
 

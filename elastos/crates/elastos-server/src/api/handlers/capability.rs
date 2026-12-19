@@ -1048,6 +1048,13 @@ mod tests {
             "elastos://peer/list_peers#http://127.0.0.1:8080",
             "elastos://CARRIER/127.0.0.1:8080/echo",
             "elastos://peer/list_peers?127.0.0.1=x",
+            "elastos://peer/user@[::1]:443",
+            "elastos://carrier/user@[::1]:443/echo",
+            "elastos://peer/user@127.0.0.1",
+            "elastos://peer/127.0.0.1 ",
+            "elastos://peer/ [::1]:443",
+            "elastos://peer:8080",
+            "elastos://peer@127.0.0.1",
         ];
         for resource in refused {
             let state = test_state();
