@@ -22,6 +22,8 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
 HOOK = ROOT / "ops/studio-runner/mq-only.sh"
+SLOT_LOOP = ROOT / "ops/studio-runner/slot-loop.sh"
+RECIPE = ROOT / "ops/studio-runner/ci-runner.yaml"
 FORK = "Elacity/elastos-agent-host-spike"
 STUDIO_LINUX = ["self-hosted", "linux", "arm64", "elastos-mq"]
 STUDIO_MACOS = ["self-hosted", "macOS", "ARM64", "studio-macos"]
@@ -54,6 +56,11 @@ def field(block, name):
     return match[1]
 
 
+def github_starts_with(search, prefix):
+    # GitHub Actions startsWith is documented as case-insensitive.
+    return str(search).lower().startswith(str(prefix).lower())
+
+
 def evaluate(expression, context):
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = expression.replace("&&", " and ").replace("||", " or ")
@@ -61,7 +68,7 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True,
+                {"startsWith": github_starts_with, "fromJSON": json.loads, "true": True,
                  "false": False})
 
 
@@ -173,11 +180,21 @@ class WorkflowRoutingTests(unittest.TestCase):
         for job in PR_JOBS:
             runs_on = field(self.jobs[job], "runs-on")
             fallback = "ubuntu-24.04" if job == "test-elastos-shard" else "ubuntu-22.04-arm"
-            for head_ref in ("feature", "spark/lane", "batch/nightly", "claude", "Claude/example"):
+            for head_ref in ("feature", "spark/lane", "batch/nightly", "claude"):
                 with self.subTest(job=job, head_ref=head_ref):
                     self.assertEqual(
                         pick(runs_on, "pull_request", "refs/pull/9/merge", head_ref=head_ref),
                         fallback,
+                    )
+
+    def test_mixed_case_claude_head_refs_reach_studio(self):
+        for job in PR_JOBS:
+            runs_on = field(self.jobs[job], "runs-on")
+            for head_ref in ("Claude/example", "CLAUDE/example", "cLaUdE/example"):
+                with self.subTest(job=job, head_ref=head_ref):
+                    self.assertEqual(
+                        pick(runs_on, "pull_request", "refs/pull/9/merge", head_ref=head_ref),
+                        STUDIO_LINUX,
                     )
 
     def test_other_events_keep_hosted_or_queue_routing(self):
@@ -212,6 +229,16 @@ class HookTests(unittest.TestCase):
                                 head_ref="claude/example", event_path=event)
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
             self.assertEqual(accepted.stdout, "")
+
+    def test_hook_accepts_mixed_case_claude_head_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for head_ref in ("Claude/example", "CLAUDE/example", "cLaUdE/example"):
+                with self.subTest(head_ref=head_ref):
+                    event = write_event(tmp, FORK, head_ref)
+                    accepted = run_hook("pull_request", FORK, "refs/pull/9/merge",
+                                        head_ref=head_ref, event_path=event)
+                    self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+                    self.assertEqual(accepted.stdout, "")
 
     def test_hook_refuses_forks_other_refs_and_other_events(self):
         refused = []
@@ -272,6 +299,118 @@ class HookTests(unittest.TestCase):
                                     text=True, timeout=30)
             with self.assertRaises(AssertionError):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+
+def audit_block(loop_text):
+    match = re.search(
+        r'(?m)^    allowed=0\n    case "\$ev\|\$br" in\n(?:      .*\n)+    esac\n',
+        loop_text,
+    )
+    if not match:
+        raise AssertionError("slot-loop.sh is missing the post-job audit predicate")
+    return match.group(0)
+
+
+def run_audit(loop_text, event, branch, repo):
+    script = (
+        f"R={FORK!r}\n"
+        f"ev={event!r}\n"
+        f"br={branch!r}\n"
+        f"repo={repo!r}\n"
+        + audit_block(loop_text)
+        + 'printf "%s\\n" "$allowed"\n'
+    )
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    if result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
+    return result.stdout.strip() == "1"
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        self.loop = SLOT_LOOP.read_text(encoding="utf-8")
+
+    def test_slot_loop_audit_allows_only_same_repo_claude_and_the_queue(self):
+        queue = "gh-readonly-queue/spike/agent-host/pr-1-abc"
+        allowed = [
+            ("merge_group", queue, FORK),
+            ("pull_request", "claude/example", FORK),
+            ("pull_request", "Claude/example", FORK),
+            ("pull_request", "CLAUDE/example", FORK),
+        ]
+        refused = [
+            ("pull_request", "claude/example", "someone/elastos-agent-host-spike"),
+            ("pull_request", "Claude/example", "someone/elastos-agent-host-spike"),
+            ("pull_request", "claude/example", ""),
+            ("pull_request", "feature", FORK),
+            ("push", "claude/example", FORK),
+            ("merge_group", "spike/agent-host", FORK),
+            ("pull_request_target", "claude/example", FORK),
+        ]
+        for event, branch, repo in allowed:
+            with self.subTest(event=event, branch=branch, repo=repo, allowed=True):
+                self.assertTrue(run_audit(self.loop, event, branch, repo))
+        for event, branch, repo in refused:
+            with self.subTest(event=event, branch=branch, repo=repo, allowed=False):
+                self.assertFalse(run_audit(self.loop, event, branch, repo))
+
+    def test_falsifier_slot_loop_audit_without_head_repo_check_would_allow_a_fork(self):
+        weakened = re.sub(
+            r'(\n      "pull_request\|"\S+\) )\[ "\$repo" = "\$R" \] && allowed=1 ;;',
+            r"\1allowed=1 ;;",
+            self.loop,
+            count=1,
+        )
+        self.assertNotEqual(weakened, self.loop)
+        self.assertTrue(
+            run_audit(weakened, "pull_request", "claude/example",
+                      "someone/elastos-agent-host-spike")
+        )
+        with self.assertRaises(AssertionError):
+            self.assertFalse(
+                run_audit(weakened, "pull_request", "claude/example",
+                          "someone/elastos-agent-host-spike")
+            )
+
+
+class MuslStudioTests(unittest.TestCase):
+    def test_existing_template_installs_musl_tools_when_musl_gcc_is_missing(self):
+        recipe = RECIPE.read_text(encoding="utf-8")
+        first_boot, rest = recipe.split("    if [ ! -f $M ]; then\n", 1)[1].split("\n    fi\n", 1)
+        self.assertIn("musl-tools", first_boot)
+        self.assertIn("if ! command -v musl-gcc >/dev/null 2>&1; then", rest)
+        self.assertIn("apt-get install -y musl-tools", rest)
+
+    def test_studio_musl_step_names_a_missing_musl_gcc(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        job = jobs(source)["musl-check-linux-arm64"]
+        install = job.split("      - name: install the musl toolchain\n", 1)[1]
+        install = install.split("\n      - name:", 1)[0]
+        other = install.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', 1)[1]
+        other = other.split("else", 1)[1]
+        self.assertIn("command -v musl-gcc", other)
+        self.assertIn("::error::", other)
+        self.assertIn("musl-tools", other)
+
+    def test_falsifier_dropping_the_missing_musl_gcc_install_is_caught(self):
+        recipe = RECIPE.read_text(encoding="utf-8")
+        weakened = recipe.replace("if ! command -v musl-gcc >/dev/null 2>&1; then", "if false; then", 1)
+        self.assertNotEqual(weakened, recipe)
+        first_boot, rest = weakened.split("    if [ ! -f $M ]; then\n", 1)[1].split("\n    fi\n", 1)
+        with self.assertRaises(AssertionError):
+            self.assertIn("if ! command -v musl-gcc >/dev/null 2>&1; then", rest)
+
+    def test_falsifier_dropping_the_musl_gcc_error_is_caught(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        job = jobs(source)["musl-check-linux-arm64"]
+        install = job.split("      - name: install the musl toolchain\n", 1)[1]
+        install = install.split("\n      - name:", 1)[0]
+        weakened = install.replace("::error::", "", 1)
+        self.assertNotEqual(weakened, install)
+        other = weakened.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', 1)[1]
+        other = other.split("else", 1)[1]
+        with self.assertRaises(AssertionError):
+            self.assertIn("::error::", other)
 
 
 if __name__ == "__main__":

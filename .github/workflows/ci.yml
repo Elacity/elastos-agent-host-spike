@@ -2869,7 +2869,10 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             bash scripts/ci-apt-prerequisites.sh
           else
-            command -v musl-gcc >/dev/null
+            command -v musl-gcc >/dev/null || {
+              echo "::error::musl-gcc is missing on this self-hosted runner; the Studio template must preinstall musl-tools"
+              exit 1
+            }
           fi
       - name: check native musl release crates
         timeout-minutes: 30

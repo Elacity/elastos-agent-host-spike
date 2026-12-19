@@ -46,6 +46,13 @@ provision:
       echo 'umask 022' >> /home/runner/.profile
       touch $M
     fi
+    # Existing templates already have the provisioned marker. musl-check-linux-arm64 needs
+    # musl-gcc on this no-root runner, so install musl-tools whenever that compiler is missing.
+    if ! command -v musl-gcc >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y musl-tools
+    fi
     # Playwright's browser dependencies, at the version ci.yml pins, so jobs never need root to install them. This
     # uses the runner's own Node 20 and npm (GitHub's actions-runner ships both in externals/node20/bin), so it runs
     # on the first boot after the runner is installed (README: template build). A runner without npm stops the boot.

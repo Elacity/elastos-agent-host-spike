@@ -7,7 +7,7 @@
 slot=$1; R=Elacity/elastos-agent-host-spike; ST="<studio-user>@<studio-host>"; L=/opt/homebrew/bin/limactl
 M="<office>/mq-runner"; LOG="$M/slot$slot.log"; A="<office>/chains/heartbeat-alerts.log"
 # Pinned locks (sha256): the job-started hook, the no-root sudo shim, and the egress fence rules (iptables + ip6tables OUTPUT).
-HOOK_SHA=98a67a184283b2fa82d1a79a7c7effc7c194e78ecf7ee1d2df10002a3a517d0c
+HOOK_SHA=150091a0ce21c3a47ecdde8b0e0865c44a425600a5276cb0a4bd4cceeca1e5e1
 SHIM_SHA=c1a339141e6bc2e84b29a6f4c2549a48b8cd3d15cb480275be5769d00aaadadf
 FENCE_SHA=d83f251b4f69fd9864587e894cf92f529e9bdf76d5b9eb2390df5d7139a5e16b
 log() { echo "$(date '+%d %b %H:%M') slot$slot $*" >> "$LOG"; }
@@ -37,7 +37,7 @@ while :; do
   ssh "$ST" "$L shell $N /usr/bin/sudo -u runner timeout 10 find /home/runner/slot1/_diag -maxdepth 1 -type f -name 'Worker_*.log' -exec grep -h -D skip -iE 'job.started|hook' {} +" 2>/dev/null | head -8 >> "$LOG"
   ssh "$ST" "$L stop -f $N; $L delete -f $N" >/dev/null 2>&1
   # Audit: every job this one-job runner took must be a spike/agent-host merge_group run, or a
-  # same-repository pull_request whose head branch starts with claude/. Read every run created
+  # same-repository pull_request whose head branch starts with claude/ in any letter case. Read every run created
   # in the last 25 hours and updated since the clone started (less 10 minutes for clock skew), all pages. A job
   # the audit cannot find (an older re-run, a runner the job killed) counts as unproved, as does a GitHub read
   # failure: the loop pauses whenever no job is found for this runner.
@@ -55,7 +55,7 @@ while :; do
     allowed=0
     case "$ev|$br" in
       "merge_group|gh-readonly-queue/spike/agent-host/pr-"*) allowed=1 ;;
-      "pull_request|claude/"*) [ "$repo" = "$R" ] && allowed=1 ;;
+      "pull_request|"[Cc][Ll][Aa][Uu][Dd][Ee]/*) [ "$repo" = "$R" ] && allowed=1 ;;
     esac
     [ "$allowed" = 1 ] || bad="run $id ($ev on $br from ${repo:-unknown}) job $j"
   done <<< "$runs"

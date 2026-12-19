@@ -1,8 +1,8 @@
 #!/bin/bash
 # Job-started hook on the Studio runner (Sash's yes, 7 Dec 2026; claude/ pull requests, 19 Dec 2026).
 # The repository is public: this machine runs ONLY merge-queue jobs of our fork's spike/agent-host
-# branch, and same-repository pull_request jobs whose head ref starts with claude/. A failing hook
-# fails the job before any of its steps run.
+# branch, and same-repository pull_request jobs whose head ref starts with claude/ in any letter
+# case, matching GitHub Actions startsWith. A failing hook fails the job before any of its steps run.
 refuse() {
   echo "::error::This runner takes only spike/agent-host merge-queue jobs and same-repository claude/ pull-request jobs; refused ${GITHUB_EVENT_NAME} on ${GITHUB_REF} in ${GITHUB_REPOSITORY}"
   exit 1
@@ -51,7 +51,7 @@ sys.stdout.write(full_name + "\n" + ref + "\n")
     refuse
   fi
   case "$head_ref" in
-    claude/*) ;;
+    [Cc][Ll][Aa][Uu][Dd][Ee]/*) ;;
     *) refuse ;;
   esac
   if [ "${GITHUB_HEAD_REF:-}" != "$head_ref" ]; then

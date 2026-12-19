@@ -2807,7 +2807,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 validate_restores_are_verified(changed)
 
     def test_only_the_fork_merge_queue_uses_the_studio_runner(self):
-        """Evaluate test-elastos-shard runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
+        """Evaluate test-elastos-shard runs-on: this fork's spike/agent-host merge queue and same-repository claude/ pull requests get the Studio runner."""
         runs_on = field(JOBS["test-elastos-shard"], "runs-on")
         self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
         studio = ["self-hosted", "linux", "arm64", "elastos-mq"]

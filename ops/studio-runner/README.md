@@ -51,9 +51,10 @@ A job reaches the Studio only if all of these let it through.
    repository `Elacity/elastos-agent-host-spike` and either event `merge_group`
    with a ref starting `refs/heads/gh-readonly-queue/spike/agent-host/pr-`, or
    event `pull_request` whose event file names that same repository as the
-   head repository and a head ref starting with `claude/`. Otherwise it
-   exits 1 and the job fails before its first step. These values come from the
-   runner itself, not from the workflow file. `ci-release-policy-test.py` and
+   head repository and a head ref starting with `claude/` in any letter case,
+   matching GitHub Actions `startsWith`. Otherwise it exits 1 and the job fails
+   before its first step. These values come from the runner itself, not from
+   the workflow file. `ci-release-policy-test.py` and
    `scripts/ci-pr-studio-test.py` run this committed hook against each case.
 3. **Each job runs in a fresh VM clone that is deleted after it.**
    `slot-loop.sh` clones the stopped `ci-runner` template, runs exactly one job
@@ -87,9 +88,9 @@ A job reaches the Studio only if all of these let it through.
    job the one-job runner took. If no job is found for the runner at all (an
    older re-run, or a runner the job killed), that counts as unproved too. If it was not a
    `merge_group` run on a `gh-readonly-queue/spike/agent-host/` branch, and not a
-   same-repository `pull_request` whose head branch starts with `claude/`, or if
-   GitHub cannot be read, the loop writes an alert and pauses itself (the
-   `PAUSE` file) until a person looks.
+   same-repository `pull_request` whose head branch starts with `claude/` in
+   any letter case, or if GitHub cannot be read, the loop writes an alert and
+   pauses itself (the `PAUSE` file) until a person looks.
 5. **Outside contributors need approval for every workflow run.** The repo
    setting requires a maintainer's approval before any workflow run from an
    external contributor's pull request. Checked on 7 Dec 2026:
@@ -109,17 +110,20 @@ orchestrator Mac; only the one-job config goes into the VM, on stdin.
 
 ## Trust that remains
 
-A merge-queue run executes the queued pull request's own content, including its
-workflow file. Anyone who can add a pull request to the queue (write access)
-can therefore run code on the runner. That is why locks 3 and 4 exist: the code
-runs without root in a throwaway VM that cannot reach the lab. What is left is
-a kernel or hypervisor escape from inside the VM, the same class of risk as any
-VM-based CI.
+A merge-queue run, and a same-repository pull request whose head branch starts
+with `claude/`, execute that pull request's own content, including its workflow
+file. Anyone who can add a pull request to the queue, or open such a branch
+(write access), can therefore run code on the runner. That is why locks 3 and 4
+exist: the code runs without root in a throwaway VM that cannot reach the lab.
+What is left is a kernel or hypervisor escape from inside the VM, the same
+class of risk as any VM-based CI.
 
 ### Building the template
 
 1. `limactl create --name ci-runner ci-runner.yaml` and start it. The first
-   boot installs the packages, the shim and the fence.
+   boot installs the packages, the shim and the fence. Later boots install
+   `musl-tools` whenever `musl-gcc` is missing, so an existing template still
+   gets the compiler `musl-check-linux-arm64` needs.
 2. Install the runner by hand: GitHub's `actions-runner` for linux-arm64,
    unpacked in `/home/runner/slot1` and owned by `runner`, with
    `ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh` in its `.env`,
