@@ -1283,9 +1283,6 @@ fn provides_is_carrier(provides: &str) -> bool {
 
 pub(crate) fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     let bytes = bundle.entry(MANIFEST_FILE)?;
-    // `ordinary_manifest` is the reader `admit_bundle_manifest` uses. The
-    // plain `CapsuleManifest` parse refuses `requires[].cid`, so a pinned
-    // bundle would look like it had no manifest.
     ordinary_manifest(bytes).ok()
 }
 
@@ -1931,15 +1928,16 @@ pub struct AdmittedBundle {
 }
 
 pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
-    if let Err(error) = PinnedManifest::parse(bytes) {
+    let pinned = PinnedManifest::parse(bytes).map_err(|error| {
         let text = match error {
             PinnedManifestError::Unparsed(text) | PinnedManifestError::Invalid(text) => text,
             PinnedManifestError::Pin { code, requirement } => format!("{code}: {requirement}"),
         };
-        return Err(serde_json::Error::custom(text));
-    }
-    if let Ok(manifest) = serde_json::from_slice(bytes) {
-        return Ok(manifest);
+        serde_json::Error::custom(text)
+    })?;
+    // Admission carries the checked pins separately from the execution manifest.
+    if pinned.pins().is_empty() {
+        return serde_json::from_slice(bytes);
     }
     let mut unpinned: serde_json::Value = serde_json::from_slice(bytes)?;
     let requires = unpinned
@@ -1993,12 +1991,6 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         })?
         .pins()
         .to_vec();
-    // The manifest that can start is read here, from the same bytes, by the
-    // ordinary type, which refuses a pin: so the pins, which that reader
-    // has checked and `pins` now holds, are taken off first. Without a pin
-    // the bytes are read as they are. `ordinary_manifest` is that read: it
-    // refuses a bad pin before it strips one, and a manifest with no pin is
-    // parsed as written.
     let manifest = ordinary_manifest(bytes).map_err(|error| invalid(error.to_string()))?;
     let native_provider = manifest.role == CapsuleRole::Provider
         && manifest.capsule_type == CapsuleType::NativeProvider
@@ -2416,8 +2408,6 @@ pub(crate) mod tests {
     }
 
     /// The archive guard sees a Carrier whose manifest pins a dependency.
-    /// The plain `CapsuleManifest` parse refuses that pin, so this assert
-    /// fails when `manifest_bytes_are_carrier` uses it.
     #[cfg(unix)]
     #[test]
     fn a_pinned_carrier_manifest_is_still_a_carrier() {
@@ -2450,10 +2440,8 @@ pub(crate) mod tests {
             "cid": CID_A
         }]);
         let pinned = serde_json::to_vec(&manifest).unwrap();
-        assert!(
-            serde_json::from_slice::<CapsuleManifest>(&pinned).is_err(),
-            "the plain parse refuses a pin"
-        );
+        let metadata: CapsuleManifest = serde_json::from_slice(&pinned).unwrap();
+        assert_eq!(metadata.requires[0].cid.as_deref(), Some(CID_A));
         assert!(
             manifest_bytes_are_carrier(&pinned),
             "a pin must not hide a Carrier from the archive record guard"

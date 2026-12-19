@@ -5818,7 +5818,8 @@ fn carrier_manifest() -> serde_json::Value {
 }
 
 /// [`carrier_manifest`] plus one capsule pin. The plain `CapsuleManifest`
-/// parse refuses `requires[i].cid`, so a reader that uses it sees no manifest.
+/// parse keeps `requires[i].cid`. A reader that cannot verify the pin must
+/// refuse it by name.
 fn carrier_manifest_pinning(dependency: &str, cid: &str) -> serde_json::Value {
     let mut manifest = carrier_manifest();
     manifest["requires"] = serde_json::json!([{
@@ -6005,6 +6006,109 @@ async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
     admit_staged(&home, &folder, &publisher)
         .await
         .expect("a record over its own bytes is admitted");
+}
+
+fn carrier_library_manifest() -> serde_json::Value {
+    let mut manifest = carrier_manifest();
+    manifest["runtime_abi"] = "elastos.carrier-library/v1".into();
+    manifest
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_has_cid_but_cannot_stage() {
+    let publisher = key(215);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let sig = home.dir.path().join("library.sig.json");
+    let data = home.data();
+    for claim in ["elastos://carrier", "elastos://carrier/*"] {
+        let mut manifest = carrier_library_manifest();
+        manifest["provides"] = claim.into();
+        let folder = write_bundle(&home, "library", &manifest, shipped, Some(&record));
+        let cid = bundle_cid(&folder).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(&sig, signed(&cid, &publisher)).unwrap();
+
+        let refusal = stage_bundle(&home.runtime, &data, &folder, &sig)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code(), "bundle_not_a_component", "{claim}");
+        let id = cid.parse().unwrap();
+        assert!(!bundle_slot(&data, &id).exists());
+        assert!(!bundle_signature_path(&data, &id).exists());
+        assert!(!data.join(".provider-bundle.lock").exists());
+        assert!(!data.exists());
+        assert!(crate::provider_install::pending(&data).unwrap().is_empty());
+
+        // Keep the original record and signature. The signature check comes first.
+        fs::write(folder.join(ENTRYPOINT), b"carrier-binary-c").unwrap();
+        assert_ne!(bundle_cid(&folder).unwrap(), cid);
+        let refusal = stage_bundle(&home.runtime, &data, &folder, &sig)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code(), "bundle_signature_names_another_cid");
+        assert!(!data.exists());
+    }
+}
+
+#[tokio::test]
+async fn carrier_library_walk_requires_native_provider_metadata_and_carrier_claim() {
+    let home = Home::trusting(&[]).await;
+    let walk = |manifest: &serde_json::Value| {
+        let folder = write_bundle(&home, "library", manifest, b"carrier-binary-b", None);
+        bundle_cid(&folder)
+    };
+    for claim in ["elastos://carrier", "elastos://carrier/*"] {
+        let mut manifest = carrier_library_manifest();
+        manifest["provides"] = claim.into();
+        walk(&manifest).unwrap();
+    }
+
+    for (field, value) in [
+        ("provides", "elastos://example/*".into()),
+        ("provides", "elastos://carrier/other".into()),
+        ("role", "app".into()),
+        ("type", "wasm".into()),
+        ("execution", "data".into()),
+        ("execution", serde_json::Value::Null),
+        ("bus_contract", "elastos.other/v1".into()),
+    ] {
+        let mut manifest = carrier_library_manifest();
+        manifest[field] = value;
+        let refusal = walk(&manifest).unwrap_err();
+        assert_eq!(refusal.code(), "bundle_walk_manifest_invalid", "{field}");
+    }
+
+    let mut missing = carrier_library_manifest();
+    missing.as_object_mut().unwrap().remove("authority");
+    assert_eq!(
+        walk(&missing).unwrap_err().code(),
+        "bundle_walk_manifest_invalid"
+    );
+
+    // Only the ABI triggers native-provider validation for these shapes.
+    for (kind, execution) in [("data", "data".into()), ("wasm", serde_json::Value::Null)] {
+        let mut manifest = carrier_library_manifest();
+        manifest["type"] = kind.into();
+        manifest["execution"] = execution;
+        assert_eq!(
+            walk(&manifest).unwrap_err().code(),
+            "bundle_walk_manifest_invalid",
+            "{kind}"
+        );
+    }
+
+    let mut unknown = carrier_library_manifest();
+    unknown["runtime_abi"] = "elastos.carrier-library/v2".into();
+    assert_eq!(
+        walk(&unknown).unwrap_err().code(),
+        "bundle_walk_manifest_unparsed"
+    );
 }
 
 /// The hash check runs for any staged bundle that holds `record.json`, not

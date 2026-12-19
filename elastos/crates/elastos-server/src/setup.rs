@@ -45,10 +45,19 @@ mod browser_vm_image;
 #[cfg(windows)]
 #[path = "setup/browser_vm_image_windows.rs"]
 mod browser_vm_image;
+#[cfg(all(test, unix))]
+pub(crate) use browser_vm_image::fixture::install_signed_browser_vm_image_fixture;
+#[cfg(all(
+    unix,
+    feature = "browser-vm-joined-launch",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) use browser_vm_image::fixture::{
+    discard_process_admission_cache, install_signed_browser_vm_image_files,
+};
 #[cfg(all(test, windows))]
 pub(crate) use browser_vm_image::install_signed_browser_vm_image_fixture;
-#[cfg(all(test, unix))]
-pub(crate) use browser_vm_image::tests::install_signed_browser_vm_image_fixture;
 pub(crate) use browser_vm_image::BrowserVmImageInvalid;
 #[cfg(unix)]
 pub mod verified_executable;
@@ -7192,6 +7201,16 @@ pub(crate) async fn admit_browser_capsule_folder(
                 snapshot.bundle_cid = Some(bundle_cid);
             } else if !source_home_dev_mode(&data) {
                 return Err(missing_trusted_source_error());
+            } else if let Some(dir) =
+                crate::api::capsule_inventory::installed_active_capsule_dir(&data, &app)
+            {
+                // A source Home has no release records. An explicit pin is still
+                // a store dependency, the same check Home uses before a launch.
+                if crate::api::capsule_inventory::load_capsule_manifest(&dir, &app)
+                    .is_some_and(|manifest| manifest.has_pinned_requirements())
+                {
+                    verify_acquired_capsule_closure(&data, &dir)?;
+                }
             }
             if let Some(cid) = snapshot.bundle_cid.as_deref() {
                 anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");

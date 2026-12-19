@@ -672,17 +672,17 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum CapsuleSubcommand {
-    /// Build a Bus v2 capsule in place and print its component checksum
+    /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build {
         /// Capsule directory
         #[arg(default_value = ".")]
         dir: PathBuf,
 
-        /// Bundle output is unavailable. Omit this option to build in place.
+        /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
         #[arg(long)]
         out: Option<PathBuf>,
 
-        /// JSON output is unavailable. Omit this option to print the checksum and path.
+        /// Print bundle_cid, bundle_dir and component_sha256 as JSON
         #[arg(long)]
         json: bool,
     },
@@ -2808,6 +2808,15 @@ mod tests {
         use std::path::{Path, PathBuf};
 
         let parsed = |args: &[&str]| super::Cli::try_parse_from(args);
+        let help = parsed(&["elastos", "capsule", "build", "--help"])
+            .err()
+            .unwrap();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        assert!(help.contains("dist/bundle"), "{help}");
+        for field in ["bundle_cid", "bundle_dir", "component_sha256"] {
+            assert!(help.contains(field), "{help}");
+        }
         let build = [
             "elastos",
             "capsule",
@@ -2861,34 +2870,29 @@ mod tests {
 
     #[tokio::test]
     async fn capsule_build_cli_routes_directory_and_options_to_builder() {
-        use clap::Parser;
-
-        // Only the supplied directory has this manifest. Without flags the
-        // builder should reach its ABI check, without ever starting Cargo.
+        // All four forms now reach the supplied manifest before starting Cargo.
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
+        fs::write(
             dir.path().join("capsule.json"),
             r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"hello",
                 "role":"app","type":"wasm","entrypoint":"hello.component.wasm"}"#,
         )
         .unwrap();
-        for (flags, expected) in [
-            (&[][..], "manifest runtime_abi must be elastos.component/v1"),
-            (
-                &["--out", "bundle"],
-                "capsule build does not support --out yet",
-            ),
-            (&["--json"], "capsule build does not support --json yet"),
-            (
-                &["--out", "bundle", "--json"],
-                "capsule build does not support --out and --json yet",
-            ),
+        for flags in [
+            &[][..],
+            &["--out", "bundle"],
+            &["--json"],
+            &["--out", "bundle", "--json"],
         ] {
             let args = ["elastos", "capsule", "build", dir.path().to_str().unwrap()];
             let cli =
                 super::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap();
             let error = super::run_cli(cli).await.unwrap_err();
-            assert_eq!(error.to_string(), expected, "{flags:?}");
+            assert_eq!(
+                error.to_string(),
+                "manifest runtime_abi must be elastos.component/v1",
+                "{flags:?}"
+            );
         }
     }
 

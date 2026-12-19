@@ -772,8 +772,8 @@ pub(crate) fn verify_installed_archive_component(
         expected == installed,
         "archive_launch_installed_tree_mismatch"
     );
-    let manifest: elastos_common::CapsuleManifest =
-        serde_json::from_slice(&manifest_bytes).context("archive_launch_manifest_invalid")?;
+    let manifest = crate::bundle_admission::ordinary_manifest(&manifest_bytes)
+        .context("archive_launch_manifest_invalid")?;
     manifest
         .validate()
         .map_err(|err| anyhow::anyhow!("archive_launch_manifest_invalid: {err}"))?;
