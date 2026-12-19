@@ -1511,7 +1511,18 @@ async fn provision_custody_node_with_installed_provider(
     prepared.signed_checksum()?;
     #[cfg(unix)]
     let stdout = {
-        ensure_owner_only_dir(root, "custody provider state root")?;
+        // A missing root is published by the provider: it stages in the parent
+        // and renames into place. Creating the folder here would leave an empty
+        // root on disk if spawn or provision then fails, and that empty folder
+        // counts as one of the Home's roots. An existing root is still checked.
+        // Tests: failed_custody_provision_leaves_no_empty_root,
+        // provision_refuses_an_existing_unsafe_custody_root_before_spawn.
+        if !matches!(
+            std::fs::symlink_metadata(root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            validate_owner_only_directory(root, "custody provider state root")?;
+        }
         let checked = elastos_runtime::provider::CheckedExecutable::pinned(
             &binary,
             prepared.signed_checksum()?,
@@ -1817,6 +1828,31 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&compiled.stderr)
         );
         install_verified_custody_provider(data_dir, &std::fs::read(binary).unwrap())
+    }
+
+    /// CI sets `ELASTOS_TEST_CUSTODY_PROVIDER_BIN`. Local fence tests also
+    /// leave the debug helper under `target/provider-fence-tests`.
+    #[cfg(unix)]
+    fn real_custody_provider_bin() -> PathBuf {
+        if let Some(path) = std::env::var_os("ELASTOS_TEST_CUSTODY_PROVIDER_BIN") {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return path;
+            }
+        }
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for relative in [
+            "capsules/custody-provider/target/release/custody-provider",
+            "target/provider-fence-tests/debug/custody-provider",
+        ] {
+            let path = repo.join(relative);
+            if path.is_file() {
+                return path;
+            }
+        }
+        panic!(
+            "custody-provider is not built. Set ELASTOS_TEST_CUSTODY_PROVIDER_BIN or run `just prepare-providers`"
+        );
     }
 
     /// One trimmed pid, parsed as `pid_t`. A second value, a sign, or a number
@@ -2376,6 +2412,193 @@ pub(crate) mod tests {
         );
     }
 
+    /// A failed provision leaves no empty `inactive` or `pools/<hex>` folder.
+    /// Those folders count as roots on disk, so a leftover would occupy one of
+    /// the Home's eight slots with no served pool for Stop to free.
+    /// Deleting the skip of a missing root recreates the empty folder and
+    /// this row fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_custody_provision_leaves_no_empty_root() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = dir.path().join("data");
+        owner_only_dir(&data_dir);
+
+        install_provision_probe(&data_dir, "std::process::exit(61);");
+        let inactive_error = run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("failed-inactive.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            inactive_error.to_string(),
+            "custody provider state provisioning failed: the provider exited with status 61"
+        );
+        let inactive = inactive_custody_state_root(&data_dir);
+        assert!(
+            std::fs::symlink_metadata(&inactive).is_err(),
+            "failed inactive provision left {}",
+            inactive.display()
+        );
+        assert_eq!(
+            crate::protected_content_runtime::custody_provider_root_paths(&data_dir).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(!crate::custody_pool_setup::holds_custody_state(&data_dir).unwrap());
+
+        let pool = format!("pools/{}", "ab".repeat(32));
+        let pool_error = match provision_custody_node_at(
+            &data_dir,
+            &pool,
+            &test_runtime_issuer_hex(),
+            "operator-a",
+            "failure-domain-a",
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("failed pool provision succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            pool_error.to_string(),
+            "custody provider state provisioning failed: the provider exited with status 61"
+        );
+        let pool_root = crate::protected_content_runtime::custody_root_dir(&data_dir, &pool);
+        assert!(
+            std::fs::symlink_metadata(&pool_root).is_err(),
+            "failed pool provision left {}",
+            pool_root.display()
+        );
+        assert_eq!(
+            crate::protected_content_runtime::custody_provider_root_paths(&data_dir).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(!crate::custody_pool_setup::holds_custody_state(&data_dir).unwrap());
+    }
+
+    /// An existing root is still checked before the provider starts. A missing
+    /// root is left for the provider to publish. Deleting that check lets a
+    /// group-readable, symlink, or file root reach spawn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provision_refuses_an_existing_unsafe_custody_root_before_spawn() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = safe_ancestor_tempdir();
+        let data_dir = dir.path().join("data");
+        owner_only_dir(&data_dir);
+        let marker = dir.path().join("provider-started");
+        install_provision_probe(
+            &data_dir,
+            &format!("std::fs::write({marker:?}, b\"started\").unwrap();"),
+        );
+
+        let root = provisioned_custody_root(&data_dir, "inactive").unwrap();
+        owner_only_dir(&root);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let group_error = run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("group.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            group_error.to_string(),
+            "inactive custody provider configuration is missing or unsafe: custody provider state root must be owner-only"
+        );
+        assert!(!marker.exists(), "group-readable root started the provider");
+
+        std::fs::remove_dir(&root).unwrap();
+        let real = dir.path().join("real-root");
+        owner_only_dir(&real);
+        symlink(&real, &root).unwrap();
+        let symlink_error = run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("symlink.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            symlink_error.to_string(),
+            "inactive custody provider configuration is missing or unsafe: custody provider state root must be an owner-only directory"
+        );
+        assert!(!marker.exists(), "symlink root started the provider");
+
+        std::fs::remove_file(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+        let file_error = run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("file.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            file_error.to_string(),
+            "inactive custody provider configuration is missing or unsafe: custody provider state root must be an owner-only directory"
+        );
+        assert!(!marker.exists(), "file root started the provider");
+    }
+
+    /// An existing owner-only empty root still provisions: that is the shape
+    /// Runtime used to create, and a retry after a cleaned write uses it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provision_accepts_an_existing_owner_only_empty_custody_root() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = dir.path().join("data");
+        owner_only_dir(&data_dir);
+        let root = provisioned_custody_root(&data_dir, "inactive").unwrap();
+        owner_only_dir(&root);
+        install_successful_provision_probe(dir.path(), &data_dir, &test_runtime_issuer_hex(), 0x45);
+        run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("empty-root.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap();
+        assert!(root.join("trusted-runtime-issuer").is_file());
+        assert!(root.join("data").is_dir());
+    }
+
+    /// The product path provisions with the built custody-provider, not a probe.
+    /// The Runtime must succeed when the inactive root is absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_custody_provider_provision_creates_the_root_without_precreating_it() {
+        let binary = real_custody_provider_bin();
+        let dir = safe_ancestor_tempdir();
+        let data_dir = dir.path().join("data");
+        owner_only_dir(&data_dir);
+        install_verified_custody_provider(&data_dir, &std::fs::read(&binary).unwrap());
+        let inactive = inactive_custody_state_root(&data_dir);
+        assert!(
+            std::fs::symlink_metadata(&inactive).is_err(),
+            "inactive root existed before provision"
+        );
+        run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("real.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap();
+        assert!(inactive.join("trusted-runtime-issuer").is_file());
+        assert!(inactive.join("node-signing-key").is_file());
+        assert!(inactive.join("node-custody-secret").is_file());
+        assert!(inactive.join("data").is_dir());
+        assert_eq!(
+            crate::protected_content_runtime::custody_provider_root_paths(&data_dir).unwrap(),
+            vec!["inactive".to_string()]
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn provision_custody_node_rejects_oversized_output_and_kills_timed_out_provider() {
@@ -2395,8 +2618,15 @@ pub(crate) mod tests {
             oversized_error.to_string(),
             "custody provider provisioning output is invalid"
         );
+        assert!(
+            std::fs::symlink_metadata(inactive_custody_state_root(&data_dir)).is_err(),
+            "oversized provision left an empty custody root"
+        );
 
-        let pid_path = inactive_custody_state_root(&data_dir).join("timeout.pid");
+        // The inactive root is not created before spawn, so the timeout probe
+        // records its pid in the custody-provider folder the fence already grants.
+        let pid_path =
+            crate::protected_content_runtime::custody_provider_base(&data_dir).join("timeout.pid");
         #[cfg(target_os = "linux")]
         install_provision_program(&data_dir, &linux_timeout_probe(&pid_path));
         #[cfg(not(target_os = "linux"))]
@@ -2427,6 +2657,10 @@ pub(crate) mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH),
             "provider pid {pid} was not reaped"
+        );
+        assert!(
+            std::fs::symlink_metadata(inactive_custody_state_root(&data_dir)).is_err(),
+            "timed-out provision left an empty custody root"
         );
     }
 

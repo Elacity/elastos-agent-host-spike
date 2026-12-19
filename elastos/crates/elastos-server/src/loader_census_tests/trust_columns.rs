@@ -231,6 +231,18 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["super::os_entry::start_", "path_allow("].concat(),
             os_path: "",
         },
+        // Provisioning admits the custody rights, then starts with provision argv.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "spawn_custody_provision",
+            call: "confined start",
+            class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
+            trust_root: "caller-pinned-checksum",
+            verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow_args("].concat(),
+            os_path: "",
+        },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
         // runs /usr/bin/sandbox-exec. It does not check the executable bytes.
@@ -2426,10 +2438,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The test-hooks start_path_allow helper is one more caller-pinned
     // confined-start column, so length and caller-pinned-checksum rise by one
     // from that post-provision count.
-    assert_eq!(roots.get("caller-pinned-checksum"), Some(&3));
+    // spawn_custody_provision is one more caller-pinned confined start: it
+    // calls start_path_allow_args, which the start_path_allow needle misses.
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&4));
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    assert_eq!(columns.len(), 144);
+    assert_eq!(columns.len(), 145);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2437,7 +2451,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&72));
+    assert_eq!(classes.get("n/a"), Some(&73));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2475,10 +2489,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&89));
+    assert_eq!(times.get("at-every-start"), Some(&90));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&79));
+        assert_eq!(times.get("at-every-start"), Some(&80));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

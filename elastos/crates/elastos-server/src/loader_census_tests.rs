@@ -201,6 +201,16 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Custody provisioning passes provision argv through start_path_allow_args.
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "confined start",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
+            "P2-8",
+            1,
+        ),
         // C2 round 2 (6448d2257) moved Command::new(launcher) out of
         // macos_command into macos_sandbox_command. Both the single-root
         // start and the path-allow start call that function. It clears the
@@ -1311,6 +1321,9 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         for (label, needle) in [
             ("command", "Command::new("),
             ("confined start", "super::os_entry::start_path_allow("),
+            // Provisioning starts with extra argv, so it calls
+            // start_path_allow_args rather than start_path_allow.
+            ("confined start", "super::os_entry::start_path_allow_args("),
             ("content import", "prepare_capsule_from_content_provider("),
             (
                 "content import",
@@ -1526,6 +1539,21 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_path_allow_with",
             "super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "super::os_entry::admit_path_allow(\"custody-provider\", &authority)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "super::os_entry::prepare_executable(binary_path)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "super::os_entry::start_path_allow_args(",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
