@@ -5851,7 +5851,6 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             )
             .await
             .unwrap();
-        use crate::bundle_admission::tests::DECISIONS;
         if exhaust_budget {
             // The same dependency passed installation and fits the fresh budget.
             let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
@@ -5862,34 +5861,7 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
                 "{detail}"
             );
             assert!(runtime.list_capsules().await.is_empty());
-
-            // Serve admits the folder before dispatch. It must charge the same
-            // archive once and refuse the dependency before loading the WASM.
-            DECISIONS.set(0);
-            let pause = runtime.arm_live_run_await("load");
-            let serve = async {
-                let admission = runtime.admit_folder_with_signer(&dest, None).await?;
-                runtime.run_admitted_wasm_folder(&dest, &admission).await
-            };
-            let refusal = tokio::select! {
-                _ = pause.entered.notified() => panic!("serve reached load with an exhausted budget"),
-                result = serve => result.unwrap_err().to_string(),
-                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("serve timeout"),
-            };
-            assert_eq!(refusal, detail);
-            assert_eq!(DECISIONS.get(), 1);
-            assert!(runtime.list_capsules().await.is_empty());
             continue;
-        }
-        if unixfs {
-            // The leaf limit alone leaves enough bytes for the dependency.
-            DECISIONS.set(0);
-            let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
-            runtime
-                .run_admitted_wasm_folder(&dest, &admission)
-                .await
-                .unwrap();
-            assert_eq!(DECISIONS.get(), 1);
         }
         runtime
             .run_local(&dest, Vec::new())
@@ -6149,6 +6121,140 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Serve coverage for the archive budget cases. This test counts
+/// `admit_capsule` decisions, so it stays off the slice 2 red.
+#[tokio::test]
+async fn archive_serve_admits_once_and_charges_the_shared_budget() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    use crate::bundle_admission::{tests::DECISIONS, walk_folder, BUNDLE_WALK_BUDGET};
+    for (sizes, code, unixfs, exhaust_budget) in [
+        (
+            vec![174 * 262_144 + 1],
+            "bundle_walk_file_over_leaf_limit",
+            true,
+            false,
+        ),
+        (
+            vec![33 * 1024 * 1024, 33 * 1024 * 1024],
+            "bundle_walk_over_budget",
+            false,
+            true,
+        ),
+    ] {
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("large-component"),
+        )
+        .unwrap();
+        let wasm = crate::runtime::tests::quiet_component();
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
+        manifest.requires.push(elastos_common::CapsuleRequirement {
+            name: "dep".into(),
+            kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
+        });
+        let payloads: Vec<Vec<u8>> = sizes.iter().map(|size| vec![b'x'; *size]).collect();
+        let mut files = vec![(manifest.entrypoint.as_str(), wasm.as_slice())];
+        files.push(("large-a", &payloads[0]));
+        if payloads.len() > 1 {
+            files.push(("large-b", &payloads[1]));
+        }
+        let mut padding = vec![0; 300_000];
+        if unixfs {
+            use rand::SeedableRng as _;
+            rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut padding);
+            files.push(("padding.bin", &padding));
+        }
+        let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
+        let archive_cid = if unixfs {
+            assert!(archive.len() > 262_144);
+            crate::content::file_cid(&archive, cid::Version::V0, false).to_string()
+        } else {
+            catalog_head_cid(&archive).unwrap()
+        };
+        let dep = pack_manifest(
+            &closure_manifest("dep", &[]),
+            &[("payload.bin", b"dependency")],
+        );
+        let (home, admission, _) = signed_closure_with_paths(
+            &[
+                ("large-component".into(), archive.clone()),
+                ("dep".into(), dep.clone()),
+            ],
+            &[],
+            &[],
+            Some([93; 32]),
+            &[],
+            &[("large-component", &archive_cid)],
+            ClosureExtras {
+                archive_cids: &[("large-component", &archive_cid)],
+                ..ClosureExtras::default()
+            },
+        );
+        install_row(&home, &admission, "dep", &dep, true).await;
+        let row = install_row(&home, &admission, "large-component", &archive, true).await;
+        let dest = home.data.join("capsules/large-component");
+        let limit = walk_folder(&dest, BUNDLE_WALK_BUDGET).unwrap_err();
+        assert_eq!(limit.code(), code);
+        assert_eq!(row.info().cid.as_deref(), Some(archive_cid.as_str()));
+        verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
+        let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
+            std::sync::Arc::new(
+                elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                    .await
+                    .unwrap(),
+            ),
+            Vec::new(),
+            Some(std::sync::Arc::new(
+                elastos_compute::providers::ComponentProvider::new(),
+            )),
+        ));
+        runtime
+            .configure_capsule_admission(
+                &home.data,
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        if exhaust_budget {
+            let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+            let detail = error.to_string();
+            assert!(
+                detail.contains("bundle_release_bytes: dep:")
+                    && detail.contains("bundle_walk_over_budget"),
+                "{detail}"
+            );
+            assert!(runtime.list_capsules().await.is_empty());
+
+            // Serve admits the folder before dispatch. It must charge the same
+            // archive once and refuse the dependency before loading the WASM.
+            DECISIONS.set(0);
+            let pause = runtime.arm_live_run_await("load");
+            let serve = async {
+                let admission = runtime.admit_folder_with_signer(&dest, None).await?;
+                runtime.run_admitted_wasm_folder(&dest, &admission).await
+            };
+            let refusal = tokio::select! {
+                _ = pause.entered.notified() => panic!("serve reached load with an exhausted budget"),
+                result = serve => result.unwrap_err().to_string(),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("serve timeout"),
+            };
+            assert_eq!(refusal, detail);
+            assert_eq!(DECISIONS.get(), 1);
+            assert!(runtime.list_capsules().await.is_empty());
+            continue;
+        }
+        // The leaf limit alone leaves enough bytes for the dependency.
+        DECISIONS.set(0);
+        let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
+        runtime
+            .run_admitted_wasm_folder(&dest, &admission)
+            .await
+            .unwrap();
+        assert_eq!(DECISIONS.get(), 1);
+    }
 }
 
 /// An oversized signed component keeps its pin in the archive bytes. The
