@@ -2044,6 +2044,22 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     })
 }
 
+/// The CIDs this walked bundle pins, in manifest order. Publishing and
+/// installing read pins here so they do not parse `requires` again.
+pub fn pinned_provider_cids(bundle: &CheckedBundle) -> Result<Vec<String>, BundleRefusal> {
+    let invalid = BundleRefusal::ManifestInvalid;
+    let bytes = bundle
+        .entry(MANIFEST_FILE)
+        .ok_or_else(|| invalid(format!("the bundle has no {MANIFEST_FILE}")))?;
+    let pins = PinnedManifest::parse(bytes).map_err(|error| match error {
+        PinnedManifestError::Unparsed(why) | PinnedManifestError::Invalid(why) => invalid(why),
+        PinnedManifestError::Pin { code, requirement } => {
+            invalid(format!("{code}: requirement {requirement:?}"))
+        }
+    })?;
+    Ok(pins.pins().iter().map(|(_, cid)| cid.clone()).collect())
+}
+
 /// The path rules of `ResourceId::normalize` (elastos-runtime
 /// `capability/token.rs`): after the scheme, drop empty and `.` segments.
 /// The ask guard uses it to tell a spelling the Runtime's own normalizer

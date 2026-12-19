@@ -5358,10 +5358,12 @@ impl Runtime {
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
             self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
-        // program pins programs. Content pins exactly one bundle, its
-        // viewer, which must be a page. A page is reached through the
-        // content that pins it and is not started by its own CID.
-        let below_root = match (admitted.kind(), admitted.pins().len()) {
+        // program pins programs and, at its own root, an optional Provider.
+        // Content pins exactly one bundle, its viewer, which must be a page.
+        // A page is reached through the content that pins it and is not
+        // started by its own CID.
+        let root_kind = admitted.kind();
+        let below_root = match (root_kind, admitted.pins().len()) {
             (BundleKind::Program, _) => BundleKind::Program,
             (BundleKind::Content, 1) if allow_content => BundleKind::Page,
             (BundleKind::Content, pins) if allow_content => {
@@ -5405,7 +5407,7 @@ impl Runtime {
         let mut starts = (admitted.kind() == BundleKind::Program).then_some(admitted);
         // Depth, cycles and the member cap are the install's judge. This
         // start only admits each pin and holds it to the kind its place allows.
-        let mut admit_pin = |_, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
+        let mut admit_pin = |depth, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
@@ -5417,8 +5419,13 @@ impl Runtime {
                     member.manifest().name.clone(),
                 ));
             }
-            if member.kind() != expected {
-                let found = member.kind();
+            let found = member.kind();
+            let root_program_optional = !core
+                && depth == 2
+                && root_kind == BundleKind::Program
+                && expected == BundleKind::Program
+                && found == BundleKind::Provider;
+            if found != expected && !root_program_optional {
                 return Err(match core {
                     true => BundleRefusal::ViewerCoreInvalid(format!(
                         "the viewer pins {}, not a program",
@@ -5428,6 +5435,14 @@ impl Runtime {
                 });
             }
             let pins = member.take_pins();
+            if found == BundleKind::Provider {
+                if !pins.is_empty() {
+                    return Err(BundleRefusal::MemberKindRefused(
+                        "that pinned kind pins nothing".to_string(),
+                    ));
+                }
+                return Ok(Vec::new());
+            }
             let page = member.kind() == BundleKind::Page;
             if page {
                 kept_page = Some(crate::page_launch::Page {

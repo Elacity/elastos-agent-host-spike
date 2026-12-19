@@ -3914,10 +3914,10 @@ async fn content_named_by_cid_starts_its_viewers_one_program() {
 
 /// K-places. Each kind has its places and no other. Content pins exactly
 /// one bundle and that is a page; a page pins exactly one bundle and that is
-/// a program; a page is not started by its own CID; under a program only
-/// programs sit (content pinned by a program is a shape this start does not
-/// take). Content is passive, an ask included; a page asks for nothing and
-/// holds no key outside the list.
+/// a program; a page is not started by its own CID; under a program, content
+/// and a page are refused (a program may also pin an optional provider).
+/// Content is passive, an ask included; a page asks for nothing and holds no
+/// key outside the list.
 #[tokio::test]
 async fn each_kind_of_bundle_has_its_places_and_no_other() {
     let publisher = key(83);
@@ -4038,8 +4038,8 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
         );
     }
 
-    // Under a program only programs sit. Content pinned by a program is a
-    // shape this start does not take; so is a page.
+    // Under a program, content and a page are refused. A program may also
+    // pin an optional provider; that pin is covered by its own row.
     for (name, pinned, found) in [("pictures", &content, "content"), ("page", &page, "a page")] {
         let root = manifest_pinning("root", &[(name, pinned)]);
         let cid = home.staged("root", &root, &quiet, &publisher).await;
@@ -6531,7 +6531,9 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         .contains("authority"));
 }
 
-/// R-provider-inert: every pin position refuses an admitted provider by kind.
+/// R-provider-inert: a provider stays inert as a root. Content and a page
+/// still refuse a provider pin. A program may pin one; the provider is
+/// checked and not started.
 #[tokio::test]
 async fn provider_pins_stay_inert_under_program_content_and_page() {
     let publisher = key(123);
@@ -6553,16 +6555,8 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
             &publisher,
         )
         .await;
-    assert_eq!(
-        home.run(&program, None).await.unwrap_err(),
-        under(
-            "example-provider",
-            crate::bundle_admission::misplaced(
-                crate::bundle_admission::BundleKind::Provider,
-                Some(crate::bundle_admission::BundleKind::Program)
-            )
-        )
-    );
+    assert_eq!(home.run(&program, None).await.unwrap().0, "program");
+    assert!(home.calls().is_empty());
     let content = home
         .staged(
             "content",
@@ -6602,7 +6596,11 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
         if matches!(*refusal, BundleRefusal::ViewerCoreInvalid(ref why) if why.contains("a provider")))
     );
     assert!(home.calls().is_empty());
-    assert!(home.runtime.list_capsules().await.is_empty());
+    let listed = home.runtime.list_capsules().await;
+    assert!(
+        listed.iter().all(|entry| entry.name != "example-provider"),
+        "{listed:?}"
+    );
 }
 
 /// S3 staging reads only the admitted surface, and every CID keeps its own decision.
@@ -10937,4 +10935,172 @@ async fn two_process_managed_home_reads_folder_signatures_and_pins_from_the_pare
         text.contains("bundle_unsigned") || text.contains("bundle_missing"),
         "{text}"
     );
+}
+
+/// A signed Bus v2 program may pin a signed provider bundle. Starting the
+/// program does not start the provider. A program that pins content or a
+/// page is still refused by member kind.
+#[tokio::test]
+async fn program_may_pin_optional_provider_and_refuses_content_or_page() {
+    let publisher = key(163);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let provider_cid = home
+        .staged(
+            "example-provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let mut app: serde_json::Value =
+        serde_json::from_str(&v2_manifest("acme-notes", serde_json::json!([]))).unwrap();
+    app["requires"] = serde_json::json!([{
+        "name": "example-provider",
+        "kind": "capsule",
+        "cid": provider_cid
+    }]);
+    let app_cid = home
+        .staged("acme-notes", &app.to_string(), &v2_bytes, &publisher)
+        .await;
+    let app_slot = bundle_slot(&home.data(), &app_cid.parse().unwrap());
+    let walked =
+        elastos_bundle_identity::checked_bundle_within(&app_slot, BUNDLE_WALK_BUDGET).unwrap();
+    assert_eq!(
+        crate::bundle_admission::pinned_provider_cids(&walked).unwrap(),
+        vec![provider_cid.clone()]
+    );
+    let started = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &app_cid, person())
+        .await;
+    assert!(
+        started.is_ok(),
+        "a program may pin an optional provider, got {:?}",
+        started.as_ref().err()
+    );
+    let (handle, accepted) = started.unwrap();
+    assert_eq!(handle.manifest.name, "acme-notes");
+    assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    let listed = home.runtime.list_capsules().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].session_id, handle.id.as_str());
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+
+    let nested = home
+        .staged(
+            "needed",
+            &manifest("needed"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let mut pinning_provider = provider_manifest();
+    pinning_provider["name"] = serde_json::json!("pinning-provider");
+    pinning_provider["requires"] = serde_json::json!([{
+        "name": "needed",
+        "kind": "capsule",
+        "cid": nested
+    }]);
+    let pinning_cid = home
+        .staged(
+            "pinning-provider",
+            &pinning_provider.to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let mut nested_app: serde_json::Value =
+        serde_json::from_str(&v2_manifest("notes-nested", serde_json::json!([]))).unwrap();
+    nested_app["requires"] = serde_json::json!([{
+        "name": "pinning-provider",
+        "kind": "capsule",
+        "cid": pinning_cid
+    }]);
+    let nested_cid = home
+        .staged(
+            "notes-nested",
+            &nested_app.to_string(),
+            &v2_bytes,
+            &publisher,
+        )
+        .await;
+    let nested_err = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &nested_cid, person())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        nested_err.to_string(),
+        "bundle_member_kind_refused: that pinned kind pins nothing (requirement pinning-provider)"
+    );
+
+    let core = home
+        .staged(
+            "v1-core",
+            &manifest("v1-core"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let page_cid = home
+        .staged(
+            "page",
+            &page_manifest("page", &[("v1-core", &core)]).to_string(),
+            b"page bytes",
+            &publisher,
+        )
+        .await;
+    let content_cid = home
+        .staged(
+            "content",
+            &content_manifest("content", &[("page", &page_cid)]).to_string(),
+            b"content bytes",
+            &publisher,
+        )
+        .await;
+    for (name, pinned, found) in [
+        ("content", content_cid.as_str(), "content"),
+        ("page", page_cid.as_str(), "a page"),
+    ] {
+        let mut pinned_app: serde_json::Value =
+            serde_json::from_str(&v2_manifest("notes-odd", serde_json::json!([]))).unwrap();
+        pinned_app["name"] = serde_json::json!(format!("notes-{name}"));
+        pinned_app["requires"] = serde_json::json!([{
+            "name": name,
+            "kind": "capsule",
+            "cid": pinned
+        }]);
+        let cid = home
+            .staged(
+                &format!("notes-{name}"),
+                &pinned_app.to_string(),
+                &v2_bytes,
+                &publisher,
+            )
+            .await;
+        let err = home
+            .runtime
+            .start_resident_by_bundle(&home.data(), &cid, person())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "bundle_member_kind_refused: {found} is pinned where a program must be (requirement {name})"
+            )
+        );
+    }
 }
