@@ -1512,6 +1512,18 @@ async fn live_operator_holder(dir: &Path) -> anyhow::Result<Option<(PathBuf, Run
 }
 
 #[cfg(unix)]
+fn home_security_request_body(
+    action: &str,
+    passphrase: &zeroize::Zeroizing<String>,
+) -> zeroize::Zeroizing<Vec<u8>> {
+    if action == "unlock" {
+        zeroize::Zeroizing::new(passphrase.as_bytes().to_vec())
+    } else {
+        zeroize::Zeroizing::new(Vec::new())
+    }
+}
+
+#[cfg(unix)]
 async fn post_home_security(
     dir: &Path,
     holder: &HomeKeyHolder,
@@ -1539,15 +1551,12 @@ async fn post_home_security(
     let token = call_attach(&client, &base, &coords.attach_secret, "shell")
         .await
         .map_err(|_| anyhow::anyhow!("Could not attach to Home."))?;
-    let body = if action == "unlock" {
-        passphrase.as_bytes().to_vec()
-    } else {
-        Vec::new()
-    };
+    // reqwest takes the Vec; keep the passphrase copy in Zeroizing until that hand-off.
+    let mut body = home_security_request_body(action, passphrase);
     let response = client
         .post(base.join(&format!("/api/security/{action}"))?)
         .bearer_auth(token)
-        .body(body)
+        .body(std::mem::take(&mut *body))
         .send()
         .await?;
     let status = response.status();
@@ -2392,6 +2401,18 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(read_home_security_coords(&link).await.is_none());
         assert!(live_operator_holder(tmp.path()).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_unlock_request_body_stays_in_zeroizing_memory() {
+        let passphrase = zeroize::Zeroizing::new("twelve chars: with space".to_string());
+        let body = home_security_request_body("unlock", &passphrase);
+        assert_eq!(&body[..], b"twelve chars: with space");
+        let lock = home_security_request_body("lock", &passphrase);
+        assert!(lock.is_empty());
+        let status = home_security_request_body("status", &passphrase);
+        assert!(status.is_empty());
     }
 
     #[cfg(unix)]

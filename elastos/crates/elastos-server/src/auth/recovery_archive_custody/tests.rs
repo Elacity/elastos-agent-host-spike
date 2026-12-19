@@ -378,3 +378,32 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
     assert!(status.success());
     Ok(())
 }
+
+/// An unlocked first-run Home used to return the vault key without checking
+/// the envelope. A truncated ciphertext must refuse with the same structure
+/// error the passphrase path already uses.
+#[test]
+fn unlocked_first_run_refuses_a_corrupt_envelope() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let archive = load_or_create_recovery_archive_key(dir)?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert_eq!(
+        load_or_create_recovery_archive_key(dir)?[..],
+        archive[..],
+        "a valid first-run envelope must still open"
+    );
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&enc)?)?;
+    json["ciphertext"] = "YQ".into();
+    write_secret_json_atomic(&enc, &json)?;
+    let loaded = load_or_create_recovery_archive_key(dir);
+    assert!(loaded.is_err(), "a corrupt first-run envelope must refuse");
+    assert_eq!(
+        loaded.err().unwrap().to_string(),
+        "invalid wrapped key length"
+    );
+    HomeKeyVault::lock(dir);
+    Ok(())
+}

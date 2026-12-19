@@ -105,16 +105,30 @@ impl WrappedHomeKeyEnvelopeV1 {
     }
 
     fn aad(&self, did: &str) -> Result<Vec<u8>> {
-        let binding = (SCHEMA, &self.key_purpose, did, self.salt);
+        let binding = (
+            SCHEMA,
+            &self.key_purpose,
+            did,
+            self.salt,
+            &self.kek_backend,
+            &self.kdf_params,
+        );
         Ok(serde_json::to_vec(&binding)?)
     }
-    pub(crate) fn wrap(id: (&str, &str), salt: [u8; 16], kek: &Key, key: &Key) -> Result<Self> {
+    fn wrap_with(
+        id: (&str, &str),
+        salt: [u8; 16],
+        kek: &Key,
+        key: &Key,
+        kek_backend: &str,
+        kdf_params: &str,
+    ) -> Result<Self> {
         let (purpose, did) = id;
         let mut e = Self {
             schema: SCHEMA.into(),
             key_purpose: purpose.into(),
-            kek_backend: "passphrase".into(),
-            kdf_params: Some(KDF.into()),
+            kek_backend: kek_backend.into(),
+            kdf_params: Some(kdf_params.into()),
             salt,
             nonce: rand::random(),
             ciphertext: String::new(),
@@ -123,6 +137,9 @@ impl WrappedHomeKeyEnvelopeV1 {
         e.ciphertext = encrypt(&kek[..], &e.nonce, &key[..], &e.aad(did)?)?;
         Ok(e)
     }
+    pub(crate) fn wrap(id: (&str, &str), salt: [u8; 16], kek: &Key, key: &Key) -> Result<Self> {
+        Self::wrap_with(id, salt, kek, key, "passphrase", KDF)
+    }
 
     pub(crate) fn wrap_first_run(
         id: (&str, &str),
@@ -130,10 +147,7 @@ impl WrappedHomeKeyEnvelopeV1 {
         kek: &Key,
         key: &Key,
     ) -> Result<Self> {
-        let mut envelope = Self::wrap(id, salt, kek, key)?;
-        envelope.kek_backend = FIRST_RUN_BACKEND.into();
-        envelope.kdf_params = Some(FIRST_RUN_KDF.into());
-        Ok(envelope)
+        Self::wrap_with(id, salt, kek, key, FIRST_RUN_BACKEND, FIRST_RUN_KDF)
     }
 
     /// Return the decoded ciphertext so opening the key uses exactly the
@@ -486,5 +500,42 @@ fn unlock_runs_deferred_startup_left_queued_by_first_run() -> Result<()> {
     );
     assert!(!deferred_startup_is_queued(&dir));
     HomeKeyVault::lock(&dir);
+    Ok(())
+}
+
+/// First-run wrap used to encrypt before rewriting `kek_backend`. Binding
+/// those fields in AAD makes a rewritten header fail to open.
+#[cfg(test)]
+#[test]
+fn first_run_envelope_aad_binds_kek_backend_and_kdf_params() -> Result<()> {
+    let key = Key::new([7; 32]);
+    let kek = Key::new([9; 32]);
+    let did = "did:example:home";
+    let envelope =
+        WrappedHomeKeyEnvelopeV1::wrap_first_run(("recovery-archive", did), [5; 16], &kek, &key)?;
+    assert!(envelope.open(did, &kek)? == key);
+    assert_eq!(envelope.kek_backend, FIRST_RUN_BACKEND);
+    assert_eq!(envelope.kdf_params.as_deref(), Some(FIRST_RUN_KDF));
+
+    let mut backend =
+        WrappedHomeKeyEnvelopeV1::wrap_first_run(("recovery-archive", did), [5; 16], &kek, &key)?;
+    backend.kek_backend = "passphrase".into();
+    backend.kdf_params = Some(KDF.into());
+    assert_eq!(
+        backend.open(did, &kek).err().unwrap().to_string(),
+        "wrong Home passphrase or corrupted wrapped key"
+    );
+
+    let mut kdf =
+        WrappedHomeKeyEnvelopeV1::wrap_first_run(("recovery-archive", did), [5; 16], &kek, &key)?;
+    kdf.kdf_params = Some(KDF.into());
+    assert_eq!(
+        kdf.open(did, &kek).err().unwrap().to_string(),
+        "wrong Home passphrase or corrupted wrapped key"
+    );
+
+    let passphrase =
+        WrappedHomeKeyEnvelopeV1::wrap(("recovery-archive", did), [5; 16], &kek, &key)?;
+    assert!(passphrase.open(did, &kek)? == key);
     Ok(())
 }

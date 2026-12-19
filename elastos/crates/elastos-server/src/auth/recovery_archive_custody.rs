@@ -54,6 +54,7 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     if wrapped {
         match Envelope::read(&enc, PURPOSE) {
             Ok(envelope) if envelope.is_first_run() => {
+                envelope.validate_structure()?;
                 drop(guard);
                 if let Ok(key) = HomeKeyVault::archive_key(dir) {
                     return Ok(key);
