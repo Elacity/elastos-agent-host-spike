@@ -595,7 +595,13 @@ function relativePathParts(raw, field, label, { trim = false } = {}) {
     !isAbsolute(value) && !win32.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.includes("\0"),
     `${label}: standard app bundle ${field} must be a relative path`,
   );
-  let parts = value.split(/[\\/]/);
+  // Linux and macOS treat '\' as a literal filename character. Refuse it so
+  // this gate measures the declared file, matching the Rust builder.
+  assert(
+    !value.includes("\\"),
+    `${label}: standard app bundle ${field} must not contain a backslash`,
+  );
+  let parts = value.split("/");
   // Accept the same safe relative forms the base and Rust builder already open:
   // a trailing slash and '.' segments stay inside the capsule. Empty middle
   // segments and '..' still refuse.

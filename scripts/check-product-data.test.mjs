@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -736,34 +736,154 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
   }
 });
 
-test("product data production checks require built standard app components after a build", () => {
-  const sourceGate = readFileSync(resolve(root, "scripts/test-source-gate.sh"), "utf8");
-  const setup = readFileSync(resolve(root, "scripts/setup-source-home.sh"), "utf8");
-  const prepare = readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8");
-  const frontdoor = readFileSync(resolve(root, "scripts/home-frontdoor-smoke.sh"), "utf8");
-  const carrier = readFileSync(resolve(root, "scripts/local-carrier-setup-smoke.sh"), "utf8");
-  const required = [
-    ["scripts/test-source-gate.sh", sourceGate, "check-product-data.mjs", "--require-built-components"],
-    ["scripts/home-frontdoor-smoke.sh", frontdoor, "check-product-data.mjs", "--require-built-components"],
-    ["scripts/setup-source-home.sh", setup, "standard_app_bundle_budget.py", "measure built standard app bundles"],
-    ["scripts/prepare-release-platform.sh", prepare, "standard_app_bundle_budget.py", "capsules/documents"],
-    ["scripts/local-carrier-setup-smoke.sh", carrier, "standard_app_bundle_budget.py", "capsules/documents"],
-  ];
-  for (const [label, source, script, needle] of required) {
-    assert.equal(source.includes(script), true, `${label} must invoke ${script}`);
-    assert.equal(source.includes(needle), true, `${label} must invoke ${needle}`);
+test("product data refuses a backslash in declared standard app bundle paths", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const wasm = resolve(capsuleDir, "documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (!existsSync(wasm)) writeFileSync(wasm, Buffer.alloc(16));
+    const original = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const runCheck = (...args) => spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), ...args, fixture],
+      { encoding: "utf8" },
+    );
+
+    // Ordinary declared paths still pass, including spaces already accepted on icon.
+    let result = runCheck("--require-built-components");
+    assert.equal(result.status, 0, result.stderr);
+
+    for (const [field, value] of [
+      ["icon", "icons\\"],
+      ["icon", "icons\\."],
+      ["icon", ".\\icons"],
+      ["icon", "icons\\..\\icons"],
+      ["entrypoint", ".\\documents.component.wasm"],
+      ["entrypoint", "nested\\documents.component.wasm"],
+    ]) {
+      const manifest = { ...original, icon: "icons", entrypoint: "documents.component.wasm" };
+      manifest[field] = value;
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      for (const args of [[], ["--require-built-components"]]) {
+        result = runCheck(...args);
+        assert.notEqual(result.status, 0, `${field}=${JSON.stringify(value)} must fail`);
+        assert.match(
+          result.stderr,
+          new RegExp(`standard app bundle ${field} must not contain a backslash`),
+          `${field}=${JSON.stringify(value)}: ${result.stderr}`,
+        );
+      }
+    }
+
+    writeFileSync(manifestPath, JSON.stringify(original, null, 2));
+    result = runCheck("--require-built-components");
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
   }
-  // Self-test: every search word fires when the production invocation is absent.
-  const stripped = sourceGate.replaceAll("--require-built-components", "--without-built-components");
-  assert.equal(stripped.includes("--require-built-components"), false);
-  assert.equal("node scripts/check-product-data.mjs\n".includes("--require-built-components"), false);
-  const frontdoorWithout = frontdoor.replaceAll("--require-built-components", "--without-built-components");
-  assert.equal(frontdoorWithout.includes("--require-built-components"), false);
-  assert.equal(frontdoor.includes("check-product-data.mjs"), true);
-  for (const source of [setup, prepare, carrier]) {
-    const without = source.replaceAll("standard_app_bundle_budget.py", "standard_app_bundle_budget.missing");
-    assert.equal(without.includes("standard_app_bundle_budget.py"), false);
-    assert.equal(source.includes("check-product-data.mjs"), false);
+});
+
+function extractProductionBlock(source, startNeedle, endNeedle, label) {
+  const start = source.indexOf(startNeedle);
+  const end = source.indexOf(endNeedle, start + startNeedle.length);
+  assert.ok(start >= 0 && end > start, `${label} is missing its production measurement block`);
+  return source.slice(start, end);
+}
+
+function copyProductionGateScripts(fixture) {
+  for (const path of [
+    "scripts/check-product-data.mjs",
+    "scripts/standard_app_bundle_budget.py",
+  ]) {
+    mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
+    copyFileSync(resolve(root, path), resolve(fixture, path));
+  }
+}
+
+test("product data production checks require built standard app components after a build", () => {
+  const fixture = realpathSync(dataFixture());
+  try {
+    copyProductionGateScripts(fixture);
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const wasm = resolve(capsuleDir, "documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    writeFileSync(wasm, Buffer.alloc(16));
+
+    const sourceGate = extractProductionBlock(
+      readFileSync(resolve(root, "scripts/test-source-gate.sh"), "utf8"),
+      "product_json=\"$(node scripts/check-product-data.mjs)\"",
+      "node scripts/run-node-tests.mjs scripts/check-product-data.test.mjs",
+      "scripts/test-source-gate.sh",
+    );
+    const setup = extractProductionBlock(
+      readFileSync(resolve(root, "scripts/setup-source-home.sh"), "utf8"),
+      "if [[ -f \"${ROOT}/scripts/standard_app_bundle_budget.py\" ]]; then",
+      "prepare_media_provider_prerequisite",
+      "scripts/setup-source-home.sh",
+    );
+    const prepare = extractProductionBlock(
+      readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8"),
+      "if [[ -f \"$SOURCE_ROOT/scripts/standard_app_bundle_budget.py\" ]]; then",
+      "PROVIDER_METADATA=$(build_platform_independent_provider_capsule_metadata_assets)",
+      "scripts/prepare-release-platform.sh",
+    );
+    const carrier = extractProductionBlock(
+      readFileSync(resolve(root, "scripts/local-carrier-setup-smoke.sh"), "utf8"),
+      "python3 -I \"${REPO_ROOT}/scripts/standard_app_bundle_budget.py\" \"${REPO_ROOT}/capsules/documents\" \"${REPO_ROOT}\"",
+      "for capsule in \\",
+      "scripts/local-carrier-setup-smoke.sh",
+    );
+    const frontdoor = extractProductionBlock(
+      readFileSync(resolve(root, "scripts/home-frontdoor-smoke.sh"), "utf8"),
+      "node \"${ROOT}/scripts/check-product-data.mjs\" --require-built-components",
+      "echo \"[home-frontdoor] verify first-party runtime projection entrypoints\"",
+      "scripts/home-frontdoor-smoke.sh",
+    );
+
+    const run = (script, extraEnv = {}) => spawnSync(
+      "/bin/bash",
+      ["-c", `set -euo pipefail\n${script}`],
+      { encoding: "utf8", cwd: fixture, env: { ...process.env, ...extraEnv } },
+    );
+
+    const built = [
+      ["source-gate", sourceGate, {}],
+      ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }],
+      ["prepare-release-platform", prepare, { SOURCE_ROOT: fixture }],
+      ["local-carrier-setup-smoke", carrier, { REPO_ROOT: fixture }],
+      ["home-frontdoor-smoke", frontdoor, { ROOT: fixture }],
+    ];
+    for (const [label, script, env] of built) {
+      const result = run(script, env);
+      assert.equal(result.status, 0, `${label} must accept a built in-budget component: ${result.stderr}`);
+    }
+
+    writeFileSync(wasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+    for (const [label, script, env] of built) {
+      const result = run(script, env);
+      assert.notEqual(result.status, 0, `${label} must refuse an oversized component`);
+      assert.match(result.stderr, /2 MiB/, `${label}: ${result.stderr}`);
+    }
+
+    unlinkSync(wasm);
+    for (const [label, script, env] of [
+      ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }],
+      ["prepare-release-platform", prepare, { SOURCE_ROOT: fixture }],
+      ["local-carrier-setup-smoke", carrier, { REPO_ROOT: fixture }],
+      ["home-frontdoor-smoke", frontdoor, { ROOT: fixture }],
+    ]) {
+      const result = run(script, env);
+      assert.notEqual(result.status, 0, `${label} must refuse a missing built component`);
+      assert.match(
+        result.stderr,
+        /missing standard app bundle file/,
+        `${label}: ${result.stderr}`,
+      );
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
 

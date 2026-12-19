@@ -293,6 +293,35 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 budget.check_capsule(self.capsule, self.root)
 
+    def test_refuses_backslash_in_declared_bundle_paths(self) -> None:
+        entry = self.capsule / "documents.component.wasm"
+        entry.write_bytes(b"ok")
+        manifest_path = self.capsule / "capsule.json"
+        original = json.loads(manifest_path.read_text(encoding="utf-8"))
+        budget.check_capsule(self.capsule, self.root, entry)
+
+        for field, value in (
+            ("icon", "icons\\"),
+            ("icon", "icons\\."),
+            ("icon", ".\\icons"),
+            ("icon", "icons\\..\\icons"),
+            ("entrypoint", ".\\documents.component.wasm"),
+            ("entrypoint", "nested\\documents.component.wasm"),
+        ):
+            mutated = dict(original)
+            mutated[field] = value
+            manifest_path.write_text(json.dumps(mutated), encoding="utf-8")
+            with self.assertRaises(SystemExit) as raised:
+                budget.check_capsule(self.capsule, self.root)
+            self.assertIn(
+                f"standard app bundle {field} must not contain a backslash",
+                str(raised.exception),
+                f"{field}={value!r}",
+            )
+
+        manifest_path.write_text(json.dumps(original), encoding="utf-8")
+        budget.check_capsule(self.capsule, self.root, entry)
+
     def test_cli_3arg_confines_to_capsule_dir_and_4arg_confines_to_out_dir(self) -> None:
         script = str(ROOT / "scripts" / "standard_app_bundle_budget.py")
         outside = self.root / "outside.wasm"

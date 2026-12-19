@@ -223,7 +223,13 @@ def safe_relative_parts(
         or (len(value) >= 2 and value[1] == ":" and value[0].isalpha())
     ):
         raise SystemExit(f"{label}: standard app bundle {field_name} must be a relative path")
-    parts = value.replace("\\", "/").split("/")
+    # Linux and macOS treat '\' as a literal filename character. Refuse it so
+    # this gate measures the declared file, matching the Rust builder.
+    if "\\" in value:
+        raise SystemExit(
+            f"{label}: standard app bundle {field_name} must not contain a backslash"
+        )
+    parts = value.split("/")
     # Accept the same safe relative forms the base and Rust builder already open:
     # a trailing slash and '.' segments stay inside the capsule. Empty middle
     # segments and '..' still refuse.
