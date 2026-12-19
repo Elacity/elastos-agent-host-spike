@@ -367,6 +367,17 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/api/viewer_gateway.rs",
+            function: "admit_bound_content_capsule",
+            call: "browser capsule admission",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature or explicit source Home dev mode",
+            verified_when: "at-every-read",
+            evidence: "admit_browser_capsule_folder(data_dir, &capsule)".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/build_cmd.rs",
             function: "cargo",
             call: "command",
@@ -2447,15 +2458,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     // it as other / release-signature / at-every-start. Windows records other /
     // none and the update-runtime unsupported text, so it also joins to_gate.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 147);
+    // Viewer storage admits a bound content capsule with the same closure
+    // as viewer content, before the bytes are read or written.
+    assert_eq!(columns.len(), 148);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
-        Some(&2)
+        Some(&3)
     );
-    assert_eq!(times.get("at-every-read"), Some(&2));
+    assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&73));
+    assert_eq!(classes.get("n/a"), Some(&74));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&39));
     assert_eq!(classes.get("own-binary"), Some(&5));
