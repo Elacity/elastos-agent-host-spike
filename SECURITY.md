@@ -270,16 +270,6 @@ capsule capability token. Runtime owns admission for this trusted provider
 class. Manifests and audit output must show this boundary. The envelope does
 not grant capsule authority.
 
-### I/O bridge line reads are not bounded while reading
-
-**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
-**Status:** Open
-
-The I/O bridge rejects complete lines above 1 MiB, but its line readers
-allocate before that check. Size checks after reading do not bound memory use
-or an incomplete frame's lifetime. Add bounds while reading, with oversized
-and slow-frame tests.
-
 ### Whole-object Carrier fetch replies are held in memory
 
 **Files:** `elastos/crates/elastos-server/src/carrier.rs`
@@ -319,8 +309,17 @@ These findings are resolved in source but remain listed as security history beca
 **Status:** Fixed (2026-03-28)
 
 The I/O bridge rejects complete request lines above 1 MiB before parsing. The
-old `carrier_bridge.rs` has been removed. This resolved parse-size check does
-not close the read-time framing gap above.
+old `carrier_bridge.rs` has been removed.
+
+### I/O bridge line reads are bounded while reading
+
+**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`, `elastos/crates/elastos-server/src/carrier_service.rs`
+**Status:** Fixed
+
+The I/O bridge and the host-process carrier service stop a line once it
+passes 1 MiB, without buffering the rest of the stream. An incomplete
+carrier reply times out after 15 seconds, and Runtime then kills and reaps
+that child. An incomplete async I/O-bridge frame times out after 15 seconds.
 
 ### Carrier and operator peer reads
 

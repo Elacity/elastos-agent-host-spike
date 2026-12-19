@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::setup::verified_executable::VerifiedExecutable;
 use elastos_runtime::provider::{
@@ -19,9 +19,117 @@ use elastos_runtime::provider::{
     ResourceResponse,
 };
 
+/// Wire line cap, including the trailing newline.
+const MAX_CARRIER_SERVICE_LINE_BYTES: usize = 1_048_576;
+
 struct ChildIo {
     reader: BufReader<std::process::ChildStdout>,
     writer: std::process::ChildStdin,
+}
+
+fn read_bounded_line_from<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    deadline: Instant,
+    mut before_fill: impl FnMut(&R, Instant) -> Result<(), ProviderError>,
+) -> Result<(), ProviderError> {
+    line.clear();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ChildIo::timed_out());
+        }
+        before_fill(reader, deadline)?;
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let msg = format!("service response read failed: {e}");
+                return Err(ProviderError::Provider(msg));
+            }
+        };
+        if buf.is_empty() {
+            let reason = if line.is_empty() {
+                "service closed stdout"
+            } else {
+                "service response ended before newline"
+            };
+            return Err(ProviderError::Provider(reason.into()));
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(buf.len(), |i| i + 1);
+        if line.len().saturating_add(take) > MAX_CARRIER_SERVICE_LINE_BYTES {
+            return Err(ProviderError::Provider(
+                "service response too large (max 1 MiB)".into(),
+            ));
+        }
+        let need = line.len() + take;
+        if need > line.capacity() {
+            let cap = need.next_power_of_two().min(MAX_CARRIER_SERVICE_LINE_BYTES);
+            line.reserve_exact(cap.saturating_sub(line.len()));
+        }
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(());
+        }
+    }
+}
+
+impl ChildIo {
+    fn read_response_line(
+        &mut self,
+        line: &mut Vec<u8>,
+        deadline: Instant,
+    ) -> Result<(), ProviderError> {
+        read_bounded_line_from(&mut self.reader, line, deadline, |reader, deadline| {
+            #[cfg(unix)]
+            if reader.buffer().is_empty() {
+                Self::wait_readable(reader.get_ref(), deadline)?;
+            }
+            #[cfg(not(unix))]
+            let _ = (reader, deadline);
+            Ok(())
+        })
+    }
+
+    fn timed_out() -> ProviderError {
+        ProviderError::Provider("timed out waiting for carrier service response".into())
+    }
+
+    #[cfg(unix)]
+    fn wait_readable(
+        stdout: &std::process::ChildStdout,
+        deadline: Instant,
+    ) -> Result<(), ProviderError> {
+        use std::os::fd::AsRawFd;
+        let fd = stdout.as_raw_fd();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Self::timed_out());
+            }
+            let timeout_ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+            let mut poll_fd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ProviderError::Provider(format!(
+                    "service stdout poll failed: {error}"
+                )));
+            }
+            if ready == 0 {
+                return Err(Self::timed_out());
+            }
+            return Ok(());
+        }
+    }
 }
 
 const CARRIER_SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -85,6 +193,11 @@ impl CarrierServiceBridge {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         for (k, v) in &self.env_vars {
             cmd.env(k, v);
         }
@@ -136,7 +249,7 @@ impl CarrierServiceBridge {
                 "config": self.init_config.clone()
             });
             let init_resp = Self::send_line_and_read_json(io, &init_req).map_err(|e| {
-                *guard = None;
+                self.abandon(&mut guard);
                 ProviderError::Provider(format!("carrier service init failed: {e}"))
             })?;
             let init_ok = init_resp
@@ -145,9 +258,9 @@ impl CarrierServiceBridge {
                 .map(|s| s == "ok")
                 .unwrap_or(false);
             if !init_ok {
-                *guard = None;
+                self.abandon(&mut guard);
                 return Err(ProviderError::Provider(format!(
-                    "carrier service init rejected: {}",
+                    "service init rejected: {}",
                     init_resp
                 )));
             }
@@ -164,7 +277,7 @@ impl CarrierServiceBridge {
         match Self::send_line_and_read_json(io, request) {
             Ok(v) => Ok(v),
             Err(e) => {
-                *guard = None;
+                self.abandon(&mut guard);
                 Err(e)
             }
         }
@@ -186,31 +299,16 @@ impl CarrierServiceBridge {
             .flush()
             .map_err(|e| ProviderError::Provider(format!("flush failed: {e}")))?;
 
-        // Read response lines, skip non-JSON.
-        let mut line = String::new();
-        let deadline = std::time::Instant::now() + CARRIER_SERVICE_READ_TIMEOUT;
+        // One CARRIER_SERVICE_READ_TIMEOUT covers every skipped noise line.
+        // send_raw_blocking holds `io` for the exchange, then `abandon` takes `child`.
+        let mut line = Vec::new();
+        let deadline = Instant::now() + CARRIER_SERVICE_READ_TIMEOUT;
         for _ in 0..256 {
-            if std::time::Instant::now() > deadline {
-                return Err(ProviderError::Provider(
-                    "timed out waiting for carrier service response".into(),
-                ));
-            }
-            line.clear();
-            let n = io
-                .reader
-                .read_line(&mut line)
-                .map_err(|e| ProviderError::Provider(format!("read failed: {e}")))?;
-            if n == 0 {
-                return Err(ProviderError::Provider(
-                    "carrier service closed stdout".into(),
-                ));
-            }
-            if line.len() > 1_048_576 {
-                return Err(ProviderError::Provider(
-                    "carrier service response too large (max 1MB)".into(),
-                ));
-            }
-            let trimmed = line.trim();
+            io.read_response_line(&mut line, deadline)?;
+            let text = std::str::from_utf8(&line).map_err(|_| {
+                ProviderError::Provider("service response contains invalid UTF-8".into())
+            })?;
+            let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -222,14 +320,38 @@ impl CarrierServiceBridge {
             "did not receive JSON response from carrier service".into(),
         ))
     }
+
+    fn abandon(&self, guard: &mut Option<ChildIo>) {
+        *guard = None;
+        self.reap_child();
+    }
+
+    fn reap_child(&self) {
+        if let Ok(mut child_guard) = self.child.lock() {
+            if let Some((mut child, _prepared)) = child_guard.take() {
+                Self::kill_and_wait(&mut child);
+            }
+        }
+    }
+
+    fn kill_and_wait(child: &mut Child) {
+        #[cfg(unix)]
+        {
+            let pid = child.id() as i32;
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 impl Drop for CarrierServiceBridge {
     fn drop(&mut self) {
         if let Ok(mut child_guard) = self.child.lock() {
             if let Some((child, _prepared)) = child_guard.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
+                Self::kill_and_wait(child);
             }
         }
     }
@@ -470,6 +592,182 @@ printf '%s\n' '{"status":"ok"}'
             vec![("REQUESTS".into(), requests.display().to_string())],
             serde_json::json!({}),
         )
+    }
+
+    async fn check_frame_refusal(script: &[u8], expected: &str) {
+        let (_root, data) = home();
+        let binary = install_signed(&data, script);
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        let start = std::time::Instant::now();
+        let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < super::CARRIER_SERVICE_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "read took {elapsed:?}"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(service.bridge.io.lock().unwrap().is_none());
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A live child returns 0 and a zombie returns its PID. Only a reaped child is gone.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_stops_oversized_init_before_eof() {
+        check_frame_refusal(
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '%1048577s' ''
+exec sleep 21
+"#,
+            "too large",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn frame_limit_times_out_during_partial_reply() {
+        check_frame_refusal(
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf 'ready\n{"status":"ok"}\n'
+read -r request
+printf '{"status":"ok"}'
+exec sleep 21
+"#,
+            "timed out",
+        )
+        .await;
+    }
+
+    #[test]
+    fn frame_limit_retries_interrupted_fill_buf() {
+        struct InterruptedOnce {
+            interrupted: bool,
+            payload: &'static [u8],
+            offset: usize,
+        }
+        impl std::io::Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let remaining = &self.payload[self.offset..];
+                let take = remaining.len().min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                self.offset += take;
+                Ok(take)
+            }
+        }
+
+        let mut r = std::io::BufReader::new(InterruptedOnce {
+            interrupted: false,
+            payload: b"{\"status\":\"ok\"}\n",
+            offset: 0,
+        });
+        let mut line = Vec::new();
+        let deadline = std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT;
+        let res = super::read_bounded_line_from(&mut r, &mut line, deadline, |_, _| Ok(()));
+        res.unwrap();
+        assert_eq!(line, b"{\"status\":\"ok\"}\n");
+    }
+
+    #[test]
+    fn frame_limit_retains_at_most_one_mib() {
+        let (_root, data) = home();
+        let binary = install_signed(&data, b"#!/bin/sh\nprintf '%2097152s' ''\n");
+        let service = provider(&data, &binary, &data.join("requests"));
+        let mut io = service.bridge.spawn().unwrap();
+        let mut line = Vec::new();
+        let result = io.read_response_line(
+            &mut line,
+            std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT,
+        );
+        assert!(line.len() <= 1_048_576, "retained {} bytes", line.len());
+        assert!(line.capacity() <= 1_048_576);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "provider error: service response too large (max 1 MiB)"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_reaps_rejected_init_and_truncated_reply() {
+        check_frame_refusal(
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '{"status":"error"}\n'
+"#,
+            r#"service init rejected: {"status":"error"}"#,
+        )
+        .await;
+        check_frame_refusal(
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '{"status":"ok"}\n'
+read -r request
+printf '{"status":"ok"}'
+"#,
+            "service response ended before newline",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn frame_limit_accepts_full_wire_line_after_buffered_noise() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            r#"#!/bin/sh
+read -r init
+printf 'ready\n{"status":"ok"}\n'
+read -r request
+printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
+"#
+            .as_bytes(),
+        );
+        let service = provider(&data, &binary, &data.join("requests"));
+        let reply = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["data"]["name"], "A B: 🌏");
+    }
+
+    #[tokio::test]
+    async fn frame_limit_reaps_invalid_utf8_and_oversized_reply() {
+        for (reply, error) in [
+            (
+                "printf '\\377\\n'",
+                "service response contains invalid UTF-8",
+            ),
+            (
+                "printf '%1048576s\\n' ''",
+                "service response too large (max 1 MiB)",
+            ),
+            ("exit 0", "service closed stdout"),
+        ] {
+            let script = format!("#!/bin/sh\necho $$ > \"$REQUESTS\"\nread -r init\necho '{{\"status\":\"ok\"}}'\nread -r request\n{reply}\n");
+            check_frame_refusal(script.as_bytes(), error).await;
+        }
     }
 
     #[tokio::test]
