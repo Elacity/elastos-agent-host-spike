@@ -838,10 +838,9 @@ async fn dispatch_capsule_launch_affordance(
                 (status, code, format!("{err:#}"))
             })?;
     }
-    check_content_launch(&target_summary)?;
-    let launch = launch_runtime_backed_home_target(
+    let launch = launch_runtime_backed_home_target_for_summary(
         &state.data_dir,
-        target_summary.target.as_str(),
+        &target_summary,
         context,
         None,
     )

@@ -56,21 +56,6 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
     )
 }
 
-// A component viewer needs a content launch before Home can issue its token.
-pub(super) fn check_content_launch(
-    target: &HomeTargetSummary,
-) -> Result<(), (StatusCode, &'static str, String)> {
-    if target.role == CapsuleRole::Content && target.attach_kind == "component" {
-        let viewer = target.viewer.as_deref().unwrap_or("the viewer");
-        return Err((
-            StatusCode::CONFLICT,
-            "component_content_launch_refused",
-            format!("Home refuses this item until {viewer} can open it"),
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn home_launch(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -183,12 +168,6 @@ pub(super) async fn home_launch(
             .await
             .map_err(home_target_package_error)?;
     }
-    check_content_launch(&target_summary).map_err(|(status, code, error)| {
-        (
-            status,
-            Json(serde_json::json!({ "code": code, "error": error })),
-        )
-    })?;
 
     // Launch is the authenticated mutation boundary for state that used to
     // be changed by the target's first summary GET. Existing-only Profile
@@ -245,11 +224,19 @@ pub(super) async fn home_launch(
     let launch = if local_frame {
         // Runtime checks the walked component's signature, requirements and
         // install CID. Its refusal is a failed launch with an empty route.
-        launch_runtime_home_target(&state.data_dir, target, &context, document.as_ref(), true).await
-    } else {
-        launch_runtime_backed_home_target(
+        launch_runtime_home_target(
             &state.data_dir,
-            target_summary.target.as_str(),
+            target,
+            target,
+            &context,
+            document.as_ref(),
+            true,
+        )
+        .await
+    } else {
+        launch_runtime_backed_home_target_for_summary(
+            &state.data_dir,
+            &target_summary,
             &context,
             document.as_ref(),
         )
@@ -664,6 +651,49 @@ pub(super) fn runtime_owns_local_frame(
             .is_some_and(|local| local.0 == target.target)
 }
 
+/// Launch the executable capsule for a Home target. Content bound to a Bus v2
+/// component viewer starts that viewer with the content capsule as its
+/// selected resource after admitting both packages; web-projection content
+/// keeps its data target so no compute starts for it.
+pub(super) async fn launch_runtime_backed_home_target_for_summary(
+    data_dir: &FsPath,
+    target: &HomeTargetSummary,
+    context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
+    if target.role == CapsuleRole::Content && target.attach_kind == "component" {
+        let Some(viewer) = target.viewer.as_deref() else {
+            return Ok(Some(GatewayRuntimeLaunchOutcome {
+                status: "failed".to_string(),
+                capsule_id: None,
+                detail: Some(format!("content target {} has no viewer", target.target)),
+            }));
+        };
+        for package in [target.target.as_str(), viewer] {
+            if let Err(err) = ensure_home_target_package(data_dir, package, false).await {
+                if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+                    return Err(err);
+                }
+                return Ok(Some(GatewayRuntimeLaunchOutcome {
+                    status: "failed".to_string(),
+                    capsule_id: None,
+                    detail: Some(format!("{err:#}")),
+                }));
+            }
+        }
+        return Ok(launch_runtime_home_target(
+            data_dir,
+            viewer,
+            target.target.as_str(),
+            context,
+            document_uri,
+            false,
+        )
+        .await);
+    }
+    launch_runtime_backed_home_target(data_dir, &target.target, context, document_uri).await
+}
+
 pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
@@ -680,12 +710,13 @@ pub(super) async fn launch_runtime_backed_home_target(
             detail: Some(format!("{err:#}")),
         }));
     }
-    Ok(launch_runtime_home_target(data_dir, target, context, document_uri, false).await)
+    Ok(launch_runtime_home_target(data_dir, target, target, context, document_uri, false).await)
 }
 
 async fn launch_runtime_home_target(
     data_dir: &FsPath,
     target: &str,
+    selected_resource: &str,
     context: &HomeLaunchTokenContext,
     document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
     local_frame: bool,
@@ -753,8 +784,8 @@ async fn launch_runtime_home_target(
         });
     }
 
-    Some(
-        match launch_runtime_capsule(
+    let outcome = if selected_resource == manifest.name {
+        launch_runtime_capsule(
             data_dir,
             &runtime_capsule_dir,
             &manifest.name,
@@ -763,15 +794,26 @@ async fn launch_runtime_home_target(
             |request| send_runtime_capsule_launch(data_dir, request),
         )
         .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => GatewayRuntimeLaunchOutcome {
-                status: "failed".to_string(),
-                capsule_id: None,
-                detail: Some(err.to_string()),
-            },
+    } else {
+        launch_runtime_capsule_for_resource(
+            data_dir,
+            &runtime_capsule_dir,
+            &manifest.name,
+            selected_resource,
+            context,
+            document_uri.filter(|_| target == "documents"),
+            |request| send_runtime_capsule_launch(data_dir, request),
+        )
+        .await
+    };
+    Some(match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => GatewayRuntimeLaunchOutcome {
+            status: "failed".to_string(),
+            capsule_id: None,
+            detail: Some(err.to_string()),
         },
-    )
+    })
 }
 
 fn materialize_source_wasm_capsule_for_runtime(
@@ -810,6 +852,31 @@ where
     F: FnOnce(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
 {
+    launch_runtime_capsule_for_resource(
+        data_dir,
+        capsule_dir,
+        capsule_name,
+        capsule_name,
+        context,
+        document_uri,
+        send,
+    )
+    .await
+}
+
+async fn launch_runtime_capsule_for_resource<F, Fut>(
+    data_dir: &FsPath,
+    capsule_dir: &FsPath,
+    capsule_name: &str,
+    selected_resource: &str,
+    context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    send: F,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
+{
     if document_uri.is_some() && capsule_name != "documents" {
         anyhow::bail!("document_launch_actor_mismatch");
     }
@@ -822,7 +889,7 @@ where
         "path": capsule_dir.display().to_string(),
         "launch_grant": issue_home_projection_launch_token_with_context(
             data_dir,
-            document_uri.unwrap_or(capsule_name),
+            document_uri.unwrap_or(selected_resource),
             capsule_name,
             context,
         )?,

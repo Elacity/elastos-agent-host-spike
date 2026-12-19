@@ -896,6 +896,90 @@ mod tests {
         assert!(load_browser_capsule(&source, "documents").is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removed_web_projection_preserves_declared_icon_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        activate_test_capsule(dir.path(), "documents");
+        let capsule_dir = dir.path().join("capsules/documents");
+        let icons_dir = capsule_dir.join("icons");
+        fs::create_dir_all(&icons_dir).unwrap();
+        let manifest = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/documents/capsule.json"
+        ));
+        fs::write(capsule_dir.join("capsule.json"), manifest).unwrap();
+        fs::write(capsule_dir.join("documents.component.wasm"), b"\0asm").unwrap();
+        for size in [32_u32, 64, 128, 256] {
+            fs::write(
+                icons_dir.join(format!("icon-{size}.png")),
+                format!("doc-icon-{size}"),
+            )
+            .unwrap();
+        }
+        fs::write(icons_dir.join("extra.png"), b"undeclared").unwrap();
+
+        for size in [32_u32, 64, 128, 256] {
+            let response = serve_browser_capsule_path(
+                dir.path(),
+                &test_request_headers(),
+                "documents",
+                Some(&format!("icons/icon-{size}.png")),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "icon-{size}.png");
+            assert_eq!(response.headers()["content-type"], "image/png");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), format!("doc-icon-{size}").as_bytes());
+        }
+
+        for rejected in [
+            None,
+            Some("index.html"),
+            Some("capsule.json"),
+            Some("documents.component.wasm"),
+            Some("icons/extra.png"),
+            Some("icons/../capsule.json"),
+            Some("ICONS/icon-64.png"),
+            Some("icons/icon-64.png?v=1"),
+            Some("icons/icon-64.png#frag"),
+            Some(""),
+            Some("."),
+            Some(".."),
+        ] {
+            let response = serve_browser_capsule_path(
+                dir.path(),
+                &test_request_headers(),
+                "documents",
+                rejected,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{rejected:?}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                body.as_ref(),
+                b"web_projection_removed: documents",
+                "{rejected:?}"
+            );
+        }
+
+        let icon64 = icons_dir.join("icon-64.png");
+        fs::remove_file(&icon64).unwrap();
+        std::os::unix::fs::symlink("../capsule.json", &icon64).unwrap();
+        let linked = serve_browser_capsule_path(
+            dir.path(),
+            &test_request_headers(),
+            "documents",
+            Some("icons/icon-64.png"),
+        )
+        .await;
+        assert_eq!(linked.status(), StatusCode::NOT_FOUND);
+    }
+
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;
     use std::fs;
 

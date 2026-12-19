@@ -11831,10 +11831,15 @@ async fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
     }
     #[cfg(unix)]
     {
+        let runtime = start_fake_runtime(
+            data,
+            Arc::new(TokioMutex::new(FakePeerBus::default())),
+            "bus-v2-content-launch",
+        )
+        .await;
         let app = gateway_router(state);
         let token = granted_home_app_token(data);
         let signatures = super::super::gateway_home_token::home_launch_signature_calls_for_test;
-        let before = signatures(data);
         let (status, launch) = home_test_post_json(
             &app,
             "/api/apps/home/launch",
@@ -11843,15 +11848,29 @@ async fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
             json!({"target": "sample-note"}),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{launch}");
-        assert_eq!(launch["code"], "component_content_launch_refused");
-        assert!(
-            launch["error"].as_str().unwrap_or("").contains("documents"),
-            "{launch}"
+        assert_eq!(status, StatusCode::OK, "{launch}");
+        assert_eq!(launch["target"], "sample-note");
+        assert_eq!(launch["viewer"], "documents");
+        assert_eq!(launch["attach_kind"], "component");
+        assert_eq!(launch["route"], "");
+        assert_eq!(launch["launch_status"], "launched", "{launch}");
+        assert_eq!(launch["capsule_id"], "wasm-documents-instance");
+        let launched = runtime.launch_requests.lock().await.clone();
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        assert_eq!(
+            std::path::Path::new(launched[0]["path"].as_str().unwrap()).file_name(),
+            Some(std::ffi::OsStr::new("documents"))
         );
-        assert!(launch.get("capsule_id").is_none(), "{launch}");
-        assert!(launch.get("launch_status").is_none(), "{launch}");
-        assert_eq!(signatures(data), before, "{launch}");
+        let grant = launched[0]["launch_grant"].as_str().unwrap();
+        let grant_payload = decode_home_launch_token_payload_for_test(grant);
+        let ctx = &grant_payload["launch_context"];
+        assert_eq!(ctx["selected_resource"], "sample-note");
+        assert_eq!(ctx["executable_actor"], "documents");
+        let mut grant_headers = HeaderMap::new();
+        grant_headers.insert("x-elastos-home-token", grant.parse().unwrap());
+        require_internal_shell_launch_grant_principal(data, &grant_headers, &["documents"])
+            .unwrap();
+
         let (game_status, game) = home_test_post_json(
             &app,
             "/api/apps/home/launch",
@@ -11872,74 +11891,28 @@ async fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
                 .1,
             "gba-ucity"
         );
+        assert_eq!(runtime.launch_requests.lock().await.len(), 1);
+
+        // Missing component entrypoints leave the launch catalog and refuse launch.
+        install_bus_v2_home_gui(data);
+        std::fs::remove_file(data.join("capsules/home-gui/home-gui.wasm")).unwrap();
+        std::fs::remove_file(data.join("capsules/documents/documents.component.wasm")).unwrap();
+        for missing in [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "sample-note"] {
+            let before = signatures(data);
+            let (status, body) = home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &token,
+                "http://localhost:61180",
+                json!({"target": missing}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{missing} {body}");
+            assert_eq!(signatures(data), before, "{missing} signed a token");
+        }
     }
     #[cfg(not(unix))]
     drop(state);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn shell_capsule_open_refuses_component_content_without_signing_a_token() {
-    use super::super::gateway_home_token::home_launch_signature_calls_for_test;
-
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let app = gateway_router(test_state(data));
-    let owner = passkey_authority(data);
-    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
-    for (shell, interface, manifest) in [
-        (
-            "home-gui",
-            "elastos.shell.gui",
-            include_str!("../../../../../../capsules/home-gui/capsule.json"),
-        ),
-        (
-            "home-cli",
-            "elastos.shell.cli",
-            include_str!("../../../../../../capsules/home-cli/capsule.json"),
-        ),
-    ] {
-        std::fs::write(
-            data.join("capsules").join(shell).join("capsule.json"),
-            manifest,
-        )
-        .unwrap();
-        let token = app_token_for_authority_apps(data, shell, &owner, &[shell, HOME_CAPSULE_ID]);
-        let before = home_launch_signature_calls_for_test(data);
-        let open = |target: &str| {
-            home_test_post_json(
-                &app,
-                "/api/capsules/interfaces/invoke",
-                &token,
-                "null",
-                json!({
-                    "request_id": format!("open-{target}-{shell}"),
-                    "capsule": shell,
-                    "interface": interface,
-                    "method": "capsule.open",
-                    "input": {"target": target}
-                }),
-            )
-        };
-        let (status, result) = open("sample-note").await;
-        assert_eq!(status, StatusCode::CONFLICT, "{shell}");
-        assert_eq!(
-            home_launch_signature_calls_for_test(data),
-            before,
-            "{shell}"
-        );
-        assert_eq!(result["code"], "component_content_launch_refused");
-        assert!(result["message"].as_str().unwrap().contains("documents"));
-        assert!(result.get("output").is_none());
-
-        let (status, game) = open("gba-ucity").await;
-        assert_eq!(status, StatusCode::OK, "{shell}");
-        assert_eq!(game["output"]["attach_kind"], "iframe");
-        assert!(game["output"]["route"]
-            .as_str()
-            .unwrap()
-            .starts_with("/apps/gba-emulator/?capsule=gba-ucity#home_token="));
-    }
 }
 
 #[cfg(unix)]
@@ -11951,6 +11924,14 @@ async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() 
     let data = dir.path();
     let state = test_state_without_source_mode(data);
     install_bus_v2_home_gui(data);
+    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
+    write_test_viewer_capsule(
+        data,
+        "unsigned-note",
+        "documents",
+        "unsigned.md",
+        "Unsigned note",
+    );
     for (shell, interface_id, manifest) in [
         (
             HOME_GUI_SHELL_ID,
@@ -11976,10 +11957,17 @@ async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() 
         installed["interfaces"] = json!([interface]);
         std::fs::write(&path, serde_json::to_vec(&installed).unwrap()).unwrap();
     }
-    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID];
-    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &targets);
+    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "sample-note"];
+    let signed = [
+        HOME_GUI_SHELL_ID,
+        DOCUMENTS_CAPSULE_ID,
+        "sample-note",
+        GBA_EMULATOR_CAPSULE_ID,
+        "gba-ucity",
+    ];
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &signed);
     bind_signed_release_runtime_to_running_image(data);
-    let _runtime = start_fake_runtime(
+    let runtime = start_fake_runtime(
         data,
         Arc::new(TokioMutex::new(FakePeerBus::default())),
         "bus-v2-component-open",
@@ -11992,9 +11980,8 @@ async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() 
         (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
     ] {
         let token = app_token_for_authority_apps(data, shell, &owner, &[shell, HOME_CAPSULE_ID]);
-        for target in targets {
-            let before = home_launch_signature_calls_for_test(data);
-            let (status, result) = home_test_post_json(
+        let open = |target: &str| {
+            home_test_post_json(
                 &app,
                 "/api/capsules/interfaces/invoke",
                 &token,
@@ -12007,7 +11994,10 @@ async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() 
                     "input": {"target": target}
                 }),
             )
-            .await;
+        };
+        for target in targets {
+            let before = home_launch_signature_calls_for_test(data);
+            let (status, result) = open(target).await;
             assert_eq!(status, StatusCode::OK, "{shell} {target} {result}");
             assert_eq!(result["output"]["target"], target, "{result}");
             assert_eq!(result["output"]["attach_kind"], "component", "{result}");
@@ -12025,7 +12015,40 @@ async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() 
                 !result.to_string().contains("home_token"),
                 "{shell} {target} {result}"
             );
+            if target == "sample-note" {
+                assert_eq!(result["output"]["capsule_id"], "wasm-documents-instance");
+                let req = runtime.launch_requests.lock().await.last().unwrap().clone();
+                assert_eq!(
+                    std::path::Path::new(req["path"].as_str().unwrap()).file_name(),
+                    Some(std::ffi::OsStr::new("documents"))
+                );
+                let token_str = req["launch_grant"].as_str().unwrap();
+                let grant = decode_home_launch_token_payload_for_test(token_str);
+                assert_eq!(grant["launch_context"]["selected_resource"], "sample-note");
+                assert_eq!(grant["launch_context"]["executable_actor"], "documents");
+            }
         }
+
+        let before = home_launch_signature_calls_for_test(data);
+        let launched_before = runtime.launch_requests.lock().await.len();
+        let (status, denied) = open("unsigned-note").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{shell} {denied}");
+        assert_eq!(denied["code"], "capsule_admission_refused");
+        assert_eq!(
+            home_launch_signature_calls_for_test(data),
+            before,
+            "{shell}"
+        );
+        assert_eq!(runtime.launch_requests.lock().await.len(), launched_before);
+
+        let (status, game) = open("gba-ucity").await;
+        assert_eq!(status, StatusCode::OK, "{shell} {game}");
+        assert_eq!(game["output"]["attach_kind"], "iframe");
+        assert!(game["output"]["route"]
+            .as_str()
+            .unwrap()
+            .starts_with("/apps/gba-emulator/?capsule=gba-ucity#home_token="));
+        assert_eq!(runtime.launch_requests.lock().await.len(), launched_before);
     }
 }
 
@@ -12188,7 +12211,8 @@ async fn bus_v2_shell_and_viewer_launch_require_admission() {
     let data = dir.path();
     let state = test_state_without_source_mode(data);
     install_bus_v2_home_gui(data);
-    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID];
+    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
+    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "sample-note"];
     crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["assistant"]);
     for target in targets {
         let refusal =
