@@ -886,6 +886,7 @@ EOF
     chmod 755 "${DATA_DIR}/bin/browser-vm-remote-vz-launcher"
     if [[ "$PLATFORM" == "darwin-arm64" || "$PLATFORM" == "linux-arm64" ]]; then
         local vz_supervisor="${DATA_DIR}/bin/browser-vz-engine-supervisor"
+        local vz_profile="${DATA_DIR}/receipts/browser-vz-engine-supervisor.cargo-profile"
         local vz_release_bin
         local vz_debug_bin
         vz_release_bin="$(cargo_built_binary_path "${ROOT}/elastos/Cargo.toml" release browser-vz-engine-supervisor)"
@@ -893,9 +894,13 @@ EOF
         if [[ -x "${vz_release_bin}" ]]; then
             install -m 755 "${vz_release_bin}" \
                 "${vz_supervisor}"
+            printf 'release\n' > "${vz_profile}"
+            chmod 600 "${vz_profile}"
         elif [[ -x "${vz_debug_bin}" ]]; then
             install -m 755 "${vz_debug_bin}" \
                 "${vz_supervisor}"
+            printf 'dev\n' > "${vz_profile}"
+            chmod 600 "${vz_profile}"
         fi
         if [[ "$PLATFORM" == "darwin-arm64" && -x "${vz_supervisor}" ]]; then
             sign_browser_vz_supervisor "${vz_supervisor}"
@@ -2098,6 +2103,31 @@ def entry(path, override_env):
     }
 
 
+def supervisor_build_profile():
+    path = data_dir / "receipts" / "browser-vz-engine-supervisor.cargo-profile"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        raise SystemExit("build provenance requires the Browser supervisor build profile")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > 32:
+            raise SystemExit("build provenance requires the Browser supervisor build profile")
+        raw = os.read(descriptor, 33)
+    finally:
+        os.close(descriptor)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        raise SystemExit("build provenance requires the Browser supervisor build profile")
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text not in ("release", "dev"):
+        raise SystemExit("build provenance requires the Browser supervisor build profile")
+    return text
+
+
 binaries = {
     "elastos": entry(runtime_bin, "SETUP_SOURCE_HOME_RUNTIME_BIN"),
     "shell": entry(data_dir / "bin" / "shell", None),
@@ -2111,7 +2141,16 @@ try:
 except FileNotFoundError:
     supervisor = None
 if supervisor is not None:
-    binaries["browser-vz-engine-supervisor"] = entry(supervisor, None)
+    supervisor_profile = supervisor_build_profile()
+    if supervisor_profile == "dev":
+        binaries["browser-vz-engine-supervisor"] = {
+            "sha256": regular_sha256(supervisor),
+            "cargo_profile": "dev",
+            "release_settings": "unverified",
+            "profile_overrides": [],
+        }
+    else:
+        binaries["browser-vz-engine-supervisor"] = entry(supervisor, None)
 
 receipts_dir = data_dir / "receipts"
 target = receipts_dir / "source-home-build-provenance.json"

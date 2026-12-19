@@ -1081,6 +1081,8 @@ class MeasureTest(unittest.TestCase):
             self.assertEqual(run_stamp(force_fallback).returncode, 0)
             measure.assert_release_binaries(self.root)
         supervisor = self._release_file("browser-vz-engine-supervisor", b"supervisor-bytes")
+        (self.root / "receipts/browser-vz-engine-supervisor.cargo-profile").write_text(
+            "release\n", encoding="utf-8")
         self.assertEqual(run_stamp(False).returncode, 0)
         stamped = json.loads(
             (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
@@ -1115,6 +1117,106 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(
             str(missing.exception),
             "installed release binary is missing: browser-vz-engine-supervisor")
+
+    def test_setup_stamps_recorded_debug_supervisor_profile(self):
+        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
+        start = setup.index("stamp_source_home_build_provenance() {")
+        end = setup.index("\ninstall_collaboration_startup_config", start)
+        function = setup[start:end]
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (self.root / "receipts").mkdir()
+        runtime = self._release_file("elastos", b"runtime-bytes")
+        self._release_file("shell", b"shell-bytes")
+        self._release_file("did-provider", b"did-bytes")
+        supervisor = self._release_file("browser-vz-engine-supervisor", b"debug-supervisor")
+        cargo_home = self.root / "cargo-home"
+        cargo_home.mkdir()
+        stamp_home = self.root / "stamp-home"
+        stamp_home.mkdir()
+        fake_repo = self.root / "repo"
+        fake_repo.mkdir()
+        profile_path = self.root / "receipts/browser-vz-engine-supervisor.cargo-profile"
+
+        def run_stamp():
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith((
+                    "CARGO_PROFILE_RELEASE_",
+                    "CARGO_TARGET_",
+                    "CARGO_BUILD_",
+                    "CARGO_UNSTABLE_",
+                    "SETUP_SOURCE_HOME_",
+                ))
+                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
+            }
+            env["CARGO_HOME"] = str(cargo_home)
+            env["HOME"] = str(stamp_home)
+            body = "\n".join((
+                "set -euo pipefail",
+                f'ROOT="{fake_repo}"',
+                f'DATA_DIR="{self.root}"',
+                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
+                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
+                function,
+                "stamp_source_home_build_provenance",
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                env=env, capture_output=True, text=True, check=False, timeout=15)
+
+        profile_path.write_text("dev\n", encoding="utf-8")
+        stamped = run_stamp()
+        self.assertEqual(stamped.returncode, 0, stamped.stderr)
+        provenance = json.loads(
+            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            provenance["binaries"]["browser-vz-engine-supervisor"]["cargo_profile"], "dev")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(
+            str(caught.exception),
+            "installed binary browser-vz-engine-supervisor is a debug build")
+        self.assertTrue(supervisor.is_file())
+
+        profile_path.write_text("release\n", encoding="utf-8")
+        self.assertEqual(run_stamp().returncode, 0)
+        measure.assert_release_binaries(self.root)
+        provenance = json.loads(
+            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            provenance["binaries"]["browser-vz-engine-supervisor"]["cargo_profile"], "release")
+
+        for bad in ("Dev", "DEBUG", "Release", "", "dev ", "debug", "dev\nrelease"):
+            with self.subTest(profile=bad):
+                profile_path.write_text(bad, encoding="utf-8")
+                refused = run_stamp()
+                self.assertNotEqual(refused.returncode, 0, refused.stderr)
+                self.assertIn("Browser supervisor build profile", refused.stderr)
+        profile_path.unlink()
+        missing = run_stamp()
+        self.assertNotEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn("Browser supervisor build profile", missing.stderr)
+        target = self.root / "receipts/profile-target"
+        target.write_text("release\n", encoding="utf-8")
+        profile_path.symlink_to(target)
+        linked = run_stamp()
+        self.assertNotEqual(linked.returncode, 0, linked.stderr)
+        self.assertIn("Browser supervisor build profile", linked.stderr)
+
+        install = setup.split(
+            'local vz_supervisor="${DATA_DIR}/bin/browser-vz-engine-supervisor"', 1)[1]
+        install = install.split("setup-source-home-browser-artifacts.sh", 1)[0]
+        for word in (
+            "browser-vz-engine-supervisor.cargo-profile",
+            'printf \'dev\\n\'',
+            'printf \'release\\n\'',
+        ):
+            self.assertIn(word, install)
+            missing_word = install.replace(word, "")
+            self.assertNotIn(word, missing_word)
+            with self.assertRaises(AssertionError):
+                self.assertIn(word, missing_word)
 
 
 if __name__ == "__main__":

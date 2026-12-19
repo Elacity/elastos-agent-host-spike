@@ -23,6 +23,7 @@ import sys
 import threading
 import tempfile
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import NamedTuple
@@ -3836,6 +3837,16 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                 shutil.rmtree(destination)
             except Exception:
                 cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
+    if failure is not None:
+        failure_text = str(failure).strip()
+        marker = "; evidence:"
+        if marker in failure_text:
+            failure_text = failure_text.split(marker, 1)[0].strip()
+        if failure_text in (
+            "the browser process is still running",
+            "the browser process could not be checked",
+        ) and cleanup_failure is None:
+            cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
     cleanup_passed = cleanup_failure is None
     if receipt is None:
         cause = _idle_failure_cause(cleanup_failure if failure is None else failure)
@@ -4002,8 +4013,30 @@ if __name__ == "__main__":
         if any((args.repeat, args.home_only, args.carrier_get, args.finite_memory,
                 args.model_repair, args.two_home_messages)):
             parser.error("idle memory is a separate installed journey")
-        perf_idle_ram_journey(home=args.home.resolve(), data=args.data.resolve(),
-                              evidence=args.evidence.resolve(), release_gate=args.release_gate)
+        evidence_dir = args.evidence.resolve()
+        try:
+            perf_idle_ram_journey(home=args.home.resolve(), data=args.data.resolve(),
+                                  evidence=evidence_dir, release_gate=args.release_gate)
+        except Exception as error:
+            try:
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                private = evidence_dir / "perf-idle-ram.private.log"
+                encoded = traceback.format_exc().encode("utf-8")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(private, flags, 0o600)
+                try:
+                    os.fchmod(descriptor, 0o600)
+                    view = memoryview(encoded)
+                    while view:
+                        written = os.write(descriptor, view)
+                        view = view[written:]
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+            except OSError:
+                pass
+            print(_idle_failure_cause(error), file=sys.stderr)
+            raise SystemExit(1)
         raise SystemExit(0)
     if args.release_gate:
         parser.error("idle memory is a separate installed journey")

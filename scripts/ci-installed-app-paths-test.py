@@ -1619,6 +1619,194 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertFalse(published["pass"])
         self.assertIn("cause", published)
 
+    def _idle_home_fixture(self, dest, commit, tree):
+        dest.mkdir(parents=True, mode=0o700)
+        copied = dest / "data"
+        (copied / "bin").mkdir(parents=True)
+        (copied / "receipts").mkdir(parents=True)
+        runtime = copied / "bin/elastos"
+        runtime.write_bytes(b"runtime-bytes")
+        runtime.chmod(0o700)
+        components = copied / "components.json"
+        components.write_text("{}\n", encoding="utf-8")
+        runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+        comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+        (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+            "source": {"commit": commit, "tree": tree, "clean": True},
+            "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+            "components_sha256": comp_sha,
+            "platform": self.journey.host_install_platform(),
+        }) + "\n", encoding="utf-8")
+        return copied
+
+    def test_idle_ram_browser_survivor_sets_cleanup_failed(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        run_home = self.root / "home"
+        run_ev = self.root / "evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        fake_pid = os.getpid() + 100000
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            return self._idle_home_fixture(dest, commit, tree)
+
+        class FakeFinite:
+            def __init__(self, *_args, **_kwargs):
+                self.pid = fake_pid
+                self.error = None
+                self.group = run_home / "cgroup"
+                self.home_group = self.group / "home"
+                self.binding = {"MainPID": str(fake_pid + 1)}
+
+            def start(self):
+                return self
+
+            def finish(self):
+                return {"status": "passed"}
+
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = lambda _pid: {"checked_bytes": 10, "rss_bytes": 10}
+        fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 80, "peak_bytes": 80}
+        fake_child = mock.Mock(pid=fake_pid)
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(
+                self.journey, "register_configured_home",
+                side_effect=RuntimeError("the browser process is still running")),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", return_value={}),
+            mock.patch.object(self.journey, "owned_processes", return_value={fake_pid: {"role": "runtime", "command": "elastos"}}),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+            mock.patch.object(self.journey.sys, "platform", "linux"),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
+        self.assertEqual(str(caught.exception), "the browser process is still running")
+        published = json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertEqual(published["cause"], "the browser process is still running")
+        self.assertFalse(published["cleanup_passed"])
+
+    def test_idle_ram_cli_hides_private_installation_path(self):
+        home = self.root / "cli-private-home"
+        data = self.root / "cli-private-data"
+        evidence = self.root / "cli-private-evidence"
+        home.mkdir()
+        data.mkdir()
+        evidence.mkdir()
+        script = REPO / "scripts/ci-installed-journeys.py"
+        result = subprocess.run(
+            [sys.executable, str(script), str(home), str(data), str(evidence), "--perf-idle-ram"],
+            capture_output=True, text=True, check=False, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        leaked = str(data / "receipts/source-home-installation.json")
+        self.assertNotIn(leaked, result.stderr)
+        self.assertNotIn(str(data), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("FileNotFoundError", result.stderr)
+        self.assertTrue(result.stderr.strip())
+        receipt = json.loads((evidence / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertFalse(receipt["pass"])
+        self.assertNotIn(str(data), json.dumps(receipt))
+        private = evidence / "perf-idle-ram.private.log"
+        self.assertTrue(private.is_file(), "CLI left no private diagnostic log")
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        self.assertIn(leaked, private.read_text(encoding="utf-8"))
+
+    def test_idle_ram_journey_counts_provider_memory_over_budget(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        budget = json.loads((REPO / "elastos/perf-budgets.json").read_text())["home_idle_ram_mib"] * 1024 * 1024
+        run_home = self.root / "home"
+        run_ev = self.root / "evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        runtime_pid = os.getpid() + 100000
+        provider_pid = runtime_pid + 1
+        seen = []
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            return self._idle_home_fixture(dest, commit, tree)
+
+        class FakeFinite:
+            def __init__(self, *_args, **_kwargs):
+                self.pid = runtime_pid
+                self.error = None
+                self.group = run_home / "cgroup"
+                self.home_group = self.group / "home"
+                self.binding = {"MainPID": str(runtime_pid + 2)}
+
+            def start(self):
+                return self
+
+            def finish(self):
+                return {"status": "passed"}
+
+        def sample_process(pid):
+            if pid == runtime_pid:
+                return {"checked_bytes": budget, "rss_bytes": budget}
+            if pid == provider_pid:
+                return {"checked_bytes": 1, "rss_bytes": 1}
+            raise AssertionError(f"unexpected pid {pid}")
+
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = sample_process
+        fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 80, "peak_bytes": 80}
+        real_collect = measure["collect_sample"]
+
+        def capture_collect(owned, read_pid, cgroup_bytes=None):
+            seen.append(sorted(owned))
+            return real_collect(owned, read_pid, cgroup_bytes)
+
+        fake_measure["collect_sample"] = capture_collect
+        fake_child = mock.Mock(pid=runtime_pid)
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", return_value={}),
+            mock.patch.object(self.journey, "owned_processes", return_value={
+                runtime_pid: {"role": "runtime", "command": "elastos"},
+                provider_pid: {"role": "model_provider", "command": "model-provider"},
+            }),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+            mock.patch.object(self.journey.sys, "platform", "linux"),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
+        self.assertEqual(str(caught.exception), "idle memory is over the 250 MiB home budget")
+        self.assertEqual(seen, [[runtime_pid, provider_pid]] * 3)
+        published = json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertEqual(published["peak_bytes"], budget + 1)
+        roles = sorted(row["role"] for row in published["peak_processes"])
+        self.assertEqual(roles, ["model_provider", "runtime"])
+
 
 if __name__ == "__main__":
     unittest.main()
