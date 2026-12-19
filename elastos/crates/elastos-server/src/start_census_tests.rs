@@ -972,17 +972,21 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
 fn children(path: &Path, text: &str) -> Vec<PathBuf> {
     let dir = path.parent().expect("a parent directory");
     let mut found = Vec::new();
+    // `code_only` keeps byte positions, so a `mod` or `include!` inside a
+    // comment or string is ignored. Discovering modules on unmasked text
+    // fails `production_sources_from_ignores_mod_decl_in_comment_or_string`.
+    let code = code_only(text);
     let mut path_attr: Option<String> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#[path") {
-            path_attr = quoted(rest);
+    for (line, code_line) in text.lines().zip(code.lines()) {
+        let trimmed_code = code_line.trim();
+        if trimmed_code.starts_with("#[path") {
+            path_attr = line.trim().strip_prefix("#[path").and_then(quoted);
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+        if trimmed_code.is_empty() || trimmed_code.starts_with("#[") {
             continue;
         }
-        if let Some(name) = module_decl(trimmed) {
+        if let Some(name) = module_decl(trimmed_code) {
             let resolved = resolve_module(path, name, path_attr.take().as_deref())
                 .unwrap_or_else(|| panic!("missing module {name} declared in {}", path.display()));
             found.push(resolved);
@@ -990,11 +994,10 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
         }
         path_attr = None;
     }
-    // `code_only` keeps byte positions, so an `include!` inside a comment or
-    // string is ignored and a computed production include fails closed.
-    // Deleting this panic fails
+    // A computed production include fails closed. Brace and bracket
+    // delimiters are valid Rust. Deleting this walk fails
+    // `production_sources_from_follows_brace_and_bracket_include` and
     // `production_sources_from_panics_on_unresolved_include`.
-    let code = code_only(text);
     let mut search_from = 0;
     while let Some(rel) = code[search_from..].find("include!") {
         let at = search_from + rel;
@@ -1010,11 +1013,10 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
-        if bytes.get(cursor) != Some(&b'(') {
-            search_from = at + "include!".len();
-            continue;
-        }
-        let rest = &text[cursor + 1..];
+        let Some(close_at) = include_delimiter_close(bytes, cursor) else {
+            panic!("unresolved include in {}", path.display());
+        };
+        let rest = &text[cursor + 1..close_at];
         let Some(relative) = include_literal(rest) else {
             panic!("unresolved include in {}", path.display());
         };
@@ -1027,16 +1029,48 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
             );
         }
         found.push(candidate);
-        search_from = cursor + 1;
+        search_from = close_at + 1;
     }
     found
 }
 
+/// The closing delimiter of an `include!` invocation, or `None` when the
+/// opener is missing or unmatched.
+fn include_delimiter_close(bytes: &[u8], open_at: usize) -> Option<usize> {
+    let open = *bytes.get(open_at)?;
+    let close = match open {
+        b'(' => b')',
+        b'{' => b'}',
+        b'[' => b']',
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    let mut i = open_at;
+    while i < bytes.len() {
+        match bytes[i] {
+            byte if byte == open => depth += 1,
+            byte if byte == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// A literal path argument of `include!`, or `None` when the path is computed.
 fn include_literal(rest: &str) -> Option<String> {
-    let trimmed = rest.trim_start();
-    if trimmed.starts_with('"') {
-        return quoted(trimmed);
+    let trimmed = rest.trim();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let close = after_open.find('"')?;
+        if !after_open[close + 1..].trim().is_empty() {
+            return None;
+        }
+        return Some(after_open[..close].to_string());
     }
     let raw = trimmed.strip_prefix('r')?;
     let mut hashes = 0usize;
@@ -1050,6 +1084,9 @@ fn include_literal(rest: &str) -> Option<String> {
     let body = &raw[hashes + 1..];
     let close = format!("\"{}", "#".repeat(hashes));
     let end = body.find(&close)?;
+    if !body[end + close.len()..].trim().is_empty() {
+        return None;
+    }
     Some(body[..end].to_string())
 }
 

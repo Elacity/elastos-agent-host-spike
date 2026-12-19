@@ -86,63 +86,16 @@ fn segment_is_direct_address(segment: &str) -> bool {
 
 fn looks_like_ipv6(text: &str) -> bool {
     // Bracketed forms such as `[::1]:443` are refused by `segment.starts_with('[')`.
-    // A precise literal parse keeps ordinary times such as `12:34:56` allowed.
-    // Weakening this parse fails `refuse_direct_tcp_addressing_unit_cases`.
+    // `core::net::Ipv6Addr` accepts IPv4-tailed literals such as
+    // `2001:db8::192.0.2.1` and still rejects ordinary times such as `12:34:56`.
+    // Weakening this parse fails
+    // `refuse_direct_tcp_addressing_refuses_ipv6_with_ipv4_tail`.
     let candidate = match text.split_once('%') {
         Some((addr, zone)) if !zone.is_empty() => addr,
         Some(_) => return false,
         None => text,
     };
-    parse_ipv6_literal(candidate)
-}
-
-fn parse_ipv6_literal(text: &str) -> bool {
-    if text.is_empty()
-        || !text.contains(':')
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b':' || byte == b'.')
-    {
-        return false;
-    }
-    let (head, ipv4_tail) = match text.rsplit_once(':') {
-        Some((head, tail)) if tail.contains('.') => (head, Some(tail)),
-        _ => (text, None),
-    };
-    if let Some(tail) = ipv4_tail {
-        if !looks_like_ipv4_host(tail) {
-            return false;
-        }
-    }
-    let compress = head.matches("::").count();
-    if compress > 1 || head.contains(":::") {
-        return false;
-    }
-    let mut groups = Vec::new();
-    if compress == 1 {
-        let Some((left, right)) = head.split_once("::") else {
-            return false;
-        };
-        if !left.is_empty() {
-            groups.extend(left.split(':'));
-        }
-        if !right.is_empty() {
-            groups.extend(right.split(':'));
-        }
-    } else {
-        groups.extend(head.split(':'));
-    }
-    if groups.iter().any(|group| {
-        group.is_empty() || group.len() > 4 || !group.bytes().all(|byte| byte.is_ascii_hexdigit())
-    }) {
-        return false;
-    }
-    let slots = groups.len() + if ipv4_tail.is_some() { 2 } else { 0 };
-    if compress == 1 {
-        slots < 8
-    } else {
-        slots == 8
-    }
+    candidate.parse::<core::net::Ipv6Addr>().is_ok()
 }
 
 fn looks_like_ipv4_host(text: &str) -> bool {
@@ -2690,6 +2643,10 @@ mod tests {
             "elastos://peer/[::1",
             "elastos://peer/fe80::1%lo0",
             "elastos://peer/::ffff:127.0.0.1",
+            "elastos://peer/2001:db8::192.0.2.1",
+            "elastos://peer/2001:DB8::192.0.2.1",
+            "elastos://carrier/2001:db8::192.0.2.1/echo",
+            "elastos://carrier/::ffff:192.0.2.1/echo",
             "elastos://carrier/2001:db8::1/echo",
             "elastos://peer?http://127.0.0.1:8080",
             "elastos://PEER?TCP://10.0.0.1:9",
@@ -2722,6 +2679,34 @@ mod tests {
                 Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
                 "{uri}"
             );
+        }
+    }
+
+    /// IPv6 literals with an IPv4 tail are still addresses. Both URI families
+    /// must refuse them, including mixed-case hex. Ordinary times stay allowed.
+    /// Failing-first: `refuse_direct_tcp_addressing_refuses_ipv6_with_ipv4_tail`.
+    #[test]
+    fn refuse_direct_tcp_addressing_refuses_ipv6_with_ipv4_tail() {
+        for uri in [
+            "elastos://peer/2001:db8::192.0.2.1",
+            "elastos://peer/2001:DB8::192.0.2.1",
+            "elastos://peer/::ffff:192.0.2.1",
+            "elastos://carrier/2001:db8::192.0.2.1/echo",
+            "elastos://carrier/::ffff:192.0.2.1/echo",
+            "elastos://CARRIER/2001:db8::192.0.2.1/echo",
+        ] {
+            assert_eq!(
+                refuse_direct_tcp_addressing(uri),
+                Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "elastos://peer/12:34:56",
+            "elastos://peer/invite?at=12:34:56",
+            "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+        ] {
+            assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
         }
     }
 }

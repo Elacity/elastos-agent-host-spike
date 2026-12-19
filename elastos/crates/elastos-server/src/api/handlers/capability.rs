@@ -1042,6 +1042,8 @@ mod tests {
             "elastos://peer/[::1]:443",
             "elastos://peer/::1",
             "elastos://carrier/2001:db8::1/echo",
+            "elastos://peer/2001:db8::192.0.2.1",
+            "elastos://carrier/2001:db8::192.0.2.1/echo",
             "elastos://peer?http://127.0.0.1:8080",
             "elastos://peer/list_peers?url=http://127.0.0.1:8080",
             "elastos://Peer/127.0.0.1:8080",

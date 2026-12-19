@@ -197,6 +197,9 @@ fn direct_address_uris() -> &'static [&'static str] {
         "elastos://peer/[::1]:443",
         "elastos://peer/::1",
         "elastos://carrier/2001:db8::1/echo",
+        "elastos://peer/2001:db8::192.0.2.1",
+        "elastos://carrier/2001:db8::192.0.2.1/echo",
+        "elastos://peer/::ffff:192.0.2.1",
         "elastos://peer?http://127.0.0.1:8080",
         "elastos://peer/list_peers?url=http://127.0.0.1:8080",
         "elastos://Peer/127.0.0.1:8080",
@@ -1598,6 +1601,134 @@ fn production_sources_from_follows_literal_include() {
     assert!(
         child.contains(&needle(&["Tcp", "Stream"])),
         "expected TcpStream hit in included file, got {child:?}"
+    );
+}
+
+/// Brace and bracket `include!` delimiters still pull the named production
+/// file into the census. Skipping those delimiters fails this test.
+/// Failing-first: `production_sources_from_follows_brace_and_bracket_include`.
+#[test]
+fn production_sources_from_follows_brace_and_bracket_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "include! { \"brace_child.rs\" }\ninclude![\"bracket_child.rs\"];\n",
+    )
+    .expect("write lib.rs");
+    fs::write(
+        dir.path().join("brace_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write brace_child.rs");
+    fs::write(
+        dir.path().join("bracket_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = tokio::net::lookup",
+            "_host(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write bracket_child.rs");
+    let sources = production_sources_from(dir.path(), vec![root]);
+    assert!(
+        sources.contains_key("brace_child.rs"),
+        "brace include must enter production sources: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        sources.contains_key("bracket_child.rs"),
+        "bracket include must enter production sources: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let brace = hits
+        .get("brace_child.rs")
+        .expect("brace-included socket use must trip the census");
+    assert!(
+        brace.contains(&needle(&["Tcp", "Stream"])),
+        "expected TcpStream hit in brace include, got {brace:?}"
+    );
+    let bracket = hits
+        .get("bracket_child.rs")
+        .expect("bracket-included lookup_host must trip the census");
+    assert!(
+        bracket.contains(&needle(&["tokio", "::", "net", "::", "lookup_host"])),
+        "expected lookup_host hit in bracket include, got {bracket:?}"
+    );
+}
+
+/// A computed brace `include!` cannot hide a production file.
+/// Failing-first: `production_sources_from_panics_on_unresolved_brace_include`.
+#[test]
+#[should_panic(expected = "unresolved include")]
+fn production_sources_from_panics_on_unresolved_brace_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(&root, "include! { concat!(\"prod\", \"_child.rs\") }\n").expect("write lib.rs");
+    fs::write(
+        dir.path().join("prod_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write prod_child.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// A `mod name;` inside a block comment or a string is not a production
+/// module. Discovering modules on unmasked text fails this test.
+/// Failing-first: `production_sources_from_ignores_mod_decl_in_comment_or_string`.
+#[test]
+fn production_sources_from_ignores_mod_decl_in_comment_or_string() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        concat!(
+            "/*\nmod missing_from_comment;\n*/\n",
+            "const NOTE: &str = \"\nmod missing_from_string;\n\";\n",
+            "mod prod_child;\n",
+        ),
+    )
+    .expect("write lib.rs");
+    fs::write(
+        dir.path().join("prod_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write prod_child.rs");
+    let sources = production_sources_from(dir.path(), vec![root]);
+    assert!(
+        sources.contains_key("prod_child.rs"),
+        "live module must still enter production sources: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !sources.keys().any(|file| file.contains("missing_from_")),
+        "commented or quoted module names must stay out: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let child = hits
+        .get("prod_child.rs")
+        .expect("live child socket use must trip the census");
+    assert!(
+        child.contains(&needle(&["Tcp", "Stream"])),
+        "expected TcpStream hit, got {child:?}"
     );
 }
 
