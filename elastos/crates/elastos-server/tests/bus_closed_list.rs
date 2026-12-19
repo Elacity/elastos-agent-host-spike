@@ -604,6 +604,12 @@ fn layer_1_interfaces_and_operations_closed() {
     assert!(!tokens(&wit)
         .iter()
         .any(|token| token.value == "credentials"));
+    // KIT-2 unit 1 adds the world interface `modules` with two operations.
+    // `inputs` returns the admitted bundle bytes: root, dependencies, and
+    // trusted creators. `instantiate` takes one child-module name, its bytes,
+    // and an input. The closed inventory names `inputs` and `instantiate`.
+    // The host returns unavailable until module loading is enabled. This row
+    // records that interface.
     assert_eq!(imports, expected.keys().cloned().collect());
     let actual = wit_operations(&wit).expect("wit operations");
     assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");

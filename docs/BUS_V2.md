@@ -87,6 +87,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| wit | internal | Module loader; inputs returns admitted bundle bytes and instantiate names one child module, both local and unavailable until module loading is enabled, not a transport | modules | - | inputs instantiate |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
 | mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
