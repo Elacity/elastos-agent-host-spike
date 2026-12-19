@@ -302,12 +302,6 @@ cp "$RUNTIME" "$STAGING/artifacts/elastos-$PLATFORM"
 if [[ -z "$REUSE_SUPPORT" ]]; then
 NATIVE_ASSETS=$(build_supported_direct_assets "$PLATFORM" "$SETUP_PLATFORM" "$BUILD_TARGET")
 APP_ASSETS=$(build_platform_independent_direct_assets "$PLATFORM")
-# Installed-app jobs reach this producer, so measure with the Python helper.
-# Reduced fixtures omit the helper. A real checkout always has it.
-if [[ -f "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" ]]; then
-    python3 -I "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" \
-        "$SOURCE_ROOT/capsules/documents" "$SOURCE_ROOT"
-fi
 PROVIDER_METADATA=$(build_platform_independent_provider_capsule_metadata_assets)
 UPSTREAM_ASSETS=$(build_upstream_direct_assets "$PLATFORM" "$SETUP_PLATFORM")
 # Script wrappers are staged only after every selected native producer completes.
@@ -379,6 +373,18 @@ fi
 if [[ -f "$SOURCE_ROOT/collaboration-network-release-v1.json" ]]; then
     cp "$SOURCE_ROOT/collaboration-network-release-v1.json" "$STAGING/artifacts/collaboration-network-release-v1.json"
 fi
+fi
+
+# Measure the selected Documents archive on both fresh and reuse paths.
+# Reuse keeps previously qualified capsule bytes; those bytes must still meet
+# the current 2 MiB budget. Reduced fixtures omit the helper.
+if [[ -f "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" ]]; then
+    documents_archive="$STAGING/artifacts/documents.tar.gz"
+    if [[ ! -f "$documents_archive" || -L "$documents_archive" ]]; then
+        die "Prepared documents archive is missing: $documents_archive"
+    fi
+    python3 -I "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" \
+        --archive "$documents_archive" "$SOURCE_ROOT"
 fi
 
 if [[ "$SETUP_PLATFORM" == linux-* ]]; then

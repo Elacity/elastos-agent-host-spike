@@ -823,12 +823,26 @@ test("product data production checks require built standard app components after
       "prepare_media_provider_prerequisite",
       "scripts/setup-source-home.sh",
     );
+    const prepareSource = readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8");
     const prepare = extractProductionBlock(
-      readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8"),
-      "if [[ -f \"$SOURCE_ROOT/scripts/standard_app_bundle_budget.py\" ]]; then",
-      "PROVIDER_METADATA=$(build_platform_independent_provider_capsule_metadata_assets)",
+      prepareSource,
+      "# Measure the selected Documents archive on both fresh and reuse paths.",
+      "if [[ \"$SETUP_PLATFORM\" == linux-* ]]; then",
       "scripts/prepare-release-platform.sh",
     );
+    const freshOnly = extractProductionBlock(
+      prepareSource,
+      "if [[ -z \"$REUSE_SUPPORT\" ]]; then\nNATIVE_ASSETS=$(build_supported_direct_assets",
+      "\n# Measure the selected Documents archive on both fresh and reuse paths.\n",
+      "scripts/prepare-release-platform.sh",
+    );
+    assert.match(freshOnly, /\nfi\n$/);
+    assert.doesNotMatch(freshOnly, /--archive/);
+    assert.match(prepare, /--archive "\$documents_archive"/);
+    const archiveNeedle = "--archive \"$documents_archive\"";
+    assert.equal(prepareSource.includes(archiveNeedle), true);
+    assert.equal(prepareSource.replaceAll(archiveNeedle, "").includes(archiveNeedle), false);
+    assert.equal(prepareSource.includes("if [[ -z \"$REUSE_SUPPORT\" ]]; then\nNATIVE_ASSETS=$(build_supported_direct_assets"), true);
     const carrier = extractProductionBlock(
       readFileSync(resolve(root, "scripts/local-carrier-setup-smoke.sh"), "utf8"),
       "python3 -I \"${REPO_ROOT}/scripts/standard_app_bundle_budget.py\" \"${REPO_ROOT}/capsules/documents\" \"${REPO_ROOT}\"",
@@ -847,11 +861,24 @@ test("product data production checks require built standard app components after
       ["-c", `set -euo pipefail\n${script}`],
       { encoding: "utf8", cwd: fixture, env: { ...process.env, ...extraEnv } },
     );
+    const staging = resolve(fixture, "release-staging");
+    mkdirSync(resolve(staging, "artifacts"), { recursive: true });
+    const packDocumentsArchive = () => {
+      execFileSync("python3", [
+        "-c",
+        "import sys, tarfile\narchive, capsule = sys.argv[1], sys.argv[2]\nwith tarfile.open(archive, 'w:gz') as package:\n    package.add(capsule, arcname='documents')\n",
+        resolve(staging, "artifacts/documents.tar.gz"),
+        resolve(fixture, "capsules/documents"),
+      ]);
+    };
+    packDocumentsArchive();
+    const prepareScript = `die() { echo "$*" >&2; exit 1; }\n${prepare}`;
+    const prepareEnv = { SOURCE_ROOT: fixture, STAGING: staging };
 
     const built = [
       ["source-gate", sourceGate, {}],
       ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }],
-      ["prepare-release-platform", prepare, { SOURCE_ROOT: fixture }],
+      ["prepare-release-platform", prepareScript, prepareEnv],
       ["local-carrier-setup-smoke", carrier, { REPO_ROOT: fixture }],
       ["home-frontdoor-smoke", frontdoor, { ROOT: fixture }],
     ];
@@ -861,6 +888,7 @@ test("product data production checks require built standard app components after
     }
 
     writeFileSync(wasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+    packDocumentsArchive();
     for (const [label, script, env] of built) {
       const result = run(script, env);
       assert.notEqual(result.status, 0, `${label} must refuse an oversized component`);
@@ -868,9 +896,10 @@ test("product data production checks require built standard app components after
     }
 
     unlinkSync(wasm);
+    packDocumentsArchive();
     for (const [label, script, env] of [
       ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }],
-      ["prepare-release-platform", prepare, { SOURCE_ROOT: fixture }],
+      ["prepare-release-platform", prepareScript, prepareEnv],
       ["local-carrier-setup-smoke", carrier, { REPO_ROOT: fixture }],
       ["home-frontdoor-smoke", frontdoor, { ROOT: fixture }],
     ]) {
@@ -882,6 +911,12 @@ test("product data production checks require built standard app components after
         `${label}: ${result.stderr}`,
       );
     }
+
+    writeFileSync(wasm, Buffer.alloc(16));
+    unlinkSync(resolve(staging, "artifacts/documents.tar.gz"));
+    const missingArchive = run(prepareScript, prepareEnv);
+    assert.notEqual(missingArchive.status, 0, "prepare-release-platform must refuse a missing documents archive");
+    assert.match(missingArchive.stderr, /Prepared documents archive is missing/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
@@ -972,6 +1007,52 @@ test("product data inspects standard app bundle icons and enforces budget before
       assert.notEqual(result.status, 0, result.stderr);
       assert.match(result.stderr, /must be a regular file/);
     }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a FIFO capsule.json before reading the manifest", () => {
+  const fixture = dataFixture();
+  try {
+    const manifestPath = resolve(fixture, "capsules/documents/capsule.json");
+    const original = readFileSync(manifestPath);
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(
+      process.execPath,
+      [lint, fixture],
+      { encoding: "utf8", timeout: 5000 },
+    );
+
+    let result = run();
+    assert.equal(result.status, 0, result.stderr);
+
+    if (process.platform !== "win32") {
+      unlinkSync(manifestPath);
+      execFileSync("mkfifo", [manifestPath]);
+      result = run();
+      assert.equal(result.error, undefined, result.error?.message);
+      assert.equal(result.signal, null, result.stderr);
+      assert.notEqual(result.status, 0, result.stderr);
+      assert.match(result.stderr, /capsule\.json must be a regular file/);
+      unlinkSync(manifestPath);
+    }
+
+    const target = resolve(fixture, "capsules/documents/capsule.json.real");
+    writeFileSync(target, original);
+    symlinkSync(target, manifestPath);
+    result = run();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /capsule\.json must not be a symlink/);
+    unlinkSync(manifestPath);
+    mkdirSync(manifestPath);
+    result = run();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /capsule\.json must be a regular file/);
+    rmSync(manifestPath, { recursive: true, force: true });
+    writeFileSync(manifestPath, original);
+    result = run();
+    assert.equal(result.status, 0, result.stderr);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

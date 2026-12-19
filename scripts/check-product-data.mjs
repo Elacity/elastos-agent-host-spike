@@ -655,6 +655,22 @@ function inspectStandardAppBundleFile(
   return leafStat;
 }
 
+function inspectCapsuleManifest(repoRoot, relativePath) {
+  const abs = resolve(repoRoot, relativePath);
+  let stat;
+  try {
+    stat = lstatSync(abs);
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    assert.fail(`${relativePath}: cannot stat capsule.json: ${error.message}`);
+  }
+  // readFileSync follows a FIFO or symlink and can block or leave the capsule.
+  // Refuse those before any manifest bytes are read.
+  assert(!stat.isSymbolicLink(), `${relativePath}: capsule.json must not be a symlink`);
+  assert(stat.isFile(), `${relativePath}: capsule.json must be a regular file`);
+  return true;
+}
+
 function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
   let total = inspectStandardAppBundleFile(repoRoot, capsuleDir, "capsule.json", "manifest").size;
   if (entryStat !== null) {
@@ -688,7 +704,7 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
   for (const base of ["capsules", "elastos/capsules"]) {
     for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
       const path = `${base}/${name}/capsule.json`;
-      if (!existsSync(resolve(repoRoot, path))) continue;
+      if (!inspectCapsuleManifest(repoRoot, path)) continue;
       const manifest = json(path);
       validateCapsule(manifest, path);
       verifyComponentWitHash(repoRoot, manifest, path);

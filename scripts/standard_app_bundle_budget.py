@@ -9,11 +9,15 @@ import os
 import pathlib
 import stat
 import sys
+import tarfile
+import tempfile
 
 
 BYTES_PER_MIB = 1024 * 1024
 BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB
 MAX_U64 = (1 << 64) - 1
+# Release archives are unpacked only far enough to measure the declared bundle.
+MAX_ARCHIVE_MEMBERS = 64
 VALID_ROLES = ("shell", "app", "viewer", "provider", "content")
 VALID_COMPONENT_ROLES = ("shell", "app", "viewer", "provider")
 VALID_BUS_CONTRACTS = ("elastos:bus@v1", "elastos:bus@2.0.0")
@@ -387,11 +391,113 @@ def check_capsule(
         )
 
 
+def archive_member_parts(name: str, label: str) -> list[str]:
+    if (
+        not name
+        or name.startswith("/")
+        or "\\" in name
+        or "\0" in name
+        or (len(name) >= 2 and name[1] == ":" and name[0].isalpha())
+    ):
+        raise SystemExit(f"{label}: release capsule archive path must stay in its capsule")
+    parts = [part for part in name.split("/") if part != ""]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise SystemExit(f"{label}: release capsule archive path must stay in its capsule")
+    if any(len(part) >= 2 and part[1] == ":" and part[0].isalpha() for part in parts):
+        raise SystemExit(f"{label}: release capsule archive path must stay in its capsule")
+    return parts
+
+
+def check_archive(archive: pathlib.Path, root: pathlib.Path) -> None:
+    label = str(archive)
+    try:
+        meta = archive.lstat()
+    except OSError as err:
+        raise SystemExit(f"{label}: release capsule archive must be a regular file") from err
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
+        raise SystemExit(f"{label}: release capsule archive must be a regular file")
+    try:
+        package = tarfile.open(archive, "r:gz")
+    except (tarfile.TarError, OSError) as err:
+        raise SystemExit(f"{label}: cannot read release capsule archive: {err}") from err
+    with package:
+        members: list[tarfile.TarInfo] = []
+        for member in package:
+            members.append(member)
+            if len(members) > MAX_ARCHIVE_MEMBERS:
+                raise SystemExit(
+                    f"{label}: release capsule archive has too many members "
+                    f"({len(members)} > {MAX_ARCHIVE_MEMBERS})"
+                )
+        capsule_name: str | None = None
+        unpacked = 0
+        for member in members:
+            parts = archive_member_parts(member.name, label)
+            if capsule_name is None:
+                capsule_name = parts[0]
+            elif parts[0] != capsule_name:
+                raise SystemExit(
+                    f"{label}: release capsule archive path must stay in its capsule"
+                )
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                raise SystemExit(
+                    f"{label}: release capsule archive member {member.name} must be a regular file"
+                )
+            if member.isfile():
+                if member.size < 0:
+                    raise SystemExit(
+                        f"{label}: release capsule archive member {member.name} has an invalid size"
+                    )
+                unpacked += member.size
+                if unpacked > BUNDLE_WALK_MAX_TOTAL_BYTES:
+                    raise SystemExit(
+                        f"{label}: release capsule archive exceeds bundle walk byte budget "
+                        f"({BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)"
+                    )
+        if capsule_name is None:
+            raise SystemExit(f"{label}: release capsule archive is empty")
+        with tempfile.TemporaryDirectory(prefix="standard-app-bundle-archive-") as scratch:
+            dest_root = pathlib.Path(scratch)
+            written = 0
+            for member in members:
+                parts = archive_member_parts(member.name, label)
+                target = dest_root.joinpath(*parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = package.extractfile(member)
+                if extracted is None:
+                    raise SystemExit(
+                        f"{label}: cannot read release capsule archive member {member.name}"
+                    )
+                remaining = member.size
+                with target.open("wb") as output:
+                    while remaining > 0:
+                        chunk = extracted.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise SystemExit(
+                                f"{label}: truncated release capsule archive member {member.name}"
+                            )
+                        remaining -= len(chunk)
+                        written += len(chunk)
+                        if written > BUNDLE_WALK_MAX_TOTAL_BYTES:
+                            raise SystemExit(
+                                f"{label}: release capsule archive exceeds bundle walk byte budget "
+                                f"({BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)"
+                            )
+                        output.write(chunk)
+            check_capsule(dest_root / capsule_name, root)
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 4 and argv[1] == "--archive":
+        check_archive(pathlib.Path(argv[2]), pathlib.Path(argv[3]))
+        return 0
     if len(argv) not in (3, 4, 5):
         raise SystemExit(
             "usage: standard_app_bundle_budget.py <capsule-dir> <repo-root> "
-            "[entrypoint [out-dir]]"
+            "[entrypoint [out-dir]] | --archive <archive.tar.gz> <repo-root>"
         )
     capsule_dir = pathlib.Path(argv[1])
     root = pathlib.Path(argv[2])

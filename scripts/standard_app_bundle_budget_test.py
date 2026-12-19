@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -825,6 +827,157 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertIn("must not be a symlink", result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertFalse((outside / "documents.component.wasm").exists())
+
+    def _write_documents_archive(self, archive: pathlib.Path, component: bytes) -> None:
+        entry = self.capsule / "documents.component.wasm"
+        entry.write_bytes(component)
+        with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(self.capsule, arcname="documents")
+
+    def _run_archive(self, archive: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        script = str(pathlib.Path(__file__).resolve().parent / "standard_app_bundle_budget.py")
+        return subprocess.run(
+            [sys.executable, "-I", script, "--archive", str(archive), str(self.root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _add_archive_file(
+        self, tar: tarfile.TarFile, name: str, payload: bytes = b"x"
+    ) -> None:
+        info = tarfile.TarInfo(name)
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+
+    def test_cli_archive_measures_selected_release_capsule_bytes(self) -> None:
+        archive = self.root / "documents.tar.gz"
+        self._write_documents_archive(archive, b"ok")
+        ok = self._run_archive(archive)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        self._write_documents_archive(archive, b"\0" * (2 * 1024 * 1024 + 1))
+        over = self._run_archive(archive)
+        self.assertNotEqual(over.returncode, 0)
+        self.assertIn("2 MiB", over.stderr)
+
+        missing = self._run_archive(self.root / "missing-documents.tar.gz")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("regular file", missing.stderr)
+
+        traversal = self.root / "traversal-documents.tar.gz"
+        with tarfile.open(traversal, "w:gz") as tar:
+            self._add_archive_file(tar, "../escape.txt", b"nope")
+        escaped = self._run_archive(traversal)
+        self.assertNotEqual(escaped.returncode, 0)
+        self.assertIn("must stay in its capsule", escaped.stderr)
+
+        too_many = self.root / "many-documents.tar.gz"
+        with tarfile.open(too_many, "w:gz") as tar:
+            for index in range(65):
+                self._add_archive_file(tar, f"documents/extra-{index}.txt")
+        crowded = self._run_archive(too_many)
+        self.assertNotEqual(crowded.returncode, 0)
+        self.assertIn("too many members", crowded.stderr)
+
+        oversized_unpack = self.root / "unpack-documents.tar.gz"
+        with tarfile.open(oversized_unpack, "w:gz") as tar:
+            self._add_archive_file(tar, "documents/blob.bin", b"\0" * (64 * 1024 * 1024 + 1))
+        too_big = self._run_archive(oversized_unpack)
+        self.assertNotEqual(too_big.returncode, 0)
+        self.assertIn("bundle walk byte budget", too_big.stderr)
+
+    def test_cli_archive_refuses_unsafe_member_paths_and_keeps_ordinary_names(self) -> None:
+        self._write_documents_archive(self.root / "documents.tar.gz", b"ok")
+        ordinary = self.root / "ordinary-documents.tar.gz"
+        self._write_documents_archive(ordinary, b"ok")
+        with tarfile.open(ordinary, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(self.capsule, arcname="documents")
+            self._add_archive_file(tar, "documents/Read Me?.txt", b"ok")
+            self._add_archive_file(tar, "documents/file#1.txt", b"ok")
+            self._add_archive_file(tar, "documents/Notes:draft.txt", b"ok")
+            self._add_archive_file(tar, "documents/emoji-📄.txt", "ok".encode())
+        ordinary_ok = self._run_archive(ordinary)
+        self.assertEqual(ordinary_ok.returncode, 0, ordinary_ok.stderr)
+
+        with self.assertRaises(SystemExit) as empty_name:
+            budget.archive_member_parts("", "documents.tar.gz")
+        self.assertIn("must stay in its capsule", str(empty_name.exception))
+
+        refused = {
+            "dot-documents.tar.gz": "documents/./capsule.json",
+            "dotdot-documents.tar.gz": "documents/../escape.txt",
+            "absolute-documents.tar.gz": "/documents/capsule.json",
+            "backslash-documents.tar.gz": "documents\\capsule.json",
+            "drive-documents.tar.gz": "C:/documents/capsule.json",
+            "mixed-roots-documents.tar.gz": "other/capsule.json",
+        }
+        for name, member in refused.items():
+            archive = self.root / name
+            with tarfile.open(archive, "w:gz") as tar:
+                self._add_archive_file(tar, member, b"{}")
+                if name.startswith("mixed-roots"):
+                    self._add_archive_file(tar, "documents/capsule.json", b"{}")
+            result = self._run_archive(archive)
+            self.assertNotEqual(result.returncode, 0, name)
+            self.assertIn("must stay in its capsule", result.stderr, name)
+
+        empty_archive = self.root / "empty-documents.tar.gz"
+        with tarfile.open(empty_archive, "w:gz"):
+            pass
+        empty_result = self._run_archive(empty_archive)
+        self.assertNotEqual(empty_result.returncode, 0)
+        self.assertIn("release capsule archive is empty", empty_result.stderr)
+
+        linked = self.root / "symlink-member-documents.tar.gz"
+        with tarfile.open(linked, "w:gz") as tar:
+            info = tarfile.TarInfo("documents/capsule.json")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/tmp/escape-capsule.json"
+            tar.addfile(info)
+        symlink_member = self._run_archive(linked)
+        self.assertNotEqual(symlink_member.returncode, 0)
+        self.assertIn("must be a regular file", symlink_member.stderr)
+
+        archive_link = self.root / "symlink-archive-documents.tar.gz"
+        os.symlink(self.root / "documents.tar.gz", archive_link)
+        symlink_archive = self._run_archive(archive_link)
+        self.assertNotEqual(symlink_archive.returncode, 0)
+        self.assertIn("regular file", symlink_archive.stderr)
+
+        corrupt = self.root / "corrupt-documents.tar.gz"
+        corrupt.write_bytes(b"not-a-gzip-archive")
+        unread = self._run_archive(corrupt)
+        self.assertNotEqual(unread.returncode, 0)
+        self.assertIn("cannot read release capsule archive", unread.stderr)
+
+        sixty_four = self.root / "sixty-four-documents.tar.gz"
+        self._write_documents_archive(sixty_four, b"ok")
+        with tarfile.open(sixty_four, "r:gz") as existing:
+            packed = len(existing.getmembers())
+        self.assertLessEqual(packed, 64)
+        with tarfile.open(sixty_four, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(self.capsule, arcname="documents")
+            for index in range(64 - packed):
+                self._add_archive_file(tar, f"documents/pad-{index}.txt")
+        at_limit = self._run_archive(sixty_four)
+        self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
+
+    def test_refuses_fifo_capsule_json_before_reading_manifest(self) -> None:
+        if os.name == "nt":
+            self.skipTest("FIFOs are a Unix refusal")
+        manifest = self.capsule / "capsule.json"
+        original = manifest.read_bytes()
+        (self.capsule / "documents.component.wasm").write_bytes(b"ok")
+        budget.check_capsule(self.capsule, self.root)
+        manifest.unlink()
+        os.mkfifo(manifest)
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(self.capsule, self.root)
+        self.assertIn("must be a regular file", str(raised.exception))
+        manifest.unlink()
+        manifest.write_bytes(original)
+        budget.check_capsule(self.capsule, self.root)
 
     def test_build_component_capsule_script_promotes_valid_build_and_prints_digest(self) -> None:
         out_dir = self.root / "out-valid"
