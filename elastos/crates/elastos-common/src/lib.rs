@@ -44,7 +44,7 @@ pub mod timestamp;
 mod types;
 pub mod worker_load;
 
-pub use access_proof::{AccessProof, AccessProofError};
+pub use access_proof::{AccessProof, AccessProofChallenge, AccessProofError};
 pub use cid_form::cid_form;
 pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};

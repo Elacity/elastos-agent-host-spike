@@ -1392,6 +1392,16 @@ pub struct AccessPolicy {
     pub item_id: String,
 }
 
+impl AccessPolicy {
+    /// Canonical paid-item id as `chain:contract:item_id`.
+    ///
+    /// `validate_access` forbids `:` in each field, so this mapping is
+    /// injective and matches the item id format used by access proofs.
+    pub fn canonical_item_id(&self) -> String {
+        format!("{}:{}:{}", self.chain, self.contract, self.item_id)
+    }
+}
+
 /// 2^256 - 1 in decimal: the largest item id.
 const UINT256_MAX: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639935";
