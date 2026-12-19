@@ -1,4 +1,18 @@
 use super::*;
+use elastos_protected_content_contracts::{CanonicalContract, Digest32};
+
+// The creator-mint wire, defined once in the contracts crate and used by both
+// sides of it. These aliases keep the names the gateway already reads by.
+//
+// Declaring these shapes here as well is what let four field mismatches reach
+// a person: `deny_unknown_fields` on one side and a JSON literal on the other,
+// reconciled only by a hand-written mock that the tests answered with instead
+// of the capsule.
+pub(crate) use elastos_protected_content_contracts::{
+    ProtectedContentCreatorMintSourceV1 as ResolvedProtectedContentCreatorMintSource,
+    ProtectedContentCreatorMintV1 as ResolvedProtectedContentCreatorMint,
+    ProtectedContentMintReceiptV1 as ResolvedProtectedContentMintReceipt,
+};
 
 pub(super) const RUNTIME_CUSTODY_CREATOR_PENDING_MESSAGE: &str =
     "Runtime custody creator mint is pending exact Wallet or Chain settlement";
@@ -325,7 +339,7 @@ pub(super) async fn gateway_provider_proxy_inner(
             // from when it opens; nothing else lists them.
             "unfinished_protections" => &[CREATOR_CAPSULE_ID],
             "open_viewer" | "read_viewer" | "close_viewer" => {
-                &[ELACITY_PLAYER_CAPSULE_ID, ELACITY_READER_CAPSULE_ID]
+                crate::protected_content_runtime::protected_content_viewer_capsule_ids()
             }
             "import_runtime_custody" => &[LIBRARY_CAPSULE_ID, MARKETPLACE_CAPSULE_ID],
             "list_runtime_custody" | "buy" | "download_owned_copy" => {
@@ -406,12 +420,13 @@ pub(super) async fn gateway_provider_proxy_inner(
         StatusCode::FORBIDDEN,
         "home launch token is not authorized for this viewer",
     );
+    let viewer_actor = required.launch_context.executable_actor.as_str();
+    let allowed_viewer =
+        crate::protected_content_runtime::is_protected_content_media_viewer(viewer_actor)
+            || crate::protected_content_runtime::is_protected_content_object_viewer(viewer_actor);
     if is_protected_viewer_op
         && (required.launch_context.selected_resource != required.launch_context.executable_actor
-            || !matches!(
-                required.launch_context.executable_actor.as_str(),
-                ELACITY_PLAYER_CAPSULE_ID | ELACITY_READER_CAPSULE_ID
-            ))
+            || !allowed_viewer)
     {
         return NOT_AUTHORIZED_FOR_VIEWER.into_response();
     }
