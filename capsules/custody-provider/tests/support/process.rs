@@ -99,8 +99,11 @@ impl CustodyTestProcess {
 
     /// Keep the input descriptor open until the provider has exited.
     pub fn wait_with_stdin_open(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        self.wait_for_exit().unwrap();
+    }
+
+    fn wait_for_exit(&mut self) -> Result<(), &'static str> {
+        let exited = || {
             let mut status = 0;
             let waited = unsafe { libc::waitpid(self.launched.pid, &mut status, libc::WNOHANG) };
             assert!(
@@ -111,18 +114,54 @@ impl CustodyTestProcess {
             if waited == self.launched.pid {
                 self.reaped = true;
                 assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-                return;
+                return true;
             }
-            assert!(Instant::now() < deadline, "custody shutdown timed out");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            false
+        };
+        wait_for_shutdown(exited, std::thread::sleep)
     }
+}
+
+fn wait_for_shutdown(
+    mut exited: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), &'static str> {
+    for _ in 0..50 {
+        if exited() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(10));
+    }
+    Err("custody shutdown timed out")
+}
+
+#[test]
+fn custody_shutdown_times_out_with_stdin_open_after_fifty_polls() {
+    let mut polls = 0;
+    let mut sleeps = 0;
+    let result = wait_for_shutdown(
+        || {
+            polls += 1;
+            polls == 51
+        },
+        |delay| {
+            assert_eq!(delay, Duration::from_millis(10));
+            sleeps += 1;
+        },
+    );
+    assert_eq!(result, Err("custody shutdown timed out"));
+    assert_eq!((polls, sleeps), (50, 50));
 }
 
 impl Drop for CustodyTestProcess {
     fn drop(&mut self) {
         if !self.reaped {
-            unsafe { libc::kill(self.launched.pid, libc::SIGKILL) };
+            // start_path_allow gives this child its own process group. Its
+            // unreaped pid still reserves the group id during timeout cleanup.
+            unsafe {
+                libc::killpg(self.launched.pid, libc::SIGKILL);
+                libc::kill(self.launched.pid, libc::SIGKILL);
+            }
             loop {
                 let waited = unsafe { libc::waitpid(self.launched.pid, std::ptr::null_mut(), 0) };
                 if waited >= 0
@@ -133,4 +172,36 @@ impl Drop for CustodyTestProcess {
             }
         }
     }
+}
+
+#[test]
+fn custody_shutdown_timeout_stops_the_group() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = CustodyTestProcess::start(
+        Path::new(env!("CARGO_BIN_EXE_custody-provider")),
+        dir.path(),
+    );
+    let pid = provider.launched.pid;
+    // Withhold shutdown so the real provider stays alive for every poll.
+    assert_eq!(provider.wait_for_exit(), Err("custody shutdown timed out"));
+
+    // Join one independent sleeper to the group while the provider waits on
+    // stdin. It exits on its own after two seconds if cleanup misses it.
+    let mut member = std::process::Command::new("/bin/sleep")
+        .arg("2")
+        .process_group(pid)
+        .spawn()
+        .unwrap();
+    drop(provider);
+    assert_eq!(member.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
 }

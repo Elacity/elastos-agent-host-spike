@@ -2606,18 +2606,39 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
 
-        install_checked_provision_probe(&data_dir, r#"print!("{}", "a".repeat(9000));"#);
-        let oversized_error = run_provision_custody_node_for_test(
+        // Both responses carry the same valid receipt. Only the extra newline
+        // crosses the byte limit, so JSON parsing cannot cause the refusal.
+        let issuer = test_runtime_issuer_hex();
+        let (_, response) = provisioned_template(dir.path(), &issuer, 0x46);
+        let limit = MAX_CUSTODY_PROVIDER_PROVISION_OUTPUT_BYTES;
+        let json = response.to_string();
+        let padded = format!("{json:<limit$}");
+        assert_eq!(padded.len(), 8192);
+        install_checked_provision_probe(&data_dir, &format!(r#"print!("{{}}", {padded:?});"#));
+        let receipt = run_provision_custody_node_for_test(
             data_dir.clone(),
-            dir.path().join("oversized.descriptor.json"),
-            test_runtime_issuer_hex(),
+            dir.path().join("at-limit.descriptor.json"),
+            issuer.clone(),
         )
         .await
-        .unwrap_err();
+        .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(
+            receipt["node_public_key_hex"],
+            response["data"]["node_public_key"]
+        );
+
+        install_checked_provision_probe(&data_dir, &format!(r#"println!("{{}}", {padded:?});"#));
+        let oversized_path = dir.path().join("oversized.descriptor.json");
+        let oversized_error =
+            run_provision_custody_node_for_test(data_dir.clone(), oversized_path.clone(), issuer)
+                .await
+                .unwrap_err();
         assert_eq!(
             oversized_error.to_string(),
             "custody provider provisioning output is invalid"
         );
+        assert!(!oversized_path.exists());
         assert!(
             std::fs::symlink_metadata(inactive_custody_state_root(&data_dir)).is_err(),
             "oversized provision left an empty custody root"

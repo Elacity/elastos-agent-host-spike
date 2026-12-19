@@ -1983,8 +1983,7 @@ mod tests {
                 &CheckedExecutable::for_test(Path::new(program)),
                 &[],
                 TestReport::Normal,
-                None,
-                None,
+                LaunchStdio::default(),
                 None,
             ) {
                 Err(LaunchError::ExitedBeforeCheck { pid, code }) => (pid, code),
