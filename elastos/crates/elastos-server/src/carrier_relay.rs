@@ -59,7 +59,7 @@ pub(super) struct RelayPins {
 }
 
 impl RelayPins {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
         let pins = raw
             .split(',')
             .map(|raw| {
@@ -84,7 +84,7 @@ impl RelayPins {
         })
     }
 
-    fn accepts(self, cert: &CertificateDer<'_>) -> bool {
+    pub(super) fn accepts(self, cert: &CertificateDer<'_>) -> bool {
         use sha2::Digest as _;
         let Ok((remaining, parsed)) = x509_parser::parse_x509_certificate(cert.as_ref()) else {
             return false;

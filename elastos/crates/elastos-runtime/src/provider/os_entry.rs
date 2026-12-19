@@ -2591,8 +2591,8 @@ mod tests {
     }
 
     /// `assemble_filter` builds every Linux plan, including the engine plan,
-    /// and it has no provider argument. The worker flag has to arrive from
-    /// the caller: `assemble` for a provider, `false` for the engine.
+    /// and it has no provider argument. The worker and harden flags arrive from
+    /// the caller: `assemble` for a provider, `false`/`true` for the engine.
     #[test]
     fn assemble_filter_takes_the_worker_flag_from_its_callers() {
         let installer = std::fs::read_to_string(
@@ -2612,6 +2612,10 @@ mod tests {
             "assemble_filter receives the worker flag"
         );
         assert!(
+            filter.contains("harden_process: bool"),
+            "assemble_filter receives the harden flag"
+        );
+        assert!(
             !filter.contains("provider"),
             "assemble_filter has no provider in scope:\n{filter}"
         );
@@ -2627,6 +2631,10 @@ mod tests {
             "the prepared worker field is that parameter: {built}"
         );
         assert!(
+            built.contains("harden_process,"),
+            "the prepared harden field is that parameter: {built}"
+        );
+        assert!(
             !built.contains("matches!"),
             "assemble_filter does not decide the worker flag: {built}"
         );
@@ -2635,6 +2643,10 @@ mod tests {
         assert!(
             assemble.contains("matches!(provider, RuntimeProviderId::Worker)"),
             "assemble marks only the worker"
+        );
+        assert!(
+            assemble.contains("RuntimeProviderId::Worker | RuntimeProviderId::Model"),
+            "assemble hardens the worker and model provider"
         );
         let engine_at = installer
             .find("pub(super) fn prepare_engine(")
@@ -2652,6 +2664,10 @@ mod tests {
         assert!(
             call.contains("false"),
             "the engine plan is not a worker: {call}"
+        );
+        assert!(
+            call.contains("true"),
+            "prepare_engine hardens the process: {call}"
         );
         assert!(
             !call.contains("RuntimeProviderId::Worker"),

@@ -9,6 +9,7 @@ pub(crate) mod agent_admission;
 pub(crate) mod agent_record_audit;
 pub(crate) mod agents;
 pub mod api;
+pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
 pub mod binaries;
@@ -98,6 +99,7 @@ pub(crate) mod host_trust;
 pub mod remote_seal_source;
 /// A388-I1: the one host-trust entry the Runtime binary needs, at startup.
 pub use host_trust::capture_at_startup as capture_host_trust_at_startup;
+pub mod access_gate;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;

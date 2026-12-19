@@ -30,6 +30,39 @@ const includes = (text, value, message = `${value} missing`) => {
   assert.ok(text.includes(value), message);
 };
 
+// The removal paragraph must name the constant, the same calendar day, and
+// the init refusal. A bare date elsewhere in the file does not count.
+export function assertBusV1RemovalDateStated(doc, removalDate, label) {
+  assert.match(removalDate, /^\d{4}-\d{2}-\d{2}$/, `${label} date must be YYYY-MM-DD`);
+  const text = doc.replace(/\r\n/g, "\n");
+  const marker = "BUS_V1_REMOVAL_DATE";
+  const at = text.indexOf(marker);
+  assert.ok(at >= 0, `${label} must name ${marker} beside ${removalDate}`);
+  const before = text.lastIndexOf("\n\n", at);
+  const after = text.indexOf("\n\n", at);
+  const paragraph = text.slice(before < 0 ? 0 : before + 2, after < 0 ? text.length : after);
+  assert.ok(
+    paragraph.includes(removalDate),
+    `${label} must state ${marker} ${removalDate} in the removal paragraph`,
+  );
+  assert.match(
+    paragraph,
+    /remov/i,
+    `${label} must state removal in the same paragraph as ${marker}`,
+  );
+  const dates = paragraph.match(/\d{4}-\d{2}-\d{2}/g) ?? [];
+  assert.deepEqual(
+    dates,
+    [removalDate],
+    `${label} removal paragraph must name only ${removalDate}`,
+  );
+  const sentence = paragraph.replace(/\s+/g, " ");
+  assert.ok(
+    sentence.includes("`elastos init` refuses a Bus v1 scaffold"),
+    `${label} must say elastos init refuses a Bus v1 scaffold on or after ${removalDate}`,
+  );
+}
+
 // Parse the complete named Rust slice. Each entry owns one non-empty string
 // literal; identifiers, expressions and unparsed syntax fail with the table name.
 export const extractTable = (source, tableName) => {
@@ -278,6 +311,28 @@ export function checkBusWit() {
     assert.ok(!forbidden.test(wit), `WIT must not expose ${forbidden}`);
     assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
   }
+
+  // Bus v1 removal date: one constant in manifest.rs, the same calendar day in
+  // the removal paragraph of both capsule docs, next to BUS_V1_REMOVAL_DATE.
+  // The check fails closed when any of the three disagree.
+  const manifestSource = readFileSync(
+    resolve(repoRoot, "elastos/crates/elastos-common/src/manifest.rs"),
+    "utf8",
+  );
+  const removalDateMatch = manifestSource.match(
+    /\bpub const BUS_V1_REMOVAL_DATE\s*:\s*&str\s*=\s*"(\d{4}-\d{2}-\d{2})"\s*;/,
+  );
+  assert.ok(removalDateMatch, "BUS_V1_REMOVAL_DATE missing");
+  const removalDate = removalDateMatch[1];
+  const authoringDoc = readFileSync(
+    resolve(repoRoot, "docs/CAPSULE_AUTHORING.md"),
+    "utf8",
+  );
+  const modelDoc = readFileSync(resolve(repoRoot, "docs/CAPSULE_MODEL.md"), "utf8");
+  // The constant is the removal day. Both capsule docs must state that same
+  // day. This gate does not pin the wording of the Rust comment.
+  assertBusV1RemovalDateStated(authoringDoc, removalDate, "CAPSULE_AUTHORING.md");
+  assertBusV1RemovalDateStated(modelDoc, removalDate, "CAPSULE_MODEL.md");
 
   console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
 }
