@@ -213,27 +213,13 @@ pub fn resolve_verified_provider_binary(
     Ok(checked_native_provider(&path))
 }
 
-/// Pinning made a missing on-disk `capsule.json` silent. A managed child
-/// still has no such file, and used to fail `model-provider` admission
-/// there. Keep that start blocked when the child's file cannot be read, so
-/// Stop still sees one Runtime-owned engine. A child that already has a
-/// readable file keeps the previous start path. The gateway still selects
-/// the provider when its own file is missing.
-/// Deleting this guard fails
-/// `subordinate_runtime_leaves_model_provider_start_to_the_gateway`.
-fn leave_unread_model_provider_to_gateway(data_dir: &Path, name: &str) -> bool {
-    if name != "model-provider" || !crate::host_lock::is_subordinate_managed_runtime() {
-        return false;
-    }
-    let path = data_dir.join("capsules").join(name).join("capsule.json");
-    elastos_common::capsule_manifest_file::read(&path).is_err()
-}
-
 pub fn resolve_verified_native_provider_binary_with_data_dir(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    if leave_unread_model_provider_to_gateway(data_dir, name) {
+    // The gateway owns the Home's model engine. Decide before looking up
+    // the shared binary so Stop always has a single owner.
+    if name == "model-provider" && crate::host_lock::is_subordinate_managed_runtime() {
         return Ok(None);
     }
     let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
@@ -1404,10 +1390,8 @@ ns['main']()
     }
 
     #[cfg(unix)]
-    /// Pinning model-provider authority in the signed binary lets a managed
-    /// child admit the provider when its on-disk capsule.json is missing.
-    /// The child still leaves that start to the gateway. A child that already
-    /// has a readable capsule.json keeps the previous start path.
+    /// The gateway owns model startup even when a managed child has a
+    /// complete local manifest and can read the signed authority.
     #[test]
     fn subordinate_runtime_leaves_model_provider_start_to_the_gateway() {
         if !run_isolated(
@@ -1517,33 +1501,93 @@ ns['main']()
             "the child still selects localhost-provider"
         );
 
-        let path = data_dir.join("capsules/model-provider/capsule.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, raw.as_bytes()).unwrap();
-        let child_with_manifest =
-            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
-                .unwrap();
-        assert!(
-            child_with_manifest.is_some(),
-            "a managed child with a readable capsule.json keeps the previous start path"
+        // A case-insensitive skip would hide the normal release-name refusal.
+        for name in ["Model-Provider", "MODEL-PROVIDER", "modelProvider"] {
+            let (_home, other) = helper_home(name, manifest.provides.as_deref().unwrap());
+            let error =
+                resolve_verified_native_provider_binary_with_data_dir(&other, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("release name {name:?} is refused")),
+                "{error}"
+            );
+        }
+        let plural = "model-providers";
+        let (_home, other) = helper_home(plural, manifest.provides.as_deref().unwrap());
+        assert_eq!(
+            resolve_verified_native_provider_binary_with_data_dir(&other, plural).unwrap(),
+            Some(other.join("bin").join(plural))
         );
+
+        // Managed children copy the component rows and share the gateway's bin directory.
+        std::env::set_var("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
+        let child_dir = data_dir.join("child");
+        let path = child_dir.join("capsules/model-provider/capsule.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(
+            data_dir.join("components.json"),
+            child_dir.join("components.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_verified_native_provider_binary_with_data_dir(&child_dir, "localhost-provider")
+                .unwrap(),
+            Some(data_dir.join("bin/localhost-provider"))
+        );
+        for (case, contents) in [
+            ("valid", raw),
+            ("tampered", r#"{"permissions":{}}"#),
+            ("invalid", "{"),
+            ("empty", ""),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(
+                resolve_verified_native_provider_binary_with_data_dir(&child_dir, "model-provider")
+                    .unwrap(),
+                None,
+                "the gateway owns model startup (child manifest: {case})"
+            );
+        }
 
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
         let child_symlink =
-            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
+            resolve_verified_native_provider_binary_with_data_dir(&child_dir, "model-provider")
                 .unwrap();
         assert!(
             child_symlink.is_none(),
             "a managed child with an unreadable capsule.json leaves model-provider to the gateway"
         );
-        let mixed =
-            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "Model-Provider")
-                .unwrap();
-        assert!(
-            mixed.is_none(),
-            "the child skip matches the exact provider name"
+
+        std::fs::write(child_dir.join("components.json"), "{").unwrap();
+        assert_eq!(
+            resolve_verified_native_provider_binary_with_data_dir(&child_dir, "model-provider")
+                .unwrap(),
+            None,
+            "the child skips model startup before reading component rows"
         );
+        // Every other key still reaches the component parser, even on a bad file.
+        for name in [
+            "model-provider?query",
+            "model-provider#part",
+            "",
+            ".",
+            "..",
+            "./model-provider",
+            "dir/../model-provider",
+            "[::1]",
+            "Model name: 🏠",
+        ] {
+            let error = resolve_verified_native_provider_binary_with_data_dir(&child_dir, name)
+                .unwrap_err();
+            assert!(
+                error.to_string().starts_with(&format!(
+                    "cannot resolve native provider '{name}': invalid "
+                )),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
