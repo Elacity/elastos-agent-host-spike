@@ -693,7 +693,7 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "run_signer",
             "component.load_admitted",
-            "WASM component; folder closure is the root, requires refused",
+            "WASM component; admitted release closure or signed local root",
             "CID+DID+closure",
             "P2-8",
             1,
@@ -2020,6 +2020,7 @@ fn binds() -> Vec<Bind> {
         "requirement.name",
         "verify_capsule_signature(",
         "accept_folder_start(",
+        "admit_capsule(",
     ] {
         binds.push(Bind {
             file: "elastos-server/src/runtime.rs",
@@ -2130,7 +2131,9 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 33, "a closure row was added or dropped");
+    // Slice 2 has 29 closure binds. G2a adds run_signer's shared admission call.
+    // The browser adds 3 more closure binds. Viewer storage adds 1 more.
+    assert_eq!(closure, 34, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2138,7 +2141,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        33,
+        34,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2198,9 +2201,10 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     // The CLI adds 13 binds, the browser adds 3, and viewer storage adds 1
     // to the original 43.
+    // Slice 2 has 56 binds. G2a adds the shared component and archive check.
     assert_eq!(
         binds.len(),
-        60,
+        61,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

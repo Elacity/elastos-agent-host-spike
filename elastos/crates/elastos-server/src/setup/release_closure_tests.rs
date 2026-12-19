@@ -3716,6 +3716,11 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
         .await
         .unwrap();
     runtime.run_local(&dest, Vec::new()).await.unwrap();
+    let outside = child.join("root");
+    fs::rename(&dest, &outside).unwrap();
+    let result = crate::runtime::tests::before_load(&runtime, &outside).await;
+    fs::rename(&outside, &dest).unwrap();
+    assert!(result.contains("bundle_not_release_row"), "{result}");
     fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
     let error = runtime
         .run_local(&dest, Vec::new())
@@ -4055,6 +4060,140 @@ async fn browser_admission_refuses_changed_asset_bytes_after_admission() {
     assert!(text.contains("asset bytes differ"), "{text}");
 }
 
+/// An archive-named browser capsule is larger than the folder walk, so its
+/// bundle id is the archive CID. The detached signature lives at
+/// `by-cid/<archive_cid>.sig.json`. After that file is cached, an in-place
+/// overwrite must miss the cache and refuse `bundle_signature_not_accepted`.
+#[tokio::test]
+async fn browser_admission_refuses_an_overwritten_archive_signature() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let archive = {
+        let payload = vec![b'x'; 64 * 1024 * 1024 + 1];
+        pack_manifest(
+            &closure_manifest("browser", &[]),
+            &[("payload.bin", payload.as_slice())],
+        )
+    };
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("browser".into(), archive.clone())],
+        &[],
+        &[],
+        Some([93; 32]),
+    );
+    install_row(&home, &admission, "browser", &archive, true).await;
+    let pins = admission.pins.as_ref().unwrap();
+    let row = pins.resolve("browser", false).unwrap();
+    let archive_cid = pins.record(&row).unwrap().bundle_cid.clone();
+    assert!(
+        archive_cid
+            .parse::<elastos_bundle_identity::LabCid>()
+            .is_err(),
+        "archive-named browser capsule was given a lab CID {archive_cid}"
+    );
+    let parsed = cid::Cid::try_from(archive_cid.as_str()).expect("archive cid");
+    assert_eq!(parsed.to_string(), archive_cid);
+    assert_eq!(parsed.codec(), 0x55);
+    assert_eq!(parsed.hash().code(), 0x12);
+    assert_eq!(parsed.hash().size(), 32);
+    let installed = home.data.join("capsules/browser");
+    let walked = crate::bundle_admission::walk_folder(
+        &installed,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .expect_err("an oversized browser folder must use its archive identity");
+    assert!(
+        crate::bundle_admission::archive_walk_limit(&walked),
+        "{walked}"
+    );
+
+    let store = home.data.join("capsules").join(BUNDLE_STORE);
+    fs::create_dir_all(&store).unwrap();
+    let signature = store.join(format!("{archive_cid}.sig.json"));
+    let publisher = ed25519_dalek::SigningKey::from_bytes(&[93; 32]);
+    fs::write(
+        &signature,
+        crate::bundle_admission::tests::signed(&archive_cid, &publisher),
+    )
+    .unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+
+    let first = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .expect("a valid archive signature admits the browser capsule");
+    assert!(
+        first.snapshot.admits_cache_reuse(),
+        "archive signature admission was not cached"
+    );
+    let cached = std::sync::Arc::clone(&first.snapshot);
+    drop(first);
+    let second = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&cached, &second.snapshot),
+        "the second admission did not reuse the cached snapshot"
+    );
+    drop(second);
+    drop(cached);
+
+    let foreign = ed25519_dalek::SigningKey::from_bytes(&[94; 32]);
+    fs::write(
+        &signature,
+        crate::bundle_admission::tests::signed(&archive_cid, &foreign),
+    )
+    .unwrap();
+    assert!(
+        model_unchanged_coarse_stamp_for_test(&home.data, "browser"),
+        "the cached snapshot could not take the live stamps"
+    );
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("an overwritten archive signature was served from the browser cache"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(text.contains("bundle_signature_not_accepted"), "{text}");
+
+    fs::write(
+        &signature,
+        crate::bundle_admission::tests::signed(&archive_cid, &publisher),
+    )
+    .unwrap();
+    admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .expect("the publisher signature admits the browser capsule again");
+}
+
+/// Off Unix, held release admission does not run. An unsigned installed
+/// release keeps the platform refusal instead of `bundle_not_release_row`.
+#[test]
+fn unsigned_release_launch_names_the_platform_on_a_non_unix_host() {
+    let source = include_str!("../runtime.rs");
+    let start = source.find("async fn run_signer(").expect("run_signer");
+    let next = source[start + 1..]
+        .find("\n    async fn ")
+        .expect("function after run_signer");
+    let body = &source[start..start + 1 + next];
+    let unix_at = body
+        .find("#[cfg(unix)]\n            None =>")
+        .expect("unix unsigned release refusal");
+    let other_at = body
+        .find("#[cfg(not(unix))]\n            None =>")
+        .expect("non-unix unsigned release refusal");
+    assert!(unix_at < other_at);
+    let unix_arm = &body[unix_at..other_at];
+    assert!(unix_arm.contains("bundle_not_release_row"), "{unix_arm}");
+    let other_arm = &body[other_at..];
+    let other_end = other_arm
+        .find("\n        };")
+        .expect("end of the signer match");
+    let other_arm = &other_arm[..other_end];
+    assert!(
+        other_arm.contains("Signed capsule launch verification is unavailable on this platform"),
+        "{other_arm}"
+    );
+    assert!(!other_arm.contains("bundle_not_release_row"), "{other_arm}");
+}
+
 /// Install supervisor capsules in the caller's isolated Home. The native
 /// row binds executable bytes separately from its capsule metadata archive.
 pub(crate) fn install_supervisor_capsules(
@@ -4183,6 +4322,38 @@ pub(crate) fn supervisor_carrier_manifest(name: &str) -> serde_json::Value {
     manifest["provides"] = "elastos://tunnel/*".into();
     manifest["permissions"] = serde_json::json!({"host_process": true});
     manifest
+}
+
+/// Add one component to an existing Home fixture, keeping its runtime
+/// binary and the other entries in its component list.
+pub(crate) async fn install_recorded_component(
+    home: &mut crate::installed_release::tests::Fixture,
+    name: &str,
+    archive: Vec<u8>,
+) {
+    let path = home.data.join("components.json");
+    let mut components: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let cid = catalog_head_cid(&archive).unwrap();
+    let mut row = serde_json::json!({
+        "release_path": format!("{name}-capsule.tar.gz"),
+        "install_path": format!("capsules/{name}"),
+        "extract_path": "pkg",
+        "checksum": format!("sha256:{:x}", sha2::Sha256::digest(&archive)),
+        "size": archive.len(), "cid": cid,
+    });
+    let served = HashMap::from([(cid.clone(), archive)]);
+    let component = &mut components["external"][name];
+    row["bundle_cid"] = fixture_bundle_cid(name, &row, component, &served).into();
+    component["platforms"][detect_platform()] = row;
+    fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+    home.bind_components_with_records(true);
+    let release = admit_installed_components(&home.data, FirstPartyCarrierContext::Setup)
+        .unwrap()
+        .unwrap();
+    install_row(home, &release.admission, name, &served[&cid], true).await;
+    let folder = home.data.join("capsules").join(name);
+    write_install_cid(&home.data, &folder, &folder).unwrap();
 }
 
 pub(crate) async fn install_row(
@@ -5472,9 +5643,100 @@ async fn a_native_only_provider_still_refuses_a_capsule_requirement() {
     assert!(!home.data.join("capsules/root").exists());
 }
 
+/// Split the padding across two files so only the total byte limit is crossed.
+async fn installed_archive_at_walk_size(
+    bytes: usize,
+    carrier: bool,
+) -> (
+    crate::installed_release::tests::Fixture,
+    crate::runtime::Runtime,
+    PathBuf,
+) {
+    let name = "large-component";
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json(name)).unwrap();
+    if carrier {
+        let provider = supervisor_manifest("carrier", "provider");
+        for field in ["role", "provides", "authority"] {
+            manifest[field] = provider[field].clone();
+        }
+    }
+    let wasm = crate::runtime::tests::quiet_component();
+    // The walk includes the raw CID and hex SHA-256 receipts, each with a newline.
+    let receipts = catalog_head_cid(&[]).unwrap().len() + 1 + 64 + 1;
+    let padding = bytes - receipts - wasm.len() - serde_json::to_vec(&manifest).unwrap().len();
+    let pad = vec![b'x'; padding.div_ceil(2)];
+    let archive = pack_manifest(
+        &manifest,
+        &[
+            (manifest["entrypoint"].as_str().unwrap(), &wasm),
+            ("large-a", &pad),
+            ("large-b", &pad[..padding / 2]),
+        ],
+    );
+    let (home, admission, _) = signed_closure_fixture(&[(name.into(), archive.clone())], &[], &[]);
+    install_row(&home, &admission, name, &archive, true).await;
+    let dest = home.data.join("capsules").join(name);
+    let installed: u64 = fs::read_dir(&dest)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert_eq!(installed, bytes as u64);
+    let runtime = crate::runtime::Runtime::with_providers_and_component(
+        std::sync::Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                .await
+                .unwrap(),
+        ),
+        Vec::new(),
+        Some(std::sync::Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    );
+    runtime
+        .configure_capsule_admission(&home.data, &[], false)
+        .await
+        .unwrap();
+    (home, runtime, dest)
+}
+
+#[tokio::test]
+async fn serve_launches_release_archives_between_64_and_65_mib() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    use crate::bundle_admission::tests::DECISIONS;
+    for bytes in [64 * 1024 * 1024 + 512 * 1024, 65 * 1024 * 1024] {
+        let (_home, runtime, dest) = installed_archive_at_walk_size(bytes, false).await;
+        DECISIONS.set(0);
+        let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
+        runtime
+            .run_admitted_wasm_folder(&dest, &admission)
+            .await
+            .unwrap_or_else(|error| panic!("{bytes} bytes: {error}"));
+        assert_eq!(DECISIONS.get(), 1);
+    }
+}
+
+#[tokio::test]
+async fn carrier_archive_reports_an_unparsed_record_on_both_paths() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (home, runtime, dest) = installed_archive_at_walk_size(65 * 1024 * 1024, true).await;
+    let folder = admit_installed_release_capsule(&home.data, "large-component", &dest)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(folder.starts_with("bundle_record_unparsed:"), "{folder}");
+    let held = runtime
+        .admit_folder_with_signer(&dest, None)
+        .await
+        .unwrap_err();
+    assert!(held.to_string().contains(&folder), "{held}");
+}
+
 #[tokio::test]
 async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
     let _heavy = crate::test_support::enter_heavy_test().await;
+    use crate::bundle_admission::{tests::signed, walk_folder, BUNDLE_WALK_BUDGET};
+    let mut failures = Vec::new();
     for (sizes, code, unixfs, exhaust_budget) in [
         (
             vec![33 * 1024 * 1024, 33 * 1024 * 1024],
@@ -5566,6 +5828,9 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             row.info().cid.as_ref().unwrap().as_str()
         );
         let dest = home.data.join("capsules/large-component");
+        let limit = walk_folder(&dest, BUNDLE_WALK_BUDGET).unwrap_err();
+        assert_eq!(limit.code(), code);
+        assert_eq!(row.info().cid.as_deref(), Some(archive_cid.as_str()));
         verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
         let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
             std::sync::Arc::new(
@@ -5602,6 +5867,22 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             .run_local(&dest, Vec::new())
             .await
             .unwrap_or_else(|error| panic!("{code}: {error}"));
+
+        let store = home.data.join("capsules").join(BUNDLE_STORE);
+        fs::create_dir_all(&store).unwrap();
+        let file = store.join(format!("{archive_cid}.sig.json"));
+        let other_key = elastos_runtime::signature::SigningKey::from_bytes(&[94; 32]);
+        fs::write(&file, signed(&archive_cid, &other_key)).unwrap();
+        let launch = crate::runtime::tests::before_load(&runtime, &dest).await;
+        let check = verify_installed_release_capsule(&home.data, "large-component", &dest);
+        let refusal = "bundle_signature_not_accepted";
+        let refused = matches!(&check, Err(e) if format!("{e:#}").contains(refusal));
+        if !launch.contains(refusal) || !refused {
+            failures.push(format!("{code}: launch {launch}, check {check:?}"));
+        }
+        fs::write(file, signed(&archive_cid, &key)).unwrap();
+        verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
+        runtime.run_local(&dest, vec![]).await.unwrap();
 
         use axum::{
             body::Body,
@@ -5838,6 +6119,141 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
                 _ => {}
             }
         }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Serve coverage for the archive budget cases. This test counts
+/// `admit_capsule` decisions, so it stays off the slice 2 red.
+#[tokio::test]
+async fn archive_serve_admits_once_and_charges_the_shared_budget() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    use crate::bundle_admission::{tests::DECISIONS, walk_folder, BUNDLE_WALK_BUDGET};
+    for (sizes, code, unixfs, exhaust_budget) in [
+        (
+            vec![174 * 262_144 + 1],
+            "bundle_walk_file_over_leaf_limit",
+            true,
+            false,
+        ),
+        (
+            vec![33 * 1024 * 1024, 33 * 1024 * 1024],
+            "bundle_walk_over_budget",
+            false,
+            true,
+        ),
+    ] {
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("large-component"),
+        )
+        .unwrap();
+        let wasm = crate::runtime::tests::quiet_component();
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
+        manifest.requires.push(elastos_common::CapsuleRequirement {
+            name: "dep".into(),
+            kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
+        });
+        let payloads: Vec<Vec<u8>> = sizes.iter().map(|size| vec![b'x'; *size]).collect();
+        let mut files = vec![(manifest.entrypoint.as_str(), wasm.as_slice())];
+        files.push(("large-a", &payloads[0]));
+        if payloads.len() > 1 {
+            files.push(("large-b", &payloads[1]));
+        }
+        let mut padding = vec![0; 300_000];
+        if unixfs {
+            use rand::SeedableRng as _;
+            rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut padding);
+            files.push(("padding.bin", &padding));
+        }
+        let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
+        let archive_cid = if unixfs {
+            assert!(archive.len() > 262_144);
+            crate::content::file_cid(&archive, cid::Version::V0, false).to_string()
+        } else {
+            catalog_head_cid(&archive).unwrap()
+        };
+        let dep = pack_manifest(
+            &closure_manifest("dep", &[]),
+            &[("payload.bin", b"dependency")],
+        );
+        let (home, admission, _) = signed_closure_with_paths(
+            &[
+                ("large-component".into(), archive.clone()),
+                ("dep".into(), dep.clone()),
+            ],
+            &[],
+            &[],
+            Some([93; 32]),
+            &[],
+            &[("large-component", &archive_cid)],
+            ClosureExtras {
+                archive_cids: &[("large-component", &archive_cid)],
+                ..ClosureExtras::default()
+            },
+        );
+        install_row(&home, &admission, "dep", &dep, true).await;
+        let row = install_row(&home, &admission, "large-component", &archive, true).await;
+        let dest = home.data.join("capsules/large-component");
+        let limit = walk_folder(&dest, BUNDLE_WALK_BUDGET).unwrap_err();
+        assert_eq!(limit.code(), code);
+        assert_eq!(row.info().cid.as_deref(), Some(archive_cid.as_str()));
+        verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
+        let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
+            std::sync::Arc::new(
+                elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                    .await
+                    .unwrap(),
+            ),
+            Vec::new(),
+            Some(std::sync::Arc::new(
+                elastos_compute::providers::ComponentProvider::new(),
+            )),
+        ));
+        runtime
+            .configure_capsule_admission(
+                &home.data,
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        if exhaust_budget {
+            let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+            let detail = error.to_string();
+            assert!(
+                detail.contains("bundle_release_bytes: dep:")
+                    && detail.contains("bundle_walk_over_budget"),
+                "{detail}"
+            );
+            assert!(runtime.list_capsules().await.is_empty());
+
+            // Serve admits the folder before dispatch. It must charge the same
+            // archive once and refuse the dependency before loading the WASM.
+            DECISIONS.set(0);
+            let pause = runtime.arm_live_run_await("load");
+            let serve = async {
+                let admission = runtime.admit_folder_with_signer(&dest, None).await?;
+                runtime.run_admitted_wasm_folder(&dest, &admission).await
+            };
+            let refusal = tokio::select! {
+                _ = pause.entered.notified() => panic!("serve reached load with an exhausted budget"),
+                result = serve => result.unwrap_err().to_string(),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("serve timeout"),
+            };
+            assert_eq!(refusal, detail);
+            assert_eq!(DECISIONS.get(), 1);
+            assert!(runtime.list_capsules().await.is_empty());
+            continue;
+        }
+        // The leaf limit alone leaves enough bytes for the dependency.
+        DECISIONS.set(0);
+        let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
+        runtime
+            .run_admitted_wasm_folder(&dest, &admission)
+            .await
+            .unwrap();
+        assert_eq!(DECISIONS.get(), 1);
     }
 }
 

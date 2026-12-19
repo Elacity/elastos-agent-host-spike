@@ -574,6 +574,7 @@ pub(crate) struct VerifiedArchiveComponent {
     pub(crate) manifest_bytes: Vec<u8>,
     pub(crate) entrypoint: Vec<u8>,
     pub(crate) remaining_closure_budget: Budget,
+    pub(crate) row: AdmittedRow,
     pub(crate) cid: String,
 }
 
@@ -588,6 +589,16 @@ pub(crate) fn installed_archive_component(
     let data = data.context("archive_launch_not_release_member: no Home data directory")?;
     let pins = crate::setup::installed_launch_release_pins(data)?
         .context("archive_launch_not_release_member: no installed release pins")?;
+    installed_archive_component_with_pins(data, folder, pins)
+}
+
+#[cfg(unix)]
+pub(crate) fn installed_archive_component_with_pins(
+    data: &Path,
+    folder: &Path,
+    pins: std::sync::Arc<crate::capsule_record::ReleasePins>,
+) -> anyhow::Result<VerifiedArchiveComponent> {
+    use anyhow::Context;
     let row = pins
         .resolve_installed_path(data, folder)
         .context("archive_launch_not_release_member: folder is outside the signed destinations")?;
@@ -601,7 +612,9 @@ pub(crate) fn installed_archive_component(
         std::fs::symlink_metadata(signed_folder).is_ok_and(|meta| meta.is_dir()),
         "archive_launch_not_release_member: signed destination is not a directory"
     );
-    verify_installed_archive_component(data, folder, &row, pins.record(&row)?)
+    let mut verified = verify_installed_archive_component(data, folder, &row, pins.record(&row)?)?;
+    verified.row.pins = Some(pins);
+    Ok(verified)
 }
 
 #[cfg(unix)]
@@ -813,6 +826,7 @@ pub(crate) fn verify_installed_archive_component(
         "archive_launch_archive_changed"
     );
     Ok(VerifiedArchiveComponent {
+        row: row.clone(),
         manifest,
         manifest_bytes,
         entrypoint,

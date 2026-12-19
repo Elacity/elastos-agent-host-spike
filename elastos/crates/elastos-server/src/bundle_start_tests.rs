@@ -2300,16 +2300,18 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(production.matches(".admit_closure_member(").count(), 2);
     assert_eq!(production.matches(".admit_bundle_closure(").count(), 2);
     assert_eq!(production.matches("admit_bundle_manifest(").count(), 1);
-    // Folder admission passes the same budget into both policy branches.
+    // Both policies receive the same limit. A CID lookup also uses it to
+    // size the walk before accounting for the publication manifest.
     // These references do not add reads to the start-by-CID path.
     let folder = body_of("async fn admit_folder_on_unix(");
     assert_eq!(folder.matches("admit_capsule(").count(), 2);
     assert_eq!(
         folder
-            .matches("bundle_admission::BUNDLE_WALK_BUDGET,")
+            .matches("bundle_admission::BUNDLE_WALK_BUDGET")
             .count(),
-        2
+        3
     );
+    assert_eq!(folder.matches("folder_walk_budget(").count(), 1);
     assert_eq!(
         production.matches("self.signature_verifier.read()").count(),
         2,
@@ -2320,13 +2322,19 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         7,
         "every admission site reads trust via trust_now()"
     );
-    // Main's five budget names are the two by-CID hand-offs, the closure
-    // walk, the slot walk, and budget_after. Folder admission adds the same
-    // constant on both policy branches.
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 7);
-    assert!(
-        production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
+    // Slice 2 has seven budget references. G2a adds the held folder walk
+    // and keeps the original budget for both walked and archived components.
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 9);
+    // Shared admission charges the held root before it closes dependencies.
+    let admission_source = include_str!("bundle_admission.rs").replace("\r\n", "\n");
+    let admission = fn_body(
+        &admission_source,
+        "enum AdmissionPolicy",
+        "async fn admit_capsule(",
     );
+    assert!(admission.contains("budget_after(budget, &walked.report),"));
+    assert!(admission.contains("(manifest, budget_after(budget, &report))"));
+    assert!(admission.contains("archive.remaining_closure_budget"));
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);

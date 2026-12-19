@@ -2153,7 +2153,7 @@ pub(crate) mod tests {
         store: &std::path::Path,
         folder: &std::path::Path,
         key: &ed25519_dalek::SigningKey,
-    ) {
+    ) -> elastos_bundle_identity::LabCid {
         use crate::bundle_admission::{self, BUNDLE_WALK_BUDGET};
         let cid = bundle_admission::walk_folder(folder, BUNDLE_WALK_BUDGET)
             .unwrap()
@@ -2166,6 +2166,7 @@ pub(crate) mod tests {
             bundle_admission::tests::signed(&cid.to_string(), key),
         )
         .unwrap();
+        cid
     }
 
     /// A launch grant authorizes the caller. The signed folder still needs
@@ -2283,6 +2284,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(capsule_dir.join(&entrypoint), &wasm).unwrap();
+        // Staging rejects unpinned requirements itself. Give the folder a
+        // signed by-CID slot so this test reaches the launch-time check.
+        #[cfg(unix)]
+        {
+            let cid = sign_folder_fixture(temp.path(), &capsule_dir, &key);
+            let slot = crate::bundle_admission::bundle_slot(temp.path(), &cid);
+            crate::setup::copy_dir_recursive(&capsule_dir, &slot).unwrap();
+        }
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
             Extension(std::sync::Arc::new(runtime)),
