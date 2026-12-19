@@ -990,23 +990,67 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
         }
         path_attr = None;
     }
-    for (at, _) in text.match_indices("include!(") {
-        let rest = &text[at + "include!(".len()..];
-        if let Some(relative) = quoted(rest) {
-            if relative.ends_with(".rs") {
-                let candidate = dir.join(relative);
-                if !candidate.is_file() {
-                    panic!(
-                        "missing include {} from {}",
-                        candidate.display(),
-                        path.display()
-                    );
-                }
-                found.push(candidate);
+    // `code_only` keeps byte positions, so an `include!` inside a comment or
+    // string is ignored and a computed production include fails closed.
+    // Deleting this panic fails
+    // `production_sources_from_panics_on_unresolved_include`.
+    let code = code_only(text);
+    let mut search_from = 0;
+    while let Some(rel) = code[search_from..].find("include!") {
+        let at = search_from + rel;
+        if at > 0 {
+            let prev = code.as_bytes()[at - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                search_from = at + "include!".len();
+                continue;
             }
         }
+        let mut cursor = at + "include!".len();
+        let bytes = code.as_bytes();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'(') {
+            search_from = at + "include!".len();
+            continue;
+        }
+        let rest = &text[cursor + 1..];
+        let Some(relative) = include_literal(rest) else {
+            panic!("unresolved include in {}", path.display());
+        };
+        let candidate = dir.join(&relative);
+        if !candidate.is_file() {
+            panic!(
+                "missing include {} from {}",
+                candidate.display(),
+                path.display()
+            );
+        }
+        found.push(candidate);
+        search_from = cursor + 1;
     }
     found
+}
+
+/// A literal path argument of `include!`, or `None` when the path is computed.
+fn include_literal(rest: &str) -> Option<String> {
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with('"') {
+        return quoted(trimmed);
+    }
+    let raw = trimmed.strip_prefix('r')?;
+    let mut hashes = 0usize;
+    let raw_bytes = raw.as_bytes();
+    while raw_bytes.get(hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if raw_bytes.get(hashes) != Some(&b'"') {
+        return None;
+    }
+    let body = &raw[hashes + 1..];
+    let close = format!("\"{}", "#".repeat(hashes));
+    let end = body.find(&close)?;
+    Some(body[..end].to_string())
 }
 
 /// The first string literal in `rest`.

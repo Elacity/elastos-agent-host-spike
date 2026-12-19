@@ -86,12 +86,63 @@ fn segment_is_direct_address(segment: &str) -> bool {
 
 fn looks_like_ipv6(text: &str) -> bool {
     // Bracketed forms such as `[::1]:443` are refused by `segment.starts_with('[')`.
-    let candidate = text.split_once('%').map(|(addr, _)| addr).unwrap_or(text);
-    let colons = candidate.bytes().filter(|byte| *byte == b':').count();
-    colons >= 2
-        && candidate
+    // A precise literal parse keeps ordinary times such as `12:34:56` allowed.
+    // Weakening this parse fails `refuse_direct_tcp_addressing_unit_cases`.
+    let candidate = match text.split_once('%') {
+        Some((addr, zone)) if !zone.is_empty() => addr,
+        Some(_) => return false,
+        None => text,
+    };
+    parse_ipv6_literal(candidate)
+}
+
+fn parse_ipv6_literal(text: &str) -> bool {
+    if text.is_empty()
+        || !text.contains(':')
+        || !text
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b':' || byte == b'.')
+    {
+        return false;
+    }
+    let (head, ipv4_tail) = match text.rsplit_once(':') {
+        Some((head, tail)) if tail.contains('.') => (head, Some(tail)),
+        _ => (text, None),
+    };
+    if let Some(tail) = ipv4_tail {
+        if !looks_like_ipv4_host(tail) {
+            return false;
+        }
+    }
+    let compress = head.matches("::").count();
+    if compress > 1 || head.contains(":::") {
+        return false;
+    }
+    let mut groups = Vec::new();
+    if compress == 1 {
+        let Some((left, right)) = head.split_once("::") else {
+            return false;
+        };
+        if !left.is_empty() {
+            groups.extend(left.split(':'));
+        }
+        if !right.is_empty() {
+            groups.extend(right.split(':'));
+        }
+    } else {
+        groups.extend(head.split(':'));
+    }
+    if groups.iter().any(|group| {
+        group.is_empty() || group.len() > 4 || !group.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return false;
+    }
+    let slots = groups.len() + if ipv4_tail.is_some() { 2 } else { 0 };
+    if compress == 1 {
+        slots < 8
+    } else {
+        slots == 8
+    }
 }
 
 fn looks_like_ipv4_host(text: &str) -> bool {
@@ -2581,6 +2632,8 @@ mod tests {
             "elastos://peer/listPeers",
             "elastos://peer/list peers",
             "elastos://peer/room: general",
+            "elastos://peer/12:34:56",
+            "elastos://peer/invite?at=12:34:56",
             "elastos://peer/alice@example.invalid",
             "elastos://peer/invite?token=emoji-🎉",
             "elastos://peer/",

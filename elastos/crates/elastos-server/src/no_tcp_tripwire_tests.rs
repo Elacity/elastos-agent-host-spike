@@ -608,7 +608,74 @@ fn normalize_crate_name(name: &str) -> String {
     name.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-fn collect_deps_table(table: &toml::Value, out: &mut Vec<ManifestDep>) {
+fn spec_features(spec: &toml::Value) -> Vec<String> {
+    spec.as_table()
+        .and_then(|entry| entry.get("features"))
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(|feat| feat.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn spec_package(key: &str, spec: &toml::Value) -> String {
+    spec.as_table()
+        .and_then(|entry| entry.get("package"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(key)
+        .to_string()
+}
+
+fn inherits_workspace(spec: &toml::Value) -> bool {
+    spec.as_table()
+        .and_then(|entry| entry.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn workspace_dependency_table(
+    workspace: &toml::Value,
+) -> Option<&toml::map::Map<String, toml::Value>> {
+    workspace
+        .get("workspace")
+        .and_then(|table| table.get("dependencies"))
+        .and_then(toml::Value::as_table)
+}
+
+fn resolve_inherited_dep(
+    key: &str,
+    spec: &toml::Value,
+    workspace: Option<&toml::Value>,
+) -> ManifestDep {
+    let workspace = workspace.unwrap_or_else(|| {
+        panic!("unresolved workspace dependency {key}");
+    });
+    let table = workspace_dependency_table(workspace).unwrap_or_else(|| {
+        panic!("unresolved workspace dependency {key}");
+    });
+    let inherited = table.get(key).unwrap_or_else(|| {
+        panic!("unresolved workspace dependency {key}");
+    });
+    let mut features = spec_features(inherited);
+    features.extend(spec_features(spec));
+    features.sort();
+    features.dedup();
+    ManifestDep {
+        key: normalize_crate_name(key),
+        package: normalize_crate_name(&spec_package(key, inherited)),
+        features,
+    }
+}
+
+fn collect_deps_table(
+    table: &toml::Value,
+    workspace: Option<&toml::Value>,
+    out: &mut Vec<ManifestDep>,
+) {
     let Some(deps) = table
         .as_table()
         .and_then(|root| root.get("dependencies"))
@@ -617,41 +684,34 @@ fn collect_deps_table(table: &toml::Value, out: &mut Vec<ManifestDep>) {
         return;
     };
     for (key, spec) in deps {
-        let package = spec
-            .as_table()
-            .and_then(|entry| entry.get("package"))
-            .and_then(toml::Value::as_str)
-            .unwrap_or(key.as_str());
-        let features = spec
-            .as_table()
-            .and_then(|entry| entry.get("features"))
-            .and_then(toml::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(|feat| feat.trim().to_ascii_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default();
+        if inherits_workspace(spec) {
+            // Workspace inheritance must keep the real package and features.
+            // Deleting this resolution fails
+            // `census_manifest_resolves_workspace_inherited_tokio_net`.
+            out.push(resolve_inherited_dep(key, spec, workspace));
+            continue;
+        }
         out.push(ManifestDep {
             key: normalize_crate_name(key),
-            package: normalize_crate_name(package),
-            features,
+            package: normalize_crate_name(&spec_package(key, spec)),
+            features: spec_features(spec),
         });
     }
 }
 
-fn production_dependencies(value: &toml::Value) -> Vec<ManifestDep> {
+fn production_dependencies(
+    value: &toml::Value,
+    workspace: Option<&toml::Value>,
+) -> Vec<ManifestDep> {
     let mut out = Vec::new();
-    collect_deps_table(value, &mut out);
+    collect_deps_table(value, workspace, &mut out);
     if let Some(targets) = value
         .as_table()
         .and_then(|root| root.get("target"))
         .and_then(toml::Value::as_table)
     {
         for spec in targets.values() {
-            collect_deps_table(spec, &mut out);
+            collect_deps_table(spec, workspace, &mut out);
         }
     }
     out
@@ -715,12 +775,21 @@ fn collect_feature_hits(manifest: &toml::Value, deps: &[ManifestDep], hits: &mut
 }
 
 fn manifest_hits(manifest: &str) -> Vec<String> {
+    manifest_hits_resolved(manifest, None)
+}
+
+fn manifest_hits_resolved(manifest: &str, workspace: Option<&str>) -> Vec<String> {
     let value: toml::Value = toml::from_str(manifest).unwrap_or_else(|err| {
         panic!("Cargo.toml parse failed: {err}");
     });
+    let workspace_value = workspace.map(|text| {
+        toml::from_str(text).unwrap_or_else(|err| {
+            panic!("workspace Cargo.toml parse failed: {err}");
+        })
+    });
     let forbidden_crates = forbidden_manifest_crates();
     let forbidden_features = forbidden_manifest_features();
-    let deps = production_dependencies(&value);
+    let deps = production_dependencies(&value, workspace_value.as_ref());
     let mut hits = Vec::new();
     for dep in &deps {
         if forbidden_crates.contains(&dep.package) {
@@ -770,13 +839,19 @@ fn no_tcp_tripwire_source_census() {
         "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
     );
 
+    let workspace_path = crates
+        .parent()
+        .expect("workspace directory")
+        .join("Cargo.toml");
+    let workspace = fs::read_to_string(&workspace_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", workspace_path.display()));
     for name in [
         "elastos-compute/Cargo.toml",
         "elastos-component-worker/Cargo.toml",
     ] {
         let path = crates.join(name);
         let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {name}: {err}"));
-        let found = manifest_hits(&text);
+        let found = manifest_hits_resolved(&text, Some(&workspace));
         assert!(
             found.is_empty(),
             "{name} production dependencies name forbidden crates or features: {found:?}"
@@ -1472,6 +1547,156 @@ fn census_manifest_rejects_forwarded_tokio_net_feature() {
     );
 }
 
+/// A computed `include!` path cannot hide a production file. Deleting the
+/// unresolved-include panic fails this test.
+/// Failing-first: `production_sources_from_panics_on_unresolved_include`.
+#[test]
+#[should_panic(expected = "unresolved include")]
+fn production_sources_from_panics_on_unresolved_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(&root, "include!(concat!(\"prod\", \"_child.rs\"));\n").expect("write lib.rs");
+    fs::write(
+        dir.path().join("prod_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write prod_child.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// A literal `include!` still pulls the named production file into the census.
+#[test]
+fn production_sources_from_follows_literal_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(&root, "include!(\"prod_child.rs\");\n").expect("write lib.rs");
+    fs::write(
+        dir.path().join("prod_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write prod_child.rs");
+    let sources = production_sources_from(dir.path(), vec![root]);
+    assert!(
+        sources.contains_key("prod_child.rs"),
+        "literal include must enter production sources: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let child = hits
+        .get("prod_child.rs")
+        .expect("included socket use must trip the census");
+    assert!(
+        child.contains(&needle(&["Tcp", "Stream"])),
+        "expected TcpStream hit in included file, got {child:?}"
+    );
+}
+
+/// Inherited workspace dependencies keep their package name and features.
+/// Deleting workspace resolution fails this test.
+/// Failing-first: `census_manifest_resolves_workspace_inherited_tokio_net`.
+#[test]
+fn census_manifest_resolves_workspace_inherited_tokio_net() {
+    let workspace = concat!(
+        "[workspace]\n",
+        "members = [\"compute\"]\n",
+        "\n[workspace.dependencies]\n",
+        "tokio = { version = \"1\", features = [\"net\"] }\n",
+        "http = { package = \"reqwest\", version = \"0.12\" }\n",
+    );
+    let inherited_net = "[dependencies]\ntokio = { workspace = true }\n";
+    assert_eq!(
+        manifest_hits_resolved(inherited_net, Some(workspace)),
+        vec!["tokio:net"],
+        "workspace tokio net feature must trip the manifest census"
+    );
+    let inherited_reqwest = "[dependencies]\nhttp = { workspace = true }\n";
+    assert_eq!(
+        manifest_hits_resolved(inherited_reqwest, Some(workspace)),
+        vec!["reqwest"],
+        "workspace renamed reqwest package must trip the manifest census"
+    );
+    let crate_adds_net = concat!(
+        "[dependencies]\n",
+        "tokio = { workspace = true, features = [\"net\"] }\n",
+    );
+    let workspace_macros = concat!(
+        "[workspace]\n",
+        "members = [\"compute\"]\n",
+        "\n[workspace.dependencies]\n",
+        "tokio = { version = \"1\", features = [\"macros\"] }\n",
+    );
+    assert_eq!(
+        manifest_hits_resolved(crate_adds_net, Some(workspace_macros)),
+        vec!["tokio:net"],
+        "crate features on an inherited tokio dep must still trip"
+    );
+    let allowed = "[dependencies]\ntokio = { workspace = true }\n";
+    assert!(
+        manifest_hits_resolved(allowed, Some(workspace_macros)).is_empty(),
+        "inherited tokio macros must pass: {:?}",
+        manifest_hits_resolved(allowed, Some(workspace_macros))
+    );
+}
+
+/// Grouped imports of Tokio, libc, and rustix networking primitives trip the
+/// census the same way qualified paths do. Deleting use-tree expansion fails
+/// this test.
+/// Failing-first: `census_sees_grouped_tokio_and_libc_imports`.
+#[test]
+fn census_sees_grouped_tokio_and_libc_imports() {
+    let grouped_lookup = "use tokio::net::{lookup_host};\n";
+    let nested_lookup = "use tokio::{net::{lookup_host}};\n";
+    let grouped_tcp = "use tokio::net::{TcpStream, TcpListener};\n";
+    let grouped_libc = "use libc::{socket, AF_INET, SOCK_STREAM};\n";
+    let grouped_rustix = "use rustix::{net::socket};\n";
+    let qualified = "use tokio::net::lookup_host;\n";
+    let allowed = "use tokio::sync::{Mutex, RwLock};\nuse std::io::{Read, Write};\n";
+    let needles = forbidden_source_needles();
+
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+    for snippet in [grouped_lookup, nested_lookup, qualified] {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.contains(&lookup),
+            "grouped or qualified lookup_host must trip, snippet {snippet:?} got {hits:?}"
+        );
+    }
+    let tcp_hits = source_hits(grouped_tcp, &needles);
+    assert!(
+        tcp_hits.contains(&needle(&["Tcp", "Stream"])),
+        "grouped TcpStream must trip, got {tcp_hits:?}"
+    );
+    let libc_hits = source_hits(grouped_libc, &needles);
+    assert!(
+        libc_hits.contains(&needle(&["libc", "::", "socket"])),
+        "grouped libc socket must trip, got {libc_hits:?}"
+    );
+    assert!(
+        libc_hits.contains(&needle(&["AF_", "INET"])),
+        "grouped AF_INET must trip, got {libc_hits:?}"
+    );
+    let rustix_hits = source_hits(grouped_rustix, &needles);
+    assert!(
+        rustix_hits.contains(&needle(&["rustix", "::", "net"])),
+        "grouped rustix net must trip, got {rustix_hits:?}"
+    );
+    let allowed_hits = source_hits(allowed, &needles);
+    assert!(
+        allowed_hits.is_empty(),
+        "ordinary grouped imports must pass, got {allowed_hits:?}"
+    );
+}
+
 /// A pathless `[lib]` still names `src/lib.rs`, even when `autolib = false`.
 #[test]
 fn crate_production_roots_include_lib_without_path() {
@@ -1514,15 +1739,173 @@ fn crate_production_roots_include_lib_without_path() {
     );
 }
 
+fn ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn skip_ws(text: &str, mut at: usize) -> usize {
+    let bytes = text.as_bytes();
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+fn parse_ident(text: &str, at: usize) -> Option<(usize, &str)> {
+    let bytes = text.as_bytes();
+    if at >= bytes.len() || !(bytes[at].is_ascii_alphabetic() || bytes[at] == b'_') {
+        return None;
+    }
+    let mut end = at + 1;
+    while end < bytes.len() && ident_byte(bytes[end]) {
+        end += 1;
+    }
+    Some((end, &text[at..end]))
+}
+
+fn join_use_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else if name == "self" {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{name}")
+    }
+}
+
+fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<String>) -> Option<usize> {
+    let mut cursor = skip_ws(text, at);
+    let bytes = text.as_bytes();
+    if bytes.get(cursor) == Some(&b'{') {
+        cursor += 1;
+        loop {
+            cursor = skip_ws(text, cursor);
+            if bytes.get(cursor) == Some(&b'}') {
+                return Some(cursor + 1);
+            }
+            cursor = parse_use_tree(text, cursor, prefix, out)?;
+            cursor = skip_ws(text, cursor);
+            if bytes.get(cursor) == Some(&b',') {
+                cursor += 1;
+                continue;
+            }
+            if bytes.get(cursor) == Some(&b'}') {
+                return Some(cursor + 1);
+            }
+            return None;
+        }
+    }
+    if bytes.get(cursor) == Some(&b'*') {
+        if !prefix.is_empty() {
+            out.push(prefix.to_string());
+        }
+        return Some(cursor + 1);
+    }
+    let (mut cursor, first) = parse_ident(text, cursor)?;
+    let mut path = join_use_path(prefix, first);
+    loop {
+        cursor = skip_ws(text, cursor);
+        if text[cursor..].starts_with("as")
+            && text
+                .as_bytes()
+                .get(cursor + 2)
+                .is_none_or(|byte| !ident_byte(*byte))
+        {
+            cursor = skip_ws(text, cursor + 2);
+            cursor = parse_ident(text, cursor)?.0;
+            cursor = skip_ws(text, cursor);
+        }
+        if text[cursor..].starts_with("::") {
+            cursor = skip_ws(text, cursor + 2);
+            if bytes.get(cursor) == Some(&b'{') || bytes.get(cursor) == Some(&b'*') {
+                return parse_use_tree(text, cursor, &path, out);
+            }
+            let (next, name) = parse_ident(text, cursor)?;
+            path = join_use_path(&path, name);
+            cursor = next;
+            continue;
+        }
+        if bytes.get(cursor) == Some(&b'{') {
+            return parse_use_tree(text, cursor, &path, out);
+        }
+        out.push(path);
+        return Some(cursor);
+    }
+}
+
+fn parse_use_statement(text: &str, use_at: usize) -> Option<(usize, Vec<String>)> {
+    let mut cursor = skip_ws(text, use_at + 3);
+    let mut paths = Vec::new();
+    cursor = parse_use_tree(text, cursor, "", &mut paths)?;
+    cursor = skip_ws(text, cursor);
+    if text.as_bytes().get(cursor) != Some(&b';') {
+        return None;
+    }
+    Some((cursor + 1, paths))
+}
+
+fn use_keyword_at(text: &str, at: usize) -> bool {
+    if !text[at..].starts_with("use") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let before_ok = at == 0 || !ident_byte(bytes[at - 1]);
+    let after = at + 3;
+    let after_ok = after >= bytes.len() || !ident_byte(bytes[after]);
+    before_ok && after_ok
+}
+
+fn use_statement_has_group(text: &str, use_at: usize) -> bool {
+    let rest = &text[use_at..];
+    let end = rest.find(';').unwrap_or(rest.len());
+    rest[..end].contains('{')
+}
+
+/// Expand grouped `use` trees so `use tokio::net::{lookup_host}` still names
+/// `tokio::net::lookup_host`. Deleting this expansion fails
+/// `census_sees_grouped_tokio_and_libc_imports`.
+fn expand_use_paths(code: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < code.len() {
+        let Some(rel) = code[at..].find("use") else {
+            break;
+        };
+        let use_at = at + rel;
+        if use_keyword_at(code, use_at) {
+            match parse_use_statement(code, use_at) {
+                Some((end, paths)) => {
+                    for path in paths {
+                        out.push_str(&path);
+                        out.push('\n');
+                    }
+                    at = end;
+                    continue;
+                }
+                None if use_statement_has_group(code, use_at) => {
+                    panic!("unparsed use tree");
+                }
+                None => {}
+            }
+        }
+        at = use_at + 3;
+    }
+    out
+}
+
 fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
     let code = code_only(production);
+    let expanded = expand_use_paths(&code);
+    let mut rust_haystack = code;
+    rust_haystack.push('\n');
+    rust_haystack.push_str(&expanded);
     let literals = comments_keep_strings(production);
     let mut found = Vec::new();
     for needle in needles {
         let haystack = if needle.starts_with("wasi:") {
             literals.as_str()
         } else {
-            code.as_str()
+            rust_haystack.as_str()
         };
         if haystack.contains(needle.as_str()) {
             found.push(needle.clone());
