@@ -73,6 +73,8 @@ use crate::sources::{
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 /// Runtime target for one opaque message addressed by peer DID.
 const DID_MESSAGE_TARGET: &str = "did-message";
+#[path = "carrier_bundle_transfer.rs"]
+mod bundle_transfer;
 #[path = "carrier_file.rs"]
 mod file_transfer;
 #[path = "carrier_peer_receive.rs"]
@@ -2776,6 +2778,16 @@ where
                     .await?;
                 }
             }
+        }
+        "capsule_bundle_fetch" => {
+            let _slot = bundle_transfer::serve_published_bundle(
+                send,
+                data_dir,
+                &transport.sending_runtime_did,
+                &msg.data,
+            )
+            .await?;
+            context.hooks.finish(send, true).await?;
         }
         "provider_invoke" => {
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
@@ -10511,7 +10523,17 @@ fn carrier_provider_invoke_result(response: serde_json::Value) -> Result<serde_j
     }
 }
 
+pub fn record_published_bundle(data_dir: &Path, cid: &str) -> Result<()> {
+    let cid = elastos_bundle_identity::LabCid::from_str(cid)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    bundle_transfer::PublishedCapsuleStore::record(data_dir, &cid)
+}
+
 impl CarrierClient {
+    pub async fn fetch_published_bundle_to_tempdir(&self, cid: &str) -> Result<tempfile::TempDir> {
+        bundle_transfer::fetch_from_peer(&self.conn, cid).await
+    }
+
     /// Connects to a peer through an existing long-lived endpoint.
     ///
     /// The caller's endpoint owns discovery, its address book, and its relay
@@ -27014,6 +27036,175 @@ pub(crate) mod tests {
             let network = community(true, &[(1, 2), (3, 4), (6, 7)]);
             assert_every_home_keeps_the_hub(&network);
         }
+    }
+
+    struct BundleFetchHooks(fn(bool));
+
+    #[async_trait::async_trait]
+    impl
+        peer_receive::CarrierPeerRequestHooks<
+            u8,
+            tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        > for BundleFetchHooks
+    {
+        async fn finish(
+            &self,
+            send: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            file_ack: bool,
+        ) -> Result<()> {
+            (self.0)(file_ack);
+            Ok(send.shutdown().await?)
+        }
+        async fn invoke(
+            &self,
+            _: Arc<ProviderRegistry>,
+            _: &Path,
+            _: u8,
+            _: &serde_json::Value,
+            _: &CarrierTransportObservation,
+        ) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        async fn serve(
+            &self,
+            _: &peer_receive::CarrierPeerRequestContext<'_, Self>,
+            _: u8,
+            _: CarrierMessage,
+            _: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            _: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            _: Vec<u8>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) async fn bundle_fetch_reply(
+        data_dir: &Path,
+        cid: &str,
+        peer: &str,
+        check: fn(bool),
+    ) -> Vec<u8> {
+        let hooks = BundleFetchHooks(check);
+        let transport = CarrierTransportObservation {
+            sending_runtime_did: peer.into(),
+            did_messages: None,
+        };
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let request = format!("{{\"op\":\"capsule_bundle_fetch\",\"cid\":\"{cid}\"}}\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let (recv, mut send) = tokio::io::split(server);
+        let serve = handle_file_stream(
+            &mut send,
+            recv,
+            7u8,
+            peer_receive::CarrierPeerRequestContext {
+                data_dir,
+                provider_registry: None,
+                transport: &transport,
+                hooks: &hooks,
+            },
+        );
+        let read = async {
+            let mut body = Vec::new();
+            client.read_to_end(&mut body).await.unwrap();
+            body
+        };
+        let (served, body) = tokio::join!(serve, read);
+        served.unwrap();
+        body
+    }
+
+    pub(super) fn write_published_fixture(root: &Path, name: &str, payload: &[u8]) -> String {
+        let staging = root.join(format!("staging-{name}"));
+        std::fs::create_dir_all(&staging).unwrap();
+        let manifest = format!(
+            r#"{{"schema":"elastos.capsule/v1","version":"0.1.0","name":"{name}","role":"content","type":"data","entrypoint":"index.html"}}"#
+        );
+        std::fs::write(staging.join("capsule.json"), manifest).unwrap();
+        std::fs::write(staging.join("index.html"), payload).unwrap();
+        elastos_bundle_identity::checked_bundle_within(
+            &staging,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        )
+        .map(|bundle| bundle.cid().to_string())
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn capsule_bundle_fetch_serves_published_bundle_and_refuses_unpublished() {
+        let home = tempfile::tempdir().unwrap();
+        let published_root = home.path().join("marketplace-published");
+        std::fs::create_dir_all(&published_root).unwrap();
+        let cid = write_published_fixture(home.path(), "notes", b"PUBLISHED-BUNDLE-U4");
+        std::fs::rename(home.path().join("staging-notes"), published_root.join(&cid)).unwrap();
+        std::fs::write(
+            published_root.join(format!("{cid}.sig.json")),
+            b"PUBLISHED-SIG-U4",
+        )
+        .unwrap();
+        let index = home.path().join("marketplace-published-capsules.json");
+        let listed = |id: &str| {
+            serde_json::json!({
+                "schema":"elastos.marketplace.published-capsules/v1", "bundles":[{"cid":id}]
+            })
+            .to_string()
+        };
+        std::fs::write(&index, listed(&cid)).unwrap();
+
+        let published = bundle_fetch_reply(home.path(), &cid, "fixture", |_| {}).await;
+        let published_text = String::from_utf8_lossy(&published);
+        assert!(
+            !published_text.contains("unknown op"),
+            "published fetch must stream the bundle instead of unknown op, got {published_text}"
+        );
+        assert!(
+            published
+                .windows(b"PUBLISHED-BUNDLE-U4".len())
+                .any(|window| window == b"PUBLISHED-BUNDLE-U4")
+                && published
+                    .windows(b"PUBLISHED-SIG-U4".len())
+                    .any(|window| window == b"PUBLISHED-SIG-U4"),
+            "published fetch must stream the bundle files and the detached signature"
+        );
+
+        let unpublished = write_published_fixture(home.path(), "other", b"UNPUBLISHED-BUNDLE-U4");
+        std::fs::rename(
+            home.path().join("staging-other"),
+            published_root.join(&unpublished),
+        )
+        .unwrap();
+        std::fs::write(
+            published_root.join(format!("{unpublished}.sig.json")),
+            b"other",
+        )
+        .unwrap();
+        let refused = bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &bundle_fetch_reply(home.path(), "invalid", "fixture", |_| {}).await
+            )
+            .unwrap(),
+            serde_json::json!({"ok":false, "error":"invalid_cid"})
+        );
+        let denial = serde_json::json!({"ok":false,"error":"not_published"});
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused).unwrap(),
+            denial
+        );
+
+        // Even a stale listing cannot make an installed-only bundle public.
+        std::fs::create_dir_all(home.path().join("capsules")).unwrap();
+        std::fs::rename(published_root, home.path().join("capsules/by-cid")).unwrap();
+        std::fs::write(&index, listed(&unpublished)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await
+            )
+            .unwrap(),
+            denial
+        );
     }
 }
 
