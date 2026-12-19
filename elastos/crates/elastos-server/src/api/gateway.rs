@@ -61,7 +61,7 @@ pub(crate) use gateway_browser::gateway_browser_operator::{
 };
 pub(crate) use gateway_browser::gateway_browser_remote::invoke as invoke_remote_browser_engine;
 pub(crate) use gateway_browser::gateway_browser_remote::provider_transport_ready as browser_remote_provider_transport_ready;
-pub(crate) use gateway_browser_internet::BrowserInternetService;
+pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserInternetService};
 #[path = "gateway_capsule_catalog.rs"]
 mod gateway_capsule_catalog;
 #[path = "gateway_collaboration_presence.rs"]
@@ -275,6 +275,7 @@ pub(super) use gateway_home_token::{
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
     HomeLaunchContext, RequiredHomeLaunchToken,
 };
+pub(super) use gateway_home_token::{remove_device_launch_grant, verify_frame_principal};
 use gateway_home_update::*;
 
 #[cfg(test)]

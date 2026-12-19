@@ -13,6 +13,9 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 48 * 1024;
 pub const MAX_REVOKED: usize = 32;
 pub const MAX_QUOTE_PARAGRAPHS: usize = 32;
+pub const MAX_ROWS: usize = 32;
+pub const MAX_COLUMNS: usize = 8;
+pub const MAX_OPTIONS: usize = 16;
 
 pub const CONTROL: &str = "a text has a control character other than newline or tab";
 /// The refusal of a document whose encoded answer is over [`MAX_ANSWER_BYTES`].
@@ -201,5 +204,27 @@ mod tests {
             &image_refusal("old", &revoked, &dropped, Some(held), 0),
             Some(Refusal::Denied(text)) if text.contains("not among the 32")
         ));
+    }
+
+    #[test]
+    fn capsule_os_crate_is_in_workspace_and_shares_table_limits() {
+        let workspace = include_str!("../../../Cargo.toml");
+        let rules = include_str!("lib.rs");
+        let member = format!("\"{}\",", ["crates", "elastos-capsule-os"].join("/"));
+        assert!(
+            workspace.lines().any(|line| line.trim() == member),
+            "missing workspace member {member}"
+        );
+        for (name, value) in [
+            ("MAX_ROWS", 32_usize),
+            ("MAX_COLUMNS", 8_usize),
+            ("MAX_OPTIONS", 16_usize),
+        ] {
+            let declared = format!("pub const {name}: usize = {value};");
+            assert!(
+                rules.lines().any(|line| line.trim() == declared),
+                "missing {declared}"
+            );
+        }
     }
 }
