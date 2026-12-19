@@ -17,7 +17,7 @@ use std::sync::Arc;
 mod chain;
 mod issuer;
 mod localhost;
-mod proxy;
+pub(super) mod proxy;
 
 pub(super) struct VerifiedInstall<'a> {
     pub id: NonZeroU64,

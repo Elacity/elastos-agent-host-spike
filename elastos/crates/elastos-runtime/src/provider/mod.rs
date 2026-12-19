@@ -14,6 +14,13 @@ pub mod bridge;
 mod bridge_protocol;
 #[cfg(unix)]
 mod chain_resolver;
+
+/// A failed resolver restart leaves Chain permanently unavailable.
+#[cfg(unix)]
+pub fn is_chain_off(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Provider(code) if code == chain_resolver::CHAIN_IS_OFF)
+}
+
 #[cfg(unix)]
 mod checked_executable;
 #[cfg(windows)]
