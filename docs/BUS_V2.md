@@ -119,8 +119,8 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider | ipfs | Delete | unpin |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Read | offers_list runs_get runs_events |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Execute | runs_create runs_cancel |
-| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer |
-| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer archive_entries archive_preview_entry |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy archive_extract_entries |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Delete | delete_permanently empty_trash |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Read | status metadata_index read_bytes |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Write | write_bytes |
