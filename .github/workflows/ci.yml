@@ -808,17 +808,18 @@ jobs:
 
   test-elastos-shard:
     name: test-elastos-shard (${{ matrix.shard }})
-    # Merge-queue runs of this fork's spike/agent-host go to our own Mac Studio: a fresh Linux ARM64
-    # VM (16 CPUs, 96 GB) cloned for each job and deleted after it, with no host folders and no
-    # route to private address ranges. The 16 GB hosted runner kept losing this job while one rustc
-    # peaked near 14.5 GB. The runner refuses any job that is not such a merge-queue run (its
-    # job-started hook checks event, ref and repository), and outside pull requests need a
+    # Merge-queue runs of this fork's spike/agent-host, and same-repository pull requests whose
+    # head branch starts with claude/, go to our own Mac Studio: a fresh Linux ARM64 VM cloned
+    # for each job and deleted after it, with no host folders and no route to private address
+    # ranges. The 16 GB hosted runner kept losing this job while one rustc peaked near 14.5 GB.
+    # The runner refuses any other job (its job-started hook checks event, repository, and for
+    # pull requests the head repository and head ref), and outside pull requests need a
     # maintainer's approval before any of their CI runs. ops/studio-runner/ holds the hook, the
-    # per-job loop and the VM recipe; the live host copies must match them. Every other event stays on hosted
-    # ubuntu-24.04 (x86-64): ordinary and batch pull requests, and post-merge pushes (a burst of
-    # merges runs only the newest), so x86-64 test-elastos runs on each pull request's own head;
-    # in the queue, lint, musl-check-linux and source-home-linux stay x86-64.
-    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
+    # per-job loop and the VM recipe; the live host copies must match them. Every other event
+    # stays on hosted ubuntu-24.04 (x86-64): fork pull requests, other branch names, and
+    # post-merge pushes (a burst of merges runs only the newest). In the queue, lint,
+    # musl-check-linux and source-home-linux stay x86-64.
+    runs-on: ${{ ((github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) || (github.event_name == 'pull_request' && github.repository == 'Elacity/elastos-agent-host-spike' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'claude/'))) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
     timeout-minutes: 120  # 90 cancelled good runs (16 Dec, #2138, #2197)
     needs: fork-gate
@@ -2835,7 +2836,9 @@ jobs:
 
   musl-check-linux-arm64:
     name: musl-check-linux-arm64
-    runs-on: ubuntu-22.04-arm
+    # Same-repository claude/ pull requests use the Studio Linux runner: the hosted arm64
+    # machine has hung this job. Merge-queue and every other event stay on ubuntu-22.04-arm.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.repository == 'Elacity/elastos-agent-host-spike' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'claude/')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-22.04-arm' }}
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
     timeout-minutes: 75
@@ -2858,8 +2861,16 @@ jobs:
       - name: install the musl toolchain
         # The journey host-prerequisites path retries and switches Ubuntu
         # mirrors; a bare apt-get here fails the merge queue on one mirror error.
+        # The Studio runner gives jobs no root, so musl-tools is preinstalled there.
         timeout-minutes: 10
-        run: bash scripts/ci-apt-prerequisites.sh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            bash scripts/ci-apt-prerequisites.sh
+          else
+            command -v musl-gcc >/dev/null
+          fi
       - name: check native musl release crates
         timeout-minutes: 30
         run: bash scripts/check-release-musl.sh aarch64-unknown-linux-musl

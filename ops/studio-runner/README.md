@@ -1,15 +1,16 @@
 # Studio merge-queue runner: host-side controls
 
 CI's `test-elastos-shard` job runs on our own Mac Studio for merge-queue runs of this
-fork's `spike/agent-host` branch (`.github/workflows/ci.yml`, job
-`test-elastos-shard`). Everything else stays on GitHub's hosted runners. The
+fork's `spike/agent-host` branch, and for same-repository pull requests whose head
+branch starts with `claude/` (`.github/workflows/ci.yml`, jobs `test-elastos-shard`
+and `musl-check-linux-arm64`). Everything else stays on GitHub's hosted runners. The
 repository is public, so the runner must never take any other job.
 
 This folder holds reviewable copies of the host-side files that enforce that:
 
 | File | Where the live copy runs | What it does |
 | --- | --- | --- |
-| `mq-only.sh` | inside the VM template, as the runner's job-started hook | refuses every job that is not this repo's `spike/agent-host` merge-queue run |
+| `mq-only.sh` | inside the VM template, as the runner's job-started hook | refuses every job that is not this repo's `spike/agent-host` merge-queue run or a same-repository `claude/` pull request |
 | `slot-loop.sh` | on the orchestrator Mac | clones a fresh VM for each job, gives it a one-job registration, deletes it after, then audits which job ran |
 | `ci-runner.yaml` | Lima VM recipe on the Studio | the VM template: no host folders, no root for jobs, the fence applied at every boot |
 | `fence.sh` | inside the VM, at every boot (as the last provision step of `ci-runner.yaml`) | the egress fence: DNS to Lima's gateway and the internet only |
@@ -31,22 +32,29 @@ files.
 
 A job reaches the Studio only if all of these let it through.
 
-1. **`runs-on` picks the Studio label only for this repo's queue.** In
-   `ci.yml`, `test-elastos-shard` asks for `[self-hosted, linux, arm64, elastos-mq]`
-   only when the event is `merge_group`, the repository is
+1. **`runs-on` picks the Studio label only for this repo's queue and for
+   same-repository `claude/` pull requests.** In `ci.yml`,
+   `test-elastos-shard` asks for `[self-hosted, linux, arm64, elastos-mq]`
+   when the event is `merge_group`, the repository is
    `Elacity/elastos-agent-host-spike`, and the ref starts with
-   `refs/heads/gh-readonly-queue/spike/agent-host/pr-`. Every other event,
-   repository or ref gets `ubuntu-24.04`. `scripts/ci-release-policy-test.py`
-   evaluates that expression for each case and checks that no other job in any
-   workflow asks for a self-hosted runner.
+   `refs/heads/gh-readonly-queue/spike/agent-host/pr-`, and also when the
+   event is `pull_request`, the repository is that same fork, the head
+   repository equals the repository, and the head branch starts with
+   `claude/`. `musl-check-linux-arm64` asks for those same labels only on
+   that pull-request case; its merge-queue runs stay on `ubuntu-22.04-arm`.
+   Every other event, repository, fork or head branch stays on the hosted
+   runner that job already used. `scripts/ci-release-policy-test.py` and
+   `scripts/ci-pr-studio-test.py` evaluate those expressions.
 2. **The job-started hook refuses anything else.** A pull request can edit
    `ci.yml` and ask for the label anyway, so lock 1 alone is not enough. The
    runner runs `mq-only.sh` before any step of every job; it exits 0 only for
-   repository `Elacity/elastos-agent-host-spike`, event `merge_group` and a ref
-   starting `refs/heads/gh-readonly-queue/spike/agent-host/pr-`. Otherwise it
+   repository `Elacity/elastos-agent-host-spike` and either event `merge_group`
+   with a ref starting `refs/heads/gh-readonly-queue/spike/agent-host/pr-`, or
+   event `pull_request` whose event file names that same repository as the
+   head repository and a head ref starting with `claude/`. Otherwise it
    exits 1 and the job fails before its first step. These values come from the
-   runner itself, not from the workflow file. `ci-release-policy-test.py` runs
-   this committed hook against each case.
+   runner itself, not from the workflow file. `ci-release-policy-test.py` and
+   `scripts/ci-pr-studio-test.py` run this committed hook against each case.
 3. **Each job runs in a fresh VM clone that is deleted after it.**
    `slot-loop.sh` clones the stopped `ci-runner` template, runs exactly one job
    in the clone, then stops and deletes it, so nothing a job does outlives it.
@@ -72,13 +80,14 @@ A job reaches the Studio only if all of these let it through.
    every group), and the runner in exactly the groups `kvm` and `runner`.
    `lockcheck.sh` stops on any failing command, so a partial answer never
    matches. On any mismatch it deletes the clone, alerts and pauses.
-4. **The post-job audit pauses the loop on any non-queue job.** After each job,
+4. **The post-job audit pauses the loop on any job that is not allowed.** After each job,
    `slot-loop.sh` reads every workflow run created in the last 25 hours and
    updated since the clone started (all pages; a job can come from a run
    queued earlier, and re-runs keep their creation time) and asks GitHub which
    job the one-job runner took. If no job is found for the runner at all (an
    older re-run, or a runner the job killed), that counts as unproved too. If it was not a
-   `merge_group` run on a `gh-readonly-queue/spike/agent-host/` branch, or if
+   `merge_group` run on a `gh-readonly-queue/spike/agent-host/` branch, and not a
+   same-repository `pull_request` whose head branch starts with `claude/`, or if
    GitHub cannot be read, the loop writes an alert and pauses itself (the
    `PAUSE` file) until a person looks.
 5. **Outside contributors need approval for every workflow run.** The repo

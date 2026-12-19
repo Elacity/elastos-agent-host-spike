@@ -34,7 +34,7 @@ provision:
     if [ ! -f $M ]; then
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler
+      apt-get install -y build-essential pkg-config libssl-dev clang lld cmake jq git curl unzip zip xz-utils python3 python3-pip ca-certificates iptables-persistent libdbus-1-dev libudev-dev protobuf-compiler musl-tools
       # Our sandbox tests (and GitHub's ubuntu-24.04 runners) need unprivileged user namespaces.
       echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/60-elastos-ci-userns.conf
       id runner || useradd -m -s /bin/bash runner

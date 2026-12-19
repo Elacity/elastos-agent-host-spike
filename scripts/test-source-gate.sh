@@ -26,6 +26,7 @@ product_data() {
 prepush() {
   python3 scripts/ci-local-prepush-test.py
   python3 -I scripts/ci-test-elastos-shard-test.py
+  python3 -I scripts/ci-pr-studio-test.py
   node scripts/run-node-tests.mjs scripts/capsule-script-browser-ci.test.mjs
 }
 

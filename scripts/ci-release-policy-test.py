@@ -96,7 +96,8 @@ STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
                              "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
                              "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
                              "refs/heads/spike/agent-host")
-TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
+TEST_ELASTOS_RUNS_ON = '((github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) || (github.event_name == \'pull_request\' && github.repository == \'Elacity/elastos-agent-host-spike\' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, \'claude/\'))) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
+MUSL_ARM_RUNS_ON = '(github.event_name == \'pull_request\' && github.repository == \'Elacity/elastos-agent-host-spike\' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, \'claude/\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-22.04-arm\''
 LAB_MACOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","macOS","ARM64","studio-macos"]\') || \'macos-15\''
 LAB_MACOS_JOBS = ("lab-gates", "lab-operator-effects-macos", "lab-wasm-capsule")
 CACHE_RE = re.compile(
@@ -157,6 +158,11 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         "github.ref_type": ref_type,
         "inputs.ref": override,
         "github.head_ref": head_ref,
+        "github.repository": "Elacity/elastos-agent-host-spike",
+        # Same-repository pull requests are the default; fork cases override the head repo.
+        "github.event.pull_request.head.repo.full_name": (
+            "Elacity/elastos-agent-host-spike" if event == "pull_request" else ""
+        ),
         # installed-app-paths answers run on every event but a notes-only pull request.
         "needs.installed-app-paths.outputs.run": "true",
         # archive-viewer-paths answers run on a merge queue, a manual run, and a
@@ -164,6 +170,8 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         "needs.archive-viewer-paths.outputs.run": "true",
     }
     context.update(extra)
+    if event == "pull_request" and "github.event.pull_request.head.repo.full_name" not in extra:
+        context["github.event.pull_request.head.repo.full_name"] = context["github.repository"]
     return context
 
 
@@ -2822,9 +2830,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^  ([\w-]+):", triggers),
                          ["workflow_dispatch", "push", "schedule", "pull_request", "merge_group"])
         # No other job in any workflow may ask for a self-hosted runner.
+        studio_linux_jobs = {"test-elastos-shard", "musl-check-linux-arm64"}
         for path in WORKFLOWS:
             for job, text in jobs(path.read_text()).items():
-                if path == WORKFLOW and job == "test-elastos-shard":
+                if path == WORKFLOW and job in studio_linux_jobs:
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
                 if path == WORKFLOW and job in LAB_MACOS_JOBS:
@@ -3017,7 +3026,7 @@ class ReleasePolicyTests(unittest.TestCase):
             # Anders decides whether this becomes a required check (#320).
             "update-hop-linux": ("update-hop-linux", "ubuntu-24.04"),
             "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
-            "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
+            "musl-check-linux-arm64": ("musl-check-linux-arm64", "${{ " + MUSL_ARM_RUNS_ON + " }}"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
             "lab-gates": ("lab-gates", "${{ " + LAB_MACOS_RUNS_ON + " }}"),

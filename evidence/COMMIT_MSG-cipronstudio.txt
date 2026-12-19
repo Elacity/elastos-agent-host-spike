@@ -1,0 +1,6 @@
+ci: run same-repo claude/ pull-request heavy jobs on the Studio runners
+
+Pull-request CI waited on GitHub hosted machines while the Studio runners sat mostly idle. Same-repository pull requests whose head branch starts with claude/ now send both test-elastos shards and musl-check-linux-arm64 to the Studio Linux labels. The job-started hook admits those jobs and still refuses forks and every other event.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>
