@@ -17,7 +17,7 @@ const consentText = "WalletConnect needs internet access to connect your wallet 
 
 // Serve the real capsule files. The fixture supplies only Runtime HTTP and
 // Home's existing passkey reply; it does not implement a capsule renderer.
-export async function runtimeView(t, app, state = {}) {
+export async function runtimeView(t, app, state = {}, timeout = 5000) {
   const { chromium } = requireProductSmokePlaywright();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
   const context = await browser.newContext({ viewport: { width: 1040, height: 682 } });
@@ -140,7 +140,7 @@ export async function runtimeView(t, app, state = {}) {
     } catch { errors.push(`Missing fixture asset: ${url.pathname}`); await route.fulfill({ status: 404, body: "missing fixture asset" }); }
   });
   const page = await context.newPage();
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(timeout);
   page.on("pageerror", e => errors.push(e.message));
   t.after(async () => {
     if (errors.length) t.diagnostic(JSON.stringify({ errors, calls: calls.map(c => `${c.method} ${c.path}`) }));

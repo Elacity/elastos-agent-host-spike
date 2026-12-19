@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
+import { waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 
 import {
   chmodSync,
@@ -770,12 +771,14 @@ async function assertSignedOutShell(page, state) {
   const element = await page.locator("#active-shell-frame").elementHandle();
   const frame = await element?.contentFrame();
   assert(frame, "Home's cleared shell frame was missing", state);
-  await frame.waitForFunction(
+  // A hidden frame can finish navigation without another animation frame.
+  await waitForBrowserState("an empty #active-shell-frame", timeout => frame.waitForFunction(
     () => document.URL === "about:blank" && document.head?.childNodes.length === 0
       && document.body?.childNodes.length === 0,
     null,
-    { timeout: 5_000 },
-  );
+    { timeout, polling: 100 },
+  ));
+  if (process.env.NODE_TEST_CONTEXT) console.log(`Signed-out Home cleared the frame (${state.activeShellFrameSrc || "empty source"})`);
 }
 
 async function waitForSignedHome(page, timeoutMs = 30_000) {

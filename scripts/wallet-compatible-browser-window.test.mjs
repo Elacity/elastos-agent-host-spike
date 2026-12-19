@@ -1,6 +1,8 @@
 import { historicalTestSource } from './lib/historical-test-source.mjs';
 import { windowTestOptions } from './lib/walletconnect-window-resources.mjs';
-import test, { after } from 'node:test';
+import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
+import nodeTest, { after } from 'node:test';
+const test = (name, run) => nodeTest(name, { timeout: 3 * BROWSER_TEST_MS }, run);
 import assert from 'node:assert/strict';
 import { requireProductSmokePlaywright } from './product-smoke-browser.mjs';
 import { fixture } from './lib/wallet-extension-window-fixture.mjs';
@@ -9,7 +11,7 @@ const playwright = requireProductSmokePlaywright();
 const engineSkip = (engine) => windowTestOptions(engine).skip;
 
 for (const engine of ['chromium']) {
-  test(`${engine} metamask: Home-issued picker for two alt wallets announced in Home only`, { timeout: 60000, skip: engineSkip(engine) }, async () => {
+  nodeTest(`${engine} metamask: Home-issued picker for two alt wallets announced in Home only`, { timeout: BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
     const browser = await playwright[engine].launch({ headless: true });
     try {
       const f = await fixture(browser, 'metamask', { dualAlt: true });

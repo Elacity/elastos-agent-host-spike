@@ -9,6 +9,64 @@ const A = '0x' + '1'.repeat(40), B = '0x' + '2'.repeat(40);
 const U = 'bc1q' + 'a'.repeat(38), V = 'bc1q' + 'b'.repeat(38);
 
 import { fixture } from './lib/wallet-extension-window-fixture.mjs';
+import { BROWSER_TEST_MS, STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
+
+// 30 s each for navigation, mount, click, two states, provider, clock and cleanup.
+// Four 240 s recordings plus launch and teardown fit in 1,020 s (file cap 1,200 s).
+const recordingMs = 8 * STATE_WAIT_MS;
+const replayTestMs = 4 * recordingMs + 2 * STATE_WAIT_MS;
+
+async function replayStep(name, run, timings) {
+  const start = performance.now();
+  let phase = 'open window';
+  const elapsed = () => Math.round(performance.now() - start);
+  const { promise, reject } = Promise.withResolvers();
+  const limit = ms => setTimeout(() => reject(new Error(`exceeded ${ms} ms`)), ms);
+  // A 75 s phase can include navigation and mount but stays below 120 s idle.
+  let total = limit(recordingMs), idle = limit(75_000);
+  try {
+    await Promise.race([promise, run(label => {
+      if (!total) return;
+      phase = label; console.log(name + ' / ' + phase);
+      clearTimeout(idle); idle = limit(75_000);
+    })]);
+    timings.push(`${name} ${elapsed()} ms`); console.log(timings.at(-1));
+  } catch (error) {
+    assert.fail([...timings, `${name} / ${phase} after ${elapsed()} ms: ${error.message}`].join('; '));
+  } finally { clearTimeout(total); clearTimeout(idle); total = null; }
+}
+
+test('a stalled replay names the recording, phase and elapsed time', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const timings = [];
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  await replayStep('decline', async () => { elapsed += 25; }, timings);
+  const advance = ms => { elapsed += ms; t.mock.timers.tick(ms); };
+  for (const limit of [75_000, 240_000]) {
+    const stalled = replayStep('closed prompt', mark => new Promise(() => {
+      if (limit === 240_000) for (let i = 0; i < 3; i++) { advance(60_000); mark('state'); }
+      mark('provider request');
+    }), timings);
+    advance(limit === 75_000 ? 75_001 : 60_001);
+    await assert.rejects(stalled, { code: 'ERR_ASSERTION',
+      message: `decline 25 ms; closed prompt / provider request after ${limit + 1} ms: exceeded ${limit} ms` });
+  }
+});
+
+test('slow recordings report progress before the next replay starts', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const progress = t.mock.method(console, 'log', () => {}), timings = [], expected = [];
+  let late;
+  for (const name of ['decline', 'close', 'missing', 'pending']) {
+    await replayStep(name, async mark => { late = mark; elapsed += 45_000; mark('check'); }, timings);
+    late('after cleanup');
+    expected.push(name + ' / check', name + ' 45000 ms');
+    assert.deepEqual(progress.mock.calls.map(c => c.arguments[0]), expected);
+  }
+  assert.equal(elapsed, 180_000);
+});
 
 async function secondRequest(f) {
   await f.state('request-list');
@@ -41,7 +99,7 @@ async function overdueEvent(f, name, value) {
 }
 
 for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) {
-  test(`${engine} ${kind}: each passive event during linked, account-proof, signature and result states`, { timeout: 120000, skip: engineSkip(engine) }, async () => {
+  test(`${engine} ${kind}: each passive event during linked, account-proof, signature and result states`, { timeout: 3 * BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
     const browser = await playwright[engine].launch({ headless: true });
     try {
       for (const phase of ['linked', 'proof', 'signature', 'result']) {
@@ -118,7 +176,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
 }
 
 for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) {
-  test(`${engine} ${kind}: live shared window links, signs, redraws and returns actual receipts`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+  test(`${engine} ${kind}: live shared window links, signs, redraws and returns actual receipts`, { timeout: 2 * BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
     const browser = await playwright[engine].launch({ headless: true });
     try {
       const f = await fixture(browser, kind);
@@ -155,7 +213,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
     } finally { await browser.close(); }
   });
 
-  test(`${engine} ${kind}: wallet silence, stop, answer, timeout and account events`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+  test(`${engine} ${kind}: wallet silence, stop, answer, timeout and account events`, { timeout: 2 * BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
     const browser = await playwright[engine].launch({ headless: true });
     try {
       const f = await fixture(browser, kind, { saved: true, requests: true });
@@ -203,28 +261,43 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
     } finally { await browser.close(); }
   });
 
-  test(`${engine} ${kind}: recorded decline, closed prompt, missing extension and stalled provider`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
-    const browser = await playwright[engine].launch({ headless: true });
+  test(`${engine} ${kind}: recorded decline, closed prompt, missing extension and stalled provider`, { timeout: replayTestMs, skip: engineSkip(engine) }, async () => {
+    const browser = await playwright[engine].launch({ headless: true, timeout: STATE_WAIT_MS });
+    const timings = [];
+    const replay = (recording, check) => replayStep(recording, async mark => {
+      const f = await fixture(browser, kind, { recording });
+      try {
+        mark('connect');
+        await f.action('connect').click({ timeout: STATE_WAIT_MS });
+        if (recording !== 'private-no-extension') {
+          mark('extension-wait'); await f.state('extension-wait');
+          mark('provider request');
+          await f.top.waitForFunction(() => __walletReplay.requests.length === 1, null, { timeout: STATE_WAIT_MS });
+        }
+        await check(f, mark);
+        mark('close window');
+      } finally { await f.close(); }
+    }, timings);
     try {
       for (const [recording, person] of [[`${kind}-connect-declined`, 'declines'], [`${kind}-native-connect-close`, 'closes the prompt']]) {
-        const f = await fixture(browser, kind, { recording });
-        try {
-          await f.action('connect').click(); await f.state('extension-wait');
-          await f.top.waitForFunction(() => __walletReplay.requests.length === 1);
+        await replay(recording, async (f, mark) => {
+          mark('advance recorded clock');
           await f.top.clock.runFor(Math.min(60001, Math.ceil(f.peerElapsed)));
           await f.top.evaluate(person => { __walletReplay.person(person); return __walletReplay.advance(200000); }, person);
+          mark('outcome');
           await f.state(f.peerElapsed > 60000 ? 'extension-timeout' : 'link-declined');
           assert.equal(await f.top.evaluate(() => testState.receipts.length), 0);
-        } finally { await f.close(); }
+        });
       }
-      const missing = await fixture(browser, kind, { recording: 'private-no-extension' });
-      try { await missing.action('connect').click(); await missing.state('extension-missing'); assert.doesNotMatch(await missing.frame.locator('body').innerText(), /enable|reload/i, 'absence cannot prove extensions can run in this window'); } finally { await missing.close(); }
-      const silent = await fixture(browser, kind, { recording: kind === 'metamask' ? 'metamask-disabled-stale' : 'unisat-connect-pending' });
-      try {
-        await silent.action('connect').click(); await silent.state('extension-wait');
-        await silent.top.clock.runFor(61000); await silent.state('extension-timeout');
+      await replay('private-no-extension', async (missing, mark) => {
+        mark('extension-missing'); await missing.state('extension-missing');
+        assert.doesNotMatch(await missing.frame.locator('body').innerText(), /enable|reload/i, 'absence cannot prove extensions can run in this window');
+      });
+      await replay(kind === 'metamask' ? 'metamask-disabled-stale' : 'unisat-connect-pending', async (silent, mark) => {
+        mark('advance stalled clock'); await silent.top.clock.runFor(61000);
+        mark('extension-timeout'); await silent.state('extension-timeout');
         assert.equal(await silent.top.evaluate(() => __walletReplay.requests.length), 1);
-      } finally { await silent.close(); }
+      });
     } finally { await browser.close(); }
   });
 }
@@ -239,7 +312,7 @@ test('both extension packages carry one presenter and existing v1 actions only',
 });
 
 for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) {
-  test(`${engine} ${kind}: keyboard, fit, saved link, refusal and request expiry`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+  test(`${engine} ${kind}: keyboard, fit, saved link, refusal and request expiry`, { timeout: BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
     const browser = await playwright[engine].launch({ headless: true });
     try {
       const f = await fixture(browser, kind, { saved: true, requests: true });
@@ -270,7 +343,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
   });
 }
 
-test('fixture close retires an in-flight Home read', { timeout: 10000 }, async () => {
+test('fixture close retires an in-flight Home read', { timeout: BROWSER_TEST_MS }, async () => {
   const browser = await playwright.chromium.launch({ headless: true });
   try {
     const f = await fixture(browser, 'metamask');
@@ -293,7 +366,7 @@ test('fixture close retires an in-flight Home read', { timeout: 10000 }, async (
   } finally { await browser.close(); }
 });
 
-test('live-window regression oracle rejects deliberate breaks', { timeout: 50000 }, async () => {
+test('live-window regression oracle rejects deliberate breaks', { timeout: 3 * BROWSER_TEST_MS }, async () => {
   const browser = await playwright.chromium.launch({ headless: true });
   try {
     const mutations = [
@@ -373,14 +446,14 @@ test('live-window regression oracle rejects deliberate breaks', { timeout: 50000
       const source = await readFile('capsules/wallet-metamask/browser/extension-window.mjs', 'utf8');
       assert.notEqual(mutate(source), source, name + ' mutation applies');
       const requestPair = ['wrong linked signer', 'expiry hidden by wallet state', 'overdue event before timer'].includes(name);
-      const f = await fixture(browser, 'metamask', { saved: !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), requests: requestPair ? 'multiple' : !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), extraHomeAccount: requestPair, mutate });
+      const f = await fixture(browser, 'metamask', { stateTimeout: 3000, saved: !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), requests: requestPair ? 'multiple' : !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), extraHomeAccount: requestPair, mutate });
       try { await assert.rejects(oracle(f), undefined, name + ' must fail the live oracle'); }
       finally { await f.close(); }
     }
   } finally { await browser.close(); }
 });
 
-for (const kind of ['metamask', 'unisat']) test(`${kind}: new window with pinned Home and retired-window result contract`, { timeout: 40000 }, async () => {
+for (const kind of ['metamask', 'unisat']) test(`${kind}: new window with pinned Home and retired-window result contract`, { timeout: BROWSER_TEST_MS }, async () => {
   const browser = await playwright.chromium.launch({ headless: true });
   try {
     const modern = await fixture(browser, kind, { oldHost: true });
@@ -399,7 +472,7 @@ for (const kind of ['metamask', 'unisat']) test(`${kind}: new window with pinned
   }finally{await browser.close();}
 });
 
-for (const kind of ['metamask', 'unisat']) test(`${kind}: a failed Home read is distinct from expired authority`, async () => {
+for (const kind of ['metamask', 'unisat']) test(`${kind}: a failed Home read is distinct from expired authority`, { timeout: BROWSER_TEST_MS }, async () => {
   const browser = await playwright.chromium.launch({ headless: true });
   try {
     for (const [status, state] of [[503, 'wallet-unavailable'], [403, 'window-expired']]) {
@@ -410,7 +483,7 @@ for (const kind of ['metamask', 'unisat']) test(`${kind}: a failed Home read is 
   } finally { await browser.close(); }
 });
 
-for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: passive events cannot revive an inactive window`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: passive events cannot revive an inactive window`, { timeout: 2 * BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
   const browser = await playwright[engine].launch({ headless: true });
   try {
     for (const status of [401, 403]) {
@@ -441,7 +514,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
   } finally { await browser.close(); }
 });
 
-for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: another connected account cannot satisfy the selected request or hide its expiry`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: another connected account cannot satisfy the selected request or hide its expiry`, { timeout: 3 * BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
   const browser = await playwright[engine].launch({ headless: true });
   try {
     for (const mode of ['recover', 'timer', 'event']) {
@@ -475,7 +548,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
   } finally { await browser.close(); }
 });
 
-for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: wallet events preserve an active link and an acknowledged result`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: wallet events preserve an active link and an acknowledged result`, { timeout: 2 * BROWSER_TEST_MS, skip: engineSkip(engine) }, async () => {
   const browser = await playwright[engine].launch({ headless:true });
   const changed = kind === 'metamask' ? B : V;
   try {
@@ -513,7 +586,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
   }finally{await browser.close();}
 });
 
-for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unisat']) test(`${engine} ${kind}: local picker, stopped link, missing launch and no Home wallet`, {timeout:40000,skip:engineSkip(engine)}, async()=>{
+for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unisat']) test(`${engine} ${kind}: local picker, stopped link, missing launch and no Home wallet`, {timeout: 3 * BROWSER_TEST_MS,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{
     const list=await fixture(browser,kind,{saved:true,requests:'multiple'});
@@ -555,7 +628,7 @@ for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unis
   }finally{await browser.close();}
 });
 
-for (const engine of ['chromium','webkit']) test(`${engine} MetaMask: typed data and transaction wait, stop, failure, timeout and changed-account result`, {timeout:50000,skip:engineSkip(engine)}, async()=>{
+for (const engine of ['chromium','webkit']) test(`${engine} MetaMask: typed data and transaction wait, stop, failure, timeout and changed-account result`, {timeout: 3 * BROWSER_TEST_MS,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{
     const typed=await fixture(browser,'metamask',{saved:true,requests:'typed'});
@@ -612,7 +685,7 @@ for (const engine of ['chromium','webkit']) test(`${engine} MetaMask: typed data
   }finally{await browser.close();}
 });
 
-for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unisat']) test(`${engine} ${kind}: another pending message remains reachable after a signed result`, {timeout:40000,skip:engineSkip(engine)}, async()=>{
+for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unisat']) test(`${engine} ${kind}: another pending message remains reachable after a signed result`, {timeout: BROWSER_TEST_MS,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{
     const f=await fixture(browser,kind,{saved:true,requests:'multiple'});
@@ -631,7 +704,7 @@ for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unis
   }finally{await browser.close();}
 });
 
-for (const engine of ['chromium','webkit']) test(`${engine} UniSat: recorded lock and unlock keep one existing account prompt`, {timeout:30000,skip:engineSkip(engine)}, async()=>{
+for (const engine of ['chromium','webkit']) test(`${engine} UniSat: recorded lock and unlock keep one existing account prompt`, {timeout:BROWSER_TEST_MS,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{
     const f=await fixture(browser,'unisat',{recording:'unisat-locked-connect'});
@@ -652,7 +725,7 @@ for (const engine of ['chromium','webkit']) test(`${engine} UniSat: recorded loc
   }finally{await browser.close();}
 });
 
-for(const engine of ['chromium','webkit']) for(const kind of ['metamask','unisat']) test(`${engine} ${kind}: a Home completion error does not claim the wallet failed to sign`, {timeout:30000,skip:engineSkip(engine)}, async()=>{
+for(const engine of ['chromium','webkit']) for(const kind of ['metamask','unisat']) test(`${engine} ${kind}: a Home completion error does not claim the wallet failed to sign`, {timeout:BROWSER_TEST_MS,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{
     const f=await fixture(browser,kind,{saved:true,requests:true});
@@ -667,7 +740,7 @@ for(const engine of ['chromium','webkit']) for(const kind of ['metamask','unisat
   }finally{await browser.close();}
 });
 
-for(const engine of ['chromium','webkit']) for(const kind of ['metamask','unisat']) test(`${engine} ${kind}: a send always shows its Runtime-bound signer even when the account list lags`, {timeout:30000,skip:engineSkip(engine)}, async()=>{
+for(const engine of ['chromium','webkit']) for(const kind of ['metamask','unisat']) test(`${engine} ${kind}: a send always shows its Runtime-bound signer even when the account list lags`, {timeout:BROWSER_TEST_MS,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{
     const f=await fixture(browser,kind,{requests:true,saved:false});
