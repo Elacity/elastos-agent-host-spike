@@ -1920,14 +1920,6 @@ fn create_in_any_build(
         }
         return Err(err);
     }
-    // Confirm the recorded DID after commit. An I/O error here keeps the
-    // agent (write already succeeded); a mismatched DID refuses closed.
-    match agent_did_for_principal(data_dir, subject) {
-        Ok(did) if did.as_deref() != agent.agent_did.as_deref() => {
-            anyhow::bail!("agent signing DID was not recorded on create");
-        }
-        Ok(_) | Err(_) => {}
-    }
     Ok(view(&agent))
 }
 
@@ -2437,6 +2429,10 @@ pub(crate) fn set_active(
     Ok(shown)
 }
 
+/// The recorded DID for one agent id. Tests read it back. Unit 4 is the
+/// production caller; until that caller exists the function is test-only,
+/// so a library build does not carry an unused item.
+#[cfg(all(test, unix))]
 pub(crate) fn agent_did_for_principal(
     data_dir: &Path,
     agent_id: &str,

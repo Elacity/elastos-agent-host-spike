@@ -313,7 +313,7 @@ impl Home {
         let dir = tempfile::tempdir().unwrap();
         // Profile and other protected objects still require an owner-only data
         // directory. The signing-key tests that need a world-readable Home
-        // narrow this directory themselves.
+        // widen this directory themselves.
         set_mode(dir.path(), 0o700);
         crate::auth::store_test_principal_root_protection(dir.path(), OWNER_ID);
         make_admin(dir.path(), OWNER_ID);
@@ -2128,6 +2128,9 @@ fn two_racing_creates_with_one_request_id_leave_one_agent() {
 #[test]
 fn sign_agent_envelope_refuses_without_the_feature() {
     let home = Home::new();
+    // The DID read is test-only. The tests that assert a recorded DID compile
+    // only with the feature, so this build still has to call it.
+    let _ = crate::agents::agent_did_for_principal(home.path(), AGENT_A);
     let error = crate::agent_signing_key::sign_agent_envelope(
         home.path(),
         OWNER_ID,
@@ -2276,6 +2279,37 @@ fn admitted_agent_actor_did_matches_and_signs() {
         crate::signature_envelope::verify_envelope(&signature, domain, &policy).unwrap();
     assert_eq!(verified_payload, payload);
     assert_eq!(signer_did, agent_did);
+}
+
+/// The ordinary principal-root reader uses the agent data key and the
+/// principal-root AAD. That reader must not open `signing-key.json`. A note
+/// in the same root still opens, and the Runtime can still domain-sign.
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn ordinary_principal_root_reader_cannot_open_an_agent_signing_key() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-custody-reader");
+    let (root, uri, path) = write_agent_note(&home, &created.agent_id);
+    assert_agent_note(&home, &created.agent_id, &root, &uri, &path);
+    let key_uri = crate::agent_signing_key::agent_signing_key_uri(&root);
+    let key_path =
+        elastos_common::localhost::rooted_localhost_fs_path(home.path(), &key_uri).unwrap();
+    match crate::auth::read_principal_root_object(
+        home.path(),
+        &created.agent_id,
+        &root,
+        &key_uri,
+        &key_path,
+    ) {
+        Ok(_) => panic!("ordinary reader opened the agent signing key"),
+        Err(err) => assert!(
+            !err.to_string().contains("signing_seed_hex"),
+            "refusal leaked signing key material"
+        ),
+    }
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    sign_unit(&home, &created.agent_id).unwrap();
 }
 
 #[cfg(feature = "prototype-agents")]
@@ -2481,16 +2515,16 @@ fn rewrite_signing_bundle(home: &Home, agent_id: &str, mutate: impl FnOnce(&mut 
             object_uri: &uri,
             data_key_id: Some(stored.protection.data_key_id.as_str()),
         };
-        crate::auth::decrypt_principal_root_object_envelope_bytes(&key, &expected, &encrypted)
+        crate::agent_signing_key::open_agent_signing_key_plaintext(&key, &expected, &encrypted)
             .unwrap()
     };
     let mut bundle: Value = serde_json::from_slice(&plaintext).unwrap();
     mutate(&mut bundle);
-    let sealed = crate::auth::encrypt_principal_root_object_bytes(
+    let sealed = crate::agent_signing_key::seal_agent_signing_key_bundle(
         agent_id,
         &root,
         &uri,
-        &stored.protection,
+        stored.protection.data_key_id.as_str(),
         &key,
         &serde_json::to_vec(&bundle).unwrap(),
     )

@@ -13,8 +13,8 @@ use axum::{
 use serde_json::Value;
 
 use crate::provider_resource::{
-    agents_area_refusal, build_capability_resource, ensure_generic_wallet_capability,
-    in_agents_area, provider_operation_action,
+    agent_signing_custody_refusal, agents_area_refusal, build_capability_resource,
+    ensure_generic_wallet_capability, in_agents_area, provider_operation_action,
 };
 use crate::resource_bridge::reject_localhost_user_area_path;
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
@@ -125,9 +125,12 @@ pub async fn provider_proxy(
     })?;
     ensure_generic_wallet_capability(&resource, required_action)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-    // The one Agents rule, for every session, before any token is looked at:
-    // the localhost resource is the rooted path the provider will use.
+    // Agent journals and the signing-key directory, for every session, before
+    // any token is looked at: the localhost resource is the rooted path.
     if scheme == "localhost" {
+        if let Some((code, message)) = agent_signing_custody_refusal(&resource, &op) {
+            return Err((StatusCode::FORBIDDEN, format!("{code}: {message}")));
+        }
         if let Some((code, message)) = agents_area_refusal(&resource, &op) {
             return Err((StatusCode::FORBIDDEN, format!("{code}: {message}")));
         }

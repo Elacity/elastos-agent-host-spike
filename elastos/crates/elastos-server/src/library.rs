@@ -5080,6 +5080,9 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
     if crate::provider_resource::in_agents_area(&uri) {
         bail!("Agent journals under .AppData/Agents/ are not Library objects");
     }
+    if crate::provider_resource::in_agent_signing_custody(&uri) {
+        bail!("paths under .AppData/ElastOS/Agent/ are not Library objects");
+    }
     Ok(uri)
 }
 

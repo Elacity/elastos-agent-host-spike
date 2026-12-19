@@ -1,20 +1,22 @@
 use crate::agents::{Refused, StoredAgent};
 #[cfg(unix)]
 use crate::auth::{
-    decrypt_principal_root_object_envelope_bytes, encrypt_principal_root_object_bytes,
-    ensure_no_symlink_components, open_principal_root_object_file, PrincipalRootObjectExpectation,
-    PRINCIPAL_ROOT_OBJECT_SCHEMA,
+    b64_url, b64_url_decode, decrypt_aes256_gcm_bytes_with_aad, encrypt_aes256_gcm_bytes_with_aad,
+    ensure_no_symlink_components, open_principal_root_object_file, principal_root_object_aad,
+    PrincipalRootObjectEnvelopeV1, PrincipalRootObjectExpectation, PRINCIPAL_ROOT_OBJECT_SCHEMA,
 };
 use ed25519_dalek::SigningKey;
 use elastos_common::localhost::rooted_localhost_fs_path;
 #[cfg(unix)]
-use elastos_runtime::auth::{
-    PrincipalRootCryptoProfileV1, PrincipalRootProtectionV1, PRINCIPAL_ROOT_PROTECTION_SCHEMA,
-};
+use elastos_runtime::auth::DEFAULT_PRINCIPAL_ROOT_CIPHER;
+#[cfg(unix)]
+use hkdf::Hkdf;
 #[cfg(unix)]
 use rand::RngCore;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use sha2::Sha256;
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,11 @@ const BUNDLE_TOO_LARGE: &str = "agent signing key bundle is too large";
 const BUNDLE_MISMATCH: &str = "agent signing key bundle does not match this agent";
 #[cfg(unix)]
 const MISSING_BUNDLE: &str = "agent signing key bundle is missing or unreadable";
+/// Domain that separates this file from every ordinary principal-root object.
+/// The custody key and its AAD are both derived from the agent data key under
+/// this domain, so `read_principal_root_object` cannot open the file.
+#[cfg(unix)]
+const SIGNING_KEY_CUSTODY_DOMAIN: &str = "elastos.agent.signing-key.custody/v1";
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +53,126 @@ struct AgentSigningKeyBundleV1 {
 
 pub(crate) fn agent_signing_key_uri(localhost_root: &str) -> String {
     format!("{localhost_root}/.AppData/ElastOS/Agent/signing-key.json")
+}
+
+/// HKDF-SHA256 over the agent data key. `purpose` is `key` or `aad`, so the
+/// AES key and the extra AAD label cannot be swapped or reused as the data key.
+#[cfg(unix)]
+fn signing_key_custody_bytes(
+    agent_data_key: &[u8; 32],
+    purpose: &str,
+    agent_id: &str,
+    data_key_id: &str,
+    object_uri: &str,
+) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let mut info = Vec::new();
+    for part in [
+        SIGNING_KEY_CUSTODY_DOMAIN,
+        purpose,
+        agent_id,
+        data_key_id,
+        object_uri,
+    ] {
+        info.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        info.extend_from_slice(part.as_bytes());
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, agent_data_key)
+        .expand(&info, out.as_mut_slice())
+        .map_err(|_| anyhow::anyhow!("agent signing key custody derivation failed"))?;
+    Ok(out)
+}
+
+/// AAD for one signing-key envelope. It starts with the custody domain and a
+/// label derived from the agent data key, then the ordinary principal-root
+/// binding. The ordinary reader authenticates only that binding, with the
+/// data key itself, so it cannot open this ciphertext.
+#[cfg(unix)]
+fn signing_key_custody_aad(
+    agent_data_key: &[u8; 32],
+    envelope: &PrincipalRootObjectEnvelopeV1,
+) -> anyhow::Result<Vec<u8>> {
+    let label = signing_key_custody_bytes(
+        agent_data_key,
+        "aad",
+        &envelope.principal_id,
+        &envelope.data_key_id,
+        &envelope.object_uri,
+    )?;
+    let mut aad = Vec::new();
+    aad.extend_from_slice(SIGNING_KEY_CUSTODY_DOMAIN.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(label.as_slice());
+    aad.extend_from_slice(principal_root_object_aad(envelope).as_bytes());
+    Ok(aad)
+}
+
+/// Seals the bundle as a principal-root envelope under the custody key.
+/// The schema stays `elastos.principal-root.object/v1`. The key and AAD do not.
+#[cfg(unix)]
+pub(crate) fn seal_agent_signing_key_bundle(
+    agent_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+    data_key_id: &str,
+    agent_data_key: &[u8; 32],
+    plaintext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut envelope = PrincipalRootObjectEnvelopeV1 {
+        schema: PRINCIPAL_ROOT_OBJECT_SCHEMA.to_string(),
+        principal_id: agent_id.to_string(),
+        localhost_root: localhost_root.to_string(),
+        data_key_id: data_key_id.to_string(),
+        object_uri: object_uri.to_string(),
+        cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
+        nonce: b64_url(&nonce),
+        ciphertext: String::new(),
+    };
+    let aad = signing_key_custody_aad(agent_data_key, &envelope)?;
+    let custody_key =
+        signing_key_custody_bytes(agent_data_key, "key", agent_id, data_key_id, object_uri)?;
+    envelope.ciphertext =
+        encrypt_aes256_gcm_bytes_with_aad(custody_key.as_slice(), &nonce, plaintext, &aad)?;
+    nonce.zeroize();
+    serde_json::to_vec_pretty(&envelope).map_err(Into::into)
+}
+
+/// Opens a signing-key envelope with the custody key and custody AAD.
+#[cfg(unix)]
+pub(crate) fn open_agent_signing_key_plaintext(
+    agent_data_key: &[u8; 32],
+    expected: &PrincipalRootObjectExpectation<'_>,
+    encrypted: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(encrypted)?;
+    let data_key_id = expected
+        .data_key_id
+        .ok_or_else(|| anyhow::anyhow!("principal-root object has no key to open it"))?;
+    if envelope.schema != PRINCIPAL_ROOT_OBJECT_SCHEMA
+        || envelope.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER
+        || envelope.principal_id != expected.principal_id
+        || envelope.localhost_root != expected.localhost_root
+        || envelope.data_key_id != data_key_id
+        || envelope.object_uri != expected.object_uri
+    {
+        anyhow::bail!("principal-root object binding mismatch");
+    }
+    let nonce = b64_url_decode(&envelope.nonce)?;
+    if nonce.len() != 12 {
+        anyhow::bail!("principal-root object nonce must be 12 bytes");
+    }
+    let ciphertext = b64_url_decode(&envelope.ciphertext)?;
+    let aad = signing_key_custody_aad(agent_data_key, &envelope)?;
+    let custody_key = signing_key_custody_bytes(
+        agent_data_key,
+        "key",
+        expected.principal_id,
+        data_key_id,
+        expected.object_uri,
+    )?;
+    decrypt_aes256_gcm_bytes_with_aad(custody_key.as_slice(), &nonce, &ciphertext, &aad)
 }
 
 fn agent_signing_key_path(data_dir: &Path, localhost_root: &str) -> anyhow::Result<PathBuf> {
@@ -98,21 +225,11 @@ pub(crate) fn mint_and_store_agent_signing_key(
         }
         let object_uri = agent_signing_key_uri(localhost_root);
         let path = agent_signing_key_path(data_dir, localhost_root)?;
-        let protection = PrincipalRootProtectionV1 {
-            schema: PRINCIPAL_ROOT_PROTECTION_SCHEMA.to_string(),
-            principal_id: agent_id.to_string(),
-            localhost_root: localhost_root.to_string(),
-            data_key_id: data_key_id.to_string(),
-            crypto: PrincipalRootCryptoProfileV1::default(),
-            protectors: Vec::new(),
-            created_at,
-            updated_at: created_at,
-        };
-        let encrypted = encrypt_principal_root_object_bytes(
+        let encrypted = seal_agent_signing_key_bundle(
             agent_id,
             localhost_root,
             &object_uri,
-            &protection,
+            data_key_id,
             agent_data_key,
             plaintext.as_slice(),
         )?;
@@ -252,7 +369,7 @@ fn open_verified_signing_key(
             data_key_id: Some(stored.protection.data_key_id.as_str()),
         };
         let plaintext = Zeroizing::new(
-            decrypt_principal_root_object_envelope_bytes(agent_data_key, &expected, &encrypted)
+            open_agent_signing_key_plaintext(agent_data_key, &expected, &encrypted)
                 .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?,
         );
         if plaintext.len() > MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES {
@@ -294,19 +411,20 @@ pub(crate) fn verify_agent_signing_key(
     data_dir: &Path,
     stored: &StoredAgent,
     agent_data_key: &[u8; 32],
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, SigningKey)> {
     let Some(recorded_did) = stored.agent_did.as_deref() else {
         return Err(Refused(crate::agent_admission::NO_SIGNING_KEY.to_string()).into());
     };
-    open_verified_signing_key(data_dir, stored, agent_data_key, recorded_did).map(|(did, _)| did)
+    open_verified_signing_key(data_dir, stored, agent_data_key, recorded_did)
 }
 
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
 /// `admit_launch` is the production caller: every admitted launch proves the
-/// sealed key can domain-sign before the guest starts. `stored_agent` refuses a
-/// Home with agents off, an inactive agent, a retired agent, and an owner who
-/// is not an admin, before the key is opened. Guests never receive the key.
+/// sealed key can domain-sign before the guest starts. The key is opened once.
+/// `stored_agent` refuses a Home with agents off, an inactive agent, a retired
+/// agent, and an owner who is not an admin, before the key is opened. Guests
+/// never receive the key.
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,
     owner_id: &str,
@@ -317,8 +435,8 @@ pub(crate) fn sign_agent_envelope(
     let stored = crate::agents::stored_agent(data_dir, owner_id, agent_id)?;
     #[cfg(not(unix))]
     {
-        let _ = (stored, domain, payload);
-        return Err(Refused(PLATFORM_REFUSED.to_string()).into());
+        let _ = (domain, payload);
+        return verify_agent_signing_key(data_dir, &stored, &[0u8; 32]).map(|_| Vec::new());
     }
     #[cfg(unix)]
     {
@@ -326,10 +444,7 @@ pub(crate) fn sign_agent_envelope(
             data_dir,
             &stored.protection,
         )?);
-        let Some(recorded_did) = stored.agent_did.as_deref() else {
-            return Err(Refused(crate::agent_admission::NO_SIGNING_KEY.to_string()).into());
-        };
-        let (_did, signing_key) = open_verified_signing_key(data_dir, &stored, &key, recorded_did)?;
+        let (_did, signing_key) = verify_agent_signing_key(data_dir, &stored, &key)?;
         crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
     }
 }

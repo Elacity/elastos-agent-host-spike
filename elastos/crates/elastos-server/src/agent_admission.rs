@@ -113,9 +113,10 @@ impl AdmissionContext {
 
     /// The exact manifest and entrypoint bytes admission walked. The loader
     /// compiles these and reads neither back from the folder. `actor_did` is
-    /// set only by `admit_launch` after `verify_agent_signing_key` succeeds;
-    /// later units bind it onto grants. Reading it here keeps the field live
-    /// in non-test builds without panicking on the launch path.
+    /// set only by `admit_launch` after `sign_agent_envelope` verifies the
+    /// sealed key and domain-signs; later units bind it onto grants. Reading
+    /// it here keeps the field live in non-test builds without panicking on
+    /// the launch path.
     pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
         let _ = self.actor_did();
         (self.manifest, self.entrypoint, self.manifest_bytes)
@@ -302,14 +303,13 @@ pub(crate) fn admit_launch(
     if stored.record.localhost_root != root {
         return Err(Refused("agent record's root is not the root its id owns".to_string()).into());
     }
-    let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
-        data_dir,
-        &stored.protection,
-    )?);
-    let actor_did = crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?;
-    // Production caller for the Unit 1 signer: prove the sealed key can
-    // domain-sign before the guest starts. Guests never see this signature.
-    let _ = crate::agent_signing_key::sign_agent_envelope(
+    let actor_did = stored
+        .agent_did
+        .clone()
+        .ok_or_else(|| anyhow::Error::from(Refused(NO_SIGNING_KEY.to_string())))?;
+    // One open: the signer verifies the sealed key and domain-signs with it.
+    // Guests never see this signature.
+    let _signature = crate::agent_signing_key::sign_agent_envelope(
         data_dir,
         launcher,
         agent_id,

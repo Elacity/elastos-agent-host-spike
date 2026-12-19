@@ -718,6 +718,11 @@ fn viewer_storage_target_for_context(
     {
         anyhow::bail!("viewer storage does not support .AppData/Agents/ (agent journals)");
     }
+    if crate::provider_resource::in_agent_signing_custody(&root_uri)
+        || crate::provider_resource::in_agent_signing_custody(&object_uri)
+    {
+        anyhow::bail!("viewer storage does not support .AppData/ElastOS/Agent/");
+    }
     let principal_id = context.principal_id().to_string();
     Ok(ViewerStorageTarget {
         path: dir.join(file_name),

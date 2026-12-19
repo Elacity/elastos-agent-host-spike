@@ -576,6 +576,46 @@ pub(crate) fn in_agents_area(path: &str) -> bool {
     named.len() >= 3 && folds_to(named[1], ".appdata") && folds_to(named[2], "agents")
 }
 
+/// An agent's signing key lives at `UsersAI/<root>/.AppData/ElastOS/Agent`.
+/// The directory is found the same way as the Agents journal area: empty and
+/// `.` segments are ignored, and each name is compared after
+/// `to_uppercase().to_lowercase()`, because the data directory may sit on a
+/// filesystem that folds case. The rule does not depend on which agent root
+/// it is. A person's `Users` root is a different tree.
+pub(crate) fn in_agent_signing_custody(path: &str) -> bool {
+    let Some(rooted) = rooted_localhost_uri(path) else {
+        return false;
+    };
+    let Some(rest) = rooted.strip_prefix("localhost://UsersAI/") else {
+        return false;
+    };
+    let named: Vec<&str> = rest
+        .split('/')
+        .filter(|segment| !matches!(*segment, "" | "."))
+        .collect();
+    let folds_to = |segment: &str, target: &str| segment.to_uppercase().to_lowercase() == target;
+    named.len() >= 4
+        && folds_to(named[1], ".appdata")
+        && folds_to(named[2], "elastos")
+        && folds_to(named[3], "agent")
+}
+
+/// Every guest localhost operation under the signing-key directory is refused.
+/// `operation` is accepted so every caller of `agents_area_refusal` can pass
+/// the same pair; the directory has no allowed operation.
+pub(crate) fn agent_signing_custody_refusal(
+    rooted: &str,
+    _operation: &str,
+) -> Option<(&'static str, &'static str)> {
+    if !in_agent_signing_custody(rooted) {
+        return None;
+    }
+    Some((
+        "operation_not_allowed",
+        "guests cannot use localhost paths under .AppData/ElastOS/Agent/",
+    ))
+}
+
 /// The one Agents rule, for every route a capsule can use to reach localhost
 /// there: local dispatch, the attached (HTTP) bridge, the provider proxy, the
 /// protected storage path, and both capability request handlers. In the area
