@@ -1,8 +1,8 @@
 # Studio merge-queue runner: host-side controls
 
-CI's `test-elastos` job runs on our own Mac Studio for merge-queue runs of this
+CI's `test-elastos-shard` job runs on our own Mac Studio for merge-queue runs of this
 fork's `spike/agent-host` branch (`.github/workflows/ci.yml`, job
-`test-elastos`). Everything else stays on GitHub's hosted runners. The
+`test-elastos-shard`). Everything else stays on GitHub's hosted runners. The
 repository is public, so the runner must never take any other job.
 
 This folder holds reviewable copies of the host-side files that enforce that:
@@ -32,7 +32,7 @@ files.
 A job reaches the Studio only if all of these let it through.
 
 1. **`runs-on` picks the Studio label only for this repo's queue.** In
-   `ci.yml`, `test-elastos` asks for `[self-hosted, linux, arm64, elastos-mq]`
+   `ci.yml`, `test-elastos-shard` asks for `[self-hosted, linux, arm64, elastos-mq]`
    only when the event is `merge_group`, the repository is
    `Elacity/elastos-agent-host-spike`, and the ref starts with
    `refs/heads/gh-readonly-queue/spike/agent-host/pr-`. Every other event,
@@ -126,7 +126,7 @@ is caught before any job.
 
 ### Known limits
 
-- The first full ARM64 `test-elastos` run in the queue has not happened yet.
+- The first full ARM64 `test-elastos-shard` run in the queue has not happened yet.
   Earlier ARM64 runs covered the Rust suites; the Playwright, content-sandbox
   and end-to-end steps are first proven by that queue run. If an ARM64-only step
   fails, the job fails and the queue stops (it never passes silently); the fix

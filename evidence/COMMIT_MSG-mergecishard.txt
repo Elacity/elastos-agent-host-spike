@@ -1,0 +1,6 @@
+Merge origin/spike/agent-host into claude/ci-shard-test-elastos
+
+Main added update-hop-linux-arm64, the core-size --base check, and matching policy rows. This branch still splits merge-queue test-elastos across two Studio shards, keeps the required check name test-elastos, and keeps the merge_group Studio routing expression.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>

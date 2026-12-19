@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-const job = workflow.split('  test-elastos:\n')[1].split('\n  test-capsules:')[0];
+const job = workflow.split('  test-elastos-shard:\n')[1].split('\n  test-elastos:\n')[0];
+const splitter = readFileSync(new URL('./ci-test-elastos-shard.py', import.meta.url), 'utf8');
+const WORKSPACE = 'python3 -I ../scripts/ci-test-elastos-shard.py run --shard "${{ matrix.shard }}" --list-dir "$RUNNER_TEMP/elastos-lists"';
 // Named steps of this fork select on purpose, beside the shared workspace build:
 // the elastos-server lib-test pre-build (memory: it builds alone, then is reused), the
 // prototype-agents feature suite, the custody suite with product-bundle off, and the
@@ -16,7 +18,7 @@ const REMOVE = 'remove the lib-test swap';
 const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi';
 const capped = {
   [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
-  'cargo test': 'cargo test --workspace --no-fail-fast',
+  'cargo test': WORKSPACE,
   'cargo test with prototype-agents': 'cargo test --locked -p elastos-server --lib --features prototype-agents',
 };
 const separateSelections = [
@@ -148,7 +150,11 @@ function assertWorkspaceSelection(source) {
 test('capsule browser CI and recipe reuse the workspace test build', () => {
   assertWorkspaceSelection(shared);
   assertWorkspaceSelection(recipe);
-  const unit = job.indexOf('\n          cargo test --workspace --no-fail-fast\n');
+  const unit = job.indexOf('\n          ' + WORKSPACE + '\n');
+  assert.match(splitter, /\["cargo", "test", "--workspace", "--no-fail-fast", "--", "--exact"/);
+  assert.match(splitter, /\["cargo", "test", "--workspace", "--color", "never", "--", "--list"\]/);
+  assert.match(splitter, /\["cargo", "test", "--workspace", "--doc", "--no-fail-fast"\]/);
+  assert.doesNotMatch(splitter, /--exclude/);
   const install = job.indexOf('- name: install content boundary browser fixture');
   const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture');
   assert.ok(unit >= 0 && install > unit && browser > install, 'unit build, engine install, then cached browser tests');
@@ -165,7 +171,7 @@ test('only the four named separate selections leave the shared build', () => {
   const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
   assert.match(prebuild, /\n        run: \|\n {10}[^\n]+\n {10}cargo test --locked -p elastos-server --lib --no-run\n?$/,
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
-  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('\n          cargo test --workspace --no-fail-fast\n'),
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('\n          ' + WORKSPACE + '\n'),
     'the pre-build runs before the workspace step');
   assertMemoryCap(job);
   assertSwapRemoval(job);
@@ -176,7 +182,7 @@ test('only the four named separate selections leave the shared build', () => {
   assert.ok(at(REMOVE) < at('install content boundary browser fixture'),
     'swap is removed before the browser fixture steps');
   const libraries = job.split(STEP).find(step => step.startsWith('name: install Playwright system libraries\n'));
-  assert.match(libraries, /\n        if: runner.environment == 'github-hosted'\n/);
+  assert.match(libraries, /\n        if: matrix.shard == '1' && runner.environment == 'github-hosted'\n/);
   assert.match(libraries, /run: \|\n          bash scripts\/ci-apt-prerequisites.sh/);
   assert.ok(at(REMOVE) < at('install Playwright system libraries') &&
     at('install Playwright system libraries') < at('install content boundary browser fixture'),

@@ -808,8 +808,8 @@ jobs:
           cargo fmt -- --check
           cargo test --locked
 
-  test-elastos:
-    name: test-elastos
+  test-elastos-shard:
+    name: test-elastos-shard (${{ matrix.shard }})
     # Merge-queue runs of this fork's spike/agent-host go to our own Mac Studio: a fresh Linux ARM64
     # VM (16 CPUs, 96 GB) cloned for each job and deleted after it, with no host folders and no
     # route to private address ranges. The 16 GB hosted runner kept losing this job while one rustc
@@ -824,12 +824,21 @@ jobs:
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
     timeout-minutes: 120  # 90 cancelled good runs (16 Dec, #2138, #2197)
     needs: fork-gate
+    # Two shards so both merge-queue runners run workspace tests at once.
+    # Harness names split by SHA-256. Doctests run on shard 0.
+    # scripts/ci-test-elastos-shard.py checks each shard list against the full list.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0", "1"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           # The B3 R-DIFF rows read the pinned lab reference with `git show d0dd5693:...`, so this job needs history.
           fetch-depth: 0
+      - name: prove the shard split on fixture lists
+        run: python3 -I scripts/ci-test-elastos-shard-test.py
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown
@@ -840,7 +849,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-test-s${{ matrix.shard }}-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -926,10 +935,13 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
-          log="${RUNNER_TEMP}/stock-ubuntu-apparmor-refusal.log"
-          cargo test --workspace --locked --lib -- provider::engine_owner::tests::stock_ubuntu_apparmor_refuses_engine_start --exact --color never 2>&1 | tee "$log"
-          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$log")" -eq 1
-          if grep -qF 'FAILED' "$log"; then echo "::error::refusal test reported FAILED"; exit 1; fi
+          # Shard 0 proves the stock refusal. Both runners then allow confined tests.
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            log="${RUNNER_TEMP}/stock-ubuntu-apparmor-refusal.log"
+            cargo test --workspace --locked --lib -- provider::engine_owner::tests::stock_ubuntu_apparmor_refuses_engine_start --exact --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$log")" -eq 1
+            if grep -qF 'FAILED' "$log"; then echo "::error::refusal test reported FAILED"; exit 1; fi
+          fi
           # Ubuntu's documented per-boot setting enables the full confined suite.
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -941,7 +953,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --workspace --no-fail-fast
+          python3 -I ../scripts/ci-test-elastos-shard.py run --shard "${{ matrix.shard }}" --list-dir "$RUNNER_TEMP/elastos-lists"
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # The workspace run above uses default features, so no test behind
@@ -949,6 +961,7 @@ jobs:
       # with the feature on. The provider binaries built above let every test
       # run, so none is skipped by name.
       - name: cargo test with prototype-agents
+        if: matrix.shard == '0'
         working-directory: elastos
         env:
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
@@ -958,6 +971,7 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: cargo test custody without product-bundle
+        if: matrix.shard == '1'
         working-directory: elastos
         run: |
           set -euo pipefail
@@ -981,12 +995,14 @@ jobs:
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
       - name: Agent Host real guest and joined planner rows
+        if: matrix.shard == '0'
         env:
           RUST_TEST_THREADS: '2'
         run: ./examples/agent-host/run-e2e.sh
       # B4-R slice 4: the same named rows run here and in source-home-macos.
       # `--exact` plus the one-passed guard rejects a filter that selects nothing.
       - name: B4-R named localhost decision tests
+        if: matrix.shard == '1'
         working-directory: elastos
         run: |
           set -euo pipefail
@@ -1001,13 +1017,13 @@ jobs:
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
       - name: list workspace tests
+        if: success() || failure()
         working-directory: elastos
         run: |
           set -euo pipefail
-          cargo test --workspace -- --list | tee "${RUNNER_TEMP}/elastos-test-list.txt"
-          total=$(awk '/: test$/ {n++} END {print n+0}' "${RUNNER_TEMP}/elastos-test-list.txt")
-          echo "Workspace listed tests: ${total}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          python3 -I ../scripts/ci-test-elastos-shard.py show --shard "${{ matrix.shard }}" --list-dir "$RUNNER_TEMP/elastos-lists" | tee -a "${GITHUB_STEP_SUMMARY}"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.shard == '1'
         with:
           node-version: '26'
       - name: report Rust compile memory after every compile
@@ -1025,13 +1041,14 @@ jobs:
           sudo rm -f /ci-swapfile
           df -h /
       - name: install Playwright system libraries
-        if: runner.environment == 'github-hosted'
+        if: matrix.shard == '1' && runner.environment == 'github-hosted'
         timeout-minutes: 13
         env:
           CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
         run: |
           bash scripts/ci-apt-prerequisites.sh
       - name: install content boundary browser fixture
+        if: matrix.shard == '1'
         timeout-minutes: 20
         env:
           DEBUG: pw:install
@@ -1048,9 +1065,10 @@ jobs:
             "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit --with-deps
           fi
       - name: verify Playwright system library parity
-        if: runner.environment == 'github-hosted'
+        if: matrix.shard == '1' && runner.environment == 'github-hosted'
         run: python3 -I scripts/ci-playwright-deps-check.py "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" chromium webkit
       - name: gateway content sandbox browser regression
+        if: matrix.shard == '1'
         working-directory: elastos
         env:
           ELASTOS_PLAYWRIGHT_MODULE: ${{ runner.temp }}/content-sandbox-browser/node_modules/playwright/index.mjs
@@ -1082,6 +1100,40 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: upload workspace test lists
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: test-elastos-list-${{ matrix.shard }}
+          path: ${{ runner.temp }}/elastos-lists/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  test-elastos:
+    name: test-elastos
+    # Branch protection requires this name. The shards run the tests. This job
+    # fails unless both succeeded and their lists partition the workspace list.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: test-elastos-shard
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - name: prove the shard split on fixture lists
+        run: python3 -I scripts/ci-test-elastos-shard-test.py
+      - name: download shard test lists
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: "test-elastos-list-*"
+          path: ${{ runner.temp }}/elastos-lists
+      - name: shard test lists partition the workspace list
+        run: |
+          set -euo pipefail
+          python3 -I scripts/ci-test-elastos-shard.py check-union --dir "${{ runner.temp }}/elastos-lists"
+          test "${{ needs.test-elastos-shard.result }}" = success
 
   test-capsules:
     name: test-capsules
@@ -3134,7 +3186,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
+    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos-shard, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
@@ -3148,7 +3200,7 @@ jobs:
           import json, os
           needs = json.loads(os.environ["NEEDS"])
           # Lane pull requests (spark/*) run only the quick checks.
-          full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
+          full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos-shard", "test-elastos", "test-capsules",
                         "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
                         "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
                         "musl-check-linux", "musl-check-linux-arm64"}

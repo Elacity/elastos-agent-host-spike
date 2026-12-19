@@ -50,7 +50,7 @@ HOSTED_REDTEAM_STEP = (
 
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
-UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
+UNIT_CACHE_JOBS = {"lint", "test-elastos-shard", "test-capsules"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
@@ -59,7 +59,7 @@ JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-ho
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
-    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
+    "engine-llama-amd64", "engine-llama-arm64", "test-elastos-shard", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64",
@@ -77,7 +77,7 @@ POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'sch
 # Every job the required check sums up: all but itself and cancel-on-failure.
 REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
-                  "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
+                  "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos-shard", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
@@ -137,7 +137,9 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True, "false": False})
+                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True, "false": False,
+                 "always": lambda: True, "success": lambda: True, "failure": lambda: False,
+                 "cancelled": lambda: False})
 
 
 def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
@@ -1056,21 +1058,25 @@ def validate_release_builds_are_hermetic(source):
 
 class PlaywrightDependenciesTests(unittest.TestCase):
     def test_hosted_install_and_rootless_parity(self):
-        for job in ("test-behaviour", "test-elastos", "test-capsules"):
+        for job in ("test-behaviour", "test-elastos-shard", "test-capsules"):
             job_steps = steps(job)
             install, = [s for s in job_steps if s.startswith("name: install Playwright system libraries\n")]
             parity, = [s for s in job_steps if s.startswith("name: verify Playwright system library parity\n")]
-            self.assertEqual(field(install, "if"), "runner.environment == 'github-hosted'")
+            hosted = ("matrix.shard == '1' && runner.environment == 'github-hosted'"
+                      if job == "test-elastos-shard" else "runner.environment == 'github-hosted'")
+            self.assertEqual(field(install, "if"), hosted)
             self.assertIn("bash scripts/ci-apt-prerequisites.sh", install)
             self.assertIn("${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}", install)
-            self.assertEqual(field(parity, "if"), "runner.environment == 'github-hosted'")
+            self.assertEqual(field(parity, "if"), hosted)
             self.assertIn("python3 -I scripts/ci-playwright-deps-check.py", parity)
             self.assertNotIn("sudo", parity)
             self.assertLess(job_steps.index(install), job_steps.index(parity))
             for step in job_steps:
                 self.assertNotRegex(step, r"uses: actions/cache(?:/restore|/save)?@")
             if job != "test-behaviour":
-                fixture, = [s for s in job_steps if s.startswith("name: install content boundary browser fixture\n" if job == "test-elastos" else "name: install browser layout smoke tools\n")]
+                fixture_name = ("name: install content boundary browser fixture\n"
+                                if job == "test-elastos-shard" else "name: install browser layout smoke tools\n")
+                fixture, = [s for s in job_steps if s.startswith(fixture_name)]
                 self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', fixture)
                 self.assertIn('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', fixture)
                 hosted, other = fixture.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', 1)[1].split('else', 1)
@@ -1444,11 +1450,11 @@ class ReleasePolicyTests(unittest.TestCase):
         join = ('          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee '
                 '"$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi\n')
         daemon = re.compile(r"(?ms)^          # The sccache daemon .*?^          fi\n")
-        elastos_cap = named("test-elastos", cap)
+        elastos_cap = named("test-elastos-shard", cap)
         self.assertEqual(len(daemon.findall(elastos_cap)), 1)
         self.assertEqual(named("musl-check-linux", cap), daemon.sub("", elastos_cap))
         for name in (report, remove):
-            self.assertEqual(named("musl-check-linux", name), named("test-elastos", name), name)
+            self.assertEqual(named("musl-check-linux", name), named("test-elastos-shard", name), name)
         self.assertEqual(named("musl-check-linux", "check native musl release crates"),
                          "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
                          + join + "          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl\n")
@@ -1660,8 +1666,9 @@ class ReleasePolicyTests(unittest.TestCase):
         only_spark = "${{ " + SPARK_SKIP + " }}"
         for job in POST_MERGE_JOBS:
             self.assertEqual(job_level_if(job), POST_MERGE_GUARD, job)
-        for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
+        for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets", "test-elastos"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), only_spark, job)
+        self.assertEqual(job_level_if("test-elastos"), "${{ !cancelled() && " + SPARK_SKIP + " }}")
         for job in INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), "(needs.installed-app-paths.outputs.run != 'false') && " + SPARK_SKIP, job)
         self.assertEqual(
@@ -2027,7 +2034,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(packages, host_packages(job, release_jobs, release_row))
 
     def test_sccache_jobs_keep_registry_caches_without_target_artifacts(self):
-        for job in ("source-gate", "lint", "test-elastos", "test-capsules"):
+        for job in ("source-gate", "lint", "test-elastos-shard", "test-capsules"):
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
                     self.assertEqual(field(step, "cache-targets"), "false", job)
@@ -2835,8 +2842,8 @@ class ReleasePolicyTests(unittest.TestCase):
                 validate_restores_are_verified(changed)
 
     def test_only_the_fork_merge_queue_uses_the_studio_runner(self):
-        """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
-        runs_on = field(JOBS["test-elastos"], "runs-on")
+        """Evaluate test-elastos-shard runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
+        runs_on = field(JOBS["test-elastos-shard"], "runs-on")
         self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
         studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
         fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
@@ -2860,7 +2867,7 @@ class ReleasePolicyTests(unittest.TestCase):
         # No other job in any workflow may ask for a self-hosted runner.
         for path in WORKFLOWS:
             for job, text in jobs(path.read_text()).items():
-                if path == WORKFLOW and job == "test-elastos":
+                if path == WORKFLOW and job == "test-elastos-shard":
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
                 if path == WORKFLOW and job in LAB_MACOS_JOBS:
@@ -3036,7 +3043,8 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
             # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
-            "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
+            "test-elastos-shard": ("test-elastos-shard (${{ matrix.shard }})", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
+            "test-elastos": ("test-elastos", "ubuntu-24.04"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
@@ -3114,7 +3122,7 @@ class ReleasePolicyTests(unittest.TestCase):
         expected = {
             "source-gate": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None, "test-behaviour": "source-gate",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
-            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
+            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos-shard": "fork-gate", "test-elastos": "test-elastos-shard", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
             "installed-app-paths": None, "archive-viewer-paths": None,
@@ -3126,7 +3134,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "cancel-on-failure": None,
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
-                        "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
+                        "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos-shard, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
         }
