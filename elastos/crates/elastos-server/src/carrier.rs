@@ -27045,8 +27045,9 @@ pub(crate) mod tests {
         async fn finish(
             &self,
             send: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
-            _: bool,
+            file_ack: bool,
         ) -> Result<()> {
+            assert!(file_ack, "bundle acknowledgement must have a deadline");
             Ok(send.shutdown().await?)
         }
         async fn invoke(
@@ -27104,7 +27105,7 @@ pub(crate) mod tests {
         body
     }
 
-    fn write_published_fixture(root: &Path, name: &str, payload: &[u8]) -> String {
+    pub(super) fn write_published_fixture(root: &Path, name: &str, payload: &[u8]) -> String {
         let staging = root.join(format!("staging-{name}"));
         std::fs::create_dir_all(&staging).unwrap();
         let manifest = format!(
@@ -27151,7 +27152,24 @@ pub(crate) mod tests {
         );
 
         let unpublished = write_published_fixture(home.path(), "other", b"UNPUBLISHED-BUNDLE-U4");
+        std::fs::rename(
+            home.path().join("staging-other"),
+            published_root.join(&unpublished),
+        )
+        .unwrap();
+        std::fs::write(
+            published_root.join(format!("{unpublished}.sig.json")),
+            b"other",
+        )
+        .unwrap();
         let refused = bundle_fetch_reply(home.path(), &unpublished).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &bundle_fetch_reply(home.path(), "invalid").await
+            )
+            .unwrap(),
+            serde_json::json!({"ok":false, "error":"invalid_cid"})
+        );
         let refused_text = String::from_utf8_lossy(&refused);
         assert!(
             refused_text.contains("not_published"),

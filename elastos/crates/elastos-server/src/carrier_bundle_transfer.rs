@@ -300,3 +300,171 @@ async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>
         .context("published bundle idle deadline")?
         .map_err(Into::into)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::write_published_fixture;
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn slot(home: &Path, name: &str, payload: &[u8]) -> LabCid {
+        let cid = write_published_fixture(home, name, payload);
+        let root = home.join("marketplace-published");
+        fs::create_dir_all(&root).unwrap();
+        fs::rename(home.join(format!("staging-{name}")), root.join(&cid)).unwrap();
+        fs::write(root.join(format!("{cid}.sig.json")), b"sig").unwrap();
+        cid.parse().unwrap()
+    }
+
+    #[test]
+    fn portable_bundle_paths() {
+        for path in [
+            "C:/file", "c:file", "x/a:b", "d\\a", "/file", "", "a//b", "a/.", "../b", "a/../b",
+            "[::1]", "x\0y", "foo/.. ", "CON.txt", "a?b", "x/",
+        ] {
+            assert!(!safe_rel_path(path), "{path:?}");
+        }
+        for path in ["ABC/Files", "MiXeD/camelCase", "my files/#😀.txt"] {
+            assert!(safe_rel_path(path), "{path:?}");
+        }
+        assert!(!safe_rel_path(&"x".repeat(1025)));
+        assert!(!safe_rel_path(&("a/".repeat(16) + "b")));
+    }
+
+    #[tokio::test]
+    async fn receiver_checks_manifest_before_reading_body() {
+        let home = tempfile::tempdir().unwrap();
+        let cid = slot(home.path(), "test", b"x");
+        let sig = json!({"path":format!("{cid}.sig.json"),"size":3});
+        let file = json!({"path":"x","size":1});
+        for (files, expected) in [
+            (
+                json!([file,{"path":"C:/bad","size":0},sig]),
+                "published bundle path is not allowed",
+            ),
+            (
+                json!([file,{"path":"../bad","size":0},sig]),
+                "published bundle path is not allowed",
+            ),
+            (json!([file, file, sig]), "published bundle paths conflict"),
+            (
+                json!([file,{"path":"x/y","size":0},sig]),
+                "published bundle paths conflict",
+            ),
+            (json!([file, sig, sig]), "published bundle paths conflict"),
+            (json!([file]), "published bundle signature is missing"),
+            (
+                json!([{"path":"x","size":67108865},sig]),
+                "published bundle exceeds the staging budget",
+            ),
+            (
+                json!([file,{"path":format!("{cid}.sig.json"),"size":4097}]),
+                "published signature exceeds its cap",
+            ),
+            (
+                json!([{"path":"x","size":u64::MAX},sig]),
+                "published bundle exceeds the staging budget",
+            ),
+        ] {
+            let line = format!(
+                "{}\n",
+                json!({"ok":true,"cid":cid.to_string(),"files":files})
+            );
+            assert_eq!(
+                receive_published_bundle(&mut line.as_bytes(), &cid)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_staging_manifest_fits_the_header() {
+        let files: Vec<_> = (0..4096)
+            .map(|i| json!({"path":format!("entry-{i}"),"size":0}))
+            .collect();
+        let line = format!("{}\n", json!({"ok":true,"files":files}));
+        assert!(line.len() > 65536);
+        assert!(read_header(&mut tokio::io::BufReader::new(line.as_bytes()))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn header_deadline_does_not_restart_for_each_byte() {
+        let (mut tx, rx) = tokio::io::duplex(128);
+        let mut reader = tokio::io::BufReader::new(rx);
+        let drip = async {
+            for part in ["{", " ", "}\n"] {
+                if tx.write_all(part.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            }
+        };
+        let (result, _) = tokio::join!(read_header(&mut reader), drip);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "published bundle header deadline"
+        );
+    }
+
+    #[test]
+    fn concurrent_publications_preserve_each_cid() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cids: Vec<_> = (0..8)
+            .map(|i| slot(root, &format!("test{i}"), b"x"))
+            .collect();
+        let barrier = std::sync::Barrier::new(cids.len());
+        std::thread::scope(|scope| {
+            for cid in &cids {
+                scope.spawn(|| {
+                    barrier.wait();
+                    PublishedCapsuleStore::record(root, cid).unwrap();
+                });
+            }
+        });
+        let store = PublishedCapsuleStore::load(root).unwrap();
+        assert!(cids.iter().all(|cid| store.cids.contains(&cid.to_string())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_links_and_oversize_files() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let cid = slot(root, "test", b"x");
+        PublishedCapsuleStore::record(root, &cid).unwrap();
+        for path in [
+            root.join("marketplace-published-capsules.json"),
+            root.join("marketplace-published"),
+            root.join("marketplace-published").join(cid.to_string()),
+            root.join("marketplace-published")
+                .join(format!("{cid}.sig.json")),
+        ] {
+            let moved = root.join("moved");
+            fs::rename(&path, &moved).unwrap();
+            symlink(&moved, &path).unwrap();
+            assert!(
+                PublishedCapsuleStore::record(root, &cid).is_err(),
+                "{path:?}"
+            );
+            fs::remove_file(&path).unwrap();
+            fs::rename(moved, path).unwrap();
+        }
+        fs::write(
+            root.join("marketplace-published-capsules.json"),
+            vec![b' '; 16385],
+        )
+        .unwrap();
+        assert_eq!(
+            PublishedCapsuleStore::load(root).err().unwrap().to_string(),
+            "published capsule store is too large"
+        );
+    }
+}
