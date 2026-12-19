@@ -498,7 +498,12 @@ pub const ELASTOS_BUS_V2_WORLD: &str = "product-capsule-v2";
 pub const ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT: &str = "elastos.runtime-projection/v1";
 /// UTC calendar day when Runtime refuses new and existing `elastos:bus@v1`
 /// capsules. Docs and `scripts/check-elastos-bus-wit.mjs` must match this exact
-/// string. Chosen as the earlier of the plan's example dates (stricter sunset).
+/// string.
+///
+/// Recorded sunset: `2027-03-31`. The plan names this day and `2027-06-30`
+/// and leaves the choice to a human. The earlier day is the recorded date.
+/// An unanswered choice takes the stricter sunset. `elastos init` scaffolds
+/// Bus v1 before this day and refuses that scaffold on or after it.
 pub const BUS_V1_REMOVAL_DATE: &str = "2027-03-31";
 
 const ELASTOS_BUS_V1_WIT: &[u8] = include_bytes!("../../../wit/elastos-bus-v1.wit");
@@ -539,6 +544,9 @@ pub fn validate_bus_v1_sunset(today_yyyymmdd: &str) -> Result<(), String> {
     Ok(())
 }
 
+// The plan's line estimate did not include this calendar and clock check.
+// It stays in this unit: a day that is not a real UTC date, and a clock that
+// cannot name one, refuse Bus v1 admission instead of warning or admitting.
 fn is_yyyy_mm_dd(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10
@@ -575,6 +583,13 @@ fn days_in_month(year: u16, month: u8) -> u8 {
 fn is_gregorian_leap_year(year: u16) -> bool {
     let year = u32::from(year);
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+/// Refuse `elastos:bus@v1` for today's UTC date. This prints nothing.
+/// [`enforce_bus_v1_sunset_for_today`] is the admission path, which also warns
+/// once before the removal day.
+pub fn validate_bus_v1_sunset_for_today() -> Result<(), String> {
+    validate_bus_v1_sunset(&utc_ymd_today()?)
 }
 
 /// Apply the Bus v1 sunset gate for today's UTC date: warn once before the
@@ -657,23 +672,24 @@ fn test_clock_override() -> Option<TestClock> {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-struct ClearTestClock;
+struct RestoreTestClock {
+    previous: Option<TestClock>,
+}
 
 #[cfg(any(test, feature = "test-hooks"))]
-impl Drop for ClearTestClock {
+impl Drop for RestoreTestClock {
     fn drop(&mut self) {
+        let previous = self.previous.take();
         TEST_CLOCK.with(|slot| {
-            *slot.borrow_mut() = None;
+            *slot.borrow_mut() = previous;
         });
     }
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 fn with_test_clock<R>(clock: TestClock, body: impl FnOnce() -> R) -> R {
-    TEST_CLOCK.with(|slot| {
-        *slot.borrow_mut() = Some(clock);
-    });
-    let _clear = ClearTestClock;
+    let previous = TEST_CLOCK.with(|slot| slot.borrow_mut().replace(clock));
+    let _restore = RestoreTestClock { previous };
     body()
 }
 
@@ -2630,6 +2646,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_utc_ymd_override_restores_the_outer_date() {
+        with_utc_ymd_override("2027-03-30", || {
+            assert_eq!(utc_ymd_today().unwrap(), "2027-03-30");
+            with_utc_ymd_override(BUS_V1_REMOVAL_DATE, || {
+                assert_eq!(utc_ymd_today().unwrap(), BUS_V1_REMOVAL_DATE);
+            });
+            assert_eq!(
+                utc_ymd_today().unwrap(),
+                "2027-03-30",
+                "the outer UTC date must return after the inner override"
+            );
+        });
+        assert!(
+            test_clock_override().is_none(),
+            "the clock override must not leak"
+        );
+    }
+
+    #[test]
     fn capsule_manifest_validate_refuses_bus_v1_when_the_clock_is_before_unix_epoch() {
         let manifest = bus_v1_component_manifest();
         let before = UNIX_EPOCH
@@ -2663,13 +2698,13 @@ mod tests {
             return;
         }
         let notice = bus_v1_deprecation_notice();
-        let test = std::thread::current()
-            .name()
-            .expect("the harness names this test")
-            .to_owned();
+        let test = concat!(
+            "manifest::tests::",
+            "enforce_bus_v1_sunset_as_of_warns_once_before_removal_and_not_on_or_after"
+        );
         let run = |phase: &str| {
             std::process::Command::new(std::env::current_exe().unwrap())
-                .args([test.as_str(), "--exact", "--nocapture"])
+                .args([test, "--exact", "--nocapture"])
                 .env(CHILD, phase)
                 .output()
                 .unwrap()

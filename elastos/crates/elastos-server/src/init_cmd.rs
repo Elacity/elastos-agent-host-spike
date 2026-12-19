@@ -66,14 +66,14 @@ mod tests {
         }
         let notice = elastos_common::bus_v1_deprecation_notice();
         let date = elastos_common::BUS_V1_REMOVAL_DATE;
-        let test = std::thread::current()
-            .name()
-            .expect("the harness names this test")
-            .to_owned();
+        let test = concat!(
+            "init_cmd::tests::",
+            "run_init_wasm_prints_bus_v1_removal_date_and_bus2_does_not"
+        );
         for kind in ["wasm", "bus2"] {
             let temp = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([test.as_str(), "--exact", "--nocapture"])
+                .args([test, "--exact", "--nocapture"])
                 .env(CHILD, "1")
                 .env("ELASTOS_INIT_REMOVAL_NOTICE_KIND", kind)
                 .env("RUSTUP_AUTO_INSTALL", "0")
