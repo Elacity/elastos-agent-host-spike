@@ -18,7 +18,7 @@ interface types {
     payload-too-large(string),
   }
   variant inbox-event {
-    received(tuple<message-id, person, string>),
+    received(tuple<message-id, person, string, list<webspace-ref>>),
     delivered(message-id),
     read(message-id),
   }

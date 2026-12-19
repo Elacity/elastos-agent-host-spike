@@ -91,7 +91,7 @@ export function checkMessagingWit(messagingWit, proofMessagingWit) {
         offline(string), timeout(string), payload-too-large(string),
       }
       variant inbox-event {
-        received(tuple<message-id, person, string>), delivered(message-id), read(message-id),
+        received(tuple<message-id, person, string, list<webspace-ref>>), delivered(message-id), read(message-id),
       }
     }
     interface inbox {

@@ -58,8 +58,9 @@ and lifecycle is a guest export.
 
 The table uses the full interface ID for the separate `elastos:messaging@0.1.0`
 package. Its `types` interface supplies data only. The contract lets apps send
-WebSpace references to a person and await inbox events. Runtime owns device
-selection. Host dispatch is pending.
+WebSpace references to a person and await inbox events. The `received` event
+contains the message ID, sender, body and list of WebSpace references, in that
+order. Runtime owns device selection. Host dispatch is pending.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch

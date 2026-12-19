@@ -608,6 +608,9 @@ fn messaging_interfaces(wit: &str) -> Result<BTreeMap<String, BTreeSet<String>>,
     let package = resolve
         .push_str("package.wit", wit)
         .map_err(|e| e.to_string())?;
+    if !resolve.packages[package].worlds.is_empty() {
+        return Err("unexpected world in messaging package".to_owned());
+    }
     let mut interfaces = BTreeMap::new();
     for (name, id) in &resolve.packages[package].interfaces {
         let interface = &resolve.interfaces[*id];
@@ -625,6 +628,17 @@ fn messaging_interfaces(wit: &str) -> Result<BTreeMap<String, BTreeSet<String>>,
         );
     }
     Ok(interfaces)
+}
+
+#[test]
+fn messaging_rejects_an_added_world() {
+    let wit = messaging_wit();
+    messaging_interfaces(&wit).unwrap();
+    let changed = format!("{wit}\nworld extra {{ import inbox; }}");
+    assert_eq!(
+        messaging_interfaces(&changed).unwrap_err(),
+        "unexpected world in messaging package"
+    );
 }
 
 #[test]
