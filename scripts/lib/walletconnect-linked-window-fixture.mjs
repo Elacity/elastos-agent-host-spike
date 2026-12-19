@@ -1,3 +1,4 @@
+import {STATE_WAIT_MS} from './browser-state-fixture.mjs';
 import { historicalTestSource } from './historical-test-source.mjs';
 // Real connector and Wallet UI, pinned SDK, and a second protocol party.
 import assert from 'node:assert/strict';
@@ -18,13 +19,13 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  const peer=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:fixture.origin.replace('http','ws'),chains:['eip155:1','eip155:8453'],name:'Trust Wallet',emitApprovalEvents:true});
  const engines=await importProductSmokePlaywright();
  const browser=await engines[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
- const page=await browser.newPage({viewport:{width:1040,height:620}});page.setDefaultTimeout(6000);
+ const page=await browser.newPage({viewport:{width:1040,height:620}});page.setDefaultTimeout(STATE_WAIT_MS);
  if(engine==='chromium')await page.context().grantPermissions(['local-network-access'],{origin:fixture.origin});
  const {errors}=observeWindowErrors(page,fixture);let frame;
  const walletReads=[],walletFailures=[];
  page.on('console',message=>{if(message.type()==='error')walletFailures.push({console:message.text().replaceAll('fixture-project','[test project]').slice(0,500)});});
  page.on('requestfailed',request=>{if(new URL(request.url()).pathname.startsWith('/api/apps/wallet/')||request.frame().url().includes('/apps/wallet/'))walletFailures.push({path:new URL(request.url()).pathname,error:request.failure()?.errorText});});
- async function waitWalletRead(){let timer;try{await Promise.race([walletReadStarted,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Wallet did not start its account read: '+JSON.stringify(walletFailures))),6000);})]);}finally{clearTimeout(timer);}}
+ async function waitWalletRead(){let timer;try{await Promise.race([walletReadStarted,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Wallet did not start its account read: '+JSON.stringify(walletFailures))),STATE_WAIT_MS);})]);}finally{clearTimeout(timer);}}
  const settle=await walletWindowLifetime(page,fixture);
  page.on('framenavigated',next=>{if(next.parentFrame()===page.mainFrame()&&next.url().includes('/apps/wallet-walletconnect/'))frame=next;});
  t.after(async()=>{try{await settle(frame);}finally{await peer.stop();await browser.close();await fixture.stop();}assert.deepEqual(errors,[]);});

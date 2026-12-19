@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
 import { createServer } from "node:http";
-import { STATE_WAIT_MS } from "./lib/browser-state-fixture.mjs";
+import { fail, strictEqual } from "node:assert";
+import { STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
 import { observeCopiedFeedback } from "./lib/wallet-copy-feedback.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
@@ -481,7 +482,7 @@ async function walletFrame(page) {
   await page.waitForFunction(() => {
     const frame = document.querySelector("#wallet-frame");
     return frame && frame.contentWindow && frame.contentWindow.location.href.includes("/apps/wallet/");
-  }, { timeout: STATE_WAIT_MS });
+  }, null, { timeout: STATE_WAIT_MS });
   const frame = page.frames().find((item) => item.url().includes("/apps/wallet/"));
   assert(frame, "Wallet iframe did not load.");
   return frame;
@@ -492,26 +493,26 @@ async function fixtureState(page) {
 }
 
 async function waitForCondition(check, timeoutMs, label) {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt <= timeoutMs) {
+  const startedAt = performance.now();
+  while (performance.now() - startedAt <= timeoutMs) {
     if (await check()) {
       return;
     }
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
   }
-  throw new Error(`timed out waiting for ${label}`);
+  fail(`Timeout waiting for ${label} after ${timeoutMs} ms`);
 }
 
-function trackWalletRequests(page) {
+export function trackWalletRequests(page) {
   const inFlight = new Set();
-  let lastActivity = Date.now();
+  let lastActivity = performance.now();
   page.on("request", (request) => {
     inFlight.add(request);
-    lastActivity = Date.now();
+    lastActivity = performance.now();
   });
   const settled = (request) => {
     inFlight.delete(request);
-    lastActivity = Date.now();
+    lastActivity = performance.now();
   };
   page.on("requestfinished", settled);
   page.on("requestfailed", settled);
@@ -519,9 +520,9 @@ function trackWalletRequests(page) {
     // Load-state networkidle can already be satisfied when an action starts a
     // refresh. Observe a fresh quiet interval so inventory and its follow-on
     // market reads finish before this smoke navigates or closes the page.
-    lastActivity = Date.now();
+    lastActivity = performance.now();
     await waitForCondition(
-      () => inFlight.size === 0 && Date.now() - lastActivity >= 500,
+      () => inFlight.size === 0 && performance.now() - lastActivity >= 500,
       STATE_WAIT_MS,
       "Wallet requests and market refresh to settle",
     );
@@ -585,31 +586,60 @@ async function openAccountMenu(frame) {
     .waitFor({ state: "visible", timeout: STATE_WAIT_MS });
 }
 
+export async function checkAddressCopy(page, frame, denied, progress) {
+  const button = "#wallet-account-card-copy .wallet-copy-icon";
+  const label = denied ? "denied address copy" : "address copy";
+  progress(label);
+  await page.__waitForWalletIdle();
+  const before = await page.evaluate(fail => {
+    window.__walletFixture.clipboardShouldFail = fail;
+    return window.__walletFixture.clipboardRequests.length;
+  }, denied);
+  const feedback = await observeCopiedFeedback(frame, denied ? "#wallet-status" : button, denied && defaultGenericError);
+  try {
+    await frame.locator(button).click();
+    await waitForCondition(async () => (await fixtureState(page)).clipboardRequests.length > before, STATE_WAIT_MS, label + " request");
+    const requests = (await fixtureState(page)).clipboardRequests;
+    strictEqual(requests.length, before + 1, label + " sends one request");
+    strictEqual(requests.at(-1).purpose, "wallet.address", "Copy uses Home Clipboard for the address");
+    progress(label + " feedback");
+    await waitForBrowserState(label + " feedback", timeout => feedback.wait(timeout));
+  } finally { await feedback.close(); }
+}
+
 async function run(engine) {
+  // Each 30 s state wait is inside the runner's 120 s inactivity and 1200 s file limits.
+  const progress = phase => console.log(`Wallet layout (${engine}) ${phase}`);
+  progress("launch");
   const server=await startServer(),tempDir=await mkdtemp(join(tmpdir(),'wallet-uiux-'));
   const browser=await ({chromium,webkit}[engine]).launch({...engine==='chromium'?productSmokeLaunchOptions():{},headless:true});
   const pageWithErrors=async viewport=>{const page=await browser.newPage({viewport});page.__pageErrors=[];page.__consoleErrors=[];page.__requestFailures=[];page.on('pageerror',e=>page.__pageErrors.push(e.message));page.on('console',m=>{if(m.type()==='error')page.__consoleErrors.push(m.text());});page.on('requestfailed',r=>page.__requestFailures.push(r.url()));trackWalletRequests(page);return page;};
   try {
+    progress("locked launch");
     const locked=await pageWithErrors({width:1280,height:900});await locked.goto(server.baseUrl+'/fixture-host.html?mode=locked');const lockedFrame=await walletFrame(locked);
     await lockedFrame.getByText('Open Wallet from Home.',{exact:true}).waitFor();assert(server.state.summaryCalls===0&&server.state.priceCalls===0&&server.state.balanceCalls.length===0,'a locked Wallet keeps its APIs closed');await locked.__waitForWalletIdle();await locked.close();
+    progress("dashboard");
     const page=await pageWithErrors({width:1280,height:900});await page.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});const frame=await walletFrame(page);
     await frame.locator('.wallet-account').waitFor();assert(await frame.locator('.wallet-account').count()===1,'the dashboard groups one Home address with both networks');
     assert((await fixtureState(page)).appReadyCount===1,'Wallet announces its admitted launch once');assert(server.state.balanceCalls.length===2,'balances read each supported network once');
     assert((await fixtureState(page)).pendingMessages.at(-1)?.count===1,'Wallet reports the current pending count to Home');
     assert(server.state.priceCalls>=1,'Wallet loads display prices');
     await capture(frame,'wallet-dashboard','Wallet shows the rc.1 dashboard.');await assertNoHorizontalOverflow(frame,'desktop dashboard');
+    progress("Send");
     await frame.locator('#wallet-send').click();
     await frame.locator('.wallet-flow-row').filter({hasText:'1.5 ETH'}).filter({hasText:'Base'}).click();
     await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();await frame.getByRole('button',{name:'Sign',exact:true}).click();
     await waitForCondition(()=>server.state.sendBodies.length===1,STATE_WAIT_MS,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
+    progress("Receive");
     await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
+    progress("settings");
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
     await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();assert(await frame.evaluate(()=>localStorage.getItem('wallet.displayCurrency'))==='usd','currency remains a display preference');await frame.getByRole('button',{name:'Close settings',exact:true}).click();
     await frame.getByRole('button',{name:'Hide balances',exact:true}).click();await waitForCondition(async()=>((await fixtureState(page)).privacyMessages.at(-1)?.privacyMode===true),STATE_WAIT_MS,'privacy chrome state');assert((await fixtureState(page)).privacyMessages.at(-1).privacyMode===true,'privacy remains a chrome fact');
-    const copied=await observeCopiedFeedback(frame,'#wallet-account-card-copy .wallet-copy-icon');try{await frame.locator('#wallet-account-card-copy .wallet-copy-icon').click();await copied.wait();}finally{await copied.close();}
-    assert((await fixtureState(page)).clipboardRequests.at(-1).purpose==='wallet.address','Copy uses Home Clipboard for the address');
-    await page.evaluate(()=>window.__walletFixture.clipboardShouldFail=true);await frame.locator('#wallet-account-card-copy .wallet-copy-icon').click();await frame.getByText(defaultGenericError,{exact:true}).waitFor();await page.evaluate(()=>window.__walletFixture.clipboardShouldFail=false);
+    await checkAddressCopy(page, frame, false, progress);
+    await checkAddressCopy(page, frame, true, progress);
+    progress("connector and defaults");
     await frame.locator('body').press('Escape');const opened=(await fixtureState(page)).openTargets.length;await frame.locator('[data-wallet-open-method="wallet-metamask"]').click();await waitForCondition(async()=>((await fixtureState(page)).openTargets.length===opened+1),STATE_WAIT_MS,'exact connector launch');
     assert((await fixtureState(page)).openTargets.at(-1).target==='wallet-metamask','Add uses the Home connector launch');
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Use by default'}).click();
@@ -618,12 +648,16 @@ async function run(engine) {
     await waitForCondition(()=>server.state.defaultBodies.length===1,STATE_WAIT_MS,'ESC default');
     assert(server.state.defaultBodies[0].account_id==='acc-esc'&&server.state.defaultBodies[0].chain_namespace==='eip155:20','Default binds the named Elastos Smart Chain account and network');
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Use by default'}).click();await frame.locator('.wallet-flow-row').filter({hasText:'Base'}).click();await waitForCondition(()=>server.state.defaultBodies.length===2,STATE_WAIT_MS,'Base default');assert(server.state.defaultBodies[1].account_id==='acc-base'&&server.state.defaultBodies[1].chain_namespace==='eip155:8453','Default binds the exact Base account and network');
+    progress("recovery");
     const recoveryStepUpCount=(await fixtureState(page)).stepUps.length;
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Show recovery key'}).click();await frame.locator('.wallet-flow-row').filter({hasText:'Elastos Smart Chain'}).click();await frame.locator('.wallet-secret').waitFor();assert(server.state.recoveryCalls.at(-1).accountId==='acc-esc'&&(await fixtureState(page)).stepUps.at(-1)?.request?.account_id==='acc-esc','Recovery binds the exact network');assert((await fixtureState(page)).stepUps.length===recoveryStepUpCount+1,'Recovery uses one passkey approval');assert(!(await frame.getByRole('dialog',{name:'Recovery key'}).innerText()).includes('undefined'),'Recovery has wallet and network labels');await frame.getByRole('button',{name:'Done',exact:true}).click();
+    progress("rename");
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Rename'}).click();assert((await frame.locator('.wallet-flow-hint').innerText()).includes('updates 2 network records'),'Grouped rename names its scope');await frame.locator('input[name="label"]').fill('Family Office');await frame.getByRole('button',{name:'Save',exact:true}).click();await waitForCondition(()=>server.state.renameBodies.length===2,STATE_WAIT_MS,'grouped rename');
     await frame.locator('body').press('Escape');for(const width of [1280,390]){await page.setViewportSize({width,height:900});await assertNoHorizontalOverflow(frame,'wallet '+width);await screenshot(frame,join(tempDir,'wallet-'+width+'.png'));}
+    progress("delete");
     const deleteStepUpCount=(await fixtureState(page)).stepUps.length;
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Delete address'}).click();assert((await frame.getByRole('dialog',{name:'Delete address',exact:true}).innerText()).includes('removes 2 network records'),'Delete explains the grouped scope');assert(server.state.deleteBodies.length===0,'Delete waits for confirmation');await frame.getByRole('button',{name:'Delete',exact:true}).click();await waitForCondition(()=>server.state.deleteBodies.length===2,STATE_WAIT_MS,'grouped deletion');assert(server.state.deleteBodies.some(row=>row.accountId==='acc-esc')&&server.state.deleteBodies.some(row=>row.accountId==='acc-base'),'Delete binds both exact records');assert((await fixtureState(page)).stepUps.length===deleteStepUpCount+2,'Grouped address deletion approves each exact network record');
+    progress("create and import");
     // The restored dashboard keeps Create and Import reachable in Addresses.
     await frame.locator('.wallet-section-actions [data-wallet-create-account]').click();
     await frame.getByRole('dialog',{name:'Create address',exact:true}).waitFor();
@@ -642,9 +676,11 @@ async function run(engine) {
     await frame.getByRole('button',{name:'Cancel',exact:true}).click();
     await page.__waitForWalletIdle();await assertNoErrors(page,server,'dashboard journeys');await page.close();
     server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
+    progress("phone dismissal");
     const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).click();await waitForCondition(()=>server.state.rejectBodies.length===1,STATE_WAIT_MS,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
     server.state.approvals[0].completed_at=Math.floor(Date.now()/1000);
     // The restored rail delegates Activity/Settings to Home chrome. Exercise their visible app controls in a phone-width window.
+    progress("phone activity");
     await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});railFrame=await walletFrame(rail);
     await railFrame.locator('.wallet-account').first().click();
     await railFrame.getByRole('button',{name:'Activity',exact:true}).click();
@@ -654,12 +690,14 @@ async function run(engine) {
     assert((await lateRow.innerText()).includes(server.state.approvals[0].transaction_hash),'the late receipt keeps the full transaction hash');
     await assertNoHorizontalOverflow(railFrame,'phone late hash');
     for(const connector_id of ['wallet-metamask','wallet-unisat']){
+      progress(connector_id);
       server.state.approvals=[{...server.state.approvals[0],status:'approved',connector_id,expires_at:Math.floor(Date.now()/1000)+300,transaction_hash:undefined}];
       await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
       await railFrame.locator('.wallet-account').first().waitFor();
       assert(await railFrame.locator('[data-wallet-request-id="approved-send"]').count()===0,`${connector_id} offers no second approval`);
     }
     for(const name of ['Scripted wallet','Phone <img src=x onerror=alert(1)>','界'.repeat(40),'x'.repeat(41)]){
+      progress("phone wallet name");
       server.state.accounts=[{account_id:'phone',address:sendAddress,connector_id:'wallet-walletconnect',proof_type:'siwe',chain_namespace:'eip155:8453',wallet_display_name:name,wallet_mark:'wallet'}];server.state.approvals=[];await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
       await railFrame.locator('.wallet-account .wallet-card-name').filter({hasText:name.length>40?'Your wallet':name}).waitFor();assert(await railFrame.locator('img[onerror]').count()===0,'wallet names render as text');await assertNoHorizontalOverflow(railFrame,'phone name');
       await railFrame.getByRole('button',{name:'Open settings',exact:true}).click();await railFrame.locator('#wallet-settings-drawer').waitFor();await assertNoHorizontalOverflow(railFrame,'phone settings');
@@ -668,7 +706,7 @@ async function run(engine) {
   } finally {await browser.close().catch(()=>{});await server.close().catch(()=>{});if(process.env.KEEP_WALLET_UIUX_SMOKE_TMP!=='1')await rm(tempDir,{recursive:true,force:true});}
 }
 const selectedEngine=process.env.WALLET_LAYOUT_ENGINE;
-for(const engine of selectedEngine?[selectedEngine]:['chromium','webkit']) {
+if (import.meta.main) for(const engine of selectedEngine?[selectedEngine]:['chromium','webkit']) {
   const {skip}=windowTestOptions(engine,60000);
   if(skip){console.log(`wallet-product-layout-smoke: ${engine} # SKIP ${skip}`);continue;}
   await run(engine);

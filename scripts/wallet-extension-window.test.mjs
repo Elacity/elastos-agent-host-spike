@@ -84,7 +84,7 @@ async function peerEvent(f, name, value) {
     };
     addEventListener('message', observe);
   });
-  const observed = f.top.waitForEvent('console', { predicate: message => message.text() === 'extension-fixture:wallet-event', timeout: 3000 });
+  const observed = f.top.waitForEvent('console', { predicate: message => message.text() === 'extension-fixture:wallet-event', timeout: STATE_WAIT_MS });
   await Promise.all([observed, f.top.evaluate(({ name, value }) => emitWallet(name, value), { name, value })]);
 }
 
@@ -106,7 +106,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
         for (const name of ['accountsChanged', kind === 'metamask' ? 'chainChanged' : 'networkChanged', 'disconnect']) {
           const f = await fixture(browser, kind, { saved: ['signature', 'result'].includes(phase), requests: ['signature', 'result'].includes(phase) });
           try {
-            const waitState = state => f.frame.locator(`main[data-state="${state}"]`).waitFor({ timeout: 3000 });
+            const waitState = state => f.frame.locator(`main[data-state="${state}"]`).waitFor({ timeout: STATE_WAIT_MS });
             const signingMethod = kind === 'metamask' ? 'personal_sign' : 'signMessage';
             if (['proof', 'signature'].includes(phase)) {
               // Pause the real signing RPC, after account discovery and Home's
@@ -653,7 +653,7 @@ for (const engine of ['chromium','webkit']) test(`${engine} MetaMask: typed data
         if(mode==='approve'){
           await f.top.evaluate(()=>testState.mode='unconfirmed');
           await f.action('send-request').click();
-          await f.action('open-wallet').waitFor({timeout:3000});
+          await f.action('open-wallet').waitFor({timeout:STATE_WAIT_MS});
           assert.equal(await f.frame.locator('.connection-status').innerText(),'Review and confirm in Wallet first');
           assert.deepEqual(await f.top.evaluate(()=>testState.calls),[]);
           const select=()=>f.top.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({type:'home:wallet-connector-event',connectorId:'wallet-metamask',event:'select-request',value:'approval-1'},'*'));

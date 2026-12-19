@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runtimeView, permissionEntry, packets } from "./lib/wallet-runtime-browser.mjs";
-import { STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
+import { BROWSER_TEST_MS, STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 
 const requestFixture = () => ({ ...packets.n7PrivateSummaries.find(f => f.id === "site-wallet").summary, created_at:Math.floor(Date.now()/1000),
   requesting_app_name:"Browser", chain_namespace: "eip155:20", expires_at: Math.floor(Date.now() / 1000) + 600 });
@@ -28,7 +28,7 @@ test("n5_allow_after_refusal_off_expiry: current question and proof", async t =>
   });
 });
 
-test("n5_inbox_action_by_kind_and_409: decision and conflict", async t => {
+test("n5_inbox_action_by_kind_and_409: decision and conflict", { timeout: BROWSER_TEST_MS }, async t => {
   await t.test("decision never offers Don't Allow", async t => {
     const entry = { ...permissionEntry("requested"), kind: "walletconnect_internet_decision" };
     const r = await runtimeView(t, "inbox", { entries: [entry], permission: "requested" });
@@ -37,7 +37,7 @@ test("n5_inbox_action_by_kind_and_409: decision and conflict", async t => {
   await t.test("409 refreshes once and retains fixed wording", async t => {
     const r = await runtimeView(t, "inbox", { entries: [permissionEntry("requested")], permission: "requested", conflict: true });
     await r.frame.getByRole("button", { name: "Allow", exact: true }).click();
-    await r.frame.locator("#status-text").filter({ hasText: "Refresh Inbox and review the current request before trying again." }).waitFor({ timeout: 3000 });
+    await r.frame.locator("#status-text").filter({ hasText: "Refresh Inbox and review the current request before trying again." }).waitFor({ timeout: STATE_WAIT_MS });
     assert.equal(r.calls.filter(c => c.path.endsWith("/actions")).length, 1);
     assert.equal(r.calls.filter(c => c.path.endsWith("/summary")).length, 2);
     assert.equal(r.state.permission, "requested");
@@ -147,9 +147,10 @@ test("n3_wallet_badge_counts_review_requests: real GUI module", async t => {
   assert.deepEqual(r.errors, []);
 });
 
-test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", async t => {
-  for (const app of ["inbox", "wallet"]) await t.test(app, async t => {
-    for (const intent of ["browser_personal_sign", "browser_typed_data_sign", "transaction_intent"]) {
+test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", { timeout: 3 * BROWSER_TEST_MS }, async t => {
+  for (const app of ["inbox", "wallet"]) await t.test(app, { timeout: 16 * STATE_WAIT_MS }, async t => {
+    // Each child owns one browser. Finish its after hook before the next launch.
+    for (const intent of ["browser_personal_sign", "browser_typed_data_sign", "transaction_intent"]) await t.test(intent, { timeout: 5 * STATE_WAIT_MS }, async t => {
     const title = intent === "transaction_intent" ? "Send transaction" : intent === "browser_typed_data_sign" ? "Sign typed data" : "Sign a message";
     const request = { ...requestFixture(), intent, reason:title };
     const entry = { id: `wallet-approval-request:${request.request_id}`, source_app: request.capsule_id,
@@ -173,7 +174,7 @@ test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", asyn
         tagName: el.tagName, dir: el.dir, unicodeBidi: getComputedStyle(el).unicodeBidi,
       })));
       assert.deepEqual(sites, [{ tagName: "SPAN", dir: "auto", unicodeBidi: "isolate" }]);
-    }, { timeout: 5000 });
+    }, { timeout: STATE_WAIT_MS });
     const state = intent === "transaction_intent" ? "transaction" : intent === "browser_typed_data_sign" ? "typed-data" : "request";
     await r.capture(`${app}-${state}-external-light-window.png`);
     const canonical = "https://shop_sub.example:8443";
@@ -183,7 +184,7 @@ test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", asyn
     await r.frame.getByText(app==="wallet"?new URL(canonical).host:canonical, { exact:true }).waitFor();
     if (reviewed) await reviewed.waitFor();
     assert.deepEqual(r.errors, []);
-    }
+    });
   });
 });
 
@@ -222,10 +223,11 @@ test("n7_account_access_uses_same_projection: one site and no review fallback", 
   await r.capture("wallet-account-access-no-site-light-window.png");
 });
 
-test("n4_metadata_bounds_and_text_rendering: real Wallet", async t => {
+test("n4_metadata_bounds_and_text_rendering: real Wallet", { timeout: BROWSER_TEST_MS }, async t => {
   const name = "Alice <svg/onload=alert(1)>";
   const account = { account_id: "account:fixture-1", chain_namespace: "eip155:20", address: requestFixture().address,
     connector_id: "wallet-walletconnect", proof_type: "siwe", wallet_display_name: name, wallet_mark: "wallet" };
+  await t.test("external address", async t => {
   const r = await runtimeView(t, "wallet", { accounts: [account] });
   const label = r.frame.locator('.wallet-account .wallet-card-name');await label.filter({hasText:name}).waitFor();
   assert.equal(await label.textContent(),name);assert.equal(await label.evaluate(el=>el.dir),'auto');
@@ -237,6 +239,7 @@ test("n4_metadata_bounds_and_text_rendering: real Wallet", async t => {
   assert.equal(await confirmation.locator('svg[onload]').count(),0);
   await r.capture('wallet-account-remove-confirm-light-window.png');await confirmation.getByRole('button',{name:'Cancel',exact:true}).click();
   assert.equal(await r.frame.locator('#wallet-methods [data-wallet-remove-account="account:fixture-1"]').count(),1);assert.deepEqual(r.errors,[]);
+  });
   const builtin=await runtimeView(t,'wallet',{accounts:[{...account,account_id:'managed',proof_type:'managed_evm',connector_id:null,wallet_display_name:null,wallet_mark:null,label:'Home address'}]});
   await builtin.frame.locator('.wallet-account .wallet-more-button').click();
   assert.equal(await builtin.frame.getByRole('button',{name:/recovery key/i}).count(),1);assert.deepEqual(builtin.errors,[]);

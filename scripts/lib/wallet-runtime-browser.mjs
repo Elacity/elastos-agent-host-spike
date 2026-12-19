@@ -1,3 +1,4 @@
+import { STATE_WAIT_MS } from "./browser-state-fixture.mjs";
 import { readFile, mkdir, writeFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -17,7 +18,7 @@ const consentText = "WalletConnect needs internet access to connect your wallet 
 
 // Serve the real capsule files. The fixture supplies only Runtime HTTP and
 // Home's existing passkey reply; it does not implement a capsule renderer.
-export async function runtimeView(t, app, state = {}, timeout = 5000) {
+export async function runtimeView(t, app, state = {}, timeout = STATE_WAIT_MS) {
   const { chromium } = requireProductSmokePlaywright();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
   const context = await browser.newContext({ viewport: { width: 1040, height: 682 } });
@@ -167,7 +168,7 @@ export async function runtimeView(t, app, state = {}, timeout = 5000) {
     try { receipt = JSON.parse(await readFile(receiptPath, "utf8")); } catch (_) {}
     for (const theme of ["light", "dark"]) {
       await frame.locator("html").evaluate((_, theme) => window.elastosTheme.set(theme), theme);
-      const facts = await frame.locator("html").evaluate(async () => {
+      const facts = await frame.locator("html").evaluate(async (_, deadline) => {
         await document.fonts.ready;
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const finite = () => document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity && a.playState === "running");
@@ -175,14 +176,14 @@ export async function runtimeView(t, app, state = {}, timeout = 5000) {
         try {
           await Promise.race([
             Promise.all(finite().map(a => a.finished.catch(() => {}))),
-            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Theme transitions did not settle")), 5000); }),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Theme transitions did not settle")), deadline); }),
           ]);
         } finally { clearTimeout(timer); }
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const running = finite().length;
         if (running) throw new Error("Theme transition still running at capture");
         return { theme:window.elastosTheme.resolved(), width:innerWidth, height:innerHeight, finite_animations:running };
-      });
+      }, timeout);
       if (facts.theme !== theme) throw new Error("Screenshot theme does not match its filename");
       const file = name.replace("-light-", `-${theme}-`);
       const bytes = await page.screenshot({ animations: "allow", path: `${process.env.WALLET_RUNTIME_SCREENS}/${file}` });

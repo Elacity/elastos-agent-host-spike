@@ -1,4 +1,4 @@
-import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
+import { BROWSER_TEST_MS, STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +12,7 @@ const playwright=requireProductSmokePlaywright();
 async function refuse(f,kind) {
   await f.top.evaluate(value=>testState.accountDuringHandoff=value,kind==='metamask'?'0x'+'2'.repeat(40):'bc1q'+'b'.repeat(38));
   await f.action('send-request').click();
-  await f.frame.waitForFunction(()=>document.querySelector('main').dataset.state!=='request-extension',null,{timeout:3000});
+  await f.frame.waitForFunction(()=>document.querySelector('main').dataset.state!=='request-extension',null,{timeout:STATE_WAIT_MS});
 }
 async function consumed(f,kind,oldHost=false) {
   await f.state('request-consumed');
@@ -20,12 +20,12 @@ async function consumed(f,kind,oldHost=false) {
   assert.equal(await f.top.evaluate(()=>testState.requests[0]?.status),'approved');
   assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);
   await f.top.evaluate(()=>testState.walletAddress=testState.address);
-  const result=await f.frame.evaluate(({kind,oldHost})=>new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{removeEventListener('message',receive);reject(Error('one-use reply timeout'));},3000);
+  const result=await f.frame.evaluate(({kind,oldHost,timeout})=>new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{removeEventListener('message',receive);reject(Error('one-use reply timeout'));},timeout);
     function receive(event){if(event.source===window.top&&event.origin==='https://extensions.test'&&event.data?.requestId==='one-use:retry'){clearTimeout(timer);removeEventListener('message',receive);resolve(event.data);}}
     addEventListener('message',receive);
     window.top.postMessage({type:'home:wallet-connector-effect',schema:'elastos.home.wallet-connector-effect/v1',requestId:'one-use:retry',connectorId:'wallet-'+kind,connectorToken:'fixture-token',action:{kind:'approve',approvalRequestId:'approval-1',...(!oldHost&&kind==='metamask'?{linkedAddress:'0x'+'1'.repeat(40)}:{})}},'https://extensions.test');
-  }),{kind,oldHost});
+  }),{kind,oldHost,timeout:STATE_WAIT_MS});
   assert.match(result.error,/not found|not pending/);
   const record=await f.top.evaluate(()=>({status:testState.requests[0].status,receipts:testState.receipts.length,calls:testState.calls}));
   assert.equal(record.status,'approved');assert.equal(record.receipts,0);

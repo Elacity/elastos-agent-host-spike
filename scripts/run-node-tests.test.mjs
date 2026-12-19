@@ -20,6 +20,11 @@ function suite(t, name, timeout = 10_000, overrides = {}) {
   for (const file of ["test-behaviour.sh", "run-node-tests.mjs", "lib/node-test-events.mjs", "lib/owned-test-worker.mjs", "lib/node-test-worker-lifetime.mjs", "lib/browser-launch-recovery.mjs", "lib/webkit-macos-sandbox.mjs", "lib/owned_removal.py"]) {
     cpSync(join(scripts, file), join(root, "scripts", file));
   }
+  // Check the actual arguments passed to the isolated worker, before it starts Node.
+  const leader = join(root, "scripts/lib/node-test-worker-lifetime.mjs");
+  writeFileSync(leader, `import assert from "node:assert/strict";
+assert.deepEqual(process.argv.filter(arg => arg.startsWith("--test-concurrency=")), ["--test-concurrency=1"]);
+` + readFileSync(leader, "utf8"));
   const script = readFileSync(join(root, "scripts/test-behaviour.sh"), "utf8");
   const paths = script.split("\n").find(line => line.startsWith("exec ")).split(" ");
   const start = paths.indexOf("elastos/esp/projections.test.mjs");

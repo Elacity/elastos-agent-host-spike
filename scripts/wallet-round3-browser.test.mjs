@@ -1,5 +1,5 @@
 import { historicalTestSource } from './lib/historical-test-source.mjs';
-import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
+import { BROWSER_TEST_MS, STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
@@ -16,10 +16,10 @@ const pictures=process.env.WALLET_ROUND3_PICTURES;
 // before then can land on a button being moved and never reach Home.
 const ADD_READY='#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])';
 async function shot(page,name){if(pictures){await mkdir(pictures,{recursive:true});await page.evaluate(async()=>{await document.fonts.ready;await new Promise(requestAnimationFrame);});const bytes=await page.screenshot({path:join(pictures,name+'.png'),animations:'disabled'});await writeFile(join(pictures,name+'.json'),JSON.stringify({head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),tree:execFileSync('git',['rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim(),clean:!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim(),viewport:page.viewportSize(),sha256:createHash('sha256').update(bytes).digest('hex')},null,2));}}
-for(const width of [1280,390])test(`round3 pointer Choose survives a focus refresh at ${width}`,{timeout:30000},async()=>{
+for(const width of [1280,390])test(`round3 pointer Choose survives a focus refresh at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
  const context=await browser.newContext({viewport:{width,height:900}});await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});
- const page=await context.newPage();page.setDefaultTimeout(5000);f.state.methods=[];
+ const page=await context.newPage();page.setDefaultTimeout(STATE_WAIT_MS);f.state.methods=[];
  try {
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
   const system=page.frameLocator('iframe[title=system]');await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();
@@ -73,9 +73,9 @@ for(const width of [1280,390])test(`round3 Home bounds content size hints and ca
  }finally{await browser.close();await f.close();}
 });
 
-for(const width of [1280,390])for(const mount of ['connection-root','wallet-window'])test(`round3 QR stays readable while ${mount} fits its window at ${width}`,{timeout:15000},async()=>{
+for(const width of [1280,390])for(const mount of ['connection-root','wallet-window'])test(`round3 QR stays readable while ${mount} fits its window at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const qrData=fixtureView(states.find(row=>row.window==='walletconnect'&&row.stage==='qr-shown')).qrData;
- const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});page.setDefaultTimeout(5000);
+ const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});page.setDefaultTimeout(STATE_WAIT_MS);
  await page.route('**/qr-fit?*',route=>route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/apps/wallet-walletconnect/elastos-ui.css"><link rel="stylesheet" href="/apps/wallet-walletconnect/wallet-connection-view.css"><body class="el-app" style="margin:0"><div id="${mount}"></div><script type="module">import '/apps/wallet-walletconnect/wallet-connection-loading.mjs';import {connectionView,mountConnection} from '/apps/wallet-walletconnect/wallet-connection-view.mjs';mountConnection(document.getElementById('${mount}'),connectionView(${JSON.stringify({window:'walletconnect',stage:'qr-shown',qrData,supportedActions:['copy-link','cancel','close-window']})}));</script>`}));
  try{
   await page.goto(f.origin+'/apps/home-gui/');await page.evaluate(async()=>{const {shellState}=await import('/apps/home-gui/shell-core.js?v=home-20261101d');const {fitHomeGuiWalletWindow}=await import('/apps/home-gui/home-gui.js?v=home-20261110a');const node=document.createElement('section');node.className='window window-active';node.style.cssText='width:480px;height:560px;left:50px;top:60px';node.innerHTML='<div class="window-head"><span class="window-head-title">WalletConnect</span></div><div class="window-body window-body-frame"><iframe class="window-frame is-ready" title="QR"></iframe></div>';const frame=node.querySelector('iframe');frame.dataset.route='/apps/wallet-walletconnect/#home_token=qr-fit';document.body.append(node);shellState.windows.set('qr-fit',{id:'qr-fit',node,targetId:'wallet-walletconnect',kind:'browser'});window.fitHints=[];addEventListener('message',event=>{if(event.source===frame.contentWindow&&event.data?.type==='home:wallet-content-size'){fitHints.push(event.data);fitHomeGuiWalletWindow('qr-fit',event.data.width,event.data.height);}});frame.src='/qr-fit?home_origin='+encodeURIComponent(location.origin)+'#home_token=qr-fit';});
@@ -114,8 +114,8 @@ for(const width of [1280,390])for(const method of ['requestAccounts','signMessag
  }finally{await f.close();await browser.close();}
 });
 
-for(const width of [1280,390])for(const status of [403,409])test(`round3 ${status} refusal has one working recovery at ${width}`,{timeout:30000},async()=>{
- const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const context=await browser.newContext({viewport:{width,height:900}});await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(5000);f.state.methods=[];let refuse=true;
+for(const width of [1280,390])for(const status of [403,409])test(`round3 ${status} refusal has one working recovery at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
+ const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const context=await browser.newContext({viewport:{width,height:900}});await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(STATE_WAIT_MS);f.state.methods=[];let refuse=true;
  await page.route('**/api/auth/wallet-methods/complete',route=>refuse?route.fulfill({status,json:{error:'wallet_signin_refused'}}):route.continue());
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]'),wallet=page;
@@ -125,8 +125,8 @@ for(const width of [1280,390])for(const status of [403,409])test(`round3 ${statu
  }finally{await context.close();await browser.close();await f.close();}
 });
 
-for(const width of [1280,390])test(`round3 a second Add brings the unknown change forward at ${width}`,{timeout:30000},async()=>{
- const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const context=await browser.newContext({viewport:{width,height:900}});await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(5000);f.state.methods=[];
+for(const width of [1280,390])test(`round3 a second Add brings the unknown change forward at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
+ const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const context=await browser.newContext({viewport:{width,height:900}});await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(STATE_WAIT_MS);f.state.methods=[];
  await page.route('**/api/auth/wallet-methods/complete',route=>route.abort('failed'));
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());const system=page.frameLocator('iframe[title=system]'),wallet=page;
@@ -136,8 +136,8 @@ for(const width of [1280,390])test(`round3 a second Add brings the unknown chang
  }finally{await context.close();await browser.close();await f.close();}
 });
 
-for(const width of [1280,390])test(`round3 Wallet shows account access plainly at ${width}`,{timeout:30000},async()=>{
- const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});page.setDefaultTimeout(5000);
+for(const width of [1280,390])test(`round3 Wallet shows account access plainly at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
+ const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});page.setDefaultTimeout(STATE_WAIT_MS);
  const request={request_id:'account-access',status:'pending',intent:'browser_account_access',capsule_id:'browser',requesting_origin:'https://example.org',reason:'Share this address with example.org',account_id:'payment:one',address:evmAddress,proof_type:'managed_evm',created_at:Math.floor(Date.now()/1000),expires_at:Math.floor(Date.now()/1000)+600,review:{kind:'account_access',permission:'eth_accounts',origin:'https://example.org',account_id:'payment:one',requested_chain_namespace:'eip155:20',chain_namespaces:['eip155:20'],address:evmAddress,grant_expires_at:Math.floor(Date.now()/1000)+600}};
  await page.route('**/api/apps/wallet/wallet/summary',route=>route.fulfill({json:{wallet_accounts:{accounts:f.state.connected},wallet_approvals:{approval_requests:[request]},approval_methods:{walletconnect:{available:true}}}}));
  try{await page.goto(f.origin+'/apps/wallet/?home_origin='+encodeURIComponent(f.origin)+'#home_token=fixture-wallet');await page.getByRole('heading',{name:'Account access',exact:true}).waitFor();assert.equal(await page.locator('details,summary').count(),0);const copy=await page.locator('.wallet-request-review').innerText();assert.doesNotMatch(copy,/eth_accounts|eip155:|payment:one|Access expires/);assert.match(copy,/Your wallet address/);assert.match(copy,/Elastos Smart Chain/);assert.match(copy,/Access until/);assert.equal(await page.getByRole('button',{name:'Allow',exact:true}).isVisible(),true);await shot(page,`wallet-account-access-${width}`);}

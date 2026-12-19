@@ -1,4 +1,4 @@
-import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
+import { BROWSER_TEST_MS, STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
 import { historicalTestSource } from './lib/historical-test-source.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,11 +16,11 @@ import {runtimeView} from './lib/wallet-runtime-browser.mjs';
 import {viewText} from '../capsules/_shared/wallet-connection-view.mjs';
 const pictures=process.env.WALLET_ROUND6_PICTURES;
 async function shot(page,name){if(pictures){await mkdir(pictures,{recursive:true});await page.screenshot({path:join(pictures,name+'.png'),animations:'disabled'});}}
-for(const engine of ['chromium','webkit'])for(const name of ['Rabby Wallet','Brave Wallet'])test(`round6 Add selects ${name} without MetaMask in ${engine}`,windowTestOptions(engine,30000),async()=>{
+for(const engine of ['chromium','webkit'])for(const name of ['Rabby Wallet','Brave Wallet'])test(`round6 Add selects ${name} without MetaMask in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const f=await signinFixture(),browser=await playwright[engine].launch({headless:true});f.state.methods=[];f.state.connected=[];f.state.wcConnected=false;
  const context=await browser.newContext({viewport:{width:1280,height:900}});
  await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});await context.addInitScript(()=>{walletFixture.multiple=true;walletFixture.passkeyMode='pending';});
- const page=await context.newPage();page.setDefaultTimeout(5000);
+ const page=await context.newPage();page.setDefaultTimeout(STATE_WAIT_MS);
  if(process.env.WALLET_ROUND6_BASELINE)for(const path of ['home/browser/wallet-signin-view.mjs','home/browser/wallet-signin-connector.mjs','wallet/browser/wallet-preferences.js'])await page.route('**/'+path.split('/').at(-1)+'*',r=>r.fulfill({contentType:'text/javascript',body:historicalTestSource('72af9c4ff:capsules/'+path)}));
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
@@ -43,7 +43,7 @@ for(const engine of ['chromium','webkit'])for(const name of ['Rabby Wallet','Bra
   await page.frameLocator('iframe[title=system]').locator('[data-wallet-method]').waitFor();assert.equal(f.state.methods.length,1);
  }finally{await context.close();await browser.close();await f.close();}
 });
-for(const engine of ['chromium','webkit'])for(const width of [1280,390])test(`round6 app outcomes and sent-payment recovery in ${engine} at ${width}`,windowTestOptions(engine,30000),async()=>{
+for(const engine of ['chromium','webkit'])for(const width of [1280,390])test(`round6 app outcomes and sent-payment recovery in ${engine} at ${width}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const f=await browserFixture(engine,{width,height:900});
  if(process.env.WALLET_ROUND6_BASELINE)for(const asset of ['wallet-connection-view.mjs','wallet-connection-screens.mjs'])await f.context.route('**/capsules/_shared/'+asset+'*',r=>r.fulfill({contentType:'text/javascript',body:historicalTestSource('72af9c4ff:capsules/_shared/'+asset)}));
  try{
@@ -86,7 +86,7 @@ for(const engine of ['chromium','webkit'])test(`round6 MetaMask adds then select
  }finally{await f.close();await browser.close();}
 });
 
-for(const width of [1280,390])test(`round6 Wallet Activity names the recorded wallet refusal at ${width}`,{timeout:20000},async t=>{
+for(const width of [1280,390])test(`round6 Wallet Activity names the recorded wallet refusal at ${width}`,{timeout:BROWSER_TEST_MS},async t=>{
  const args=fixtureArguments(states.find(r=>r.window==='walletconnect'&&r.stage==='request-waiting'));
  const request={...args[1].summary,status:'rejected',approved_at:1800000000,wallet_outcome:'declined'};
  const r=await runtimeView(t,'wallet',{approvals:[request]});await r.page.setViewportSize({width,height:900});

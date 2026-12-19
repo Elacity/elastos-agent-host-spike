@@ -1,3 +1,4 @@
+import {BROWSER_TEST_MS} from './lib/browser-state-fixture.mjs';
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -121,9 +122,11 @@ for(const engine of ['chromium','webkit']){
   await r.expectWalletAccounts(2);
   assert.ok(r.fixture.state.accounts.some(a=>a.address.toLowerCase()===first.toLowerCase()));
  });
- test(`add-account Back preserves the old connection in ${engine}`,windowTestOptions(engine,60000),async t=>{
+ test(`add-account Back preserves the old connection in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async t=>{
   const r=await linkedWindow(t,engine);await r.link();const sessions=r.peer.client.session.getAll().map(s=>s.topic);
-  await r.click('add-account');await r.click('back-to-connection');await r.state('linked');
+  await r.idle();
+  await r.click('add-account');await r.state('add-account');
+  await r.click('back-to-connection');await r.state('linked');
   assert.deepEqual(r.peer.client.session.getAll().map(s=>s.topic),sessions);assert.equal(r.fixture.state.verified,1);
  });
  for(const ending of ['qr-cancelled','qr-expired','connection-declined','link-declined','link-timeout','link-cancelled','link-error'])test(`add-account ${ending} retains the first account and recovers in ${engine}`,windowTestOptions(engine,60000),async t=>{
