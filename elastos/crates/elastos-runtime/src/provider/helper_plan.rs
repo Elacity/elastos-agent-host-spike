@@ -55,7 +55,7 @@ pub(super) struct AdmittedHelper {
         )
     )
 )))]
-pub(super) struct AdmittedHelper;
+pub(super) enum AdmittedHelper {}
 
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -68,6 +68,7 @@ pub(super) struct AdmittedHelper;
     )
 ))]
 pub(super) struct HeldGrant {
+    #[cfg(target_os = "macos")]
     pub(super) caller: PathBuf,
     pub(super) path: PathBuf,
     pub(super) write: bool,
@@ -88,6 +89,7 @@ pub(super) struct HeldGrant {
     )
 ))]
 struct HeldSocket {
+    #[cfg(target_os = "macos")]
     caller: PathBuf,
     path: PathBuf,
 }
@@ -372,6 +374,7 @@ fn hold_grant(path: &Path, data: &Path, write: bool) -> Result<HeldGrant, String
         return Err("helper start refused: path changed while it was checked".into());
     }
     Ok(HeldGrant {
+        #[cfg(target_os = "macos")]
         caller: path.to_path_buf(),
         path: canonical,
         write,
@@ -394,15 +397,16 @@ fn hold_grant(path: &Path, data: &Path, write: bool) -> Result<HeldGrant, String
 ))]
 fn refuse_device_key_inode(data: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let key = data.join("identity/device.key");
-    let Ok(key_meta) = std::fs::symlink_metadata(&key) else {
-        return Ok(());
-    };
-    if key_meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if key_meta.dev() == meta.dev() && key_meta.ino() == meta.ino() {
-        return Err("helper start refused: path reaches identity/device.key".into());
+    // Follow the Home's paths so an alias of either object gets the same refusal.
+    for name in ["identity", "identity/device.key"] {
+        match std::fs::metadata(data.join(name)) {
+            Ok(found) if found.dev() == meta.dev() && found.ino() == meta.ino() => {
+                return Err("helper start refused: path reaches identity/device.key".into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(format!("helper start refused: cannot inspect {name}")),
+        }
     }
     Ok(())
 }
@@ -451,6 +455,7 @@ fn require_socket(socket: &Path, data: &Path, grants: &[HeldGrant]) -> Result<He
     }
     inspect_socket_path(&full)?;
     Ok(HeldSocket {
+        #[cfg(target_os = "macos")]
         caller: socket.to_path_buf(),
         path: full,
     })
@@ -685,6 +690,8 @@ mod tests {
 #include <unistd.h>
 static void *echo(void *arg) { return arg; }
 int main(void) {
+    char byte;
+    if (read(STDIN_FILENO, &byte, 1) != 0) return 26;
     pthread_t thread;
     void *result = NULL;
     if (pthread_create(&thread, NULL, echo, &thread) != 0) return 18;
@@ -745,7 +752,9 @@ int main(void) {
             .with_home_data_dir(data)
     }
 
-    async fn wait_exit(child: &mut child::Child) -> i32 {
+    async fn wait_exit(mut child: child::Child) -> i32 {
+        // Only release the probe after start has verified the payload process.
+        drop(child.to_child);
         let code = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             child.process.status_mut(),
@@ -767,6 +776,92 @@ int main(void) {
         plan.read_write = vec![data.clone()];
         let error = plan.check(&data).unwrap_err();
         assert!(error.contains("identity/device.key"), "{error}");
+    }
+
+    #[test]
+    fn helper_plan_refuses_identity_by_inode_before_start() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let actual = data.join("Identity Store");
+        std::fs::create_dir(&actual).unwrap();
+        std::os::unix::fs::symlink(&actual, data.join("identity")).unwrap();
+        let executable = pin(Path::new("/bin/echo"), &data);
+        let reason = "helper start refused: path reaches identity/device.key";
+        for write in [false, true] {
+            let mut plan = empty_plan();
+            if write {
+                plan.read_write.push(actual.clone());
+            } else {
+                plan.read_only.push(actual.clone());
+            }
+            assert_eq!(plan.check(&data).unwrap_err(), reason);
+            assert_eq!(start(&plan, &executable).err().as_deref(), Some(reason));
+            assert!(!data.join("provider-copies").exists());
+        }
+    }
+
+    #[test]
+    fn helper_plan_checks_identity_metadata_without_matching_similar_names() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let mut plan = empty_plan();
+        for name in ["Identities", "identityStore", "IDENTITY backup: ?# 🦀"] {
+            let path = data.join(name);
+            std::fs::create_dir(&path).unwrap();
+            plan.read_write.push(path);
+        }
+        plan.check(&data).unwrap();
+        let identity = data.join("identity");
+        std::fs::create_dir(&identity).unwrap();
+        plan.check(&data).unwrap();
+        let key = identity.join("device.key");
+        std::os::unix::fs::symlink(&key, &key).unwrap();
+        assert_eq!(
+            plan.check(&data).unwrap_err(),
+            "helper start refused: cannot inspect identity/device.key"
+        );
+        std::fs::remove_file(&key).unwrap();
+        std::fs::remove_dir(&identity).unwrap();
+        std::os::unix::fs::symlink(&identity, &identity).unwrap();
+        assert_eq!(
+            plan.check(&data).unwrap_err(),
+            "helper start refused: cannot inspect identity"
+        );
+    }
+
+    #[test]
+    fn helper_plan_refuses_the_resolved_key_inode_only() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(data.join("identity")).unwrap();
+        let key = data.join("key file");
+        std::fs::write(&key, b"test").unwrap();
+        std::os::unix::fs::symlink(&key, data.join("identity/device.key")).unwrap();
+        let mut plan = empty_plan();
+        plan.read_only.push(key);
+        assert_eq!(
+            plan.check(&data).unwrap_err(),
+            "helper start refused: path reaches identity/device.key"
+        );
+        let other = data.join("other file");
+        std::fs::write(&other, b"test").unwrap();
+        plan.read_only = vec![other];
+        plan.check(&data).unwrap();
+    }
+
+    #[test]
+    fn helper_probe_requires_parent_eof() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let probe = compile_probe(&data);
+        let input = data.join("input");
+        std::fs::write(&input, b"x").unwrap();
+        let result = std::process::Command::new(probe)
+            .env_clear()
+            .stdin(std::fs::File::open(input).unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(26));
     }
 
     #[test]
@@ -1158,8 +1253,8 @@ int main(void) {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut child = start(&plan, &executable).unwrap();
-            let code = wait_exit(&mut child).await;
+            let child = start(&plan, &executable).unwrap();
+            let code = wait_exit(child).await;
             assert!(libc::WIFEXITED(code), "helper wait {code}");
             assert_eq!(libc::WEXITSTATUS(code), 0, "helper exit {code}");
         });
@@ -1195,6 +1290,8 @@ int main(void) {
 #include <sys/socket.h>
 #include <unistd.h>
 int main(void) {{
+    char byte;
+    if (read(STDIN_FILENO, &byte, 1) != 0) return 26;
     int local = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
@@ -1244,15 +1341,62 @@ int main(void) {{
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut child = start(&plan, &executable).unwrap();
-            let accepted = std::thread::spawn(move || listener.accept().map(|_| ()));
-            let accepted6 = std::thread::spawn(move || listener6.accept().map(|_| ()));
-            let code = wait_exit(&mut child).await;
-            accepted.join().unwrap().unwrap();
-            accepted6.join().unwrap().unwrap();
+            let child = start(&plan, &executable).unwrap();
+            let code = wait_exit(child).await;
             assert!(libc::WIFEXITED(code), "helper wait {code}");
             assert_eq!(libc::WEXITSTATUS(code), 0, "helper exit {code}");
+            for listener in [listener, listener6] {
+                listener.set_nonblocking(true).unwrap();
+                listener.accept().unwrap();
+            }
         });
+    }
+
+    #[tokio::test]
+    async fn helper_outbound_connect_timeout_and_sleep() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = data.join("dial.rs");
+        let probe = data.join("dial");
+        // The 1 s dial and 100 ms backoff fit inside wait_exit's 5 s deadline.
+        std::fs::write(
+            &source,
+            r#"
+use std::{io::Read, net::TcpStream, time::{Duration, Instant}};
+fn main() {
+    assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    let addr = std::env::var("HELPER_ADDR").unwrap().parse().unwrap();
+    let _stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+    let delay = Duration::from_millis(100);
+    let start = Instant::now();
+    std::thread::sleep(delay);
+    assert!(start.elapsed() >= delay);
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let mut plan = empty_plan();
+        plan.network = NetworkPolicy::Outbound;
+        plan.env.push((
+            "HELPER_ADDR".into(),
+            listener.local_addr().unwrap().to_string(),
+        ));
+        let child = start(&plan, &pin(&probe, &data)).unwrap();
+        assert_eq!(wait_exit(child).await, 0);
+        listener.set_nonblocking(true).unwrap();
+        listener.accept().unwrap();
     }
 
     #[cfg(target_os = "linux")]

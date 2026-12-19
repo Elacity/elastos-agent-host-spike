@@ -33,7 +33,7 @@ const NUMBERS: &str = concat!(
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
     // `recvmsg` is musl 1.2.5 `res_msend` (UDP and its TCP fallback, flags 0).
     "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 ",
-    "clock_gettime:228:113 nanosleep:35:101 gettid:186:178 sched_yield:24:124 set_robust_list:273:99",
+    "clock_gettime:228:113 nanosleep:35:101 clock_nanosleep:230:115 gettid:186:178 sched_yield:24:124 set_robust_list:273:99",
 );
 
 // An absent cell excludes that call by policy on this architecture. An absent
@@ -254,6 +254,8 @@ fn helper_number(name: &str, arch: AuditArch) -> Option<u32> {
         // `brk` stays out of NUMBERS. Helpers still need it for the C heap.
         ("brk", AuditArch::X86_64) => Some(12),
         ("brk", AuditArch::Aarch64) => Some(214),
+        ("ioctl", AuditArch::X86_64) => Some(16),
+        ("ioctl", AuditArch::Aarch64) => Some(29),
         _ => None,
     })
 }
@@ -286,7 +288,7 @@ pub(super) fn helper_program(
         "execve execveat read write close openat newfstatat fstat mmap mprotect munmap futex \
          rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group set_tid_address \
          getcwd getrandom getpid geteuid fcntl poll ppoll unlink unlinkat clock_gettime nanosleep \
-         gettid sched_yield set_robust_list statx readlinkat writev readv lseek prctl \
+         clock_nanosleep gettid sched_yield set_robust_list statx readlinkat writev readv lseek prctl \
          arch_prctl rseq getdents64 pread64 pwrite64 pipe2 sendmmsg brk stat lstat \
          bind listen accept accept4 connect uname sysinfo faccessat openat2 flock \
          epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 prlimit64 socketpair \
@@ -295,6 +297,17 @@ pub(super) fn helper_program(
     let outbound = network == super::helper_plan::NetworkPolicy::Outbound;
     if outbound {
         names.push_str(" sendto recvfrom recvmsg setsockopt getsockopt shutdown");
+        // TcpStream::connect_timeout toggles nonblocking mode. Check both
+        // words of the ioctl request (arg 1) against Linux FIONBIO.
+        code.extend([
+            jump(0x15, helper_number("ioctl", arch).unwrap(), 0, 6),
+            stmt(0x20, 24),
+            jump(0x15, 0x5421, 0, 3),
+            stmt(0x20, 28),
+            jump(0x15, 0, 0, 1),
+            stmt(6, ALLOW),
+            stmt(6, DENY),
+        ]);
     }
     // Unix sockets stay available for the helper relay. IP sockets need a
     // grant for outbound traffic. AF_NETLINK is glibc address lookup.
@@ -656,6 +669,34 @@ mod tests {
                     assert_eq!(check("socket", domain), if policy == Outbound { ALLOW } else { DENY });
                 }
                 assert_eq!(check("socket", 17), DENY);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_limits_fionbio_to_outbound() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit, ioctl) in [(AuditArch::X86_64, 0xc000_003e, 16), (AuditArch::Aarch64, 0xc000_00b7, 29)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let check = |request| interpret(&code, ioctl, [7, request, 0x1234, 0, 0, 0], audit);
+                assert_eq!(check(0x5421), if policy == Outbound { ALLOW } else { DENY }, "{arch:?} {policy:?}");
+                for request in [0, 0x5420, 0x5422, 0x1_0000_5421, 0xffff_ffff_0000_5421] {
+                    assert_eq!(check(request), DENY, "{arch:?} {policy:?} {request:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_allows_both_sleep_syscalls() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit, sleep, clock_sleep) in [(AuditArch::X86_64, 0xc000_003e, 35, 230), (AuditArch::Aarch64, 0xc000_00b7, 101, 115)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                for nr in [sleep, clock_sleep] {
+                    assert_eq!(interpret(&code, nr, [0; 6], audit), ALLOW, "{arch:?} {policy:?} syscall {nr}");
+                }
             }
         }
     }
