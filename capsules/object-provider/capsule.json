@@ -18,7 +18,22 @@
         "operations": ["roots", "list", "stat", "read", "download", "write", "mkdir", "rename", "move", "copy", "trash", "restore", "delete_permanently", "empty_trash", "status", "events", "publish", "unpublish", "repair", "share", "list_runtime_custody", "buy", "open_viewer", "read_viewer", "close_viewer"]
       }
     ],
-    "audit_events": ["object.provider.requested", "object.provider.completed", "object.provider.failed"]
+    "audit_events": ["object.provider.requested", "object.provider.completed", "object.provider.failed"],
+    "rights": [
+      {
+        "id": "storage",
+        "rules": [
+          "(allow file-read* (literal (param \"STORAGE_PARENT\")))",
+          "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))"
+        ]
+      },
+      {
+        "id": "bound-executable",
+        "rules": [
+          "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))"
+        ]
+      }
+    ]
   },
   "interfaces": [
     {

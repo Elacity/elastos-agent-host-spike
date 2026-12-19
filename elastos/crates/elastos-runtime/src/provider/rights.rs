@@ -8,9 +8,10 @@
 //! text has exactly one owner.
 //!
 //! `check_rights_against_runtime_templates` is the spawn gate. Empty declared
-//! rights resolve to the Runtime grant for that Runtime provider id, read from
-//! `rights_table::RIGHTS`. A non-empty list must be that grant or a subset of
-//! it. Each declared right's rules must equal the template, and the dictionary
+//! rights are refused: a provider gets only the rights it declares. The list
+//! must be the Runtime grant for that Runtime provider id, read from
+//! `rights_table::RIGHTS`, or a subset of it. Each declared right's rules must
+//! equal the template, and the dictionary
 //! row must equal that same template in rule text and `linux_syscalls`. The
 //! value returned is `AdmittedRights`: its rows are the Runtime table's rows,
 //! and only this module can construct it. `os_entry::start_provider` is the
@@ -102,18 +103,32 @@ impl AdmittedRights {
     }
 }
 
-/// The provider's Runtime grant. Tests that build a plan use this path.
+/// An authority that declares every right in `provider`'s Runtime grant,
+/// each with its template rules.
 #[cfg(test)]
-pub(super) fn admit_runtime_grant(provider: RuntimeProviderId) -> AdmittedRights {
-    let authority: ProviderAuthority = serde_json::from_value(serde_json::json!({
+pub(super) fn explicit_runtime_grant(provider: RuntimeProviderId) -> ProviderAuthority {
+    let rights: Vec<_> = rights_table::for_provider(provider)
+        .iter()
+        .map(|row| serde_json::json!({ "id": row.id, "rules": row.rules }))
+        .collect();
+    serde_json::from_value(serde_json::json!({
         "reason": "runtime grant",
         "capabilities": [],
         "audit_events": [],
-        "rights": []
+        "rights": rights
     }))
-    .expect("empty authority");
-    check_rights_against_runtime_templates(provider, &authority, rights_table::RIGHTS)
-        .expect("the Runtime grant admits")
+    .expect("explicit grant authority")
+}
+
+/// The provider's Runtime grant. Tests that build a plan use this path.
+#[cfg(test)]
+pub(super) fn admit_runtime_grant(provider: RuntimeProviderId) -> AdmittedRights {
+    check_rights_against_runtime_templates(
+        provider,
+        &explicit_runtime_grant(provider),
+        rights_table::RIGHTS,
+    )
+    .expect("the Runtime grant admits")
 }
 
 /// `git show <spec>` from the repo root. A missing git binary fails here and names `spec`.
@@ -138,8 +153,8 @@ pub(super) fn admit_committed(provider: RuntimeProviderId) -> AdmittedRights {
 
 /// Resolve declared rights to the rows the OS entry installs.
 ///
-/// Empty rights select `provider`'s grant through `rights_table::resolve` on
-/// `rights_table::RIGHTS`. Any other list must be that grant or a subset. The
+/// Empty rights are refused and name the provider: the Runtime grants only
+/// declared rights. A list must be `provider`'s grant or a subset. The
 /// declared rules and the dictionary row's rules must equal the template, and
 /// the dictionary row's `linux_syscalls` must equal the template's. The
 /// returned rows are those template rows. The check finishes before a process
@@ -158,10 +173,10 @@ pub(super) fn check_rights_against_runtime_templates(
         return Err("bundle provider requires explicit bound-executable authority".into());
     }
     if authority.rights.is_empty() {
-        return Ok(AdmittedRights::from_table(rights_table::resolve(
-            provider,
-            rights_table::RIGHTS,
-        )));
+        return Err(format!(
+            "provider start is refused: {} declares no rights, and the Runtime grants only declared rights",
+            provider_label(provider)
+        ));
     }
     let mut admitted = Vec::with_capacity(authority.rights.len());
     for (index, right) in authority.rights.iter().enumerate() {
@@ -579,20 +594,36 @@ mod tests {
         dictionary
     }
 
+    /// SEC-CON slice 2: no declared rights means no grant, for every provider.
     #[test]
-    fn empty_rights_take_the_runtime_table_for_that_provider() {
+    fn empty_rights_are_refused_and_name_the_provider() {
         let dictionary = with_extra_dictionary_id();
-        for (name, provider) in [
-            ("did", RuntimeProviderId::Did),
-            ("wallet", RuntimeProviderId::Wallet),
-            ("model", RuntimeProviderId::Model),
+        let omitted: ProviderAuthority = serde_json::from_value(serde_json::json!({
+            "reason": "v2 package without rights", "capabilities": [], "audit_events": []
+        }))
+        .unwrap();
+        for provider in [
+            RuntimeProviderId::Did,
+            RuntimeProviderId::Wallet,
+            RuntimeProviderId::Model,
+            RuntimeProviderId::Localhost,
+            RuntimeProviderId::Object,
+            RuntimeProviderId::Chain,
         ] {
-            let mut authority = committed_authority(name);
-            authority.rights.clear();
+            let mut cleared = explicit_runtime_grant(provider);
+            cleared.rights.clear();
+            for authority in [&omitted, &cleared] {
+                assert_eq!(
+                    row_ids(provider, authority, &dictionary),
+                    Err(format!(
+                        "provider start is refused: {} declares no rights, and the Runtime grants only declared rights",
+                        provider_label(provider)
+                    ))
+                );
+            }
             assert_eq!(
-                row_ids(provider, &authority, &dictionary).unwrap(),
-                provider.rights().to_vec(),
-                "{name} empty rights"
+                row_ids(provider, &explicit_runtime_grant(provider), &dictionary).unwrap(),
+                provider.rights().to_vec()
             );
         }
     }
@@ -674,19 +705,6 @@ mod tests {
                     .any(|template| std::ptr::eq(*row, template)),
                 "admitted {} must be the Runtime table row, not the caller's copy",
                 row.id
-            );
-        }
-        let mut empty = did_authority();
-        empty.rights.clear();
-        let granted =
-            check_rights_against_runtime_templates(RuntimeProviderId::Did, &empty, &dictionary)
-                .unwrap();
-        for row in granted.rows() {
-            assert!(
-                rights_table::RIGHTS
-                    .iter()
-                    .any(|template| std::ptr::eq(*row, template)),
-                "empty rights must resolve the Runtime table"
             );
         }
     }
