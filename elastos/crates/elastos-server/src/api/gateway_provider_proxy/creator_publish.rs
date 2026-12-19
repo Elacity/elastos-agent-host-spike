@@ -748,10 +748,7 @@ pub(super) async fn gateway_provider_proxy_inner(
         tracing::Span::current().record("start_kind", "token_uri");
         tracing::Span::current().record("cid", cid.as_str());
     }
-    let mut response = if scheme == "object"
-        && (library_operation_needs_runtime_coordinator(&op)
-            || library_request_targets_webspace(&request))
-    {
+    let mut response = if scheme == "object" {
         let wallet_authority = if (op == "publish" && request.get("protection").is_some())
             || op == "unfinished_protections"
             || op == "discard_protection"
@@ -883,7 +880,7 @@ pub(super) async fn gateway_provider_proxy_inner(
     if let Some(request_id) = &library_audit {
         let completed = response.get("status").and_then(|value| value.as_str()) == Some("ok");
         if completed && library_operation_emits_events(&op) {
-            crate::library::notify_library_events();
+            crate::library::library_event_notifier().notify_waiters();
         }
         if let Err(err) = append_provider_effect_audit(
             &state.data_dir,

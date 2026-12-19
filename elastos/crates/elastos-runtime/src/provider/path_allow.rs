@@ -19,9 +19,9 @@ pub(crate) struct HelperConfinement {
     pub landlock_abi: u32,
     pub landlock_handled: u64,
     pub landlock: Vec<super::landlock_plan::PathRule>,
-    /// Data directory and its ancestors. Seatbelt `file-read-metadata` literals only. They are not
-    /// Landlock rules: a path-beneath rule here would include
-    /// `identity/device.key`.
+    /// Data directory and its ancestors. Seatbelt `file-read-metadata`
+    /// literals only. They are not Landlock rules: a path-beneath rule here
+    /// would include `identity/device.key`.
     pub metadata: Vec<PathBuf>,
 }
 

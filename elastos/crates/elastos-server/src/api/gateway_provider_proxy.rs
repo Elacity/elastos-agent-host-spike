@@ -1111,47 +1111,6 @@ fn library_operation_emits_events(op: &str) -> bool {
     )
 }
 
-fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
-    matches!(
-        op,
-        "publish"
-            | "publish_progress"
-            | "unpublish"
-            | "repair"
-            | "discard_protection"
-            | "unfinished_protections"
-            | "sync"
-            | "list_runtime_custody"
-            | "import_runtime_custody"
-            | "buy"
-            | "buy_offer"
-            | "download_owned_copy"
-            | "open_viewer"
-            | "read_viewer"
-            | "close_viewer"
-            | "rename"
-            | "move"
-            | "trash"
-            | "restore"
-            | "delete_permanently"
-            | "empty_trash"
-    )
-}
-
-fn library_request_targets_webspace(request: &serde_json::Value) -> bool {
-    ["uri", "parent_uri", "target_uri", "target_parent_uri"]
-        .iter()
-        .filter_map(|field| request.get(field).and_then(|value| value.as_str()))
-        .map(str::trim)
-        .map(|value| value.trim_end_matches('/'))
-        .any(|value| {
-            value == "localhost://WebSpaces"
-                || value
-                    .strip_prefix("localhost://WebSpaces/")
-                    .is_some_and(|rest| !rest.is_empty())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]

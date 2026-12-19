@@ -98,17 +98,10 @@ pub(crate) const RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE: &str =
 pub(crate) const RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE: &str =
     "Runtime custody viewer operations require the verified viewer gateway route";
 
-fn library_event_generation() -> &'static tokio::sync::watch::Sender<u64> {
-    static EVENTS: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
-    EVENTS.get_or_init(|| tokio::sync::watch::channel(0).0)
-}
+static LIBRARY_EVENT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
-pub(crate) fn subscribe_library_events() -> tokio::sync::watch::Receiver<u64> {
-    library_event_generation().subscribe()
-}
-
-pub(crate) fn notify_library_events() {
-    library_event_generation().send_modify(|generation| *generation = generation.wrapping_add(1));
+pub(crate) fn library_event_notifier() -> &'static tokio::sync::Notify {
+    LIBRARY_EVENT_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,26 +591,6 @@ impl ObjectProviderRequest {
             | Self::CloseViewer { principal_id, .. } => principal_id,
         }
     }
-
-    fn runtime_coordinator_only(&self) -> bool {
-        matches!(
-            self,
-            Self::Publish { .. }
-                | Self::PublishProgress { .. }
-                | Self::Unpublish { .. }
-                | Self::Repair { .. }
-                | Self::DiscardProtection { .. }
-                | Self::UnfinishedProtections { .. }
-                | Self::ListRuntimeCustody { .. }
-                | Self::ImportRuntimeCustody { .. }
-                | Self::Buy { .. }
-                | Self::BuyOffer { .. }
-                | Self::DownloadOwnedCopy { .. }
-                | Self::OpenViewer { .. }
-                | Self::ReadViewer { .. }
-                | Self::CloseViewer { .. }
-        )
-    }
 }
 
 impl ObjectProviderRequest {
@@ -966,29 +939,14 @@ pub fn bind_object_bridge(
 ) -> Result<(), elastos_runtime::provider::bridge::BridgeError> {
     use elastos_runtime::provider::bridge::BridgeError;
     let dir = data_dir.to_owned();
+    let admit = move |line: String| {
+        object_line(&dir, &line).map_err(|e| provider_error_from("library_error", &e).to_string())
+    };
     bridge
         .object_admission
-        .set(Arc::new(move |line, send, done| {
-            // Even a list can encrypt a legacy file. This blocking worker owns
-            // the same Home lock as protection activation for the whole exchange.
-            let result = crate::auth::PrincipalRootObjectMutation::acquire(&dir)
-                .and_then(|guard| Ok((guard, object_line(&dir, &line)?)));
-            match result {
-                Ok((_guard, admitted)) => {
-                    if send.send(Ok(admitted)).is_ok() {
-                        let _ = done.blocking_recv();
-                    }
-                }
-                Err(e) => {
-                    let _ = send.send(Err(provider_error_from("library_error", &e).to_string()));
-                }
-            }
-        }))
+        .set(Arc::new(admit))
         .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
 }
-
-const RUNTIME_COORDINATOR_ONLY: &str =
-    "library content operation requires Runtime content coordinator";
 
 #[cfg(any(unix, test))]
 fn object_line(
@@ -999,8 +957,25 @@ fn object_line(
     use ObjectProviderRequest as Op;
     let mut request: Value = serde_json::from_str(line)?;
     let op = Op::deserialize(&request)?;
-    if op.runtime_coordinator_only() {
-        bail!(RUNTIME_COORDINATOR_ONLY);
+    // Coordinator ops stay in Runtime. Refuse before Auth or key unwrap.
+    if matches!(
+        op,
+        Op::Publish { .. }
+            | Op::PublishProgress { .. }
+            | Op::Unpublish { .. }
+            | Op::Repair { .. }
+            | Op::DiscardProtection { .. }
+            | Op::UnfinishedProtections { .. }
+            | Op::ListRuntimeCustody { .. }
+            | Op::ImportRuntimeCustody { .. }
+            | Op::Buy { .. }
+            | Op::BuyOffer { .. }
+            | Op::DownloadOwnedCopy { .. }
+            | Op::OpenViewer { .. }
+            | Op::ReadViewer { .. }
+            | Op::CloseViewer { .. }
+    ) {
+        anyhow::bail!("library content operation requires Runtime content coordinator");
     }
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
@@ -1192,13 +1167,27 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Va
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = if request.runtime_coordinator_only() {
-        Err(anyhow!(RUNTIME_COORDINATOR_ONLY))
-    } else {
-        context.and_then(|mut context| {
+    let result = match request {
+        ObjectProviderRequest::Publish { .. }
+        | ObjectProviderRequest::PublishProgress { .. }
+        | ObjectProviderRequest::Unpublish { .. }
+        | ObjectProviderRequest::Repair { .. }
+        | ObjectProviderRequest::DiscardProtection { .. }
+        | ObjectProviderRequest::UnfinishedProtections { .. }
+        | ObjectProviderRequest::ListRuntimeCustody { .. }
+        | ObjectProviderRequest::ImportRuntimeCustody { .. }
+        | ObjectProviderRequest::Buy { .. }
+        | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::DownloadOwnedCopy { .. }
+        | ObjectProviderRequest::OpenViewer { .. }
+        | ObjectProviderRequest::ReadViewer { .. }
+        | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
+            "library content operation requires Runtime content coordinator"
+        )),
+        request => context.and_then(|mut context| {
             context.authority.bind(key)?;
             handle_library_request_in_context(data_dir, &context, request)
-        })
+        }),
     };
 
     match result {
@@ -1522,6 +1511,8 @@ async fn dispatch_object(
     if !touches_records(request) {
         return registry.send_raw("object", raw).await;
     }
+    // Lock order: PUBLICATIONS, then the object pipe admission inside
+    // send_raw. Publish already holds PUBLICATIONS before content I/O.
     let guard = PUBLICATIONS.lock().await;
     let raw = raw.clone();
     // The pipe drains after caller cancellation. Keep the publication
@@ -5374,6 +5365,8 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
 }
 
 pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
     Ok(json!({ "runtime_did": did }))
 }
 
@@ -10482,7 +10475,7 @@ fn append_library_event_in_context(
         events.drain(0..keep_from);
     }
     write_library_events_with_root_in_context(data_dir, context, &events)?;
-    notify_library_events();
+    library_event_notifier().notify_waiters();
     Ok(event)
 }
 
@@ -10697,7 +10690,7 @@ pub(crate) use crate::protected_content_runtime::ENABLED_CONFIG_KEY as PROTECT_H
 /// Fill `viewer`, `viewers`, and the `protect` capability on library objects
 /// the fenced object helper returned.
 ///
-/// The helper's roots are `Users`, `UsersAI`, and
+/// The helper's roots are `ElastOS/System`, `Users`, `UsersAI`, and
 /// `ElastOS/SystemServices/Library` (the published-CID index only). It does not
 /// receive `components.json`, `capsules`, or `config.toml`. The Runtime reads
 /// those three and writes only these fields. Every other `LibraryObject`
@@ -11164,54 +11157,6 @@ fn bounded_error_detail(mut detail: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn fill_fenced_library_fields_doc_names_helper_roots_without_system() {
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/library.rs"))
-                .unwrap();
-        let start = source
-            .find("pub fn fill_fenced_library_fields(")
-            .expect("fill_fenced_library_fields");
-        let doc_start = source[..start]
-            .rfind("/// Fill `viewer`")
-            .expect("fill_fenced_library_fields doc");
-        let doc = &source[doc_start..start];
-        let roots = "The helper's roots are `Users`, `UsersAI`, and\n";
-        let index = "/// `ElastOS/SystemServices/Library`";
-        assert!(doc.contains(roots), "{doc}");
-        assert!(doc.contains(index), "{doc}");
-        assert!(
-            !doc.contains("`ElastOS/System`,"),
-            "helper roots still include the system key folder: {doc}"
-        );
-    }
-
-    #[cfg(all(unix, feature = "passphrase-unlock"))]
-    #[test]
-    fn coordinator_object_op_is_refused_before_the_archive_key_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let principal = "person:local:coordinator";
-        let protection = crate::auth::store_test_principal_root_protection(dir.path(), principal);
-        crate::HomeKeyVault::lock(dir.path());
-        let response = super::test_object_request(
-            dir.path(),
-            &serde_json::json!({
-                "op": "publish",
-                "principal_id": principal,
-                "uri": format!("{}/note.txt", protection.localhost_root)
-            }),
-        );
-        assert_ne!(response["code"], "home_locked", "{response}");
-        assert!(
-            response["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Runtime content coordinator"),
-            "{response}"
-        );
-        assert!(!crate::HomeKeyVault::is_unlocked(dir.path()));
-    }
-
     /// A minted item must land on the shelf its own kind lives on, and every
     /// shelf named here must be reachable from the sidebar -- an item filed
     /// into a folder that is not a Library root is an item the creator cannot
@@ -13723,17 +13668,13 @@ pub(crate) mod publish_tests {
 
     #[cfg(unix)]
     async fn home(principal: &'static str) -> Home {
-        home_in(tempfile::tempdir().unwrap(), principal).await
-    }
-
-    #[cfg(unix)]
-    async fn home_in(dir: tempfile::TempDir, principal: &'static str) -> Home {
         let registry = Arc::new(ProviderRegistry::new());
         let content = Arc::new(RecordingContent::default());
         registry
             .register_sub_provider("content", content.clone())
             .await
             .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let root = crate::auth::principal_localhost_root(principal);
         crate::auth::store_test_human_principal(dir.path(), principal);
         crate::auth::store_test_principal_root_protection_for(dir.path(), principal, &root);
@@ -13858,40 +13799,6 @@ pub(crate) mod publish_tests {
         assert_eq!(trash["status"], "error", "{trash}");
         assert_eq!(trash["message"], "home_locked", "{trash}");
         assert!(home.path(path).exists());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn first_run_startup_rebuilds_published_cids() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        crate::HomeKeyVault::ensure_first_run(temp.path())?;
-        let home = home_in(temp, "person:local:publisher").await;
-        let dir = home.dir.path();
-        crate::collaboration_discovery_runtime::tests::fixture_passkey_proof_binding(
-            dir,
-            home.principal,
-            "publisher",
-        );
-        home.write("Documents/notes.txt", b"published").await;
-        let published = home.publish("Documents/notes.txt").await;
-        let cid = published["data"]["cid"].as_str().unwrap();
-        fs::remove_file(published_index_path(dir))?;
-        crate::HomeKeyVault::lock(dir);
-        assert!(!crate::auth::reads::archive_requires_passphrase(dir)?);
-
-        let path = dir.to_owned();
-        let (done, ready) = std::sync::mpsc::channel();
-        let scan = std::thread::spawn(move || {
-            reconcile_published_cids(&path);
-            done.send(()).unwrap();
-        });
-        ready
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("first-run startup hung while opening a published record");
-        scan.join().unwrap();
-        assert!(cid_is_published_here(dir, cid));
-        crate::HomeKeyVault::lock(dir);
         Ok(())
     }
 

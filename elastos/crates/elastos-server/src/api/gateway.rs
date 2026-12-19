@@ -61,7 +61,7 @@ pub(crate) use gateway_browser::gateway_browser_operator::{
 };
 pub(crate) use gateway_browser::gateway_browser_remote::invoke as invoke_remote_browser_engine;
 pub(crate) use gateway_browser::gateway_browser_remote::provider_transport_ready as browser_remote_provider_transport_ready;
-pub(crate) use gateway_browser_internet::BrowserInternetService;
+pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserInternetService};
 #[path = "gateway_capsule_catalog.rs"]
 mod gateway_capsule_catalog;
 #[path = "gateway_collaboration_presence.rs"]
@@ -289,10 +289,9 @@ use gateway_home_cli_mint::{
     home_cli_mint_request, home_cli_mint_waiting,
 };
 #[cfg(test)]
-pub(crate) use gateway_home_token::issue_home_launch_token;
-#[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
-    decode_home_launch_token_payload_for_test, local_home_launch_token_context, uuid_like_token,
+    decode_home_launch_token_payload_for_test, issue_home_launch_token,
+    local_home_launch_token_context, uuid_like_token,
 };
 #[cfg(unix)]
 #[cfg(test)]

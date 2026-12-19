@@ -1,44 +1,10 @@
 use super::*;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use zeroize::Zeroizing;
 
 const PHRASE: &str = "test Home passphrase";
-
-#[test]
-fn first_run_archive_uses_device_hkdf_not_provider_seed() -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let home = tempfile::tempdir()?;
-    let dir = home.path();
-    let archive = load_or_create_recovery_archive_key(dir)?;
-    let device = elastos_identity::load_existing_device_key(dir)?;
-    let (signing, did) = elastos_identity::load_existing_did(dir)?;
-    let seed = Zeroizing::new(signing.to_bytes());
-    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
-    let envelope = Envelope::read(&enc, PURPOSE)?;
-    let domain = b"elastos.home.first-run-archive-kek/v1";
-    let old = Key::new(
-        Sha256::new()
-            .chain_update(domain)
-            .chain_update(&seed[..])
-            .finalize()
-            .into(),
-    );
-    assert!(envelope.open(&did, &old).is_err());
-    let derive = |input: &[u8]| {
-        let mut key = Key::default();
-        hkdf::Hkdf::<Sha256>::new(None, input)
-            .expand(domain, &mut *key)
-            .unwrap();
-        key
-    };
-    let kek = derive(&device[..]);
-    assert!(kek != derive(&seed[..]) && kek != seed);
-    assert!(envelope.open(&did, &derive(&seed[..])).is_err());
-    assert!(envelope.open(&did, &kek)? == archive);
-    HomeKeyVault::lock(dir);
-    Ok(())
-}
 
 fn unlock_home(dir: &Path) -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
@@ -182,7 +148,6 @@ fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     fs::set_permissions(&plain, fs::Permissions::from_mode(0o640))?;
     assert!(unlock_home(dir).is_err());
     assert!(!enc.exists() && !HomeKeyVault::is_unlocked(dir));
-    assert!(load_or_create_recovery_archive_key(dir).is_err());
     loosen()?;
     unlock_home(dir)?;
     assert_eq!(mode(), 0o600);
@@ -252,38 +217,6 @@ fn envelope_rejects_each_changed_header_and_fingerprint() -> Result<()> {
 
 #[cfg(feature = "passphrase-unlock")]
 #[test]
-fn mismatched_plaintext_beside_first_run_leaves_enc_unchanged() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let dir = home.path();
-    elastos_identity::load_or_create_did(dir)?;
-    let archive = load_or_create_recovery_archive_key(dir)?;
-    HomeKeyVault::lock(dir);
-    let plain = recovery_archive_key_path(dir)?;
-    let enc = plain.with_extension("key.enc");
-    let before = fs::read(&enc)?;
-    let json_before: Value = serde_json::from_slice(&before)?;
-    assert_eq!(json_before["kek_backend"], "first-run");
-    open_new_secret_file(&plain)?.write_all(&[9; 32])?;
-    let error = unlock_home(dir).unwrap_err().to_string();
-    assert!(
-        error.contains("archive keys differ"),
-        "expected mismatch refusal, got {error}"
-    );
-    assert!(!HomeKeyVault::is_unlocked(dir));
-    let after = fs::read(&enc)?;
-    assert_eq!(
-        after, before,
-        "wrap-keys must not rewrite enc before the plaintext matches"
-    );
-    let json_after: Value = serde_json::from_slice(&after)?;
-    assert_eq!(json_after["kek_backend"], "first-run");
-    assert_eq!(fs::read(&plain)?, [9; 32]);
-    assert_ne!(&archive[..], &[9; 32]);
-    Ok(())
-}
-
-#[cfg(feature = "passphrase-unlock")]
-#[test]
 fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
@@ -311,6 +244,29 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let ciphertext = b64_url_decode(json["ciphertext"].as_str().unwrap())?;
     assert_eq!(ciphertext.len(), 48);
     assert!(!ciphertext.windows(key.len()).any(|part| part == key));
+    Ok(())
+}
+
+#[test]
+fn recovery_kit_open_refuses_without_creating_plaintext_key() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let mut protection = store_test_principal_root_protection(source.path(), "person:local:owner");
+    let archive = protection.protectors[0].archive.take().unwrap();
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    std::fs::create_dir_all(plain.parent().unwrap())?;
+    assert!(!plain.exists());
+    let error = recovery_kit_from_archive(dir, &archive).unwrap_err();
+    assert!(error.is::<HomeLockedError>(), "{error}");
+    assert!(
+        !plain.exists(),
+        "opening a recovery kit must not create recovery-archive.key"
+    );
+    assert!(load_or_create_recovery_archive_key(dir).is_err());
+    assert!(load_existing_recovery_archive_key(dir).is_err());
+    assert!(!plain.exists());
     Ok(())
 }
 
@@ -376,60 +332,5 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
         .arg("object_helper_refuses_vault_unlock_and_public_raw_key")
         .status()?;
     assert!(status.success());
-    Ok(())
-}
-
-/// An unlocked first-run Home used to return the vault key without checking
-/// the envelope. A truncated ciphertext must refuse with the same structure
-/// error the passphrase path already uses.
-#[test]
-fn unlocked_first_run_refuses_a_corrupt_envelope() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let dir = home.path();
-    elastos_identity::load_or_create_did(dir)?;
-    let archive = load_or_create_recovery_archive_key(dir)?;
-    assert!(HomeKeyVault::is_unlocked(dir));
-    assert_eq!(
-        load_or_create_recovery_archive_key(dir)?[..],
-        archive[..],
-        "a valid first-run envelope must still open"
-    );
-    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
-    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&enc)?)?;
-    json["ciphertext"] = "YQ".into();
-    write_secret_json_atomic(&enc, &json)?;
-    let loaded = load_or_create_recovery_archive_key(dir);
-    assert!(loaded.is_err(), "a corrupt first-run envelope must refuse");
-    assert_eq!(
-        loaded.err().unwrap().to_string(),
-        "invalid wrapped key length"
-    );
-    HomeKeyVault::lock(dir);
-    Ok(())
-}
-
-/// A first-run vault that is already open in memory must still refuse with
-/// `HomeLockedError` when a legacy plaintext `recovery-archive.key` sits
-/// beside `recovery-archive.key.enc`, matching `archive_key_state`.
-#[test]
-fn open_first_run_vault_refuses_restored_plaintext_archive_key() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let dir = home.path();
-    elastos_identity::load_or_create_did(dir)?;
-    let archive = load_or_create_recovery_archive_key(dir)?;
-    assert!(HomeKeyVault::is_unlocked(dir));
-    assert_eq!(load_or_create_recovery_archive_key(dir)?[..], archive[..]);
-
-    let plain = recovery_archive_key_path(dir)?;
-    open_new_secret_file(&plain)?.write_all(&[9; 32])?;
-    assert!(crate::auth::reads::archive_key_state(dir)?.locked);
-
-    let error = load_or_create_recovery_archive_key(dir)
-        .expect_err("restored plaintext key beside open first-run vault must refuse");
-    assert!(
-        error.is::<HomeLockedError>(),
-        "expected HomeLockedError, got {error:?}"
-    );
-    HomeKeyVault::lock(dir);
     Ok(())
 }

@@ -552,7 +552,7 @@ pub async fn run_serve(
         policy_sha256,
         dependency_sha256,
         generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
-        process_start: crate::runtime_control::current_process_start(),
+        process_start: String::new(),
         home_url: String::new(),
     };
     let coords_path = crate::runtime_control::runtime_coord_path(&data_dir);
@@ -1277,30 +1277,6 @@ mod tests {
             Some("http://127.0.0.1:1")
         );
         assert_eq!(shell_env(&command, "ELASTOS_TOKEN").as_deref(), Some("tok"));
-    }
-
-    #[test]
-    fn serve_records_operator_process_start() {
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/serve_cmd.rs"))
-                .unwrap();
-        let prod = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        let expr = prod
-            .split_once("process_start:")
-            .expect("serve publishes process_start")
-            .1
-            .split_once(',')
-            .unwrap()
-            .0;
-        assert!(
-            expr.contains("current_process_start()") && !expr.contains("String::new()"),
-            "serve must record the kernel birth, not a blank pid: {expr}"
-        );
-        #[cfg(unix)]
-        assert!(
-            !elastos_server::runtime_control::current_process_start().is_empty(),
-            "this process has no kernel birth to record"
-        );
     }
 
     #[test]

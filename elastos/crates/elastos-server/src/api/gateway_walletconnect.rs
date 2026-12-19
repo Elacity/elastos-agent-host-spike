@@ -419,6 +419,7 @@ pub(super) fn notification(
         } else {
             None
         },
+        secondary_action_ref: None,
         passkey_approval: false,
         step_up_request: None,
         request_binding: None,

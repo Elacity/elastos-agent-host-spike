@@ -36,7 +36,7 @@ mod trust_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use security_cmd::{EmergencyCommand, SecurityCommand, TlsCommand};
+use security_cmd::{EmergencyCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -74,13 +74,6 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // removed by the next run.
     if argv.first().is_some_and(|arg| arg == "setup") {
         return std::io::stdout().is_terminal();
-    }
-    // security unlock and wrap-keys read a passphrase from stdin with echo off.
-    // Captured stdout (`out=$(elastos security unlock)`) still leaves stdin on
-    // the terminal. A new process group is not the foreground group, so
-    // tcsetattr then stops on SIGTTOU.
-    if argv.first().is_some_and(|arg| arg == "security") {
-        return std::io::stdin().is_terminal();
     }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return false;
@@ -403,10 +396,6 @@ enum Commands {
     /// Emergency operations (key compromise response)
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
-
-    /// Open, close, or wrap this Home's archive key
-    #[command(subcommand)]
-    Security(SecurityCommand),
 
     /// Initialize a new capsule project
     Init {
@@ -1615,10 +1604,6 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Emergency(cmd) => {
             security_cmd::run_emergency(cmd)?;
-        }
-
-        Commands::Security(cmd) => {
-            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Config(cmd) => {
@@ -3391,321 +3376,12 @@ mod tests {
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }
         assert!(super::should_isolate_process_group(&["serve".to_string()]));
-        // security reads a passphrase from stdin. A pipe on stdin isolates it
-        // like any other non-interactive command. A terminal on stdin keeps it
-        // with the shell even when stdout is captured; that case is the
-        // captured-stdout probe.
-        assert_eq!(
-            super::should_isolate_process_group(&["security".to_string(), "unlock".to_string(),]),
-            !std::io::stdin().is_terminal()
-        );
         // Installer setup has stdin from /dev/null; a watched terminal still
         // keeps it in the foreground group so Ctrl+C stops it.
         assert_eq!(
             super::should_isolate_process_group(&["setup".to_string()]),
             !std::io::stdout().is_terminal()
         );
-    }
-
-    #[cfg(unix)]
-    fn echo_enabled(fd: libc::c_int) -> bool {
-        let mut mode: libc::termios = unsafe { std::mem::zeroed() };
-        let read = unsafe { libc::tcgetattr(fd, &mut mode) };
-        assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
-        mode.c_lflag & libc::ECHO != 0
-    }
-
-    /// Parent proof for an interactive `elastos security` command. The child
-    /// entry is `security_tty_probe_child`.
-    #[cfg(unix)]
-    #[test]
-    fn security_command_keeps_the_terminal_and_restores_echo_on_interrupt() {
-        use std::io::Read;
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use std::os::unix::process::ExitStatusExt;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        // The pty's output flags may turn the probe's newline into CR LF.
-        const MARKER: &[u8] = b"echo-hidden";
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let opened = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: openpty created both fds and this process owns them.
-        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
-        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
-        assert!(
-            echo_enabled(slave.as_raw_fd()),
-            "the new pty must start with echo on"
-        );
-        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-        assert!(flags >= 0, "{}", std::io::Error::last_os_error());
-        assert_eq!(
-            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-            0,
-            "{}",
-            std::io::Error::last_os_error()
-        );
-
-        let exe = std::env::current_exe().expect("test executable");
-        let mut child = Command::new(exe)
-            .arg("security_tty_probe_child")
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env("ELASTOS_SECURITY_TTY_PROBE", "1")
-            .stdin(slave.try_clone().expect("clone pty slave for stdin"))
-            .stdout(slave.try_clone().expect("clone pty slave for stdout"))
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn security tty probe");
-        let mut stderr = child.stderr.take().expect("probe stderr");
-        let stderr_task = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
-
-        let mut seen = Vec::new();
-        let started = Instant::now();
-        let status = loop {
-            let mut buf = [0u8; 64];
-            let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                seen.extend_from_slice(&buf[..n as usize]);
-            }
-            if let Some(status) = child.try_wait().expect("probe status") {
-                break status;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "security tty probe did not exit; saw {}",
-                String::from_utf8_lossy(&seen)
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        loop {
-            let mut buf = [0u8; 256];
-            let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                seen.extend_from_slice(&buf[..n as usize]);
-                continue;
-            }
-            break;
-        }
-        let stderr =
-            String::from_utf8_lossy(&stderr_task.join().expect("stderr reader")).into_owned();
-        assert!(
-            seen.windows(MARKER.len()).any(|window| window == MARKER),
-            "probe did not hide echo before interrupt; status={status:?} stderr={stderr} seen={}",
-            String::from_utf8_lossy(&seen)
-        );
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGINT),
-            "Ctrl-C must interrupt the probe; status={status:?} stderr={stderr}"
-        );
-        assert!(
-            echo_enabled(slave.as_raw_fd()),
-            "Ctrl-C left terminal echo off"
-        );
-    }
-
-    /// Spawned with `ELASTOS_SECURITY_TTY_PROBE=1` and a pty for stdin and stdout.
-    #[cfg(unix)]
-    #[test]
-    fn security_tty_probe_child() {
-        use std::io::IsTerminal;
-
-        if std::env::var_os("ELASTOS_SECURITY_TTY_PROBE").is_none() {
-            return;
-        }
-        assert!(
-            std::io::stdin().is_terminal(),
-            "probe stdin is not a terminal"
-        );
-        assert!(
-            std::io::stdout().is_terminal(),
-            "probe stdout is not a terminal"
-        );
-        for args in [
-            vec!["security", "unlock"],
-            vec!["security", "wrap-keys"],
-            vec!["security", "status"],
-            vec!["security", "lock"],
-        ] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(
-                super::is_interactive_frontdoor_command(&args),
-                "{args:?} must stay with the terminal"
-            );
-            assert!(
-                !super::should_isolate_process_group(&args),
-                "{args:?} must not isolate its process group"
-            );
-        }
-        let serve = vec!["serve".to_string()];
-        assert!(!super::is_interactive_frontdoor_command(&serve));
-        assert!(super::should_isolate_process_group(&serve));
-
-        let guard =
-            elastos_server::runtime_control::hide_stdin_echo().expect("disable terminal echo");
-        // Drop would restore echo before the signal. The handler must do it.
-        let _keep = std::mem::ManuallyDrop::new(guard);
-        let marker = b"echo-hidden\n";
-        let mut rest = &marker[..];
-        while !rest.is_empty() {
-            let wrote =
-                unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
-            assert!(wrote > 0, "{}", std::io::Error::last_os_error());
-            rest = &rest[wrote as usize..];
-        }
-        unsafe { libc::raise(libc::SIGINT) };
-        panic!("SIGINT returned without stopping the probe");
-    }
-
-    /// Parent proof that `elastos security` stays with the terminal when
-    /// stdin is a tty and stdout is captured. The child entry is
-    /// `security_captured_stdout_probe_child`.
-    #[cfg(unix)]
-    #[test]
-    fn security_command_with_captured_stdout_stays_with_the_terminal() {
-        use std::io::Read;
-        use std::os::fd::{FromRawFd, OwnedFd};
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        const MARKER: &[u8] = b"captured-stdout-ok";
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let opened = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: openpty created both fds and this process owns them.
-        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
-        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
-
-        let exe = std::env::current_exe().expect("test executable");
-        let mut child = Command::new(exe)
-            .arg("security_captured_stdout_probe_child")
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env("ELASTOS_SECURITY_CAPTURED_STDOUT_PROBE", "1")
-            .stdin(slave.try_clone().expect("clone pty slave for stdin"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn captured-stdout security probe");
-        let mut stdout = child.stdout.take().expect("probe stdout");
-        let mut stderr = child.stderr.take().expect("probe stderr");
-        let stdout_task = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let stderr_task = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
-
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("probe status") {
-                break status;
-            }
-            if started.elapsed() >= Duration::from_secs(15) {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "security captured-stdout probe hung; stdout={} stderr={}",
-                    String::from_utf8_lossy(&stdout_task.join().unwrap_or_default()),
-                    String::from_utf8_lossy(&stderr_task.join().unwrap_or_default())
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let stdout = stdout_task.join().expect("stdout reader");
-        let stderr = stderr_task.join().expect("stderr reader");
-        let mut seen = stdout;
-        seen.extend_from_slice(&stderr);
-        assert!(
-            status.success(),
-            "captured-stdout probe failed; status={status:?} seen={}",
-            String::from_utf8_lossy(&seen)
-        );
-        assert!(
-            seen.windows(MARKER.len()).any(|window| window == MARKER),
-            "probe did not hide echo with captured stdout; status={status:?} seen={}",
-            String::from_utf8_lossy(&seen)
-        );
-        drop(master);
-    }
-
-    /// Spawned with `ELASTOS_SECURITY_CAPTURED_STDOUT_PROBE=1`, a pty on stdin
-    /// and a pipe on stdout: the `out=$(elastos security unlock)` case.
-    #[cfg(unix)]
-    #[test]
-    fn security_captured_stdout_probe_child() {
-        use std::io::IsTerminal;
-
-        if std::env::var_os("ELASTOS_SECURITY_CAPTURED_STDOUT_PROBE").is_none() {
-            return;
-        }
-        assert!(
-            std::io::stdin().is_terminal(),
-            "probe stdin is not a terminal"
-        );
-        assert!(
-            !std::io::stdout().is_terminal(),
-            "probe stdout is still a terminal"
-        );
-        for args in [
-            vec!["security", "unlock"],
-            vec!["security", "wrap-keys"],
-            vec!["security", "status"],
-            vec!["security", "lock"],
-        ] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(
-                super::is_interactive_frontdoor_command(&args),
-                "{args:?} must stay with the terminal when stdout is captured"
-            );
-            assert!(
-                !super::should_isolate_process_group(&args),
-                "{args:?} must not isolate its process group when stdout is captured"
-            );
-        }
-        let serve = vec!["serve".to_string()];
-        assert!(!super::is_interactive_frontdoor_command(&serve));
-        assert!(super::should_isolate_process_group(&serve));
-
-        let guard = elastos_server::runtime_control::hide_stdin_echo()
-            .expect("disable terminal echo with captured stdout");
-        drop(guard);
-        let marker = b"captured-stdout-ok\n";
-        let mut rest = &marker[..];
-        while !rest.is_empty() {
-            let wrote =
-                unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
-            assert!(wrote > 0, "{}", std::io::Error::last_os_error());
-            rest = &rest[wrote as usize..];
-        }
     }
 
     #[test]

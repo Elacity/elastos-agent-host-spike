@@ -246,7 +246,7 @@ impl LibraryObjectStore for ExistingLibraryStore {
     }
 }
 
-/// Runtime binds a per-request key. This store accesses only object files.
+/// Runtime binds a per-request key. This store only reads object files.
 pub(crate) struct EnvelopeLibraryStore;
 
 const ENVELOPE_STORE: EnvelopeLibraryStore = EnvelopeLibraryStore;

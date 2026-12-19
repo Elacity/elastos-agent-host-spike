@@ -450,10 +450,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // File-backed localhost routes (require valid session, optional - only if provider_registry is provided)
     // Public contract: rooted `localhost://...` paths.
-    let refusal_dir = local_apps_dir
-        .clone()
-        .or(data_dir.clone())
-        .unwrap_or_default();
+    let refusal_dir = local_apps_dir.or(data_dir.clone()).unwrap_or_default();
     let storage_routes = if let Some(registry) = provider_registry {
         let storage_state = handlers::storage::ProviderStorageState {
             data_dir: refusal_dir.clone(),
@@ -582,19 +579,6 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
-    #[cfg(unix)]
-    let home_key_routes = match local_apps_dir.clone() {
-        Some(dir) => super::gateway_local_control::home_key_router(dir)
-            .layer(axum_middleware::from_fn(shell_only_middleware))
-            .layer(axum_middleware::from_fn_with_state(
-                api_state.clone(),
-                auth_middleware,
-            )),
-        None => Router::new(),
-    };
-    #[cfg(not(unix))]
-    let home_key_routes = Router::new();
-
     // Combine all routes
     let mut app = Router::new()
         .merge(public_routes)
@@ -602,7 +586,6 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(frame_routes)
         .merge(auth_routes)
         .merge(shell_routes)
-        .merge(home_key_routes)
         .merge(orchestrator_routes)
         .merge(supervisor_routes)
         .merge(namespace_routes)
@@ -1096,139 +1079,5 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"public-asset");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn serve_router_reports_fresh_home_security_status() {
-        use axum::body::Body;
-        use axum::http::header::AUTHORIZATION;
-        use axum::http::{Request, StatusCode};
-        use elastos_runtime::session::SessionType;
-        use elastos_storage::providers::LocalFSProvider;
-        use tower::ServiceExt;
-
-        let home = tempfile::tempdir().unwrap();
-        let storage = Arc::new(
-            LocalFSProvider::new(home.path().join("storage"))
-                .await
-                .unwrap(),
-        );
-        let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
-        let audit = Arc::new(AuditLog::new());
-        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
-        let shell = sessions.create_session(SessionType::Shell, None).await;
-        let client = sessions.create_session(SessionType::Capsule, None).await;
-        let (store, metrics) = (
-            Arc::new(elastos_runtime::capability::CapabilityStore::new()),
-            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
-        );
-        let manager = Arc::new(CapabilityManager::new(
-            store.clone(),
-            audit.clone(),
-            metrics,
-        ));
-        let pending = Arc::new(PendingRequestStore::new(audit));
-        let app = test_server(
-            Arc::new(runtime),
-            sessions,
-            manager,
-            store,
-            pending,
-            Some(home.path().to_path_buf()),
-        );
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/api/security/status")
-                    .header(AUTHORIZATION, format!("Bearer {}", shell.token))
-                    .body(Body::from(""))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 64)
-            .await
-            .unwrap();
-        assert_eq!(body.as_ref(), b"true");
-        let refused = app
-            .oneshot(
-                Request::post("/api/security/status")
-                    .header(AUTHORIZATION, format!("Bearer {}", client.token))
-                    .body(Body::from(""))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[cfg(all(unix, feature = "passphrase-unlock"))]
-    #[tokio::test]
-    async fn home_key_routes_use_local_apps_dir_not_public_data_dir() {
-        use axum::body::Body;
-        use axum::http::header::AUTHORIZATION;
-        use axum::http::{Request, StatusCode};
-        use elastos_runtime::session::SessionType;
-        use elastos_storage::providers::LocalFSProvider;
-        use tower::ServiceExt;
-
-        let home = tempfile::tempdir().unwrap();
-        let public = tempfile::tempdir().unwrap();
-        crate::HomeKeyVault::ensure_first_run(home.path()).unwrap();
-        crate::HomeKeyVault::unlock_home(
-            home.path(),
-            zeroize::Zeroizing::new("test Home passphrase".into()),
-        )
-        .unwrap();
-        crate::HomeKeyVault::lock(home.path());
-        let storage = Arc::new(
-            LocalFSProvider::new(home.path().join("storage"))
-                .await
-                .unwrap(),
-        );
-        let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
-        let audit = Arc::new(AuditLog::new());
-        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
-        let shell = sessions.create_session(SessionType::Shell, None).await;
-        let (store, metrics) = (
-            Arc::new(elastos_runtime::capability::CapabilityStore::new()),
-            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
-        );
-        let manager = Arc::new(CapabilityManager::new(
-            store.clone(),
-            audit.clone(),
-            metrics,
-        ));
-        let pending = Arc::new(PendingRequestStore::new(audit));
-        let app = build_test_router(TestRouterConfig {
-            runtime: Arc::new(runtime),
-            session_registry: sessions,
-            capability_manager: manager,
-            capability_store: store,
-            pending_store: pending,
-            local_apps_dir: Some(home.path().to_path_buf()),
-            data_dir: Some(public.path().to_path_buf()),
-            provider_registry: None,
-        });
-        let response = app
-            .oneshot(
-                Request::post("/api/security/status")
-                    .header(AUTHORIZATION, format!("Bearer {}", shell.token))
-                    .body(Body::from(""))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 64)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.as_ref(),
-            b"false",
-            "status must read the Home folder, not the public capsule snapshot"
-        );
     }
 }

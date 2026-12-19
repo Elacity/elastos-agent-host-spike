@@ -474,7 +474,7 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
         !elastos_identity::object_helper_process(),
         OBJECT_HELPER_RECOVERY_KEY_REFUSAL
     );
-    let legacy = path.ends_with("recovery-archive.key");
+    let legacy = plaintext_archive_key_path(path);
     let remedy = || {
         format!(
             "Check ownership of {} and set permissions to 0600",
@@ -549,10 +549,17 @@ pub(crate) fn refuse_object_helper_recovery_key_create(
     data_dir: &Path, principal_id: &str, root: &str,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if elastos_identity::object_helper_process()
-    { anyhow::bail!(OBJECT_HELPER_RECOVERY_KEY_REFUSAL); }
+    if elastos_identity::object_helper_process() {
+        anyhow::bail!(OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    }
     let _ = (data_dir, principal_id, root);
     Ok(())
+}
+
+fn plaintext_archive_key_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("recovery-archive.key"))
 }
 
 pub(crate) fn write_secret_json_atomic(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
@@ -564,7 +571,10 @@ pub(crate) fn write_secret_bytes_atomic(
     path: &Path,
     bytes: &[u8],
 ) -> anyhow::Result<Option<RegularFileIdentity>> {
-    anyhow::ensure!(!path.ends_with("recovery-archive.key"), "Home requires a wrapped archive key");
+    anyhow::ensure!(
+        !plaintext_archive_key_path(path),
+        "Home requires a wrapped archive key"
+    );
     if elastos_identity::object_helper_process() && auth_sign_in_family(path) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let checkpoint = name == "audit-chain-required.json"
@@ -688,8 +698,40 @@ mod tests {
         assert!(
             super::write_secret_bytes_atomic(&auth.join("recovery-archive.key"), &[0; 32]).is_err()
         );
+        assert!(
+            super::write_secret_bytes_atomic(&auth.join("recovery-archive.key.enc"), b"{}")
+                .is_err()
+        );
         assert!(super::write_secret_json_atomic(&auth.join("auth-state.json"), &()).is_err());
         assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn plaintext_archive_key_writes_are_refused_and_wrapped_writes_still_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let auth = home.path().join("ElastOS/System/Auth");
+        fs::create_dir_all(&auth).unwrap();
+        for name in [
+            "recovery-archive.key",
+            "Recovery-Archive.KEY",
+            "recovery-archive.KEY",
+            "RECOVERY-ARCHIVE.key",
+        ] {
+            let error = super::write_secret_bytes_atomic(&auth.join(name), &[7; 32]).unwrap_err();
+            assert_eq!(error.to_string(), "Home requires a wrapped archive key");
+            assert!(!auth.join(name).exists());
+        }
+        for name in ["", ".", ".."] {
+            assert!(super::write_secret_bytes_atomic(&auth.join(name), &[7; 32]).is_err());
+        }
+        super::write_secret_bytes_atomic(&auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+        assert_eq!(
+            fs::read(auth.join("recovery-archive.key.enc")).unwrap(),
+            b"{}"
+        );
+        super::write_secret_bytes_atomic(&auth.join("note with spaces.json"), b"{}").unwrap();
+        assert!(auth.join("note with spaces.json").is_file());
+        assert!(!auth.join("recovery-archive.key").exists());
     }
 
     fn descriptor_mode(file: &File) -> u32 {

@@ -115,13 +115,9 @@ application encryption; file names and filesystem metadata stay readable.
 Runtime creates a person's data key during Profile setup or, if the key is missing,
 during Recovery Kit export. The person's recovery phrase protects that key.
 Runtime keeps an internal recovery record, including the
-phrase, encrypted in `ElastOS/System/Auth/auth-state.json`; Runtime stores the
-wrapped archive key in `recovery-archive.key.enc` beside it, wrapped with a
-device-derived first-run key (HKDF-SHA256) until the owner wraps it with an
-Argon2id passphrase (`elastos security wrap-keys`). Homes upgraded from an
-earlier build keep a legacy plaintext `recovery-archive.key` locked until
-`elastos security unlock` or `elastos security wrap-keys` migrates and removes
-it. Before that protection exists,
+phrase, encrypted in `ElastOS/System/Auth/auth-state.json`; the archive key is
+wrapped as `recovery-archive.key.enc` beside it. Unlock wraps a leftover
+plaintext `recovery-archive.key` and then removes that file. Before that protection exists,
 Assistant, direct messages, and People refuse saves. Documents, Library, and
 Home settings can instead write plain data.
 
@@ -164,7 +160,7 @@ readable on disk.
 | Data and storage path | Encrypted on disk? | Key location | Recovery Kit restores |
 |---|---|---|---|
 | Wallet sign-in authority: `ElastOS/System/Auth/wallet-signin.json` | Plain JSON | None | Wallet sign-in authority is cleared by account recovery; add the wallets again |
-| Home recovery authority: `ElastOS/System/Auth/auth-state.json` | Recovery material only; other auth state is plain | `recovery-archive.key.enc` in the same Auth folder (wrapped with device first-run HKDF-SHA256 or owner Argon2id passphrase) | Home recovery authority and data key (not passkeys or sessions) |
+| Home recovery authority: `ElastOS/System/Auth/auth-state.json` | Recovery material only; other auth state is plain | `recovery-archive.key.enc` in the same Auth folder | Home recovery authority and data key (not passkeys or sessions) |
 | Assistant conversations and drafts: `Users/<person>/.AppData/ElastOS/Assistant/workspace-v2.json` and legacy `workspace.json` | Yes; answers also appear in model run records | Person's data key | Data key; files separate |
 | Direct messages: `Users/<person>/.AppData/ElastOS/Chat/direct-messages.json` | Yes for a Chat service write. A copied plain file at this path stays plain, and Home still starts. | Person's data key | Data key; files separate |
 | Community history: `collaboration/default-conversation/history-v1.json` and plain message envelopes in `state-v1.json` | No | None | Omitted |

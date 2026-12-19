@@ -1583,209 +1583,123 @@ fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
 
-#[tokio::test]
-async fn gateway_confined_record_ops_wait_on_publications() {
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    use tower::ServiceExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let (helper_end, runtime_end) = tokio::io::duplex(8192);
-    let (runtime_read, runtime_write) = tokio::io::split(runtime_end);
-    let bridge = elastos_runtime::provider::ProviderBridge::from_io(
-        tokio::io::BufReader::new(runtime_read),
-        runtime_write,
-    );
-    let capsule =
-        elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::new(bridge), "object");
-    let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .register_sub_provider("object", Arc::new(capsule))
-        .await
-        .unwrap();
-    let (mut helper_read, mut helper_write) = tokio::io::split(helper_end);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    tokio::spawn(async move {
-        let mut reader = tokio::io::BufReader::new(&mut helper_read);
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap() == 0 {
-                break;
-            }
-            tx.send(line).await.unwrap();
-            helper_write
-                .write_all(b"{\"status\":\"ok\"}\n")
-                .await
-                .unwrap();
-        }
-    });
-    let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
-        browser_internet: Default::default(),
-        walletconnect: Default::default(),
-        carrier_endpoint: None,
-        provider_registry: Some(registry),
-        collaboration_chat_product_port: None,
-        collaboration_presence_product_port: None,
-        collaboration_discovery_service: None,
-        identity_manager: Arc::new(std::sync::OnceLock::new()),
-        cache_dir: dir.path().to_path_buf(),
-        data_dir: dir.path().to_path_buf(),
-    });
-    let token = crate::api::gateway::issue_home_launch_token(dir.path(), "library").unwrap();
-    let post = |op: &'static str, body: Value| {
-        let app = app.clone();
-        let token = token.clone();
-        tokio::spawn(async move {
-            app.oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/provider/object/{op}"))
-                    .header("host", "localhost")
-                    .header("origin", "null")
-                    .header("content-type", "application/json")
-                    .header("x-elastos-home-token", token)
-                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-        })
-    };
-    let folder = "localhost://Users/stored-human-root/Documents";
-    let report = format!("{folder}/report.txt");
-    let uri = report.as_str();
-    let warmed = tokio::time::timeout(
-        Duration::from_secs(5),
-        post("rename", json!({"uri": uri, "name": "warm.txt"})),
-    )
-    .await
-    .expect("warmup rename")
-    .unwrap();
-    let warmed_status = warmed.status();
-    let warmed_body = axum::body::to_bytes(warmed.into_body(), 4096)
-        .await
-        .unwrap();
-    assert_eq!(
-        warmed_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&warmed_body)
-    );
-    let warmed_line = rx.recv().await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(warmed_line.trim()).unwrap()["op"],
-        "rename"
-    );
-    let ops = [
-        ("rename", json!({"uri": uri, "name": "renamed.txt"})),
-        ("move", json!({"uri": uri, "target_parent_uri": folder})),
-        ("trash", json!({"uri": uri})),
-        ("restore", json!({"uri": uri})),
-        ("delete_permanently", json!({"uri": uri})),
-        ("empty_trash", json!({})),
-    ];
-    let mut pending = Vec::new();
-    let guard = PUBLICATIONS.lock().await;
-    for (op, body) in &ops {
-        pending.push(post(op, body.clone()));
-    }
-    let mut early = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(left, rx.recv()).await {
-            Ok(Some(line)) => early.push(line),
-            _ => break,
-        }
-    }
-    assert!(
-        early.is_empty(),
-        "confined provider saw a record change while publication held the lock: {early:?}"
-    );
-    drop(guard);
-    for (op, _) in &ops {
-        let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap_or_else(|_| panic!("{op} did not reach the confined provider"))
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(line.trim()).unwrap()["op"],
-            *op,
-            "{line}"
-        );
-    }
-    for task in pending {
-        let response = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("gateway record op")
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-}
-
-#[tokio::test]
-async fn confined_rename_waits_for_publication_before_dispatch() {
-    let c = coordinator().await;
-    c.registry
-        .register_sub_provider("object", c.content.clone())
-        .await
-        .unwrap();
-    let request =
-        json!({"op":"rename","principal_id":r4_fixture::ID,"uri":c.uri,"name":"renamed.txt"});
-    let guard = PUBLICATIONS.lock().await;
-    let reply = handle_object_provider_runtime_request(c.path(), c.registry.clone(), &request);
-    tokio::pin!(reply);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut reply)
-            .await
-            .is_err()
-    );
-    assert!(c.requests("rename").is_empty());
-    drop(guard);
-    assert_eq!(reply.await["status"], "ok");
-    assert_eq!(c.requests("rename").len(), 1);
-    let fence = elastos_runtime::provider::dispatch::DispatchFence::new(|| Ok(()));
-    fence.revoke().await;
-    let refused = fence
-        .scope(handle_object_provider_runtime_request(
-            c.path(),
-            c.registry.clone(),
-            &request,
-        ))
-        .await;
-    assert_ne!(refused["status"], "ok");
-    assert_eq!(c.requests("rename").len(), 1);
-}
-
-#[tokio::test]
-async fn publication_guard_is_shared_with_a_registered_local_store() {
-    let c = coordinator().await;
-    let local = ObjectProvider::new(c.path().to_owned(), Arc::downgrade(&c.registry));
-    c.registry
-        .register_sub_provider("object", Arc::new(local))
-        .await
-        .unwrap();
-    let request =
-        json!({"op":"rename","principal_id":r4_fixture::ID,"uri":c.uri,"name":"renamed.txt"});
-    let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        handle_object_provider_runtime_request(c.path(), c.registry.clone(), &request),
-    )
-    .await
-    .expect("registered store must share the caller's publication guard");
-    assert_eq!(reply["status"], "ok", "{reply}");
-}
-
 #[test]
 fn object_line_is_only_built_for_unix_or_tests() {
     let source = include_str!("../library.rs");
     let (before, _) = source.split_once("fn object_line(").unwrap();
     assert!(before.trim_end().ends_with("#[cfg(any(unix, test))]"));
+}
+
+#[test]
+fn max_object_line_bytes_is_gated_for_supported_targets() {
+    let source = include_str!("../library.rs");
+    let (before, _) = source
+        .split_once("const MAX_OBJECT_LINE_BYTES:")
+        .expect("MAX_OBJECT_LINE_BYTES");
+    assert!(
+        before
+            .trim_end()
+            .ends_with("#[cfg(any(unix, windows, test))]"),
+        "MAX_OBJECT_LINE_BYTES must stay gated with its readers"
+    );
+}
+
+#[test]
+fn object_line_refuses_coordinator_ops_before_loading_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home
+        .path()
+        .join("ElastOS/System/Auth/recovery-archive.key.enc");
+    let before = std::fs::read(&key_path).unwrap();
+    for op in [
+        "publish",
+        "publish_progress",
+        "unpublish",
+        "repair",
+        "discard_protection",
+        "unfinished_protections",
+        "list_runtime_custody",
+        "import_runtime_custody",
+        "buy",
+        "buy_offer",
+        "download_owned_copy",
+        "open_viewer",
+        "read_viewer",
+        "close_viewer",
+    ] {
+        let request = match op {
+            "list_runtime_custody" => json!({"op":op,"principal_id":principal}),
+            "import_runtime_custody" => {
+                json!({"op":op,"principal_id":principal,"listing_uri":uri})
+            }
+            "buy" | "open_viewer" => json!({"op":op,"principal_id":principal,"mint_id":"mint"}),
+            "read_viewer" | "close_viewer" => json!({
+                "op":op,
+                "principal_id":principal,
+                "mint_id":"mint",
+                "viewer_session_handle":"handle"
+            }),
+            "download_owned_copy" => {
+                json!({"op":op,"principal_id":principal,"mint_id":"mint"})
+            }
+            "buy_offer" => json!({
+                "op":op,
+                "principal_id":principal,
+                "item":{
+                    "chain_namespace":"eip155",
+                    "network":"1",
+                    "ledger":"0xabc",
+                    "token_id":"1"
+                },
+                "asset_uri":uri,
+                "seller":"did:key:z6Mkseller",
+                "agreed":{"price":"1","pay_token":"0x0","quantity":"1"}
+            }),
+            _ => json!({"op":op,"principal_id":principal,"uri":uri}),
+        };
+        let err = object_line(home.path(), &request.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{op} was admitted"));
+        assert!(
+            err.to_string()
+                .contains("library content operation requires Runtime content coordinator"),
+            "{op}: {err}"
+        );
+        assert!(!err.to_string().contains("_runtime_object_dek"), "{op}");
+    }
+    assert_eq!(std::fs::read(&key_path).unwrap(), before);
+}
+
+#[test]
+fn object_line_does_not_create_archive_key_when_plaintext_vanishes() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home
+        .path()
+        .join("ElastOS/System/Auth/recovery-archive.key.enc");
+    assert!(key_path.is_file());
+    std::fs::remove_file(&key_path).unwrap();
+    let request = json!({"op":"read","principal_id":principal,"uri":uri});
+    let err = object_line(home.path(), &request.to_string())
+        .err()
+        .expect("missing archive key must refuse");
+    assert!(
+        err.to_string()
+            .contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL)
+            || err.to_string().contains("recovery"),
+        "{err}"
+    );
+    assert!(
+        !key_path.exists(),
+        "object admission must not create recovery-archive.key.enc"
+    );
 }
 
 #[test]

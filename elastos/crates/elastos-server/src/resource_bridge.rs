@@ -2673,7 +2673,13 @@ fn resource_invoke_dispatch(
         .ok_or_else(|| "resource_invoke missing operation".to_string())?;
     refuse_unoffered_v2_read(operation, request, uri, principal_id, data_dir)?;
     let operation = operation.to_string();
-    let uri = scope_current_user_alias(uri, principal_id, data_dir)?;
+    // Check both names independently: a body path can replace the invoke URI.
+    let scope_path = |path: &str| -> Result<String, String> {
+        let scoped = scope_current_user_alias(path, principal_id, data_dir)?;
+        reject_localhost_parent_segments(&scoped)?;
+        Ok(scoped)
+    };
+    let uri = scope_path(uri)?;
 
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
@@ -2722,7 +2728,7 @@ fn resource_invoke_dispatch(
             object.remove("token");
         }
         let path = match body.get("path").and_then(|value| value.as_str()) {
-            Some(path) => scope_current_user_alias(path, principal_id, data_dir)?,
+            Some(path) => scope_path(path)?,
             None => uri.to_string(),
         };
         body["path"] = serde_json::Value::String(path);
@@ -4293,28 +4299,21 @@ fn scope_current_user_alias(
         return Ok(uri_or_resource.to_string());
     };
 
-    // A parent spelling that collapses to an area root is invalid here. A
-    // plain area root reaches the manifest ceiling first, so a launched agent
-    // receives the same refusal as any other name beyond its own grant.
-    if let Err(message) = reject_localhost_user_area_root(&rooted) {
-        if message == "localhost paths cannot contain .." {
-            return Err(message);
-        }
-        let area = rooted
-            .trim_start_matches("localhost://")
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        return Ok(format!("localhost://{area}"));
-    }
-
-    // A5-S3a-2: the stored record's kind picks the one root area a principal may use.
+    // Only user areas need alias scoping. Other roots keep their literal
+    // segments for the manifest check, then the traversal guard before grant.
     let Some(area) = ["Users", "UsersAI"]
         .into_iter()
         .find(|area| rooted.starts_with(&format!("localhost://{area}/")))
     else {
         return Ok(rooted);
     };
+    // A parent segment must never become a bare area or a principal alias.
+    reject_localhost_parent_segments(&rooted)?;
+    if reject_localhost_user_area_root(&rooted).is_err() {
+        return Ok(format!("localhost://{area}"));
+    }
+
+    // A5-S3a-2: the stored record's kind picks the one root area a principal may use.
     let alias = format!("localhost://{area}/self");
     let is_alias = rooted == alias || rooted.starts_with(&format!("{alias}/"));
     let Some(principal_id) = principal_id else {
@@ -8525,6 +8524,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn resource_invoke_refuses_parent_segments_in_either_path() {
+        let safe = "localhost://Public/allowed.txt";
+        for parent in [
+            "localhost://Public/../outside.txt",
+            "localhost://Public/.. /",
+        ] {
+            for (uri, path) in [(parent, safe), (safe, parent)] {
+                let request = serde_json::json!({
+                    "uri": uri, "operation": "read", "body": {"path": path}
+                });
+                let error = resource_invoke_dispatch(&request, None, None)
+                    .err()
+                    .expect("each invoke path must be safe independently");
+                assert_eq!(error.code, "invalid_resource_invoke");
+                assert_eq!(error.message, "localhost paths cannot contain ..");
+            }
+        }
+    }
+
+    #[test]
     fn resource_invoke_dispatch_rejects_unscoped_current_user_alias() {
         let result = resource_invoke_dispatch(
             &serde_json::json!({
@@ -12227,6 +12246,57 @@ pub(crate) mod tests {
         assert_eq!(requests[0]["path"], principal_root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launched_agent_parent_path_is_refused_at_the_manifest_ceiling() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = "person:local:owner";
+        crate::auth::store_test_human_principal(home.path(), owner);
+        let agent = crate::agents::tests::plant_for_dispatch(home.path(), owner, owner);
+        let (mut ctx, provider) = submit_plan_bridge(home.path(), &agent).await;
+        let resource = "localhost://Public/../../outside.txt";
+        let line = serde_json::json!({
+            "id": 43,
+            "request": {"type": "request_capability", "resource": resource, "action": "read"}
+        })
+        .to_string();
+
+        // Even an exact manifest entry cannot turn a parent path into a grant.
+        for (bound, code, message) in [
+            (
+                "localhost://Public/allowed/*",
+                "manifest_capability_denied",
+                format!("capsule manifest does not declare authority for {resource}"),
+            ),
+            (
+                resource,
+                "principal_context_required",
+                "localhost paths cannot contain ..".to_string(),
+            ),
+        ] {
+            ctx.manifest_capabilities = vec![bound.into()];
+            let attached = handle_remote_request_with_audit_dir(
+                &line,
+                "http://127.0.0.1:12345",
+                "client-token",
+                &ctx.capsule_id,
+                &ctx.manifest_capabilities,
+                Some(&agent),
+                Some(home.path()),
+            )
+            .await
+            .unwrap();
+            let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+            for reply in [attached, local] {
+                assert_eq!(reply["response"]["type"], "error");
+                assert_eq!(reply["response"]["code"], code, "{reply}");
+                assert_eq!(reply["response"]["message"], message);
+            }
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+            assert!(provider.requests().await.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn capability_request_refuses_bare_user_area_roots_before_pending() {
         let mut ctx = bridge_context();
@@ -13404,62 +13474,6 @@ pub(crate) mod tests {
         assert!(!response.to_string().contains(&secret_b64), "{response}");
     }
 
-    /// Every object operation goes through the same dispatch, so the binding
-    /// holds for read, write and list alike: another principal is refused, the
-    /// launch principal is kept, and a body that names no principal is filled
-    /// in with the launch principal.
-    #[test]
-    fn object_requests_are_bound_to_the_launch_principal() {
-        let launch = "person:local:object-launch";
-        let other = "person:local:object-other";
-        let invoke = |op: &str, body: serde_json::Value, principal: Option<&str>| {
-            resource_invoke_dispatch(
-                &serde_json::json!({
-                    "type": "resource_invoke",
-                    "uri": format!("elastos://object/{op}"),
-                    "operation": op,
-                    "body": body,
-                }),
-                principal,
-                None,
-            )
-        };
-
-        for op in ["read", "write", "list"] {
-            let err = invoke(op, serde_json::json!({"principal_id": other}), Some(launch))
-                .err()
-                .unwrap_or_else(|| panic!("{op} naming another principal must be refused"));
-            assert_eq!(err.code, "object_principal_mismatch", "{op}: {err}");
-        }
-
-        for op in ["read", "write", "list"] {
-            let dispatch = invoke(
-                op,
-                serde_json::json!({"principal_id": launch}),
-                Some(launch),
-            )
-            .unwrap_or_else(|err| panic!("{op} naming the launch principal must dispatch: {err}"));
-            assert_eq!(
-                dispatch.request["principal_id"], launch,
-                "{op} must keep the launch principal"
-            );
-        }
-
-        for op in ["read", "write", "list"] {
-            let dispatch = invoke(op, serde_json::json!({}), Some(launch))
-                .unwrap_or_else(|err| panic!("{op} without a principal must be filled: {err}"));
-            assert_eq!(
-                dispatch.request["principal_id"], launch,
-                "{op} must be filled with the launch principal"
-            );
-        }
-
-        let err = invoke("read", serde_json::json!({"principal_id": launch}), None)
-            .err()
-            .expect("an object request without a launch principal must be refused");
-        assert_eq!(err.code, "principal_context_required");
-    }
-
     #[cfg(unix)]
     struct HoldingContentProvider {
         entered: Arc<tokio::sync::Notify>,
@@ -13510,10 +13524,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Bus `elastos://object/*` dispatches through the Runtime coordinator so
-    /// coordinator operations (`publish`, `unpublish`) work and concurrent
-    /// file moves (`rename`) serialize on `PUBLICATIONS` instead of bypassing
-    /// the lock to `object-provider`.
+    /// Bus `elastos://object/*` goes through the Runtime coordinator so
+    /// `publish` works and a concurrent `rename` waits on `PUBLICATIONS`.
     #[cfg(unix)]
     #[tokio::test]
     async fn bus_object_dispatch_uses_runtime_coordinator_and_serializes_with_publish() {
@@ -13728,16 +13740,69 @@ pub(crate) mod tests {
             response["response"]["code"], "principal_context_required",
             "{response}"
         );
-        assert!(
-            response["response"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("local runtime data directory"),
+        assert_eq!(
+            response["response"]["message"],
+            "object requests require a local runtime data directory",
             "{response}"
         );
         assert!(provider.requests.lock().await.is_empty());
     }
 
+    /// Every object operation goes through the same dispatch, so the binding
+    /// holds for read, write and list alike: another principal is refused, the
+    /// launch principal is kept, and a body that names no principal is filled
+    /// in with the launch principal.
+    #[test]
+    fn object_requests_are_bound_to_the_launch_principal() {
+        let launch = "person:local:object-launch";
+        let other = "person:local:object-other";
+        let invoke = |op: &str, body: serde_json::Value, principal: Option<&str>| {
+            resource_invoke_dispatch(
+                &serde_json::json!({
+                    "type": "resource_invoke",
+                    "uri": format!("elastos://object/{op}"),
+                    "operation": op,
+                    "body": body,
+                }),
+                principal,
+                None,
+            )
+        };
+
+        for op in ["read", "write", "list"] {
+            let err = invoke(op, serde_json::json!({"principal_id": other}), Some(launch))
+                .err()
+                .unwrap_or_else(|| panic!("{op} naming another principal must be refused"));
+            assert_eq!(err.code, "object_principal_mismatch", "{op}: {err}");
+        }
+
+        for op in ["read", "write", "list"] {
+            let dispatch = invoke(
+                op,
+                serde_json::json!({"principal_id": launch}),
+                Some(launch),
+            )
+            .unwrap_or_else(|err| panic!("{op} naming the launch principal must dispatch: {err}"));
+            assert_eq!(
+                dispatch.request["principal_id"], launch,
+                "{op} must keep the launch principal"
+            );
+        }
+
+        for op in ["read", "write", "list"] {
+            let dispatch = invoke(op, serde_json::json!({}), Some(launch))
+                .unwrap_or_else(|err| panic!("{op} without a principal must be filled: {err}"));
+            assert_eq!(
+                dispatch.request["principal_id"], launch,
+                "{op} must be filled with the launch principal"
+            );
+        }
+
+        let err = invoke("read", serde_json::json!({"principal_id": launch}), None)
+            .err()
+            .expect("an object request without a launch principal must be refused");
+        assert_eq!(err.code, "principal_context_required");
+    }
     /// Stands in for the model-provider capsule, which this crate cannot link
     /// (its own workspace; its library exports only `run_main`). A run is
     /// created from the contract's create binding under the contract's run
