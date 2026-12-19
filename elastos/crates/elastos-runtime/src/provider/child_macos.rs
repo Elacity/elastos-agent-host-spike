@@ -108,54 +108,84 @@ fn apply_payload_timing(command: &mut Command) {
 }
 
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
-    let root = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(spec.root.path)
-        .map_err(|error| error.to_string())?;
-    let meta = root.metadata().map_err(|error| error.to_string())?;
-    if (meta.dev(), meta.ino()) != (spec.root.dev, spec.root.ino) {
-        return Err(
-            "child start refused: the reopened storage root is not the checked directory".into(),
-        );
-    }
     let prepared = spec.executable.verify_at_spawn()?;
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| error.to_string())?;
-    let storage = std::fs::canonicalize(spec.root.path).map_err(|error| error.to_string())?;
-    let current = std::fs::metadata(&storage).map_err(|error| error.to_string())?;
-    if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
-        return Err("child start refused: held storage root path changed".into());
-    }
-    let parent = storage.parent().ok_or("child storage root has no parent")?;
-    let profile = match spec.engine {
-        Some((authority, inputs, staged, _weight_fd)) => {
-            let inputs = super::super::engine_plan::with_copy(
-                inputs,
-                &binary,
-                binary
-                    .parent()
-                    .ok_or("engine start refused: copy parent unavailable")?,
-                staged,
-            )?;
-            super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
+    let helper_env = spec
+        .helper
+        .as_ref()
+        .map(|helper| helper.env.clone())
+        .unwrap_or_default();
+    let storage = if let Some(helper) = spec.helper.as_ref() {
+        helper.confirm_pins()?;
+        None
+    } else {
+        let root = spec
+            .root
+            .as_ref()
+            .ok_or("child start refused: storage root unavailable")?;
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root.path)
+            .map_err(|error| error.to_string())?;
+        let meta = opened.metadata().map_err(|error| error.to_string())?;
+        if (meta.dev(), meta.ino()) != (root.dev, root.ino) {
+            return Err(
+                "child start refused: the reopened storage root is not the checked directory"
+                    .into(),
+            );
         }
-        None => match spec.model {
-            Some(inputs) => inputs.render(&binary)?,
-            None => {
-                super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
+        let storage = std::fs::canonicalize(root.path).map_err(|error| error.to_string())?;
+        let current = std::fs::metadata(&storage).map_err(|error| error.to_string())?;
+        if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
+            return Err("child start refused: held storage root path changed".into());
+        }
+        let parent = storage
+            .parent()
+            .ok_or("child storage root has no parent")?
+            .to_path_buf();
+        Some((storage, parent))
+    };
+    let profile = if let Some(helper) = spec.helper.as_ref() {
+        super::super::helper_plan::seatbelt(helper, &binary)?
+    } else {
+        match spec.engine {
+            Some((authority, inputs, staged, _weight_fd)) => {
+                let inputs = super::super::engine_plan::with_copy(
+                    inputs,
+                    &binary,
+                    binary
+                        .parent()
+                        .ok_or("engine start refused: copy parent unavailable")?,
+                    staged,
+                )?;
+                super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
             }
-        },
+            None => match spec.model {
+                Some(inputs) => inputs.render(&binary)?,
+                None => {
+                    super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
+                }
+            },
+        }
     };
     let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
+    let define_storage;
+    let define_refs: &[(&str, &Path)] = if let Some((ref held, ref parent)) = storage {
+        define_storage = [
+            ("STORAGE_ROOT", held.as_path()),
+            ("STORAGE_PARENT", parent.as_path()),
+            ("PROVIDER_EXECUTABLE", binary.as_path()),
+        ];
+        &define_storage
+    } else {
+        &[]
+    };
     let engine = os_entry::macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),
         &profile,
         &binary,
-        &[
-            ("STORAGE_ROOT", &storage),
-            ("STORAGE_PARENT", parent),
-            ("PROVIDER_EXECUTABLE", &binary),
-        ],
+        define_refs,
         None,
         &args,
     )?;
@@ -189,6 +219,12 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         serde_json::to_string(&(report_fd, input_fd, output_fd, engine_args, watch_profile))
             .map_err(|error| error.to_string())?,
     );
+    if !helper_env.is_empty() {
+        command.env(
+            "ELASTOS_CHILD_WATCH_ENV",
+            serde_json::to_string(&helper_env).map_err(|error| error.to_string())?,
+        );
+    }
     configure_test_watch(&mut command);
     let limit = i32::try_from(os_entry::macos_maxfilesperproc()?)
         .ok()
@@ -566,11 +602,13 @@ extern "C" fn child_exited(_: libc::c_int) {}
 
 pub(super) fn watch() -> Result<(), String> {
     let mut command = Command::new("/usr/bin/sandbox-exec");
+    let watch = std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?;
+    let helper_env: Vec<(String, String)> = match std::env::var("ELASTOS_CHILD_WATCH_ENV") {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|error| error.to_string())?,
+        Err(_) => Vec::new(),
+    };
     let (report, input, output, args, profile): (i32, i32, i32, Vec<Vec<u8>>, String) =
-        serde_json::from_str(
-            &std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        serde_json::from_str(&watch).map_err(|error| error.to_string())?;
     if report < 5
         || input < 5
         || output < 5
@@ -589,6 +627,9 @@ pub(super) fn watch() -> Result<(), String> {
     }
     command.args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)));
     apply_payload_timing(&mut command);
+    for (key, value) in &helper_env {
+        command.env(key, value);
+    }
     let limit = i32::try_from(os_entry::macos_maxfilesperproc()?)
         .ok()
         .filter(|limit| *limit > 4)
@@ -869,14 +910,14 @@ mod tests {
         let fixture = super::super::tests::Fixture::new();
         let mut spec = fixture.spec();
         let home = std::fs::canonicalize(spec.executable.home_data_dir().unwrap()).unwrap();
-        let nested = spec.root.path.join("nested");
+        let nested = spec.root.as_ref().unwrap().path.join("nested");
         std::fs::create_dir(&nested).unwrap();
         let meta = nested.metadata().unwrap();
-        spec.root = os_entry::CheckedDirectory {
+        spec.root = Some(os_entry::CheckedDirectory {
             path: &nested,
             dev: meta.dev(),
             ino: meta.ino(),
-        };
+        });
         TEST_REPORT.with(|report| report.set(Some("eof")));
         let result = macos_start(spec);
         TEST_REPORT.with(|report| report.set(None));
@@ -1340,7 +1381,7 @@ int main(int argc, char **argv) {
         let (null_dev, null_ino) = identity(null.as_raw_fd());
         let fixture = super::super::tests::Fixture::new();
         let mut spec = fixture.spec();
-        let base = spec.root.path.parent().unwrap();
+        let base = spec.root.as_ref().unwrap().path.parent().unwrap();
         let config = super::super::super::bridge::ProviderConfig {
             base_path: base.to_str().unwrap().into(),
             extra: serde_json::json!({"journal_dir": base.join("providers/model-provider/journal")}),
@@ -1349,7 +1390,7 @@ int main(int argc, char **argv) {
         let inputs = super::super::super::model_plan::ModelInputs::new(&config, vec![]).unwrap();
         if model_provider {
             spec.model = Some(&inputs);
-            spec.root = inputs.root();
+            spec.root = Some(inputs.root());
             spec.provider = RuntimeProviderId::Model;
             spec.admitted = super::super::super::rights::admit_runtime_grant(spec.provider);
         }

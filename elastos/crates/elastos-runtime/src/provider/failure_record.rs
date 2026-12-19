@@ -242,7 +242,17 @@ pub(super) fn start_generic(
         executable,
         args,
         stdio,
+        helper,
     } = spec;
+    if let Some(helper) = helper {
+        helper.confirm_pins().map_err(LaunchError::BeforeFork)?;
+        return Err(LaunchError::BeforeFork(
+            "helper start refused: Linux helper confinement is unavailable".into(),
+        ));
+    }
+    let checked = checked.ok_or_else(|| {
+        LaunchError::BeforeFork("child start refused: storage root unavailable".into())
+    })?;
     let mut env = None;
     let (prepared, verified) = match engine {
         Some((authority, inputs, staged, weight_fd)) => {
@@ -1241,8 +1251,14 @@ mod tests {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
-        let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
+        let (prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root.unwrap(),
+            &executable,
+            None,
+        )
+        .unwrap();
         let (sender, jobs) = mpsc::channel();
         let (tid_sender, tid_receiver) = mpsc::sync_channel(1);
         let caller_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -1306,8 +1322,14 @@ mod tests {
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
         let expected = Sha256::digest(std::fs::read(executable.path()).unwrap());
-        let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
+        let (prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root.unwrap(),
+            &executable,
+            None,
+        )
+        .unwrap();
         std::fs::write(executable.path(), b"planted replacement").unwrap();
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));
@@ -1349,7 +1371,7 @@ mod tests {
     fn generic_swapped_storage_refuses_without_a_pid() {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
-        let canary = spec.root.path.with_file_name("canary");
+        let canary = spec.root.unwrap().path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
         match start_generic(spec) {
@@ -1372,13 +1394,13 @@ mod tests {
     fn generic_swapped_storage_refuses_before_fork() {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
-        let canary = spec.root.path.with_file_name("canary");
+        let canary = spec.root.unwrap().path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
         std::fs::write(canary.join("kept"), b"kept").unwrap();
         std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let before = std::fs::symlink_metadata(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
-        let root = spec.root.path.to_path_buf();
+        let root = spec.root.unwrap().path.to_path_buf();
         let result = start_generic(spec);
         match result {
             Err(LaunchError::BeforeFork(reason)) => {
@@ -1405,8 +1427,14 @@ mod tests {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
-        let (mut prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
+        let (mut prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root.unwrap(),
+            &executable,
+            None,
+        )
+        .unwrap();
         prepared.drop_held_for_test(0);
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));

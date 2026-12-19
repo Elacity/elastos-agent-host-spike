@@ -128,7 +128,7 @@ fn metadata_literals(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// `granted` is a path-beneath rule. `/` and any ancestor of `identity/` or
 /// `identity/device.key` reaches the device key.
-fn reaches_device_key(data_dir: &Path, granted: &Path) -> bool {
+pub(super) fn reaches_device_key(data_dir: &Path, granted: &Path) -> bool {
     if !granted.is_absolute() || granted == Path::new("/") {
         return true;
     }
