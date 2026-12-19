@@ -121,6 +121,9 @@ pub struct PendingCapabilityRequest {
     /// Session that made the request
     pub session_id: SessionId,
 
+    /// Principal this request is bound to. None is an unbound request.
+    pub principal_did: Option<String>,
+
     /// Requested resource
     pub resource: ResourceId,
 
@@ -141,18 +144,36 @@ pub struct PendingCapabilityRequest {
 }
 
 impl PendingCapabilityRequest {
-    /// Create a new pending request
+    /// Create a new pending request with no principal binding.
     pub fn new(
         session_id: SessionId,
         resource: ResourceId,
         action: Action,
         timeout_secs: u64,
     ) -> Self {
-        Self::new_with_reason(session_id, resource, action, String::new(), timeout_secs)
+        Self::new_with_context(
+            session_id,
+            None,
+            resource,
+            action,
+            String::new(),
+            timeout_secs,
+        )
     }
 
     pub fn new_with_reason(
         session_id: SessionId,
+        resource: ResourceId,
+        action: Action,
+        reason: String,
+        timeout_secs: u64,
+    ) -> Self {
+        Self::new_with_context(session_id, None, resource, action, reason, timeout_secs)
+    }
+
+    pub fn new_with_context(
+        session_id: SessionId,
+        principal_did: Option<String>,
         resource: ResourceId,
         action: Action,
         reason: String,
@@ -164,6 +185,7 @@ impl PendingCapabilityRequest {
         Self {
             id: RequestId::new(),
             session_id,
+            principal_did,
             resource,
             action,
             reason,
@@ -265,6 +287,19 @@ impl PendingRequestStore {
         action: Action,
         reason: String,
     ) -> PendingCapabilityRequest {
+        self.create_request_with_context(session_id, None, resource, action, reason)
+            .await
+    }
+
+    /// Open a request bound to `principal_did`. `None` is unbound.
+    pub async fn create_request_with_context(
+        &self,
+        session_id: SessionId,
+        principal_did: Option<String>,
+        resource: ResourceId,
+        action: Action,
+        reason: String,
+    ) -> PendingCapabilityRequest {
         // Capacity guard: evict expired if at limit
         {
             let count = self.requests.read().await.len();
@@ -277,8 +312,9 @@ impl PendingRequestStore {
         {
             let count = self.requests.read().await.len();
             if count >= MAX_PENDING_REQUESTS {
-                let mut request = PendingCapabilityRequest::new_with_reason(
+                let mut request = PendingCapabilityRequest::new_with_context(
                     session_id.clone(),
+                    principal_did.clone(),
                     resource.clone(),
                     action,
                     reason.clone(),
@@ -306,8 +342,9 @@ impl PendingRequestStore {
                     })
                     .count();
                 if pending_count >= MAX_PENDING_PER_SESSION {
-                    let mut request = PendingCapabilityRequest::new_with_reason(
+                    let mut request = PendingCapabilityRequest::new_with_context(
                         session_id.clone(),
+                        principal_did.clone(),
                         resource.clone(),
                         action,
                         reason.clone(),
@@ -322,8 +359,9 @@ impl PendingRequestStore {
             }
         }
 
-        let request = PendingCapabilityRequest::new_with_reason(
+        let request = PendingCapabilityRequest::new_with_context(
             session_id.clone(),
+            principal_did,
             resource.clone(),
             action,
             reason,
@@ -1090,5 +1128,30 @@ mod tests {
             recovered.is_pending() || recovered.is_expired(),
             "should be accepted after expired cleanup"
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_keeps_the_principal_it_was_opened_with() {
+        let store = create_test_store();
+        let session = SessionId::from_string("session");
+        let resource = ResourceId::new("localhost://Users/self/Documents/test");
+        let unbound = store
+            .create_request(session.clone(), resource.clone(), Action::Read)
+            .await;
+        assert_eq!(unbound.principal_did, None);
+        let did = Some("did:key:z6MkPerson".to_string());
+        let bound = store
+            .create_request_with_context(
+                session,
+                did.clone(),
+                resource,
+                Action::Read,
+                "because".to_string(),
+            )
+            .await;
+        assert_eq!(bound.principal_did, did);
+        assert_eq!(bound.reason, "because");
+        let stored = store.get_request(bound.id.as_str()).await.unwrap();
+        assert_eq!(stored.principal_did, did);
     }
 }
