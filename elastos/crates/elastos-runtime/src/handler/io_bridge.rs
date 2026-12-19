@@ -49,32 +49,60 @@ fn too_large_json() -> String {
     )
 }
 
+enum LineStep {
+    More(usize),
+    Done(usize, BoundedLine),
+}
+
+fn step_bounded_line(buf: &mut Vec<u8>, available: &[u8]) -> LineStep {
+    if available.is_empty() {
+        let frame = if buf.is_empty() {
+            BoundedLine::Eof
+        } else {
+            BoundedLine::Incomplete
+        };
+        return LineStep::Done(0, frame);
+    }
+    let newline = available.iter().position(|&b| b == b'\n');
+    let take = newline.unwrap_or(available.len());
+    if buf.len().saturating_add(take) > MAX_LINE_BYTES {
+        return LineStep::Done(0, BoundedLine::TooLarge);
+    }
+    let need = buf.len() + take;
+    if need > buf.capacity() {
+        let cap = need.next_power_of_two().min(MAX_LINE_BYTES);
+        buf.reserve_exact(cap.saturating_sub(buf.len()));
+    }
+    buf.extend_from_slice(&available[..take]);
+    let consume = take + usize::from(newline.is_some());
+    if newline.is_some() {
+        let frame = match String::from_utf8(std::mem::take(buf)) {
+            Ok(line) => BoundedLine::Line(line),
+            Err(_) => BoundedLine::InvalidUtf8,
+        };
+        LineStep::Done(consume, frame)
+    } else {
+        LineStep::More(consume)
+    }
+}
+
 fn read_bounded_line(reader: &mut impl BufRead) -> BoundedLine {
     let mut buf = Vec::new();
     loop {
         let available = match reader.fill_buf() {
             Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return BoundedLine::Io,
         };
-        if available.is_empty() {
-            return if buf.is_empty() {
-                BoundedLine::Eof
-            } else {
-                BoundedLine::Incomplete
-            };
-        }
-        let newline = available.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(available.len(), |i| i);
-        if buf.len() + take > MAX_LINE_BYTES {
-            return BoundedLine::TooLarge;
-        }
-        buf.extend_from_slice(&available[..take]);
-        reader.consume(take + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return match String::from_utf8(buf) {
-                Ok(line) => BoundedLine::Line(line),
-                Err(_) => BoundedLine::InvalidUtf8,
-            };
+        let step = step_bounded_line(&mut buf, available);
+        match step {
+            LineStep::More(consume) => reader.consume(consume),
+            LineStep::Done(consume, frame) => {
+                if consume > 0 {
+                    reader.consume(consume);
+                }
+                return frame;
+            }
         }
     }
 }
@@ -87,27 +115,18 @@ async fn read_bounded_line_async(
     loop {
         let available = match reader.fill_buf().await {
             Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return BoundedLine::Io,
         };
-        if available.is_empty() {
-            return if buf.is_empty() {
-                BoundedLine::Eof
-            } else {
-                BoundedLine::Incomplete
-            };
-        }
-        let newline = available.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(available.len(), |i| i);
-        if buf.len() + take > MAX_LINE_BYTES {
-            return BoundedLine::TooLarge;
-        }
-        buf.extend_from_slice(&available[..take]);
-        reader.consume(take + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return match String::from_utf8(buf) {
-                Ok(line) => BoundedLine::Line(line),
-                Err(_) => BoundedLine::InvalidUtf8,
-            };
+        let step = step_bounded_line(&mut buf, available);
+        match step {
+            LineStep::More(consume) => reader.consume(consume),
+            LineStep::Done(consume, frame) => {
+                if consume > 0 {
+                    reader.consume(consume);
+                }
+                return frame;
+            }
         }
     }
 }
@@ -491,6 +510,23 @@ mod tests {
                 Ok(buf.len())
             }
         }
+        impl tokio::io::AsyncRead for CountingBufReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let len = buf.remaining();
+                if self.0 + len > MAX_LINE_BYTES + 65_536 {
+                    let err = std::io::Error::other("read past guard");
+                    return std::task::Poll::Ready(Err(err));
+                }
+                buf.initialize_unfilled().fill(b'a');
+                buf.advance(len);
+                self.0 += len;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
 
         let (bridge, _) = create_test_bridge().await;
         let mut source = CountingBufReader(0);
@@ -502,6 +538,101 @@ mod tests {
         let reply = String::from_utf8(output).unwrap();
         assert!(reply.contains("request_too_large"), "{reply}");
         assert_eq!(reply.lines().count(), 1);
+
+        let mut async_src = CountingBufReader(0);
+        let mut async_out = Vec::new();
+        let reader = tokio::io::BufReader::with_capacity(8192, &mut async_src);
+        bridge.process_lines_async(reader, &mut async_out).await;
+        let n = async_src.0;
+        assert!(n <= MAX_LINE_BYTES + 8192, "async read {n} bytes");
+        let async_reply = String::from_utf8(async_out).unwrap();
+        assert!(async_reply.contains("request_too_large"), "{async_reply}");
+        assert_eq!(async_reply.lines().count(), 1);
+    }
+
+    #[test]
+    fn bounded_line_step_caps_capacity_on_unaligned_chunks() {
+        let mut buf = Vec::new();
+        let first = vec![b'a'; 600 * 1024];
+        let second = vec![b'b'; 400 * 1024];
+        let step = step_bounded_line(&mut buf, &first);
+        assert!(matches!(step, LineStep::More(614_400)));
+        assert!(buf.capacity() <= MAX_LINE_BYTES);
+        let step = step_bounded_line(&mut buf, &second);
+        assert!(matches!(step, LineStep::More(409_600)));
+        assert!(buf.capacity() <= MAX_LINE_BYTES);
+        match step_bounded_line(&mut buf, b"\n") {
+            LineStep::Done(1, BoundedLine::Line(line)) => {
+                assert_eq!(line.len(), first.len() + second.len());
+            }
+            _ => panic!("expected completed line"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_limit_retries_interrupted_reads() {
+        const PING: &[u8] = b"{\"id\":9,\"request\":{\"type\":\"ping\"}}\n";
+        struct InterruptedOnce {
+            interrupted: bool,
+            payload: &'static [u8],
+            offset: usize,
+        }
+        impl std::io::Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let remaining = &self.payload[self.offset..];
+                let take = remaining.len().min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                self.offset += take;
+                Ok(take)
+            }
+        }
+        impl tokio::io::AsyncRead for InterruptedOnce {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    let err = std::io::Error::from(std::io::ErrorKind::Interrupted);
+                    return std::task::Poll::Ready(Err(err));
+                }
+                let remaining = &self.payload[self.offset..];
+                let take = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..take]);
+                self.offset += take;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let (bridge, _) = create_test_bridge().await;
+        let sync_reader = BufReader::new(InterruptedOnce {
+            interrupted: false,
+            payload: PING,
+            offset: 0,
+        });
+        let mut sync_out = Vec::new();
+        bridge.process_lines(sync_reader, &mut sync_out).await;
+        let sync_reply: ResponseEnvelope = serde_json::from_slice(&sync_out).unwrap();
+        assert_eq!(sync_reply.id, 9);
+        assert!(matches!(sync_reply.response, RuntimeResponse::Pong));
+
+        let async_reader = tokio::io::BufReader::new(InterruptedOnce {
+            interrupted: false,
+            payload: PING,
+            offset: 0,
+        });
+        let mut async_out = Vec::new();
+        bridge
+            .process_lines_async(async_reader, &mut async_out)
+            .await;
+        let async_reply: ResponseEnvelope = serde_json::from_slice(&async_out).unwrap();
+        assert_eq!(async_reply.id, 9);
+        assert!(matches!(async_reply.response, RuntimeResponse::Pong));
     }
 
     #[tokio::test(start_paused = true)]

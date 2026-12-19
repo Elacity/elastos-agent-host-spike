@@ -27,50 +27,69 @@ struct ChildIo {
     writer: std::process::ChildStdin,
 }
 
+fn read_bounded_line_from<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    deadline: Instant,
+    mut before_fill: impl FnMut(&R, Instant) -> Result<(), ProviderError>,
+) -> Result<(), ProviderError> {
+    line.clear();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ChildIo::timed_out());
+        }
+        before_fill(reader, deadline)?;
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let msg = format!("service response read failed: {e}");
+                return Err(ProviderError::Provider(msg));
+            }
+        };
+        if buf.is_empty() {
+            let reason = if line.is_empty() {
+                "service closed stdout"
+            } else {
+                "service response ended before newline"
+            };
+            return Err(ProviderError::Provider(reason.into()));
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(buf.len(), |i| i + 1);
+        if line.len().saturating_add(take) > MAX_CARRIER_SERVICE_LINE_BYTES {
+            return Err(ProviderError::Provider(
+                "service response too large (max 1 MiB)".into(),
+            ));
+        }
+        let need = line.len() + take;
+        if need > line.capacity() {
+            let cap = need.next_power_of_two().min(MAX_CARRIER_SERVICE_LINE_BYTES);
+            line.reserve_exact(cap.saturating_sub(line.len()));
+        }
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(());
+        }
+    }
+}
+
 impl ChildIo {
     fn read_response_line(
         &mut self,
         line: &mut Vec<u8>,
         deadline: Instant,
     ) -> Result<(), ProviderError> {
-        line.clear();
-        loop {
-            if Instant::now() >= deadline {
-                return Err(Self::timed_out());
-            }
+        read_bounded_line_from(&mut self.reader, line, deadline, |reader, deadline| {
             #[cfg(unix)]
-            if self.reader.buffer().is_empty() {
-                self.wait_readable(deadline)?;
+            if reader.buffer().is_empty() {
+                Self::wait_readable(reader.get_ref(), deadline)?;
             }
-            let buf = self.reader.fill_buf().map_err(|e| {
-                ProviderError::Provider(format!("service response read failed: {e}"))
-            })?;
-            if buf.is_empty() {
-                let reason = if line.is_empty() {
-                    "service closed stdout"
-                } else {
-                    "service response ended before newline"
-                };
-                return Err(ProviderError::Provider(reason.into()));
-            }
-            let newline = buf.iter().position(|&b| b == b'\n');
-            let take = newline.map_or(buf.len(), |i| i + 1);
-            if line.len() + take > MAX_CARRIER_SERVICE_LINE_BYTES {
-                return Err(ProviderError::Provider(
-                    "service response too large (max 1 MiB)".into(),
-                ));
-            }
-            let need = line.len() + take;
-            if need > line.capacity() {
-                let cap = need.next_power_of_two().min(MAX_CARRIER_SERVICE_LINE_BYTES);
-                line.reserve_exact(cap.saturating_sub(line.len()));
-            }
-            line.extend_from_slice(&buf[..take]);
-            self.reader.consume(take);
-            if newline.is_some() {
-                return Ok(());
-            }
-        }
+            #[cfg(not(unix))]
+            let _ = (reader, deadline);
+            Ok(())
+        })
     }
 
     fn timed_out() -> ProviderError {
@@ -78,9 +97,12 @@ impl ChildIo {
     }
 
     #[cfg(unix)]
-    fn wait_readable(&self, deadline: Instant) -> Result<(), ProviderError> {
+    fn wait_readable(
+        stdout: &std::process::ChildStdout,
+        deadline: Instant,
+    ) -> Result<(), ProviderError> {
         use std::os::fd::AsRawFd;
-        let fd = self.reader.get_ref().as_raw_fd();
+        let fd = stdout.as_raw_fd();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -631,6 +653,39 @@ exec sleep 21
             "timed out",
         )
         .await;
+    }
+
+    #[test]
+    fn frame_limit_retries_interrupted_fill_buf() {
+        struct InterruptedOnce {
+            interrupted: bool,
+            payload: &'static [u8],
+            offset: usize,
+        }
+        impl std::io::Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let remaining = &self.payload[self.offset..];
+                let take = remaining.len().min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                self.offset += take;
+                Ok(take)
+            }
+        }
+
+        let mut r = std::io::BufReader::new(InterruptedOnce {
+            interrupted: false,
+            payload: b"{\"status\":\"ok\"}\n",
+            offset: 0,
+        });
+        let mut line = Vec::new();
+        let deadline = std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT;
+        let res = super::read_bounded_line_from(&mut r, &mut line, deadline, |_, _| Ok(()));
+        res.unwrap();
+        assert_eq!(line, b"{\"status\":\"ok\"}\n");
     }
 
     #[test]
