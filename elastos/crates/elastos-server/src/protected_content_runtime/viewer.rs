@@ -5,6 +5,55 @@ pub(crate) const ELACITY_PLAYER_CAPSULE_ID: &str = "elacity-player";
 
 pub(crate) const ELACITY_READER_CAPSULE_ID: &str = "elacity-reader";
 
+/// Whether `capsule_id` is the protected-content media viewer.
+pub(crate) fn is_protected_content_media_viewer(capsule_id: &str) -> bool {
+    capsule_id == ELACITY_PLAYER_CAPSULE_ID
+}
+
+/// Whether `capsule_id` is the protected-content object viewer.
+pub(crate) fn is_protected_content_object_viewer(capsule_id: &str) -> bool {
+    capsule_id == ELACITY_READER_CAPSULE_ID
+}
+
+/// Capsule ids that may open, read, or close a protected-content viewer.
+/// The two role checks above name this same pair.
+pub(crate) fn protected_content_viewer_capsule_ids() -> &'static [&'static str] {
+    &[ELACITY_PLAYER_CAPSULE_ID, ELACITY_READER_CAPSULE_ID]
+}
+
+#[cfg(test)]
+mod viewer_role_seams {
+    use super::{
+        is_protected_content_media_viewer, is_protected_content_object_viewer,
+        protected_content_viewer_capsule_ids, CREATOR_CAPSULE_ID, CUSTODY_CAPSULE_ID,
+        ELACITY_PLAYER_CAPSULE_ID, ELACITY_READER_CAPSULE_ID,
+    };
+
+    #[test]
+    fn the_viewer_roles_name_the_same_pair_as_the_allowlist() {
+        assert!(is_protected_content_media_viewer(ELACITY_PLAYER_CAPSULE_ID));
+        assert!(!is_protected_content_media_viewer(
+            ELACITY_READER_CAPSULE_ID
+        ));
+        assert!(is_protected_content_object_viewer(
+            ELACITY_READER_CAPSULE_ID
+        ));
+        assert!(!is_protected_content_object_viewer(
+            ELACITY_PLAYER_CAPSULE_ID
+        ));
+        assert!(!is_protected_content_media_viewer(CREATOR_CAPSULE_ID));
+        assert!(!is_protected_content_object_viewer(CUSTODY_CAPSULE_ID));
+        let ids = protected_content_viewer_capsule_ids();
+        assert_eq!(
+            ids,
+            [ELACITY_PLAYER_CAPSULE_ID, ELACITY_READER_CAPSULE_ID].as_slice()
+        );
+        assert!(ids.iter().all(|id| {
+            is_protected_content_media_viewer(id) || is_protected_content_object_viewer(id)
+        }));
+    }
+}
+
 const CREATOR_CAPSULE_ID: &str = "creator";
 
 const CUSTODY_CAPSULE_ID: &str = "custody";
