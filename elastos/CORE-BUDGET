@@ -323,4 +323,7 @@
 # +92: SEC-AUD-U1 fail-closed CapabilityStore load and atomic epoch persistence
 # (epoch_lock, persist_epoch_file with O_NOFOLLOW/sync, load_state InvalidData).
 # Measured 18236 -> 18328 with python3 scripts/core-size.py, 18 Dec 2026.
-18328
+# +46: SEC-AUD-U1 review. State opens use O_NONBLOCK, a reused epoch.tmp is
+# mode 0600, and the directory is opened before the epoch rename.
+# Measured 18328 -> 18374 with python3 scripts/core-size.py, 18 Dec 2026.
+18374
