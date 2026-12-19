@@ -304,10 +304,14 @@ use gateway_inbox::*;
 use gateway_inspect_actions::*;
 use gateway_marketplace_buy::*;
 pub(crate) use gateway_marketplace_buy::{
-    runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
+    runtime_custody_buy_offer_via_gateway, runtime_market_buy_custody_verdict,
+    RuntimeMarketBuyRefusal,
 };
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
+pub(crate) use gateway_marketplace_listing::{
+    component_bridge_market_buy_custody, MarketItemCustody,
+};
 use gateway_origin::*;
 use gateway_passkey_step_up::*;
 #[cfg(test)]
@@ -498,6 +502,37 @@ pub fn capsule_interface_registry_snapshot(data_dir: &std::path::Path) -> serde_
     serde_json::to_value(gateway_capsule_catalog::capsule_interface_registry_summary(
         data_dir,
     ))
+    .unwrap_or_else(
+        |_| serde_json::json!({ "schema": "elastos.capsules.interfaces/v1", "interfaces": [] }),
+    )
+}
+
+/// Home catalog for a component-bridge caller. Inventory reads run off the
+/// async worker, the same way the Home catalog route reads them.
+pub(crate) async fn component_bridge_capsule_catalog(
+    data_dir: &std::path::Path,
+    registry: Option<&ProviderRegistry>,
+    principal_id: &str,
+) -> serde_json::Value {
+    serde_json::to_value(
+        gateway_capsule_catalog::projected_capsule_catalog(data_dir, registry, principal_id).await,
+    )
+    .unwrap_or_else(
+        |_| serde_json::json!({ "schema": "elastos.capsules.catalog/v1", "capsules": [] }),
+    )
+}
+
+/// Interface registry for a component-bridge caller, including live bindings.
+pub(crate) async fn component_bridge_interface_registry(
+    data_dir: &std::path::Path,
+    registry: Option<&ProviderRegistry>,
+) -> serde_json::Value {
+    serde_json::to_value(
+        gateway_capsule_catalog::capsule_interface_registry_summary_with_bindings(
+            data_dir, registry,
+        )
+        .await,
+    )
     .unwrap_or_else(
         |_| serde_json::json!({ "schema": "elastos.capsules.interfaces/v1", "interfaces": [] }),
     )

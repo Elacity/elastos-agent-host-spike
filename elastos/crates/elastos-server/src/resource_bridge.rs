@@ -2743,11 +2743,25 @@ fn resource_invoke_dispatch(
         }
     }
     let resource = build_capability_resource(&scheme, &operation, &body)?;
+    if matches!(scheme.as_str(), "catalog" | "marketplace") {
+        if uri != resource {
+            return Err(format!("Invalid {scheme} resource URI").into());
+        }
+        if principal_id.is_none_or(|id| id.trim().is_empty()) || data_dir.is_none() {
+            return Err(ResourceInvokeError::new(
+                "principal_context_required",
+                "Open this app from your Home to use catalog and marketplace.",
+            ));
+        }
+    }
     let required_action = provider_operation_action(&scheme, &operation).ok_or_else(|| {
         format!("Unsupported provider operation action mapping: {scheme}/{operation}")
     })?;
     ensure_generic_wallet_capability(&resource, required_action)?;
-    body["op"] = serde_json::Value::String(operation.clone());
+    // Catalog and marketplace keep the gateway request schema (no provider `op`).
+    if !matches!(scheme.as_str(), "catalog" | "marketplace") {
+        body["op"] = serde_json::Value::String(operation.clone());
+    }
 
     Ok(ResourceInvokeDispatch {
         scheme,
@@ -3065,6 +3079,23 @@ async fn dispatch_admitted_effect(
         }
     }
 
+    // Catalog and marketplace are answered here from Home state. They never
+    // enter generic provider dispatch (no catalog or marketplace provider).
+    if matches!(dispatch.scheme.as_str(), "catalog" | "marketplace") {
+        let response = catalog_or_marketplace_response(
+            bridge_ctx,
+            &dispatch.scheme,
+            &dispatch.operation,
+            &dispatch.request,
+        )
+        .await;
+        let outcome = match response.get("type").and_then(|value| value.as_str()) {
+            Some("resource_result") => invoke_outcome(&response["result"]),
+            _ => "denied",
+        };
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
     // A model run is bound to this bridge's caller, never to the body.
     if dispatch.scheme == "model" && dispatch.operation != "offers_list" {
         match crate::api::gateway::bus_model_provider_request(
@@ -3269,6 +3300,83 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
     }
     crate::agents::stored_agent(data_dir, &owner_id, requester_id)?;
     Ok(owner_id)
+}
+
+/// Catalog and marketplace invokes. Every operation requires a launch
+/// principal. Buy reads custody from the item's folder before any payment.
+async fn catalog_or_marketplace_response(
+    bridge_ctx: &BridgeContext,
+    scheme: &str,
+    operation: &str,
+    body: &serde_json::Value,
+) -> serde_json::Value {
+    let Some(data_dir) = bridge_ctx.data_dir.as_deref() else {
+        return resource_error_response(
+            "principal_context_required",
+            "Open this app from your Home to use catalog and marketplace.",
+        );
+    };
+    let Some(principal_id) = bridge_ctx
+        .principal_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return resource_error_response(
+            "principal_context_required",
+            "Open this app from your Home to use catalog and marketplace.",
+        );
+    };
+    let registry = Some(bridge_ctx.provider_registry.as_ref());
+    match (scheme, operation) {
+        ("catalog", "list") => {
+            let data = crate::api::gateway::component_bridge_capsule_catalog(
+                data_dir,
+                registry,
+                principal_id,
+            )
+            .await;
+            serde_json::json!({
+                "type": "resource_result",
+                "result": { "status": "ok", "data": data },
+            })
+        }
+        ("catalog", "interfaces") => {
+            let data =
+                crate::api::gateway::component_bridge_interface_registry(data_dir, registry).await;
+            serde_json::json!({
+                "type": "resource_result",
+                "result": { "status": "ok", "data": data },
+            })
+        }
+        ("marketplace", "buy") => marketplace_buy_bridge_response(bridge_ctx, data_dir, body).await,
+        _ => resource_error_response("unavailable", "This operation is not available yet."),
+    }
+}
+
+/// Buy refuses unresolved custody. Payment stays on the Home buy path.
+async fn marketplace_buy_bridge_response(
+    bridge_ctx: &BridgeContext,
+    data_dir: &Path,
+    body: &serde_json::Value,
+) -> serde_json::Value {
+    let custody = crate::api::gateway::component_bridge_market_buy_custody(
+        data_dir,
+        bridge_ctx.provider_registry.clone(),
+        body,
+    )
+    .await;
+    match crate::api::gateway::runtime_market_buy_custody_verdict(custody) {
+        Ok(()) => resource_error_response("unavailable", "Marketplace buy is not available yet."),
+        Err(error) => {
+            if let Some(refusal) =
+                error.downcast_ref::<crate::api::gateway::RuntimeMarketBuyRefusal>()
+            {
+                resource_error_response(refusal.code(), &refusal.to_string())
+            } else {
+                resource_error_response("unavailable", "Marketplace buy cannot check custody yet.")
+            }
+        }
+    }
 }
 
 /// The Runtime's answer to an agent plan submission: one pending record built
@@ -4944,6 +5052,11 @@ pub async fn handle_remote_request_with_audit_dir(
                 Some(resource_error_response(
                     "principal_context_required",
                     "model runs require the in-runtime Bus bridge, which binds them to a principal",
+                ))
+            } else if matches!(dispatch.scheme.as_str(), "catalog" | "marketplace") {
+                Some(resource_error_response(
+                    "principal_context_required",
+                    "Open this app from your Home to use catalog and marketplace.",
                 ))
             } else {
                 None

@@ -63,8 +63,17 @@ impl RuntimeMarketBuyRefusal {
 
 impl std::fmt::Display for RuntimeMarketBuyRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .write_str(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE)
+        match self {
+            Self::CustodyElsewhere => formatter
+                .write_str(crate::protected_content_runtime::RUNTIME_CUSTODY_ELSEWHERE_MESSAGE),
+            Self::TermsChanged { .. }
+            | Self::OwnOffer
+            | Self::AlreadyOwned
+            | Self::AssetMismatch
+            | Self::AttemptInProgress { .. } => formatter.write_str(
+                crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE,
+            ),
+        }
     }
 }
 

@@ -580,6 +580,43 @@ pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> Mar
     }
 }
 
+/// Custody for a component-bridge buy. The folder named by `asset_uri` is the
+/// document the chain token URI names. Guest `key_envelope` bytes are not read.
+pub(crate) async fn component_bridge_market_buy_custody(
+    data_dir: &std::path::Path,
+    registry: Arc<ProviderRegistry>,
+    body: &serde_json::Value,
+) -> MarketItemCustody {
+    let Some(folder_cid) = body
+        .get("asset_uri")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|uri| uri.strip_prefix("elastos://"))
+        .filter(|folder| !folder.is_empty())
+    else {
+        return MarketItemCustody::Unknown;
+    };
+    let Some(item) = body.get("item").cloned().and_then(|value| {
+        serde_json::from_value::<RuntimeMarketItem>(value)
+            .ok()
+            .filter(|item| item.validate().is_ok())
+    }) else {
+        return MarketItemCustody::Unknown;
+    };
+    let state = GatewayState {
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        carrier_endpoint: None,
+        provider_registry: Some(registry),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        identity_manager: Arc::new(OnceLock::new()),
+        cache_dir: data_dir.to_path_buf(),
+        data_dir: data_dir.to_path_buf(),
+    };
+    runtime_market_buy_item_custody(&state, &item, folder_cid).await
+}
+
 /// Where the keys of an item a buy names are held, read before anything is
 /// asked of the Wallet. The item is already verified from the chain alone
 /// (operative, and the folder its own `tokenURI` names); this reads only

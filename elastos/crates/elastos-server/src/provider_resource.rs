@@ -33,6 +33,8 @@ pub fn build_capability_resource(
 
     match scheme {
         "localhost" => localhost_resource(op, request),
+        "catalog" => simple_elastos_resource("catalog", op, &["list", "interfaces"]),
+        "marketplace" => simple_elastos_resource("marketplace", op, &["buy"]),
         "availability" => simple_elastos_resource("availability", op, &["ensure", "status"]),
         "block-graph" => simple_elastos_resource(
             "block-graph",
@@ -123,6 +125,14 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
 
     match scheme {
         "localhost" | "webspace" => localhost_op_required_action(op),
+        "catalog" => match op {
+            "list" | "interfaces" => Some(Action::Read),
+            _ => None,
+        },
+        "marketplace" => match op {
+            "buy" => Some(Action::Write),
+            _ => None,
+        },
         "launch" => match op {
             "read" => Some(Action::Read),
             "digest" => Some(Action::Read),

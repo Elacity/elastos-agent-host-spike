@@ -320,4 +320,5 @@
 # python3 scripts/core-size.py --report, 15 Dec 2026.
 # #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
 # #2089 keeps CLI folder admission in elastos-server. python3 scripts/core-size.py measured 18236 Runtime code lines (+0).
-18236
+# +2: catalog and marketplace join the one reserved-scheme list. python3 scripts/core-size.py measured 18236 -> 18238.
+18238

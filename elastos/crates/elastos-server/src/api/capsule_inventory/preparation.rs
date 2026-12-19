@@ -3674,10 +3674,49 @@ pub(in crate::api) async fn model_runtime_projection(
     cid: &str,
     operation: Option<&str>,
 ) -> serde_json::Value {
+    project_model_runtime(
+        data_dir,
+        registry,
+        context.principal_id(),
+        context_is_bounded(context),
+        cid,
+        operation,
+    )
+    .await
+}
+
+/// The same projection when the caller has a principal and no launch token.
+/// A stored person is not required: an unknown principal projects nothing.
+pub(in crate::api) async fn model_runtime_projection_for_principal(
+    data_dir: &Path,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+    principal_id: &str,
+    cid: &str,
+    operation: Option<&str>,
+) -> serde_json::Value {
+    project_model_runtime(
+        data_dir,
+        registry,
+        principal_id,
+        bounded_id(principal_id, 160),
+        cid,
+        operation,
+    )
+    .await
+}
+
+async fn project_model_runtime(
+    data_dir: &Path,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+    principal_id: &str,
+    context_bounded: bool,
+    cid: &str,
+    operation: Option<&str>,
+) -> serde_json::Value {
     let unavailable = unavailable_model_runtime_projection;
     let snapshot = || -> anyhow::Result<(serde_json::Value, Option<ExpectedModelOffer>)> {
         ensure!(
-            context_is_bounded(context) && canonical_cid(cid, 0x70),
+            context_bounded && canonical_cid(cid, 0x70),
             "model selection unavailable"
         );
         let select = |state: &PreparationInventory| -> Option<PreparationRecord> {
@@ -3685,7 +3724,7 @@ pub(in crate::api) async fn model_runtime_projection(
                 .records
                 .iter()
                 .filter(|r| {
-                    r.request_binding.principal == context.principal_id()
+                    r.request_binding.principal == principal_id
                         && r.package_cid == cid
                         && operation.is_none_or(|id| r.operation_id == id)
                 })
@@ -3713,7 +3752,7 @@ pub(in crate::api) async fn model_runtime_projection(
         };
         let record = &record;
         let mut projection = unavailable();
-        projection["kept"] = serde_json::json!(state.kept(context.principal_id(), cid));
+        projection["kept"] = serde_json::json!(state.kept(principal_id, cid));
         projection["preparation"] = record.projection();
         if record.state != PreparationState::Admitted {
             return Ok((projection, None));
