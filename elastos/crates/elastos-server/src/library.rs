@@ -977,6 +977,9 @@ fn object_line(
     ) {
         anyhow::bail!("library content operation requires Runtime content coordinator");
     }
+    if matches!(op, Op::Sync { .. }) {
+        anyhow::bail!("library sync is only supported for Spaces objects");
+    }
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
@@ -1184,6 +1187,9 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Va
         | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
             "library content operation requires Runtime content coordinator"
         )),
+        ObjectProviderRequest::Sync { .. } => {
+            Err(anyhow!("library sync is only supported for Spaces objects"))
+        }
         request => context.and_then(|mut context| {
             context.authority.bind(key)?;
             handle_library_request_in_context(data_dir, &context, request)
@@ -1466,6 +1472,9 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
                 route,
             ))
             .await
+        }
+        ObjectProviderRequest::Sync { .. } => {
+            Err(anyhow!("library sync is only supported for Spaces objects"))
         }
         request => match registry.send_raw("object", raw).await {
             Ok(mut reply) => {

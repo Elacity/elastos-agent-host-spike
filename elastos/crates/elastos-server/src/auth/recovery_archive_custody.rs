@@ -44,9 +44,18 @@ fn refuse_unmigrated_or_locked(dir: &Path, path: &Path, enc: &Path) -> Result<()
     }
     if observe_optional_regular_file_identity(enc, PURPOSE)?.is_none() {
         if HomeKeyVault::is_unlocked(dir) {
-            anyhow::bail!("the wrapped recovery archive key is missing");
+            anyhow::bail!(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING);
         }
         return Err(HomeLockedError.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(enc)?.permissions().mode() & 0o7777;
+        ensure!(
+            mode == 0o600,
+            crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS
+        );
     }
     Ok(())
 }

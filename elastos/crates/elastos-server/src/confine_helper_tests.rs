@@ -2267,6 +2267,12 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     .await;
     assert_ne!(missing["status"], "ok", "{missing}");
     assert!(!key.exists(), "the helper created the recovery key");
+    assert!(
+        !data
+            .join("ElastOS/System/Auth/recovery-archive.key")
+            .exists(),
+        "the helper created a plaintext recovery key"
+    );
     std::fs::write(&key, &key_before).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let refused = exchange_ok(

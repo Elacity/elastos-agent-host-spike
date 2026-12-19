@@ -200,6 +200,15 @@ pub(crate) const OBJECT_HELPER_CHECKPOINT_REFUSAL: &str =
 pub(crate) const OBJECT_HELPER_RECOVERY_KEY_REFUSAL: &str =
     "only Runtime can open the recovery archive key";
 
+/// Runtime or the helper looked for the archive key and found none.
+#[cfg(unix)]
+pub(crate) const RECOVERY_ARCHIVE_KEY_MISSING: &str = "the recovery archive key is missing";
+
+/// The archive key exists, but its mode is not owner-only.
+#[cfg(unix)]
+pub(crate) const RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS: &str =
+    "the recovery archive key permissions are unsafe";
+
 fn auth_sign_in_family(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

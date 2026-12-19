@@ -261,6 +261,12 @@ fn recovery_kit_open_refuses_without_creating_plaintext_key() -> Result<()> {
     let error = recovery_kit_from_archive(dir, &archive).unwrap_err();
     assert!(error.is::<HomeLockedError>(), "{error}");
     assert!(
+        !error
+            .to_string()
+            .contains(OBJECT_HELPER_RECOVERY_KEY_REFUSAL),
+        "{error}"
+    );
+    assert!(
         !plain.exists(),
         "opening a recovery kit must not create recovery-archive.key"
     );
