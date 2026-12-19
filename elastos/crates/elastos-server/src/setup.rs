@@ -7275,6 +7275,21 @@ pub(crate) fn installed_release_pins(
     )
 }
 
+#[cfg(unix)]
+pub(crate) fn installed_stage_release_pins(
+    data: &Path,
+) -> anyhow::Result<Option<std::sync::Arc<crate::capsule_record::ReleasePins>>> {
+    let Some(release) = admit_installed_components(data, FirstPartyCarrierContext::Setup)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        release
+            .admission
+            .pins
+            .ok_or(crate::capsule_record::UpdateRequired)?,
+    ))
+}
+
 /// Launch reads the controller's claimed generation while its restart journal
 /// is pending. Acquisition and repair keep the ordinary installed reader above.
 #[cfg(unix)]
@@ -7339,8 +7354,9 @@ fn unsigned_source_home_records_absent(
 }
 
 /// The closure check both legacy registry unpacks use. A recorded release
-/// resolves every requirement, including an explicit CID. A release without
-/// records still refuses an explicit CID whose store slot is missing.
+/// resolves a first-level explicit CID as that member's unpacked archive and
+/// refuses an explicit CID below that level. A release without records still
+/// refuses an explicit CID whose store slot is missing.
 #[cfg(unix)]
 pub(crate) fn verify_acquired_capsule_closure(
     data_dir: &Path,
