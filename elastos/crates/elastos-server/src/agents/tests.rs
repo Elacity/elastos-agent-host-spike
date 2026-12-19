@@ -2292,46 +2292,65 @@ fn admitted_agent_actor_did_matches_and_signs() {
     assert_eq!(signer_did, agent_did);
 }
 
-/// The ordinary principal-root reader uses the agent data key and the
-/// principal-root AAD. That reader must not open `signing-key.json`. A note
-/// in the same root still opens, and the Runtime can still domain-sign.
+/// Plan Unit 1: `signing-key.json` is a standard principal-root envelope, so
+/// the existing protected-object reader opens it with the agent data key.
+/// Library still refuses the same URI, and Runtime can still domain-sign.
+/// On the parent this fails because the ordinary reader cannot open the file.
 #[cfg(feature = "prototype-agents")]
 #[test]
-fn ordinary_principal_root_reader_cannot_open_an_agent_signing_key() {
+fn ordinary_principal_root_reader_opens_an_agent_signing_key() {
     let home = Home::new();
     turn_on(&home);
-    let created = create_one(&home, "request-custody-reader");
+    let created = create_one(&home, "request-ordinary-reader");
     let (root, uri, path) = write_agent_note(&home, &created.agent_id);
     assert_agent_note(&home, &created.agent_id, &root, &uri, &path);
     let key_uri = crate::agent_signing_key::agent_signing_key_uri(&root);
     let key_path =
         elastos_common::localhost::rooted_localhost_fs_path(home.path(), &key_uri).unwrap();
-    match crate::auth::read_principal_root_object(
+    let opened = crate::auth::read_principal_root_object(
         home.path(),
         &created.agent_id,
         &root,
         &key_uri,
         &key_path,
-    ) {
-        Ok(_) => panic!("ordinary reader opened the agent signing key"),
-        Err(err) => assert!(
-            !err.to_string().contains("signing_seed_hex"),
-            "refusal leaked signing key material"
-        ),
-    }
+    )
+    .expect("ordinary reader opens signing-key.json");
+    let bundle: Value = serde_json::from_slice(&opened).unwrap();
+    assert_eq!(
+        bundle["schema"].as_str(),
+        Some(crate::agent_signing_key::AGENT_SIGNING_KEY_BUNDLE_SCHEMA)
+    );
+    assert_eq!(bundle["agent_id"].as_str(), Some(created.agent_id.as_str()));
+    assert_eq!(bundle["agent_did"].as_str(), created.agent_did.as_deref());
+    let library = crate::library::handle_object_provider_raw_request(
+        home.path(),
+        &serde_json::json!({
+            "op": "read",
+            "principal_id": created.agent_id,
+            "uri": key_uri,
+        }),
+    );
+    assert_eq!(library["status"], "error", "{library}");
+    assert!(
+        library["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Library cannot use an agent's signing key"),
+        "{library}"
+    );
     set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
     sign_unit(&home, &created.agent_id).unwrap();
 }
 
-/// Recovery restores the sealed bytes with the rest of the agent root. The
-/// custody opener still opens them with the agent data key; the ordinary
-/// principal-root reader still cannot.
+/// Writing the sealed bytes back, as a restore of the agent root does, leaves
+/// a file the existing protected-object reader opens with the agent data key.
+/// On the parent this fails because that reader cannot open the restored file.
 #[cfg(all(unix, feature = "prototype-agents"))]
 #[test]
-fn restored_signing_key_ciphertext_opens_with_the_custody_opener() {
+fn restored_signing_key_ciphertext_opens_with_the_ordinary_reader() {
     let home = Home::new();
     turn_on(&home);
-    let created = create_one(&home, "request-restore-key");
+    let created = create_one(&home, "request-restore-ordinary");
     set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
     let stored = stored_created(&home, &created.agent_id);
     let key_path = signing_key_file(&home, &created.agent_id);
@@ -2339,26 +2358,23 @@ fn restored_signing_key_ciphertext_opens_with_the_custody_opener() {
     std::fs::remove_file(&key_path).unwrap();
     std::fs::write(&key_path, &sealed).unwrap();
     set_mode(&key_path, 0o600);
-    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
-    let verified =
-        crate::agent_signing_key::verify_agent_signing_key(home.path(), &stored, &data_key)
-            .unwrap();
-    assert_eq!(verified, created.agent_did.clone().unwrap());
     let root = crate::auth::principal_kind_localhost_root(&created.agent_id, PrincipalKind::Agent);
     let key_uri = crate::agent_signing_key::agent_signing_key_uri(&root);
-    match crate::auth::read_principal_root_object(
+    let opened = crate::auth::read_principal_root_object(
         home.path(),
         &created.agent_id,
         &root,
         &key_uri,
         &key_path,
-    ) {
-        Ok(_) => panic!("ordinary reader opened the restored agent signing key"),
-        Err(err) => assert!(
-            !err.to_string().contains("signing_seed_hex"),
-            "refusal leaked signing key material"
-        ),
-    }
+    )
+    .expect("ordinary reader opens restored signing-key.json");
+    let bundle: Value = serde_json::from_slice(&opened).unwrap();
+    assert_eq!(bundle["agent_did"].as_str(), created.agent_did.as_deref());
+    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+    let verified =
+        crate::agent_signing_key::verify_agent_signing_key(home.path(), &stored, &data_key)
+            .unwrap();
+    assert_eq!(verified, created.agent_did.clone().unwrap());
     sign_unit(&home, &created.agent_id).unwrap();
 }
 

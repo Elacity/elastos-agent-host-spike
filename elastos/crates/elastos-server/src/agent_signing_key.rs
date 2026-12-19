@@ -1,7 +1,7 @@
 use crate::agents::{Refused, StoredAgent};
 #[cfg(unix)]
 use crate::auth::{
-    b64_url, b64_url_decode, decrypt_aes256_gcm_bytes_with_aad, encrypt_aes256_gcm_bytes_with_aad,
+    b64_url, decrypt_principal_root_object_envelope_bytes, encrypt_aes256_gcm_bytes_with_aad,
     ensure_no_symlink_components, open_principal_root_object_file, principal_root_object_aad,
     PrincipalRootObjectEnvelopeV1, PrincipalRootObjectExpectation, PRINCIPAL_ROOT_OBJECT_SCHEMA,
 };
@@ -10,13 +10,9 @@ use elastos_common::localhost::rooted_localhost_fs_path;
 #[cfg(unix)]
 use elastos_runtime::auth::DEFAULT_PRINCIPAL_ROOT_CIPHER;
 #[cfg(unix)]
-use hkdf::Hkdf;
-#[cfg(unix)]
 use rand::RngCore;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use sha2::Sha256;
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,13 +31,6 @@ const BUNDLE_TOO_LARGE: &str = "agent signing key bundle is too large";
 const BUNDLE_MISMATCH: &str = "agent signing key bundle does not match this agent";
 #[cfg(unix)]
 const MISSING_BUNDLE: &str = "agent signing key bundle is missing or unreadable";
-/// Domain that separates this file from every ordinary principal-root object.
-/// The custody key and its AAD are both derived from the agent data key under
-/// this domain, so `read_principal_root_object` cannot open the file.
-/// Recovery restores the ciphertext with the rest of the agent root. Opening
-/// it still needs that agent data key, through this custody opener.
-#[cfg(unix)]
-const SIGNING_KEY_CUSTODY_DOMAIN: &str = "elastos.agent.signing-key.custody/v1";
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,60 +53,12 @@ pub(crate) fn agent_signing_key_uri(localhost_root: &str) -> String {
     format!("{localhost_root}/.AppData/ElastOS/Agent/signing-key.json")
 }
 
-/// HKDF-SHA256 over the agent data key. `purpose` is `key` or `aad`, so the
-/// AES key and the extra AAD label cannot be swapped or reused as the data key.
-#[cfg(unix)]
-fn signing_key_custody_bytes(
-    agent_data_key: &[u8; 32],
-    purpose: &str,
-    agent_id: &str,
-    data_key_id: &str,
-    object_uri: &str,
-) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-    let mut info = Vec::new();
-    for part in [
-        SIGNING_KEY_CUSTODY_DOMAIN,
-        purpose,
-        agent_id,
-        data_key_id,
-        object_uri,
-    ] {
-        info.extend_from_slice(&(part.len() as u64).to_be_bytes());
-        info.extend_from_slice(part.as_bytes());
-    }
-    let mut out = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, agent_data_key)
-        .expand(&info, out.as_mut_slice())
-        .map_err(|_| anyhow::anyhow!("agent signing key custody derivation failed"))?;
-    Ok(out)
-}
-
-/// AAD for one signing-key envelope. It starts with the custody domain and a
-/// label derived from the agent data key, then the ordinary principal-root
-/// binding. The ordinary reader authenticates only that binding, with the
-/// data key itself, so it cannot open this ciphertext.
-#[cfg(unix)]
-fn signing_key_custody_aad(
-    agent_data_key: &[u8; 32],
-    envelope: &PrincipalRootObjectEnvelopeV1,
-) -> anyhow::Result<Vec<u8>> {
-    let label = signing_key_custody_bytes(
-        agent_data_key,
-        "aad",
-        &envelope.principal_id,
-        &envelope.data_key_id,
-        &envelope.object_uri,
-    )?;
-    let mut aad = Vec::new();
-    aad.extend_from_slice(SIGNING_KEY_CUSTODY_DOMAIN.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(label.as_slice());
-    aad.extend_from_slice(principal_root_object_aad(envelope).as_bytes());
-    Ok(aad)
-}
-
-/// Seals the bundle as a principal-root envelope under the custody key.
-/// The schema stays `elastos.principal-root.object/v1`. The key and AAD do not.
+/// Seals the bundle as a standard principal-root envelope under the agent
+/// data key, with the same AAD as every other protected object. Recovery
+/// restores the ciphertext with the rest of the agent root, and the existing
+/// protected-object reader opens it.
+/// Test `ordinary_principal_root_reader_opens_an_agent_signing_key` fails if
+/// this envelope stops opening through that reader.
 #[cfg(unix)]
 pub(crate) fn seal_agent_signing_key_bundle(
     agent_id: &str,
@@ -139,49 +80,24 @@ pub(crate) fn seal_agent_signing_key_bundle(
         nonce: b64_url(&nonce),
         ciphertext: String::new(),
     };
-    let aad = signing_key_custody_aad(agent_data_key, &envelope)?;
-    let custody_key =
-        signing_key_custody_bytes(agent_data_key, "key", agent_id, data_key_id, object_uri)?;
-    envelope.ciphertext =
-        encrypt_aes256_gcm_bytes_with_aad(custody_key.as_slice(), &nonce, plaintext, &aad)?;
+    envelope.ciphertext = encrypt_aes256_gcm_bytes_with_aad(
+        agent_data_key,
+        &nonce,
+        plaintext,
+        principal_root_object_aad(&envelope).as_bytes(),
+    )?;
     nonce.zeroize();
     serde_json::to_vec_pretty(&envelope).map_err(Into::into)
 }
 
-/// Opens a signing-key envelope with the custody key and custody AAD.
+/// Opens a signing-key envelope through the existing protected-object reader.
 #[cfg(unix)]
 pub(crate) fn open_agent_signing_key_plaintext(
     agent_data_key: &[u8; 32],
     expected: &PrincipalRootObjectExpectation<'_>,
     encrypted: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(encrypted)?;
-    let data_key_id = expected
-        .data_key_id
-        .ok_or_else(|| anyhow::anyhow!("principal-root object has no key to open it"))?;
-    if envelope.schema != PRINCIPAL_ROOT_OBJECT_SCHEMA
-        || envelope.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER
-        || envelope.principal_id != expected.principal_id
-        || envelope.localhost_root != expected.localhost_root
-        || envelope.data_key_id != data_key_id
-        || envelope.object_uri != expected.object_uri
-    {
-        anyhow::bail!("principal-root object binding mismatch");
-    }
-    let nonce = b64_url_decode(&envelope.nonce)?;
-    if nonce.len() != 12 {
-        anyhow::bail!("principal-root object nonce must be 12 bytes");
-    }
-    let ciphertext = b64_url_decode(&envelope.ciphertext)?;
-    let aad = signing_key_custody_aad(agent_data_key, &envelope)?;
-    let custody_key = signing_key_custody_bytes(
-        agent_data_key,
-        "key",
-        expected.principal_id,
-        data_key_id,
-        expected.object_uri,
-    )?;
-    decrypt_aes256_gcm_bytes_with_aad(custody_key.as_slice(), &nonce, &ciphertext, &aad)
+    decrypt_principal_root_object_envelope_bytes(agent_data_key, expected, encrypted)
 }
 
 fn agent_signing_key_path(data_dir: &Path, localhost_root: &str) -> anyhow::Result<PathBuf> {
@@ -445,10 +361,9 @@ pub(crate) fn verify_agent_signing_key(
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
 /// Admission verifies the sealed bundle through `verify_agent_signing_key`.
-/// The agent launch route then calls this signer to prove the verified key
-/// can domain-sign. `stored_agent` refuses a Home with agents off, an
-/// inactive agent, a retired agent, and an owner who is not an admin, before
-/// the key is opened. Guests never receive the key.
+/// Signing is a separate helper. `stored_agent` refuses a Home with agents
+/// off, an inactive agent, a retired agent, and an owner who is not an
+/// admin, before the key is opened. Guests never receive the key.
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,
     owner_id: &str,
@@ -472,3 +387,9 @@ pub(crate) fn sign_agent_envelope(
         crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
     }
 }
+
+// Later Runtime signing calls this helper. Admission verifies the key and
+// does not sign. The reference keeps the production library from dropping
+// the signer before those callers land.
+type SignAgentEnvelope = fn(&Path, &str, &str, &str, &[u8]) -> anyhow::Result<Vec<u8>>;
+const _: SignAgentEnvelope = sign_agent_envelope;

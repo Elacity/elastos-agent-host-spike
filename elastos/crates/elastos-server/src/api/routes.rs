@@ -798,51 +798,13 @@ fn admit_agent_launch(
         StatusCode::BAD_REQUEST,
         "an agent launch needs this Home's data directory".to_string(),
     ))?;
-    #[cfg(test)]
-    LAST_ADMIT_LAUNCH_SIGNATURE.with(|slot| slot.borrow_mut().clear());
     let sign_in_store = super::gateway::home_launch_auth_data_dir(data_dir);
-    let admission = crate::agent_admission::admit_launch(
-        data_dir,
-        &sign_in_store,
-        launcher,
-        Some(agent_id),
-        walked,
-    )
-    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
-    .ok_or((
-        StatusCode::BAD_REQUEST,
-        "an agent launch needs a stored agent".to_string(),
-    ))?;
-    // Admission verified the sealed key. The launch route then proves that
-    // key can domain-sign. Guests never see this signature.
-    // Test `admit_agent_launch_domain_signs_the_verified_key` fails if this
-    // call is removed.
-    if let Some(launcher) = launcher {
-        let signature = crate::agent_signing_key::sign_agent_envelope(
-            data_dir,
-            launcher,
-            agent_id,
-            "elastos.agent.signing-key.admit/v1",
-            admission.actor_did().as_bytes(),
-        )
-        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-        #[cfg(test)]
-        LAST_ADMIT_LAUNCH_SIGNATURE.with(|slot| *slot.borrow_mut() = signature);
-        #[cfg(not(test))]
-        let _ = signature;
-    }
-    Ok(admission)
-}
-
-#[cfg(test)]
-thread_local! {
-    static LAST_ADMIT_LAUNCH_SIGNATURE: std::cell::RefCell<Vec<u8>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-fn last_admit_launch_signature() -> Vec<u8> {
-    LAST_ADMIT_LAUNCH_SIGNATURE.with(|slot| slot.borrow().clone())
+    crate::agent_admission::admit_launch(data_dir, &sign_in_store, launcher, Some(agent_id), walked)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "an agent launch needs a stored agent".to_string(),
+        ))
 }
 
 fn reject_raw_launch_principal_id(principal_id: Option<&str>) -> Result<(), (StatusCode, String)> {
@@ -8750,11 +8712,11 @@ pub(crate) mod tests {
         assert_eq!(error.1, "an agent launch needs this Home's data directory");
     }
 
-    /// After admission verifies the sealed key, the launch route domain-signs
-    /// with it. Deleting that signer call leaves the recorded signature empty.
+    /// Admission verifies the sealed key. Launch does not open the key again.
+    /// A missing bundle still refuses the launch.
     #[cfg(unix)]
     #[tokio::test]
-    async fn admit_agent_launch_domain_signs_the_verified_key() {
+    async fn admit_agent_launch_refuses_a_missing_signing_key() {
         if crate::agents::require_build().is_err() {
             return;
         }
@@ -8769,23 +8731,10 @@ pub(crate) mod tests {
             &agent,
         )
         .expect("the stored agent is admitted");
-        let signature = super::last_admit_launch_signature();
         assert!(
-            !signature.is_empty(),
-            "the launch route must domain-sign the verified key"
+            admission.actor_did().starts_with("did:key:z6Mk"),
+            "admission binds the verified agent DID"
         );
-        let policy = crate::signature_envelope::SignaturePolicy {
-            required: &["ed25519"],
-            optional: &[],
-        };
-        let (payload, signer_did) = crate::signature_envelope::verify_envelope(
-            &signature,
-            "elastos.agent.signing-key.admit/v1",
-            &policy,
-        )
-        .expect("the launch signature verifies");
-        assert_eq!(payload, admission.actor_did().as_bytes());
-        assert_eq!(signer_did, admission.actor_did());
 
         let root =
             crate::auth::principal_kind_localhost_root(&agent, crate::auth::PrincipalKind::Agent);
@@ -8808,10 +8757,6 @@ pub(crate) mod tests {
             error.1.contains("signing key"),
             "missing key must refuse launch: {}",
             error.1
-        );
-        assert!(
-            super::last_admit_launch_signature().is_empty(),
-            "a refused launch must not keep a signature"
         );
     }
 
@@ -10228,11 +10173,6 @@ pub(crate) mod tests {
             agent,
         )
         .expect("the stored agent is admitted");
-        let signature = super::last_admit_launch_signature();
-        assert!(
-            !signature.is_empty(),
-            "the launch route must domain-sign the verified key"
-        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let now = std::time::SystemTime::now()
