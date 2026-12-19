@@ -158,7 +158,8 @@ impl std::fmt::Display for HomeVaultPoisonedError {
 }
 
 pub struct HomeKeyVault {
-    pub(crate) _kek: Key,
+    pub(crate) kek: Key,
+    pub(crate) did: String,
     pub(crate) archive: Key,
 }
 static LOCKS: HomeMutexes = OnceLock::new();
@@ -248,10 +249,26 @@ impl HomeKeyVault {
             .contains_key(&home_key(dir))
     }
 
+    #[cfg(test)]
     pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
         let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
         let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
         Ok(vault.archive.clone())
+    }
+
+    /// Return the open archive key only while the envelope at `enc` still wraps it.
+    pub(crate) fn wrapped_archive_key(dir: &Path, enc: &Path) -> Result<Key> {
+        let (kek, did, archive) = {
+            let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+            let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+            (vault.kek.clone(), vault.did.clone(), vault.archive.clone())
+        };
+        let wrapped = WrappedHomeKeyEnvelopeV1::read(enc, "recovery-archive")?.open(&did, &kek)?;
+        ensure!(
+            bool::from(subtle::ConstantTimeEq::ct_eq(&wrapped[..], &archive[..])),
+            "the wrapped recovery archive key does not match the open Home key"
+        );
+        Ok(archive)
     }
 }
 

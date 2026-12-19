@@ -66,9 +66,7 @@ fn open_unlocked_archive_key(dir: &Path) -> Result<Key> {
     let enc = path.with_extension("key.enc");
     let _guard = lock_directory(dir, &path)?;
     refuse_unmigrated_or_locked(dir, &path, &enc)?;
-    let key = HomeKeyVault::archive_key(dir)?;
-    Envelope::read(&enc, PURPOSE)?.validate_structure()?;
-    Ok(key)
+    HomeKeyVault::wrapped_archive_key(dir, &enc)
 }
 
 pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
@@ -114,7 +112,7 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
         remove_verified_archive_key(&path, &archive)?;
     }
-    Ok((HomeKeyVault { _kek: kek, archive }, guard))
+    Ok((HomeKeyVault { kek, did, archive }, guard))
 }
 
 #[cfg(test)]
@@ -212,6 +210,7 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     let enc = plain.with_extension("key.enc");
     let original = plant_legacy_key(dir)?;
     assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    assert!(load_existing_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
     let mut held = File::open(&plain)?;
     let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     let phrase = "twelve chars";
@@ -243,6 +242,7 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     assert!(retained == Key::default());
     open_new_secret_file(&plain)?.write_all(&[1; 32])?;
     assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    assert!(load_existing_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
     HomeKeyVault::lock(dir);
     let error = load_or_create_recovery_archive_key(dir).err().unwrap();
     assert!(error.is::<HomeLockedError>());
@@ -258,6 +258,18 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     padded.resize(8193, b' ');
     write_secret_bytes_atomic(&enc, &padded)?;
     assert!(unlock(phrase).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_only_home_refuses_existing_archive_key_load() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    plant_legacy_key(dir)?;
+    assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    assert!(load_existing_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
     Ok(())
 }
 

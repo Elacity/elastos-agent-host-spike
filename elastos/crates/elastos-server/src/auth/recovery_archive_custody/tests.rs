@@ -278,6 +278,35 @@ fn recovery_kit_open_refuses_without_creating_plaintext_key() -> Result<()> {
 
 #[cfg(feature = "passphrase-unlock")]
 #[test]
+fn replaced_envelope_refuses_the_cached_archive_key() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    unlock_home(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let saved = fs::read(&enc)?;
+    let salt = Envelope::read(&enc, PURPOSE)?.salt;
+    let kek = Zeroizing::new(PHRASE.to_owned()).derive_passphrase_kek(&salt)?;
+    let other = Envelope::wrap((PURPOSE, &did), salt, &kek, &Key::new([3; 32]))?;
+    write_secret_json_atomic(&enc, &other)?;
+    let created = load_or_create_recovery_archive_key(dir).unwrap_err();
+    let existing = load_existing_recovery_archive_key(dir).unwrap_err();
+    assert_eq!(
+        created.to_string(),
+        "the wrapped recovery archive key does not match the open Home key"
+    );
+    assert_eq!(existing.to_string(), created.to_string());
+    fs::write(&enc, &saved)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    assert!(load_existing_recovery_archive_key(dir)? == original);
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
 fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
     let source = tempfile::tempdir()?;
     let mut protection = store_test_principal_root_protection(source.path(), "person:local:owner");

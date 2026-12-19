@@ -223,7 +223,10 @@ pub(crate) fn home_security_command(
             ));
         }
     }
-    Ok(HomeKeyVault::is_unlocked(&dir))
+    // A reappeared plaintext key locks Home exactly as protected reads do.
+    let state = crate::auth::reads::archive_key_state(&dir)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(HomeKeyVault::is_unlocked(&dir) && !state.locked)
 }
 
 async fn peer_get_ticket(
@@ -521,6 +524,29 @@ mod tests {
         assert!(plain.with_extension("key.enc").is_file());
         assert!(!plain.exists());
         crate::auth::load_or_create_recovery_archive_key(dir).unwrap();
+        crate::HomeKeyVault::lock(dir);
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn restored_plaintext_makes_status_report_locked() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let run = |action: &str, phrase: &str| {
+            let phrase = zeroize::Zeroizing::new(phrase.to_owned());
+            home_security_command(dir.to_owned(), action.into(), phrase).unwrap()
+        };
+        assert!(run("wrap-keys", "twelve chars"));
+        assert!(run("status", ""));
+        let plain = dir.join("ElastOS/System/Auth/recovery-archive.key");
+        crate::auth_state_files::open_new_secret_file(&plain)
+            .unwrap()
+            .write_all(&[9; 32])
+            .unwrap();
+        assert!(!run("status", ""));
+        assert!(crate::HomeKeyVault::is_unlocked(dir));
         crate::HomeKeyVault::lock(dir);
     }
 
