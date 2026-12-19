@@ -480,6 +480,7 @@ pub(super) mod imp {
                 Err(EnclaveError::KeyEntropyInvalid)
             );
             clear_records();
+            PRE_ZERO.with(|cell| cell.set(None));
             let zero = EnclaveKey::generate_with_locker(os_mlock, |buf| {
                 buf.fill(0);
                 Ok(())
@@ -488,6 +489,32 @@ pub(super) mod imp {
             assert_eq!(zero, EnclaveError::KeyEntropyInvalid);
             assert!(zero.to_string().contains("generated key was zero"));
             assert!(recorded_release(), "zero key left its mapping behind");
+            let page = LAST_MAP.with(|cell| cell.get()).expect("mmap recorded").1;
+            assert_eq!(PRE_ZERO.with(|cell| cell.take()), Some((page, true)));
+        }
+        #[test]
+        fn entropy_failure_unmaps_the_locked_page() {
+            let _g = lock();
+            clear_records();
+            PRE_ZERO.with(|cell| cell.set(None));
+            let err = EnclaveKey::generate_with_locker(os_mlock, |buf| {
+                buf.fill(0xA5);
+                Err(EnclaveError::OsCallFailed(
+                    "getrandom",
+                    "injected entropy failure".to_string(),
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(
+                err,
+                EnclaveError::OsCallFailed("getrandom", "injected entropy failure".to_string())
+            );
+            assert!(
+                recorded_release(),
+                "entropy failure left its mapping behind"
+            );
+            let page = LAST_MAP.with(|cell| cell.get()).expect("mmap recorded").1;
+            assert_eq!(PRE_ZERO.with(|cell| cell.take()), Some((page, true)));
         }
         fn poison_page(key: &EnclaveKey) {
             // SAFETY: both offsets lie in the live mapping. The stores make a
@@ -529,6 +556,10 @@ pub(super) mod imp {
                 "entropy destination starts outside the locked page"
             );
             assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
+            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointer and is thread-safe.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            assert_eq!(len, page, "one key locks one page");
+            assert_eq!(key.locked_bytes(), page);
             for (offset, addr) in entropy.iter().enumerate() {
                 assert!(
                     *addr >= mapped && *addr < mapped + len,
