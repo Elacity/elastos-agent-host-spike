@@ -4,7 +4,7 @@
 # workspace and release lists.
 [workspace]
 resolver = "2"
-members = ["host-test", "guests/archive"]
+members = ["host-test", "guests/archive", "guests/archive-parser"]
 
 [workspace.package]
 edition = "2021"

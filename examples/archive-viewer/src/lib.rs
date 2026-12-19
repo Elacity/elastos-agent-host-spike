@@ -25,12 +25,15 @@
 //! the URI and text checks and the WIT glue are the capsule kit's guest crate
 //! (`examples/capsule-kit/guest`).
 
+mod codec;
 mod listing;
 #[cfg(feature = "preview")]
 mod preview;
 #[cfg(feature = "preview")]
 mod request;
+#[cfg(feature = "parser")]
 mod tar;
+#[cfg(feature = "parser")]
 mod zip;
 
 #[cfg(all(test, feature = "preview"))]
@@ -42,9 +45,13 @@ use capsule_kit_guest::{bus, grant, read_bounded};
 
 pub use capsule_kit_guest::uri::check_object_uri;
 pub use capsule_kit_guest::{Bus, BusFailure, CallError, InvokeReply, Refusal};
+#[cfg(feature = "parser")]
+pub use codec::encode_listing;
+pub use codec::{decode_listing, BAD_CODEC, MAX_CODEC_BYTES};
 pub use listing::{Entry, Kind, Listing, Reason, Refused, Status};
 #[cfg(feature = "preview")]
 pub use request::{Request, REQUEST_SCHEMA};
+#[cfg(feature = "parser")]
 pub use zip::check_local_header;
 
 /// The request object: one archive to open, and the entries to show.
@@ -112,6 +119,7 @@ pub struct Skipped {
 
 /// The two formats this viewer lists. `detect` picks one once from content;
 /// the matching listing then reads the same object through the same budget.
+#[cfg(feature = "parser")]
 pub(crate) enum Format {
     Zip,
     Tar,
@@ -120,6 +128,7 @@ pub(crate) enum Format {
 /// The object's format, from its first block: a ustar header names tar; a
 /// ZIP end record that ends at the object's last byte names ZIP. Anything
 /// else is refused with its own reason before a listing runs.
+#[cfg(feature = "parser")]
 fn detect(reader: &mut zip::Reader<'_>) -> Result<Format, zip::ParseError> {
     // A ZIP's local-header signature is at offset 0; a ustar magic is later
     // in the first block. Read no more than each probe needs, so a listing
@@ -144,6 +153,7 @@ fn detect(reader: &mut zip::Reader<'_>) -> Result<Format, zip::ParseError> {
 
 /// Detects ZIP or ustar tar and lists its entries through the counted
 /// offset/length read window.
+#[cfg(feature = "parser")]
 fn list_with_format(
     bus: &mut dyn Bus,
     uri: &str,
@@ -176,6 +186,7 @@ fn list_with_format(
 
 /// Detects ZIP or ustar tar and lists its entries through the counted
 /// offset/length read window, within [`MAX_READ_BYTES`].
+#[cfg(feature = "parser")]
 pub fn list_archive(bus: &mut dyn Bus, uri: &str, archive_grant: &str) -> Result<Listing, Refusal> {
     let mut left = MAX_READ_BYTES;
     let (_, listing) = list_with_format(bus, uri, archive_grant, &mut left)?;

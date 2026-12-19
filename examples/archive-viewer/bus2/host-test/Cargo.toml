@@ -8,6 +8,7 @@ publish.workspace = true
 # Tests only: the archive guest in the Bus v2 proof's stub host. Not the Runtime.
 
 [dev-dependencies]
+archive-parser = { path = "../guests/archive-parser" }
 bus2-host = { path = "../../../bus2-proof/host" }
 # For the proof's own test helpers (bus2-proof/host/tests/common), used as they
 # are: they also hold its credential helpers.

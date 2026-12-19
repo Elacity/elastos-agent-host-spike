@@ -5,10 +5,10 @@
 //! - refuses control characters, `.AppData/` URIs, and malformed object URIs
 //!   before asking for a grant;
 //! - requests a read grant on exactly that URI and streams the archive through
-//!   `providers.invoke` under `MAX_ARCHIVE_READ_BYTES`, refusing more even if
-//!   more arrives and using no byte until the trailing future says `ok`;
-//! - feeds the granted bytes through a bounded offset/length read-window
-//!   adapter into the shared `archive-viewer` ZIP/ustar core (no parser copy);
+//!   `providers.invoke` under `MAX_ARCHIVE_READ_BYTES`, dropping every byte
+//!   and using the handoff only after the trailing future says `ok`;
+//! - requests an execute grant on `elastos://archive-parser/<capsule>` with
+//!   that handoff and no body, then renders the codec the parser returns;
 //! - renders the listing as typed Bus v2 UI blocks (`Heading`, `Paragraph`,
 //!   `List`; no HTML), cut to `elastos-frame-rules` bounds.
 //!
@@ -23,13 +23,12 @@ wit_bindgen::generate!({
 });
 
 use archive_viewer::{
-    check_object_uri, list_archive, Bus, BusFailure, Entry, InvokeReply, Listing, Refusal, Status,
-    USERS_PREFIX,
+    check_object_uri, decode_listing, Entry, Listing, Status, MAX_CODEC_BYTES, USERS_PREFIX,
 };
 use capsule_kit_guest::v2::{self, read_bounded_with_failure, resident, ReadFailure};
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Item, Span as UiSpan};
-use elastos::bus::{capabilities, providers, ui};
+use elastos::bus::{capabilities, identity, providers, ui};
 use wit_bindgen::{StreamReader, StreamResult};
 
 pub use elastos_frame_rules::{
@@ -45,6 +44,8 @@ const READ_BUFFER: usize = 16 * 1024;
 const PLAIN_NOT_SHOWN: &str = "Not shown: the name has a control character";
 /// A present the host refused for a reason that is not a limit.
 const NOT_DISPLAYED: &str = "Not shown: this archive could not be displayed";
+/// Execute failed for a reason other than `Denied`. The host's text stays out.
+const PARSER_NOT_SHOWN: &str = "Not shown: archive-parser did not return a listing";
 /// Single truncation notice appended when a listing exceeds host frame bounds.
 const TRUNCATION_NOTICE: &str = "… more content is not shown";
 /// Case-insensitive `.AppData` segment under `localhost://Users/self/`.
@@ -94,35 +95,50 @@ fn reason(error: &BusError) -> String {
     }
 }
 
-fn refusal_to_bus_error(refusal: Refusal) -> BusError {
-    match refusal.to_bus_failure(&archive_viewer::APP) {
-        BusFailure::Denied(why) => BusError::Denied(why),
-        BusFailure::NotFound(why) => BusError::NotFound(why),
-        BusFailure::Invalid(why) => BusError::Invalid(why),
-        BusFailure::Unavailable(why) => BusError::Unavailable(why),
-        BusFailure::Timeout(why) => BusError::Timeout(why),
-        BusFailure::Internal(why) => BusError::Internal(why),
+/// The 32 lowercase hex digits in `ok;handoff=` or `ok;revision=...;handoff=`.
+fn handoff_from_status(status: &str) -> Option<String> {
+    let rest = status.strip_prefix("ok;")?;
+    let id = if let Some(id) = rest.strip_prefix("handoff=") {
+        if id.contains(';') {
+            return None;
+        }
+        id
+    } else {
+        let (revision, id) = rest.split_once(";handoff=")?;
+        let revision = revision.strip_prefix("revision=")?;
+        if revision.is_empty() || id.contains(';') {
+            return None;
+        }
+        id
+    };
+    if id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(id.to_string())
+    } else {
+        None
     }
 }
 
-/// Reads the archive by grant under `MAX_ARCHIVE_READ_BYTES`. An authority
-/// denial returns `Err(BusError::Denied)` to stop the run; other read errors
-/// return `Ok(Err(reason))` so the frame explains why and the guest continues.
-async fn read_archive(uri: &str) -> Result<Result<(String, Vec<u8>), String>, BusError> {
+/// Reads the archive by grant under `MAX_ARCHIVE_READ_BYTES`. The bytes are
+/// counted and dropped. An authority denial returns `Err(BusError::Denied)`
+/// to stop the run; other read errors return `Ok(Err(reason))`.
+async fn read_archive(uri: &str) -> Result<Result<String, String>, BusError> {
     let grant = capabilities::request(
         uri.to_string(),
         vec!["read".to_string()],
         "list this archive".to_string(),
     )
     .await?;
-    let grant_id = grant.id.clone();
     let request = InvokeRequest {
         resource: uri.to_string(),
         operation: "read".to_string(),
         grant: Some(grant.id),
         params: format!(r#"{{"max_bytes":{MAX_ARCHIVE_READ_BYTES}}}"#).into_bytes(),
     };
-    let (_status, stream, trailer) = match providers::invoke(request, None).await {
+    let (opened, stream, trailer) = match providers::invoke(request, None).await {
         Ok(read) => read,
         Err(BusError::Denied(why)) => return Err(BusError::Denied(why)),
         Err(other) => return Ok(Err(reason(&other))),
@@ -135,7 +151,10 @@ async fn read_archive(uri: &str) -> Result<Result<(String, Vec<u8>), String>, Bu
     )
     .await
     {
-        Ok(bytes) => Ok(Ok((grant_id, bytes))),
+        Ok(_) => match handoff_from_status(&opened.status) {
+            Some(id) => Ok(Ok(id)),
+            None => Ok(Err("the read did not name a handoff".to_string())),
+        },
         Err(ReadFailure::OverLimit) => Ok(Err(format!(
             "sent more than the {MAX_ARCHIVE_READ_BYTES} bytes asked for; none are used"
         ))),
@@ -145,93 +164,54 @@ async fn read_archive(uri: &str) -> Result<Result<(String, Vec<u8>), String>, Bu
     }
 }
 
-/// Offset/length read-window adapter over the granted, trailer-verified archive
-/// bytes so the shared `archive-viewer` ZIP and ustar parsers run unmodified.
-struct WindowBus<'a> {
-    uri: &'a str,
-    grant: &'a str,
-    bytes: &'a [u8],
+fn parser_not_shown() -> Vec<UiBlock> {
+    vec![paragraph(PARSER_NOT_SHOWN)]
 }
 
-impl<'a> WindowBus<'a> {
-    fn new(uri: &'a str, grant: &'a str, bytes: &'a [u8]) -> Self {
-        Self { uri, grant, bytes }
+/// Asks archive-parser to list the handoff. `Denied` ends the run. Any other
+/// failure is a frame that names archive-parser and lists nothing.
+async fn parser_listing(
+    uri: &str,
+    handoff: &str,
+) -> Result<Result<Listing, Vec<UiBlock>>, BusError> {
+    let resource = format!("elastos://archive-parser/{}", identity::context().capsule);
+    let grant = match capabilities::request(
+        resource.clone(),
+        vec!["execute".to_string()],
+        "list this archive".to_string(),
+    )
+    .await
+    {
+        Ok(grant) => grant,
+        Err(BusError::Denied(why)) => return Err(BusError::Denied(why)),
+        Err(_) => return Ok(Err(parser_not_shown())),
+    };
+    let params = serde_json::json!({"handoff": handoff, "uri": uri}).to_string();
+    if params.is_empty() || params.len() > 256 {
+        return Ok(Err(parser_not_shown()));
     }
-}
-
-fn encode_read_reply(slice: &[u8]) -> InvokeReply {
-    let mut body = String::with_capacity(slice.len() * 4 + 32);
-    body.push_str(r#"{"status":"ok","data":{"content":["#);
-    for (index, byte) in slice.iter().enumerate() {
-        if index > 0 {
-            body.push(',');
-        }
-        if *byte >= 100 {
-            body.push(char::from(b'0' + byte / 100));
-        }
-        if *byte >= 10 {
-            body.push(char::from(b'0' + byte / 10 % 10));
-        }
-        body.push(char::from(b'0' + byte % 10));
-    }
-    body.push_str("]}}");
-    InvokeReply {
-        status: "ok".to_string(),
-        body: body.into_bytes(),
-    }
-}
-
-impl Bus for WindowBus<'_> {
-    fn request(
-        &mut self,
-        resource: &str,
-        _action: &str,
-        _reason: &str,
-    ) -> Result<String, BusFailure> {
-        Err(BusFailure::Denied(format!(
-            "unexpected capability request for {resource}"
-        )))
-    }
-
-    fn invoke(
-        &mut self,
-        resource: &str,
-        operation: &str,
-        body: &[u8],
-        grant: &str,
-    ) -> Result<InvokeReply, BusFailure> {
-        if resource != self.uri || grant != self.grant {
-            return Err(BusFailure::Denied(format!(
-                "grant does not cover the requested resource {resource}"
-            )));
-        }
-        if operation != "read" {
-            return Err(BusFailure::Invalid(format!(
-                "unsupported archive operation {operation}"
-            )));
-        }
-        let params: serde_json::Value = serde_json::from_slice(body)
-            .map_err(|err| BusFailure::Invalid(format!("window params are not JSON: {err}")))?;
-        if params.get("path").and_then(serde_json::Value::as_str) != Some(self.uri) {
-            return Err(BusFailure::Invalid("archive URI mismatch".into()));
-        }
-        let offset = params
-            .get("offset")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| BusFailure::Invalid("window read missing offset".into()))?;
-        let length = params
-            .get("length")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| BusFailure::Invalid("window read missing length".into()))?;
-        let start = usize::try_from(offset).unwrap_or(self.bytes.len());
-        let len = usize::try_from(length).unwrap_or(usize::MAX);
-        let slice = if start >= self.bytes.len() {
-            &[]
-        } else {
-            let end = start.saturating_add(len).min(self.bytes.len());
-            &self.bytes[start..end]
-        };
-        Ok(encode_read_reply(slice))
+    let request = InvokeRequest {
+        resource,
+        operation: "execute".to_string(),
+        grant: Some(grant.id),
+        params: params.into_bytes(),
+    };
+    let (_opened, stream, trailer) = match providers::invoke(request, None).await {
+        Ok(read) => read,
+        Err(BusError::Denied(why)) => return Err(BusError::Denied(why)),
+        Err(_) => return Ok(Err(parser_not_shown())),
+    };
+    match read_bounded_with_failure(
+        Stream(stream),
+        async { trailer.await.map_err(Into::into) },
+        MAX_CODEC_BYTES,
+        READ_BUFFER,
+    )
+    .await
+    {
+        Ok(bytes) => Ok(Ok(decode_listing(&bytes))),
+        Err(ReadFailure::Trailer(v2::BusError::Denied(why))) => Err(BusError::Denied(why)),
+        Err(_) => Ok(Err(parser_not_shown())),
     }
 }
 
@@ -494,12 +474,14 @@ async fn nodes_for(
         let why = format!("is not a valid archive URI: {why}");
         return Ok(not_shown(uri, &why));
     }
-    let (grant_id, bytes) = match read_archive(uri).await? {
-        Ok(read) => read,
+    let handoff = match read_archive(uri).await? {
+        Ok(handoff) => handoff,
         Err(why) => return Ok(not_shown(uri, &why)),
     };
-    let mut window = WindowBus::new(uri, &grant_id, &bytes);
-    let listing = list_archive(&mut window, uri, &grant_id).map_err(refusal_to_bus_error)?;
+    let listing = match parser_listing(uri, &handoff).await? {
+        Ok(listing) => listing,
+        Err(blocks) => return Ok(blocks),
+    };
     if listing.refused.is_some() {
         return Ok(render_listing(uri, &listing));
     }
@@ -548,7 +530,7 @@ impl exports::elastos::bus::lifecycle::Guest for ArchiveReader {
 export!(ArchiveReader);
 
 // Compile the host's actual validator against the guest's identical WIT types.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-render-check"))]
 #[derive(Default)]
 struct HostState {
     grants: Vec<TestGrant>,
@@ -557,21 +539,46 @@ struct HostState {
     dropped: Vec<String>,
     now_ms: u64,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "host-render-check"))]
 struct TestGrant {
     id: String,
     resource: String,
     actions: Vec<String>,
     expires_at_ms: Option<u64>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "host-render-check"))]
 #[path = "../../../../../bus2-proof/host/src/ui/document.rs"]
 mod host_validator;
+
+/// Runs `render_listing` and `host_validator::check_document` on one listing.
+#[cfg(any(test, feature = "host-render-check"))]
+pub fn check_rendered_listing(uri: &str, listing: &Listing) -> Result<(), String> {
+    let blocks = render_listing(uri, listing);
+    host_validator::check_document(&render_check_state(), &blocks)
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+}
+
+#[cfg(any(test, feature = "host-render-check"))]
+fn render_check_state() -> HostState {
+    let mut state = HostState::default();
+    state.grants.push(TestGrant {
+        id: "grant:1".into(),
+        resource: "localhost://Users/self/Documents/trip.zip".into(),
+        actions: vec!["read".into()],
+        expires_at_ms: None,
+    });
+    state
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use archive_viewer::{Kind, Refused};
+
+    fn listed(index: usize, path: &str) -> Entry {
+        Entry::frame(index, path, Kind::File, 1, Status::Listed)
+    }
 
     #[test]
     fn the_guest_uses_the_kit_reader_and_resident_loop() {
@@ -610,11 +617,14 @@ mod tests {
             }
         }
 
-        let uri = "localhost://Users/self/Documents/trip.tar";
-        let bytes = build_tar(&[("readme.txt", b"hello")]);
-        let mut bus = WindowBus::new(uri, "grant:1", &bytes);
-        let listing = list_archive(&mut bus, uri, "grant:1").unwrap();
+        // A version-1 parser reply with one listed file, readme.txt.
+        let listing = decode_listing(
+            b"\x01\x00\x08\0\0\0\0\0\0\xff\xff\xff\xff\x01\0\
+              \0\0\x0areadme.txt\0\0\0\x05\0\0\0\0\0\0\0\0\xff\xff",
+        );
+        assert!(listing.refused.is_none());
         assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].path, "readme.txt");
 
         let mut reader = ArchiveReader {
             open_archive: Some(listing.clone()),
@@ -640,53 +650,23 @@ mod tests {
     }
 
     fn test_host_state() -> HostState {
-        let mut state = HostState::default();
-        state.grants.push(TestGrant {
-            id: "grant:1".into(),
-            resource: "localhost://Users/self/Documents/trip.zip".into(),
-            actions: vec!["read".into()],
-            expires_at_ms: None,
-        });
-        state
-    }
-
-    fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (name, data) in entries {
-            let mut block = vec![0u8; 512];
-            block[..name.len()].copy_from_slice(name.as_bytes());
-            block[100..108].copy_from_slice(b"0000644\0");
-            block[108..116].copy_from_slice(b"0000000\0");
-            block[116..124].copy_from_slice(b"0000000\0");
-            block[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
-            block[136..148].copy_from_slice(b"00000000000\0");
-            block[148..156].copy_from_slice(b"        ");
-            block[156] = b'0';
-            block[257..263].copy_from_slice(b"ustar\0");
-            block[263..265].copy_from_slice(b"00");
-            let sum: u64 = block.iter().map(|&byte| u64::from(byte)).sum();
-            block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-            out.extend_from_slice(&block);
-            out.extend_from_slice(data);
-            out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
-        }
-        out.extend([0u8; 1024]);
-        out
+        super::render_check_state()
     }
 
     #[test]
-    fn window_bus_lists_tar_through_the_shared_archive_viewer_core() {
-        let uri = "localhost://Users/self/Documents/trip.tar";
-        let bytes = build_tar(&[("readme.txt", b"hello"), ("notes.md", b"# hi")]);
-        let mut bus = WindowBus::new(uri, "grant:1", &bytes);
-        let listing = list_archive(&mut bus, uri, "grant:1").unwrap();
-        assert!(listing.refused.is_none());
-        assert_eq!(listing.entries.len(), 2);
-        assert_eq!(listing.entries[0].path, "readme.txt");
-        assert_eq!(listing.entries[1].path, "notes.md");
-
-        let blocks = render_listing(uri, &listing);
-        host_validator::check_document(&test_host_state(), &blocks).unwrap();
+    fn handoff_status_keeps_a_revision_prefix() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            handoff_from_status(&format!("ok;handoff={id}")).as_deref(),
+            Some(id)
+        );
+        let revision = "ab".repeat(32);
+        assert_eq!(
+            handoff_from_status(&format!("ok;revision={revision};handoff={id}")).as_deref(),
+            Some(id)
+        );
+        assert!(handoff_from_status(&format!("ok;revision={revision}")).is_none());
+        assert!(handoff_from_status("ok").is_none());
     }
 
     #[test]
@@ -709,14 +689,14 @@ mod tests {
     #[test]
     fn over_cap_listing_is_truncated_within_host_bounds() {
         let uri = "localhost://Users/self/Documents/many.tar";
-        let names: Vec<String> = (0..40).map(|n| format!("file-{n:02}.txt")).collect();
-        let specs: Vec<(&str, &[u8])> = names
-            .iter()
-            .map(|n| (n.as_str(), b"a".as_slice()))
-            .collect();
-        let bytes = build_tar(&specs);
-        let mut bus = WindowBus::new(uri, "grant:1", &bytes);
-        let listing = list_archive(&mut bus, uri, "grant:1").unwrap();
+        let listing = Listing {
+            size: 40,
+            entries: (0..40)
+                .map(|index| listed(index, &format!("file-{index:02}.txt")))
+                .collect(),
+            refused: None,
+            stopped: None,
+        };
         assert_eq!(listing.entries.len(), 40);
 
         let blocks = render_listing(uri, &listing);
@@ -731,14 +711,31 @@ mod tests {
     #[test]
     fn control_characters_in_blocked_paths_are_sanitized_before_present() {
         let uri = "localhost://Users/self/Documents/tricky.zip";
-        let bytes = b"not an archive".to_vec();
-        let mut bus = WindowBus::new(uri, "grant:1", &bytes);
-        let mut listing = list_archive(&mut bus, uri, "grant:1").unwrap();
-        assert!(listing.refused.is_some());
-        listing.refused = None;
-        listing.size = 10;
+        let listing = Listing {
+            size: 10,
+            entries: vec![Entry::frame(
+                0,
+                "a\u{0001}b.txt",
+                Kind::File,
+                4,
+                Status::Blocked("control_character"),
+            )],
+            refused: None,
+            stopped: None,
+        };
         let blocks = render_listing(uri, &listing);
         host_validator::check_document(&test_host_state(), &blocks).unwrap();
+        let Some(UiBlock::List((_, items))) = blocks.last() else {
+            panic!("expected the blocked entry, got {blocks:?}");
+        };
+        let Item::Spans(spans) = &items[0] else {
+            panic!("expected spans, got {items:?}");
+        };
+        let UiSpan::Plain(text) = &spans[0] else {
+            panic!("expected plain text, got {spans:?}");
+        };
+        assert!(!text.contains('\u{0001}'), "{text}");
+        assert!(text.contains("blocked: control_character"), "{text}");
 
         let sanitized = display_text("a\u{0001}b\tc\nd");
         assert!(control_refusal(&sanitized).is_none());

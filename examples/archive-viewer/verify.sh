@@ -117,20 +117,27 @@ fi
 run_bus2_proof() {
     local bus2_dir="${VIEWER_DIR}/bus2"
     local guest_wasm="target/wasm32-unknown-unknown/release/archive_bus2_guest.wasm"
-    local guest_out host_out
+    local parser_wasm="target/wasm32-unknown-unknown/release/archive_parser.wasm"
+    local guest_out host_out parser_out
     (
         unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
         cd "$bus2_dir"
-        rm -f "$guest_wasm"
-        cargo build --locked --release --target wasm32-unknown-unknown -p archive-bus2-guest
+        rm -f "$guest_wasm" "$parser_wasm"
+        cargo build --locked --release --target wasm32-unknown-unknown -p archive-bus2-guest -p archive-parser
         if [ ! -f "$guest_wasm" ]; then
             echo "archive-viewer bus2: FAILED: the build did not produce ${bus2_dir}/${guest_wasm}" >&2
             exit 1
         fi
+        if [ ! -f "$parser_wasm" ]; then
+            echo "archive-viewer bus2: FAILED: the build did not produce ${bus2_dir}/${parser_wasm}" >&2
+            exit 1
+        fi
         cargo fmt --all -- --check
         cargo clippy --locked -p archive-bus2-guest --all-targets -- -D warnings
+        cargo clippy --locked -p archive-parser --all-targets -- -D warnings
         cargo clippy --locked -p archive-bus2-host-test --all-targets -- -D warnings
         cargo clippy --locked --release --target wasm32-unknown-unknown -p archive-bus2-guest -- -D warnings
+        cargo clippy --locked --release --target wasm32-unknown-unknown -p archive-parser -- -D warnings
     )
     guest_out="$(
         unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR &&
@@ -143,6 +150,19 @@ run_bus2_proof() {
     printf '%s\n' "$guest_out"
     if ! printf '%s\n' "$guest_out" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then
         echo "archive-viewer bus2: guest lib tests did not report passed tests" >&2
+        exit 1
+    fi
+    parser_out="$(
+        unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR &&
+            cd "$bus2_dir" &&
+            CARGO_TERM_COLOR=never cargo test --locked -p archive-parser --lib -- --nocapture 2>&1
+    )" || {
+        printf '%s\n' "$parser_out"
+        exit 1
+    }
+    printf '%s\n' "$parser_out"
+    if ! printf '%s\n' "$parser_out" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then
+        echo "archive-viewer bus2: parser lib tests did not report passed tests" >&2
         exit 1
     fi
     host_out="$(

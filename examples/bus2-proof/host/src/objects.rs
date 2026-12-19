@@ -1,10 +1,19 @@
-//! Grants and the one way to read an object: `providers.invoke` with
-//! operation `read` and a grant for that object.
+//! Grants, `read`, and the archive-parser `execute`.
+//!
+//! A read stays a read. `execute` accepts only
+//! `elastos://archive-parser/bus2-proof-guest`, an execute grant, no body,
+//! and params `handoff` plus `uri`. The handoff is minted after a successful
+//! read when that policy line is present; `start_read` does not mint it.
 //!
 //! A read is capped by the smaller of the guest's own cap (in `params`) and
 //! the host's hard cap. An object over the cap is refused before any byte is
 //! sent. An object that grows past the cap while it is read ends with an error
 //! on the trailing future; the stream is never ended short with `ok`.
+//!
+//! A handoff id may appear in the read status as soon as the read opens.
+//! The bytes are stored only when that read's trailer is ok, and only one
+//! handoff is kept. Execute removes it, so the same id works once. When the
+//! read has a revision, the status keeps it: `ok;revision=...;handoff=...`.
 
 use sha2::Digest;
 use std::pin::Pin;
@@ -21,6 +30,10 @@ use crate::{BusError, Grant, HostState};
 pub const READ_CHUNK: usize = 64 * 1024;
 /// The host's own cap on one read, whatever the guest asks for.
 pub const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+/// The only resource `execute` accepts.
+pub const PARSER_RESOURCE: &str = "elastos://archive-parser/bus2-proof-guest";
+/// Largest codec `execute` streams.
+const PARSER_RESULT_MAX: usize = 256 * 1024;
 
 /// Held grants per guest, matching Runtime GrantBook.
 pub const MAX_HELD_GRANTS: usize = 32;
@@ -167,6 +180,11 @@ pub struct Read {
     pub cap: usize,
     pub audit: String,
     pub revision: Option<String>,
+    /// A completed read with no revision is marked as an image. Execute is not.
+    pub note_image: bool,
+    /// Present when an ok trailer may store this read. The map does not hold
+    /// it until that trailer.
+    pub handoff_id: Option<String>,
 }
 
 /// Checks a `read` and returns what to stream, or the refusal.
@@ -257,13 +275,188 @@ pub fn start_read(
         object.clone()
     };
     state.next_id += 1;
+    let audit_id = state.next_id;
+    let handoff_id = reserve_handoff(state);
     Ok(Read {
         resource: request.resource,
         grant_id,
         object,
         revision,
         cap,
-        audit: format!("read:{}", state.next_id),
+        audit: format!("read:{audit_id}"),
+        note_image: true,
+        handoff_id,
+    })
+}
+
+/// `true` when policy allows exactly `execute` on [`PARSER_RESOURCE`].
+pub fn parser_policy(state: &HostState) -> bool {
+    state
+        .policy
+        .iter()
+        .any(|(resource, actions)| resource == PARSER_RESOURCE && actions.as_slice() == ["execute"])
+}
+
+/// Allocates an id when [`parser_policy`] is set. Does not store the bytes.
+fn reserve_handoff(state: &mut HostState) -> Option<String> {
+    if !parser_policy(state) {
+        return None;
+    }
+    state.next_id += 1;
+    Some(format!("{:032x}", state.next_id))
+}
+
+/// The status a read returns. A handoff does not drop a revision.
+pub fn read_status(read: &Read) -> String {
+    match (read.revision.as_deref(), read.handoff_id.as_deref()) {
+        (Some(revision), Some(id)) => format!("ok;revision={revision};handoff={id}"),
+        (None, Some(id)) => format!("ok;handoff={id}"),
+        (Some(revision), None) => format!("ok;revision={revision}"),
+        (None, None) => "ok".to_string(),
+    }
+}
+
+/// Stores one handoff. A later ok read replaces it.
+fn store_handoff(state: &mut HostState, id: String, uri: String, bytes: Vec<u8>) {
+    state.handoffs.clear();
+    state.handoffs.insert(id, (uri, bytes));
+}
+
+/// `handoff` and `uri`, both strings, with no other key.
+fn execute_params(params: &[u8]) -> Result<(String, String), BusError> {
+    struct Fields;
+    impl<'de> serde::de::Visitor<'de> for Fields {
+        type Value = (Option<String>, Option<String>);
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("handoff and uri strings")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<(Option<String>, Option<String>), M::Error> {
+            use serde::de::Error;
+            let mut handoff = None;
+            let mut uri = None;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "handoff" if handoff.is_none() => handoff = Some(map.next_value::<String>()?),
+                    "uri" if uri.is_none() => uri = Some(map.next_value::<String>()?),
+                    _ => return Err(M::Error::custom("duplicate or unknown execute parameter")),
+                }
+            }
+            Ok((handoff, uri))
+        }
+    }
+    let bad = |why: &str| BusError::Invalid(format!("execute params {why}"));
+    if params.len() > 256 {
+        return Err(bad("exceed 256 bytes"));
+    }
+    use serde::Deserializer;
+    let mut decoder = serde_json::Deserializer::from_slice(params);
+    let (handoff, uri) = decoder
+        .deserialize_map(Fields)
+        .map_err(|_| bad("have invalid fields"))?;
+    decoder.end().map_err(|_| bad("are not JSON"))?;
+    let (Some(handoff), Some(uri)) = (handoff, uri) else {
+        return Err(bad("have invalid fields"));
+    };
+    let hex = handoff.len() == 32
+        && handoff
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !hex {
+        return Err(bad("handoff is not 32 lowercase hex"));
+    }
+    if uri.is_empty() {
+        return Err(bad("uri is empty"));
+    }
+    Ok((handoff, uri))
+}
+
+/// Checks an `execute` and returns the codec to stream, or the refusal.
+pub fn start_execute(
+    state: &mut HostState,
+    request: InvokeRequest,
+    has_body: bool,
+) -> Result<Read, BusError> {
+    if request.operation != "execute" {
+        return Err(BusError::Invalid(format!(
+            "operation {:?}; this provider only executes the archive parser",
+            request.operation
+        )));
+    }
+    if has_body {
+        return Err(BusError::Invalid("an execute takes no body".into()));
+    }
+    if request.resource != PARSER_RESOURCE {
+        return Err(BusError::Denied(format!(
+            "execute is only for {PARSER_RESOURCE}"
+        )));
+    }
+    let grant_id = request
+        .grant
+        .ok_or_else(|| BusError::Denied(format!("executing {} needs a grant", request.resource)))?;
+    let expires_at_ms = state
+        .grants
+        .iter()
+        .find(|grant| grant.id == grant_id)
+        .and_then(|grant| grant.expires_at_ms);
+    if let Some(why) = elastos_frame_rules::read_refusal(
+        &grant_id,
+        &state.revoked,
+        &state.dropped,
+        expires_at_ms,
+        state.now_ms,
+    ) {
+        return Err(BusError::Denied(why));
+    }
+    let grant = state
+        .grants
+        .iter()
+        .find(|grant| grant.id == grant_id)
+        .ok_or_else(|| BusError::Denied(format!("{grant_id} is not a grant this guest holds")))?;
+    if grant.resource != request.resource {
+        return Err(BusError::Denied(format!(
+            "{grant_id} is for {}, not {}",
+            grant.resource, request.resource
+        )));
+    }
+    if !grant.actions.iter().any(|action| action == "execute") {
+        return Err(BusError::Denied(format!(
+            "{grant_id} does not allow execute"
+        )));
+    }
+    let (handoff, uri) = execute_params(&request.params)?;
+    let Some((stored_uri, bytes)) = state.handoffs.get(&handoff) else {
+        return Err(BusError::Invalid(format!("no handoff {handoff}")));
+    };
+    if stored_uri != &uri {
+        return Err(BusError::Invalid("handoff uri does not match".into()));
+    }
+    let bytes = bytes.clone();
+    // The id was accepted. A second execute does not see it.
+    state.handoffs.remove(&handoff);
+    let parser = state
+        .parser
+        .ok_or_else(|| BusError::Unavailable("archive-parser is not available".into()))?;
+    let codec = parser(&bytes)?;
+    if codec.len() > PARSER_RESULT_MAX {
+        return Err(BusError::Invalid(format!(
+            "parser result is {} bytes, over {PARSER_RESULT_MAX}",
+            codec.len()
+        )));
+    }
+    let cap = codec.len();
+    state.next_id += 1;
+    Ok(Read {
+        resource: request.resource,
+        grant_id,
+        object: StubObject::new(codec),
+        cap,
+        audit: format!("execute:{}", state.next_id),
+        revision: None,
+        note_image: false,
+        handoff_id: None,
     })
 }
 
@@ -285,9 +478,28 @@ impl ObjectStream {
         }
     }
 
+    /// Applies the trailer, then [`Self::finish`]. An ok trailer stores one handoff.
+    fn settle(&mut self, state: &mut HostState) {
+        let result = match state.deny_next_read_trailer.take() {
+            Some(why) => Err(BusError::Denied(why)),
+            None => Ok(()),
+        };
+        self.finish(state, result);
+    }
+
     fn finish(&mut self, state: &mut HostState, result: Result<(), BusError>) {
-        if result.is_ok() && self.read.revision.is_none() {
-            crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
+        if result.is_ok() {
+            if let Some(id) = self.read.handoff_id.clone() {
+                store_handoff(
+                    state,
+                    id,
+                    self.read.resource.clone(),
+                    self.read.object.bytes.clone(),
+                );
+            }
+            if self.read.note_image && self.read.revision.is_none() {
+                crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
+            }
         }
         state.reads.push(ReadRecord {
             resource: self.read.resource.clone(),
@@ -315,12 +527,7 @@ impl StreamProducer<HostState> for ObjectStream {
         let this = &mut *self;
         let total = this.read.object.bytes.len() + this.read.object.grows_by;
         if this.sent >= total {
-            let state = store.data_mut();
-            let result = match state.deny_next_read_trailer.take() {
-                Some(why) => Err(BusError::Denied(why)),
-                None => Ok(()),
-            };
-            this.finish(state, result);
+            this.settle(store.data_mut());
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let want = READ_CHUNK.min(total - this.sent).min(
@@ -562,5 +769,463 @@ mod tests {
             panic!("a dropped grant was streamed");
         };
         assert!(why.contains("not among"), "{why}");
+    }
+
+    fn copy_parser(bytes: &[u8]) -> Result<Vec<u8>, BusError> {
+        Ok(bytes.to_vec())
+    }
+
+    fn oversized_parser(_bytes: &[u8]) -> Result<Vec<u8>, BusError> {
+        Ok(vec![0; PARSER_RESULT_MAX + 1])
+    }
+
+    const HANDOFF_ID: &str = "0123456789abcdef0123456789abcdef";
+    const ARCHIVE_URI: &str = "localhost://Users/self/Documents/a.zip";
+
+    fn execute_ready(parser: Option<crate::ArchiveParser>) -> (HostState, String) {
+        let mut state = HostState::default();
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state.handoffs.insert(
+            HANDOFF_ID.to_string(),
+            (ARCHIVE_URI.to_string(), b"zip".to_vec()),
+        );
+        state.parser = parser;
+        let grant = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["execute".to_string()],
+        )
+        .unwrap();
+        (state, grant.id)
+    }
+
+    fn execute_on(resource: &str, grant_id: &str, params: &str) -> InvokeRequest {
+        InvokeRequest {
+            resource: resource.to_string(),
+            operation: "execute".to_string(),
+            grant: Some(grant_id.to_string()),
+            params: params.as_bytes().to_vec(),
+        }
+    }
+
+    fn parser_params(handoff: &str, uri: &str) -> String {
+        serde_json::json!({"handoff": handoff, "uri": uri}).to_string()
+    }
+
+    #[test]
+    fn start_read_stays_read_only_and_does_not_mint_a_handoff() {
+        let mut state = HostState::default();
+        let uri = ARCHIVE_URI;
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state
+            .objects
+            .insert(uri.to_string(), StubObject::new(b"abc".to_vec()));
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let request = InvokeRequest {
+            resource: uri.to_string(),
+            operation: "execute".to_string(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":8}"#.to_vec(),
+        };
+        assert!(matches!(
+            start_read(&mut state, request, false),
+            Err(BusError::Invalid(why)) if why.contains("only reads")
+        ));
+        let read = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id.clone()),
+                params: br#"{"max_bytes":8}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(read.note_image);
+        assert!(
+            state.handoffs.is_empty(),
+            "opening a read does not store a handoff"
+        );
+        let id = read.handoff_id.clone().expect("policy reserves an id");
+        assert_eq!(read_status(&read), format!("ok;handoff={id}"));
+        assert_eq!(id.len(), 32);
+        assert!(id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(read, done);
+        stream.settle(&mut state);
+        assert_eq!(
+            state.handoffs.get(&id).map(|saved| saved.0.as_str()),
+            Some(uri)
+        );
+        assert_eq!(state.handoffs.len(), 1);
+        state.policy.clear();
+        state.policy.push((
+            PARSER_RESOURCE.to_string(),
+            vec!["read".to_string(), "execute".to_string()],
+        ));
+        let again = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id),
+                params: br#"{"max_bytes":8}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(again.handoff_id.is_none());
+    }
+
+    fn open_read(state: &mut HostState, uri: &str, grant_id: &str) -> Read {
+        let read = start_read(
+            state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant_id.to_string()),
+                params: br#"{"max_bytes":64}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        if let Some(id) = &read.handoff_id {
+            assert!(
+                !state.handoffs.contains_key(id),
+                "opening a read does not store {id}"
+            );
+        }
+        read
+    }
+
+    #[test]
+    fn a_denied_trailer_leaves_no_handoff_execute_can_use() {
+        let mut state = HostState::default();
+        state
+            .policy
+            .push((ARCHIVE_URI.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state
+            .objects
+            .insert(ARCHIVE_URI.to_string(), StubObject::new(b"zip".to_vec()));
+        state.parser = Some(copy_parser);
+        let read_grant = request_grant(
+            &mut state,
+            ARCHIVE_URI.to_string(),
+            vec!["read".to_string()],
+        )
+        .unwrap();
+        let execute_grant = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["execute".to_string()],
+        )
+        .unwrap();
+        let read = open_read(&mut state, ARCHIVE_URI, &read_grant.id);
+        let id = read.handoff_id.clone().unwrap();
+        assert!(state.handoffs.is_empty());
+        state.deny_next_read_trailer = Some("grant:1 was revoked during read".to_string());
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(read, done);
+        stream.settle(&mut state);
+        assert!(state.handoffs.is_empty());
+        assert!(matches!(
+            &state.reads.last().unwrap().result,
+            Err(BusError::Denied(why)) if why.contains("revoked")
+        ));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(
+                    PARSER_RESOURCE,
+                    &execute_grant.id,
+                    &parser_params(&id, ARCHIVE_URI)
+                ),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn one_handoff_is_stored_and_execute_uses_it_once() {
+        let mut state = HostState::default();
+        state
+            .policy
+            .push((ARCHIVE_URI.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state
+            .objects
+            .insert(ARCHIVE_URI.to_string(), StubObject::new(b"one".to_vec()));
+        state.parser = Some(copy_parser);
+        let read_grant = request_grant(
+            &mut state,
+            ARCHIVE_URI.to_string(),
+            vec!["read".to_string()],
+        )
+        .unwrap();
+        let execute_grant = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["execute".to_string()],
+        )
+        .unwrap();
+        let first = open_read(&mut state, ARCHIVE_URI, &read_grant.id);
+        let first_id = first.handoff_id.clone().unwrap();
+        let (done, _waiting) = oneshot::channel();
+        ObjectStream::new(first, done).settle(&mut state);
+        assert_eq!(state.handoffs.len(), 1);
+
+        state
+            .objects
+            .insert(ARCHIVE_URI.to_string(), StubObject::new(b"two".to_vec()));
+        let second = open_read(&mut state, ARCHIVE_URI, &read_grant.id);
+        let second_id = second.handoff_id.clone().unwrap();
+        assert_ne!(first_id, second_id);
+        assert!(
+            state.handoffs.contains_key(&first_id),
+            "the first handoff stays until the next read finishes ok"
+        );
+        let (done, _waiting) = oneshot::channel();
+        ObjectStream::new(second, done).settle(&mut state);
+        assert_eq!(state.handoffs.len(), 1);
+        assert!(!state.handoffs.contains_key(&first_id));
+        assert_eq!(state.handoffs[&second_id].1, b"two");
+
+        let params = parser_params(&second_id, ARCHIVE_URI);
+        let read = start_execute(
+            &mut state,
+            execute_on(PARSER_RESOURCE, &execute_grant.id, &params),
+            false,
+        )
+        .unwrap();
+        assert_eq!(read.object.bytes, b"two");
+        assert!(state.handoffs.is_empty());
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &execute_grant.id, &params),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(
+                    PARSER_RESOURCE,
+                    &execute_grant.id,
+                    &parser_params(&first_id, ARCHIVE_URI)
+                ),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_ranged_read_keeps_its_revision_beside_the_handoff() {
+        let mut state = HostState::default();
+        let uri = ARCHIVE_URI;
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state.objects.insert(
+            uri.to_string(),
+            StubObject::new(b"0123456789abcdef".to_vec()),
+        );
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let read = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id),
+                params: br#"{"offset":4,"length":3}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        let revision = read.revision.clone().unwrap();
+        let id = read.handoff_id.clone().unwrap();
+        assert_eq!(
+            read_status(&read),
+            format!("ok;revision={revision};handoff={id}")
+        );
+        assert!(state.handoffs.is_empty());
+    }
+
+    #[test]
+    fn execute_on_another_resource_is_denied() {
+        let mut state = HostState::default();
+        let other = "elastos://archive-parser/other";
+        state
+            .policy
+            .push((other.to_string(), vec!["execute".to_string()]));
+        state.handoffs.insert(
+            HANDOFF_ID.to_string(),
+            (ARCHIVE_URI.to_string(), b"zip".to_vec()),
+        );
+        state.parser = Some(copy_parser);
+        let grant =
+            request_grant(&mut state, other.to_string(), vec!["execute".to_string()]).unwrap();
+        let request = execute_on(other, &grant.id, &parser_params(HANDOFF_ID, ARCHIVE_URI));
+        assert!(matches!(
+            start_execute(&mut state, request, false),
+            Err(BusError::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn execute_accepts_only_the_parser_grant_and_exact_params() {
+        let (mut state, grant_id) = execute_ready(Some(copy_parser));
+        let good = parser_params(HANDOFF_ID, ARCHIVE_URI);
+        let read = start_execute(
+            &mut state,
+            execute_on(PARSER_RESOURCE, &grant_id, &good),
+            false,
+        )
+        .unwrap();
+        assert_eq!(read.object.bytes, b"zip");
+        assert!(!read.note_image);
+        let (done, _waiting) = oneshot::channel();
+        ObjectStream::new(read, done).finish(&mut state, Ok(()));
+        assert!(
+            state.seen_image.is_empty(),
+            "execute does not mark the grant as an image"
+        );
+
+        let (mut state, grant_id) = execute_ready(None);
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &grant_id, &good),
+                false
+            ),
+            Err(BusError::Unavailable(_))
+        ));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on("elastos://archive-parser/other", &grant_id, &good),
+                false
+            ),
+            Err(BusError::Denied(_))
+        ));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &grant_id, &good),
+                true
+            ),
+            Err(BusError::Invalid(_))
+        ));
+
+        let (mut state, grant_id) = execute_ready(Some(copy_parser));
+        for params in [
+            format!(
+                r#"{{"handoff":"{HANDOFF_ID}","handoff":"{HANDOFF_ID}","uri":"{ARCHIVE_URI}"}}"#
+            ),
+            format!(r#"{{"handoff":"{HANDOFF_ID}","uri":"{ARCHIVE_URI}","extra":1}}"#),
+            format!(
+                r#"{{"handoff":"{}","uri":"{ARCHIVE_URI}"}}"#,
+                "A".repeat(32)
+            ),
+            format!(r#"{{"handoff":"{HANDOFF_ID}","uri":""}}"#),
+            format!(r#"{{"uri":"{ARCHIVE_URI}"}}"#),
+        ] {
+            assert!(
+                matches!(
+                    start_execute(
+                        &mut state,
+                        execute_on(PARSER_RESOURCE, &grant_id, &params),
+                        false
+                    ),
+                    Err(BusError::Invalid(_))
+                ),
+                "{params}"
+            );
+        }
+        let wide = format!("{}{good}", " ".repeat(257));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &grant_id, &wide),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+        let missing = parser_params(&"ab".repeat(16), ARCHIVE_URI);
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &grant_id, &missing),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+        let other_uri = parser_params(HANDOFF_ID, "localhost://Users/self/Documents/b.zip");
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &grant_id, &other_uri),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+
+        let (mut state, grant_id) = execute_ready(Some(oversized_parser));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &grant_id, &good),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+
+        let (mut state, _grant_id) = execute_ready(Some(copy_parser));
+        let read_only = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["read".to_string()],
+        );
+        let Err(BusError::Denied(_)) = read_only else {
+            panic!("policy does not allow read on the parser");
+        };
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["read".to_string()]));
+        let read_grant = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["read".to_string()],
+        )
+        .unwrap();
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &read_grant.id, &good),
+                false
+            ),
+            Err(BusError::Denied(why)) if why.contains("does not allow execute")
+        ));
     }
 }
