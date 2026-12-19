@@ -1361,12 +1361,21 @@ fn bail_if_unanswered_operator(peeked: &RuntimeCoords) -> anyhow::Result<()> {
 #[cfg(unix)]
 async fn live_operator_holder(dir: &Path) -> anyhow::Result<Option<(PathBuf, RuntimeCoords)>> {
     let path = runtime_coord_path(dir);
-    if let Some(coords) = read_home_security_coords(&path).await {
-        return Ok(Some((path, coords)));
-    }
-    if let Some(data) = read_private_runtime_coord_bytes(&path) {
+    // A subordinate managed-chat runtime serves a child directory. While the
+    // gateway is live it does not hold the parent Home's archive key, and an
+    // unanswered child must not block commands to that gateway.
+    let read = read_home_security_coords(&path).await;
+    if let Some(coords) = read {
+        if coords.runtime_kind != RUNTIME_KIND_MANAGED_CHAT || live_gateway_holder(dir)?.is_none() {
+            return Ok(Some((path, coords)));
+        }
+    } else if let Some(data) = read_private_runtime_coord_bytes(&path) {
         if let Ok(peeked) = serde_json::from_slice::<RuntimeCoords>(&data) {
-            bail_if_unanswered_operator(&peeked)?;
+            if peeked.runtime_kind != RUNTIME_KIND_MANAGED_CHAT
+                || live_gateway_holder(dir)?.is_none()
+            {
+                bail_if_unanswered_operator(&peeked)?;
+            }
         }
     }
     // Standalone managed Home / chat coords when no gateway owns the Home.
@@ -2339,6 +2348,108 @@ mod tests {
         write_private_runtime_coords_atomically(&gateway_runtime_coord_path(tmp.path()), &coords)
             .unwrap();
         assert!(live_gateway_holder(tmp.path()).unwrap().is_none());
+    }
+
+    /// A live gateway already holds this Home's archive key. The child
+    /// managed-chat runtime serves its own directory, so security commands
+    /// must not treat it as another holder of the parent key.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_gateway_ignores_managed_chat_home_key_holder() {
+        let (url, server) =
+            status_server(axum::http::StatusCode::OK, axum::http::StatusCode::OK).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let addr = url.trim_start_matches("http://");
+        loop {
+            if std::net::TcpStream::connect(addr).is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "status server did not accept connections"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let birth = current_process_start();
+        let secret = "attach-secret-for-tests";
+        let mut gateway = live_gateway_coords(&url, secret);
+        gateway.process_start = birth.clone();
+        let mut chat = sample_coords(RUNTIME_KIND_MANAGED_CHAT, std::process::id());
+        chat.api_url = url.clone();
+        chat.attach_secret = secret.to_string();
+        chat.process_start = birth.clone();
+        let mut operator = sample_coords(RUNTIME_KIND_OPERATOR, std::process::id());
+        operator.api_url = url;
+        operator.attach_secret = secret.to_string();
+        operator.process_start = birth;
+
+        let with_gateway = tempfile::tempdir().unwrap();
+        write_private_runtime_coords_atomically(
+            &gateway_runtime_coord_path(with_gateway.path()),
+            &gateway,
+        )
+        .unwrap();
+        write_runtime_coords(&runtime_coord_path(with_gateway.path()), &chat).unwrap();
+        let beside_gateway = live_home_key_holders(with_gateway.path())
+            .await
+            .expect("a live gateway answers even when managed-chat is live");
+        let kinds: Vec<&str> = beside_gateway
+            .iter()
+            .map(|holder| holder.coords.runtime_kind.as_str())
+            .collect();
+        assert_eq!(kinds, vec![RUNTIME_KIND_GATEWAY]);
+
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            format!("http://127.0.0.1:{port}")
+        };
+        let unanswered = tempfile::tempdir().unwrap();
+        write_private_runtime_coords_atomically(
+            &gateway_runtime_coord_path(unanswered.path()),
+            &gateway,
+        )
+        .unwrap();
+        let mut silent_chat = chat.clone();
+        silent_chat.api_url = closed;
+        write_runtime_coords(&runtime_coord_path(unanswered.path()), &silent_chat).unwrap();
+        let beside_silent = live_home_key_holders(unanswered.path())
+            .await
+            .expect("an unanswered managed-chat must not block the gateway");
+        let silent_kinds: Vec<&str> = beside_silent
+            .iter()
+            .map(|holder| holder.coords.runtime_kind.as_str())
+            .collect();
+        assert_eq!(silent_kinds, vec![RUNTIME_KIND_GATEWAY]);
+
+        let chat_only = tempfile::tempdir().unwrap();
+        write_runtime_coords(&runtime_coord_path(chat_only.path()), &chat).unwrap();
+        let alone = live_home_key_holders(chat_only.path())
+            .await
+            .expect("managed-chat holds the key when no gateway is live");
+        let alone_kinds: Vec<&str> = alone
+            .iter()
+            .map(|holder| holder.coords.runtime_kind.as_str())
+            .collect();
+        assert_eq!(alone_kinds, vec![RUNTIME_KIND_MANAGED_CHAT]);
+
+        let both = tempfile::tempdir().unwrap();
+        write_private_runtime_coords_atomically(&gateway_runtime_coord_path(both.path()), &gateway)
+            .unwrap();
+        write_runtime_coords(&runtime_coord_path(both.path()), &operator).unwrap();
+        let with_operator = live_home_key_holders(both.path())
+            .await
+            .expect("the operator runtime stays a holder beside the gateway");
+        let operator_kinds: Vec<&str> = with_operator
+            .iter()
+            .map(|holder| holder.coords.runtime_kind.as_str())
+            .collect();
+        assert_eq!(
+            operator_kinds,
+            vec![RUNTIME_KIND_GATEWAY, RUNTIME_KIND_OPERATOR]
+        );
+        server.abort();
     }
 
     // A Runtime on a Jetson is ready after 49-79 s; every managed start waits

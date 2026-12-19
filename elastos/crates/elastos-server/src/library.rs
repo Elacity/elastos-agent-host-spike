@@ -10697,7 +10697,7 @@ pub(crate) use crate::protected_content_runtime::ENABLED_CONFIG_KEY as PROTECT_H
 /// Fill `viewer`, `viewers`, and the `protect` capability on library objects
 /// the fenced object helper returned.
 ///
-/// The helper's roots are `ElastOS/System`, `Users`, `UsersAI`, and
+/// The helper's roots are `Users`, `UsersAI`, and
 /// `ElastOS/SystemServices/Library` (the published-CID index only). It does not
 /// receive `components.json`, `capsules`, or `config.toml`. The Runtime reads
 /// those three and writes only these fields. Every other `LibraryObject`
@@ -11164,6 +11164,28 @@ fn bounded_error_detail(mut detail: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fill_fenced_library_fields_doc_names_helper_roots_without_system() {
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/library.rs"))
+                .unwrap();
+        let start = source
+            .find("pub fn fill_fenced_library_fields(")
+            .expect("fill_fenced_library_fields");
+        let doc_start = source[..start]
+            .rfind("/// Fill `viewer`")
+            .expect("fill_fenced_library_fields doc");
+        let doc = &source[doc_start..start];
+        let roots = "The helper's roots are `Users`, `UsersAI`, and\n";
+        let index = "/// `ElastOS/SystemServices/Library`";
+        assert!(doc.contains(roots), "{doc}");
+        assert!(doc.contains(index), "{doc}");
+        assert!(
+            !doc.contains("`ElastOS/System`,"),
+            "helper roots still include the system key folder: {doc}"
+        );
+    }
+
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[test]
     fn coordinator_object_op_is_refused_before_the_archive_key_opens() {

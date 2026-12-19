@@ -98,7 +98,9 @@ pub(crate) fn open_first_run(dir: &Path) -> Result<(HomeKeyVault, File)> {
     let enc = path.with_extension("key.enc");
     let archive = if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
         let envelope = Envelope::read(&enc, PURPOSE)?;
-        ensure!(envelope.is_first_run(), "Home passphrase is required");
+        if !envelope.is_first_run() {
+            return Err(HomeLockedError.into());
+        }
         envelope.validate_structure()?;
         envelope.open(&did, &kek)?
     } else {
@@ -514,5 +516,49 @@ fn object_helper_refuses_legacy_archive_key() -> Result<()> {
         .status()?;
     HomeKeyVault::lock(dir);
     assert!(status.success());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn open_first_run_returns_home_locked_for_a_passphrase_envelope() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let device = elastos_identity::load_or_create_device_key(dir)?;
+    let (_, did) = elastos_identity::derive_did(&device);
+    let path = recovery_archive_key_path(dir)?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    write_secret_json_atomic(
+        &path.with_extension("key.enc"),
+        &Envelope::wrap(
+            (PURPOSE, &did),
+            [1; 16],
+            &Key::new([3; 32]),
+            &Key::new([9; 32]),
+        )?,
+    )?;
+    let direct = match open_first_run(dir) {
+        Err(error) => error,
+        Ok(_) => panic!("a passphrase wrap is not a first-run key"),
+    };
+    assert!(direct.is::<HomeLockedError>(), "{direct:?}");
+    let through_ensure = match HomeKeyVault::ensure_first_run(dir) {
+        Err(error) => error,
+        Ok(_) => panic!("ensure_first_run sees the same wrap"),
+    };
+    assert!(through_ensure.is::<HomeLockedError>(), "{through_ensure:?}");
+    let response = crate::library::provider_error_from_for_test(&through_ensure);
+    assert_eq!(response["code"], "home_locked");
+    assert_eq!(response["message"], "home_locked");
+
+    let fresh = tempfile::tempdir()?;
+    elastos_identity::load_or_create_did(fresh.path())?;
+    let (vault, guard) = open_first_run(fresh.path())?;
+    drop(guard);
+    assert_eq!(vault.archive.len(), 32);
+    let enc = recovery_archive_key_path(fresh.path())?.with_extension("key.enc");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(enc)?)?;
+    assert_eq!(saved["kek_backend"], "first-run");
     Ok(())
 }

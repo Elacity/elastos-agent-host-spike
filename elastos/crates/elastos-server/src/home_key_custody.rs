@@ -261,30 +261,36 @@ impl HomeKeyVault {
         let _scan = home_mutex(&SCANS, &dir)
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
-        let _guard = home_mutex(&LOCKS, &dir)
-            .lock()
-            .map_err(|_| HomeVaultPoisonedError)?;
-        let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
-        // Protected reads take the Auth directory lock themselves. Keep
-        // only this Home's lifecycle guard while finishing startup.
-        drop(directory);
-        commit_vault(dir, vault)
+        let pending = {
+            let _guard = home_mutex(&LOCKS, &dir)
+                .lock()
+                .map_err(|_| HomeVaultPoisonedError)?;
+            let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+            // The block ends the vault lock. The scan lock stays through startup.
+            drop(directory);
+            commit_vault(dir.clone(), vault)?
+        };
+        run_deferred_startup(&dir, pending);
+        Ok(())
     }
 
     /// A Home with no passphrase yet opens its archive from the Home identity.
     /// The same key is written back when the owner later chooses a passphrase.
     pub(crate) fn ensure_first_run(dir: &Path) -> Result<Key> {
         let dir = dir.canonicalize()?;
-        let _guard = home_mutex(&LOCKS, &dir)
-            .lock()
-            .map_err(|_| HomeVaultPoisonedError)?;
-        if let Ok(key) = Self::archive_key(&dir) {
-            return Ok(key);
-        }
-        let (vault, directory) = crate::auth::recovery_archive_custody::open_first_run(&dir)?;
-        let key = vault.archive.clone();
-        drop(directory);
-        commit_vault(dir, vault)?;
+        let (key, pending) = {
+            let _guard = home_mutex(&LOCKS, &dir)
+                .lock()
+                .map_err(|_| HomeVaultPoisonedError)?;
+            if let Ok(key) = Self::archive_key(&dir) {
+                return Ok(key);
+            }
+            let (vault, directory) = crate::auth::recovery_archive_custody::open_first_run(&dir)?;
+            let key = vault.archive.clone();
+            drop(directory);
+            (key, commit_vault(dir.clone(), vault)?)
+        };
+        run_deferred_startup(&dir, pending);
         Ok(key)
     }
 
@@ -318,24 +324,27 @@ impl HomeKeyVault {
     }
 }
 
-fn commit_vault(dir: PathBuf, vault: HomeKeyVault) -> Result<()> {
+fn commit_vault(dir: PathBuf, vault: HomeKeyVault) -> Result<Option<StartupActions>> {
+    let key = home_key(&dir);
     VAULTS
         .lock()
         .map_err(|_| HomeVaultPoisonedError)?
-        .insert(dir.clone(), Box::new(vault));
-    let pending = DEFERRED
+        .insert(key.clone(), Box::new(vault));
+    Ok(DEFERRED
         .lock()
         .map_err(|_| HomeVaultPoisonedError)?
-        .remove(&dir);
+        .remove(&key))
+}
+
+fn run_deferred_startup(dir: &Path, pending: Option<StartupActions>) {
     if let Some(actions) = pending {
         for (task, action) in actions {
-            if let Err(error) = action(&dir) {
+            if let Err(error) = action(dir) {
                 tracing::warn!(?task, %error, "Home could not finish deferred startup work");
             }
         }
     }
     crate::library::notify_library_events();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -362,5 +371,68 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     HomeKeyVault::lock(dir);
     assert!(!HomeKeyVault::is_unlocked(dir));
     assert!(HomeKeyVault::archive_key(dir).is_err_and(|err| err.is::<HomeLockedError>()));
+    Ok(())
+}
+
+#[cfg(test)]
+const DEFERRED_RAN: u8 = 2;
+#[cfg(test)]
+const VAULT_FREE: u8 = 4;
+#[cfg(test)]
+const SCAN_HELD: u8 = 8;
+
+#[cfg(test)]
+fn arm_deferred_probe(dir: &Path) -> Result<std::sync::Arc<std::sync::atomic::AtomicU8>> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    let flag = Arc::new(AtomicU8::new(0));
+    let flag_cb = Arc::clone(&flag);
+    HomeKeyVault::run_startup(dir, StartupTask::PublishedCids, move |home| {
+        if flag_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(HomeLockedError.into());
+        }
+        if home_mutex(&LOCKS, home).try_lock().is_ok() {
+            flag_cb.fetch_or(VAULT_FREE, Ordering::SeqCst);
+        }
+        if home_mutex(&SCANS, home).try_lock().is_err() {
+            flag_cb.fetch_or(SCAN_HELD, Ordering::SeqCst);
+        }
+        Ok(())
+    })?;
+    Ok(flag)
+}
+
+#[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn unlock_runs_deferred_startup_without_the_vault_lock() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path().canonicalize()?;
+    elastos_identity::load_or_create_did(&dir)?;
+    let flag = arm_deferred_probe(&dir)?;
+    HomeKeyVault::unlock_with_kek(&dir, Zeroizing::new("twelve chars".into()))?;
+    assert_eq!(
+        flag.load(Ordering::SeqCst),
+        DEFERRED_RAN | VAULT_FREE | SCAN_HELD
+    );
+    HomeKeyVault::lock(&dir);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ensure_first_run_runs_deferred_startup_without_the_vault_lock() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path().canonicalize()?;
+    elastos_identity::load_or_create_did(&dir)?;
+    let flag = arm_deferred_probe(&dir)?;
+    HomeKeyVault::ensure_first_run(&dir)?;
+    assert_eq!(flag.load(Ordering::SeqCst), DEFERRED_RAN | VAULT_FREE);
+    HomeKeyVault::lock(&dir);
     Ok(())
 }
