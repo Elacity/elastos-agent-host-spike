@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """scripts/ci-installed-app-paths.py: its rule on plain path lists, its reading of a
 pull request in throwaway git repositories, and the rule against this repository."""
+from contextlib import ExitStack
+import errno
+import hashlib
 import importlib.util
+import inspect
+import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -334,6 +341,841 @@ class RepositoryTest(unittest.TestCase):
                 target = os.path.normpath(os.path.join(os.path.dirname(name), os.readlink(REPO / name)))
                 self.assertFalse(paths.is_notes_or_lab(target) or target.rstrip("/") in ("lab", "docs"),
                                  f"{name} points into the notes folders")
+
+
+class IdleRamJourneyTest(unittest.TestCase):
+    """The idle-memory journey is registered and refuses one byte over the budget file."""
+
+    def setUp(self):
+        self.journey = load("ci_installed_journeys", REPO / "scripts/ci-installed-journeys.py")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_perf_idle_ram_refuses_one_byte_over_the_budget(self):
+        self.assertIn("perf-idle-ram", getattr(self.journey, "JOURNEY_HANDLERS", {}))
+        budgets = json.loads((REPO / "elastos/perf-budgets.json").read_text())
+        budget = budgets["home_idle_ram_mib"] * 1024 * 1024
+        self.assertEqual(budgets["home_idle_ram_mib"], 250)
+        handler = self.journey.JOURNEY_HANDLERS["perf-idle-ram"]
+        over = handler(sample_bytes=budget + 1)
+        self.assertFalse(over["pass"])
+        self.assertEqual(over["budget_mib"], 250)
+        self.assertIn("250", over["cause"])
+        self.assertTrue(handler(sample_bytes=budget)["pass"])
+
+    def test_passkey_registration_uses_a_persistent_browser_context(self):
+        script = self.journey.PASSKEY_REGISTRATION
+        self.assertIn("launchPersistentContext(process.argv[3]", script)
+        self.assertNotIn("--user-data-dir", script)
+        self.assertNotIn("chromium.launch(", script)
+        path = self.root / "idle-passkey.mjs"
+        path.write_text(script)
+        checked = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_idle_journey_signs_and_binds_the_installed_candidate(self):
+        source = inspect.getsource(self.journey.run_perf_idle_ram)
+        self.assertLess(source.index("sign_fixture_install"), source.index('"gateway"'))
+        self.assertIn("require_idle_installation", source)
+        self.assertIn("require_idle_providers", source)
+        self.assertLess(source.index("require_idle_providers"), source.index("collect_sample"))
+        commit, tree = "a" * 40, "b" * 40
+        digest = "sha256:" + "c" * 64
+        components = "sha256:" + "d" * 64
+        host = self.journey.host_install_platform()
+        receipt = {
+            "source": {"commit": commit, "tree": tree, "clean": True},
+            "runtime": {"parity": True, "built_sha256": digest, "installed_sha256": digest},
+            "components_sha256": components,
+            "platform": host,
+        }
+        self.assertEqual(
+            self.journey.require_idle_installation(receipt, commit, tree, components), host)
+        # A receipt for another platform must fail against this host (e.g. linux-amd64 on macOS).
+        other = "darwin-arm64" if host != "darwin-arm64" else "linux-amd64"
+        wrong_host = json.loads(json.dumps(receipt))
+        wrong_host["platform"] = other
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_installation(wrong_host, commit, tree, components)
+        self.assertIn("does not match host", str(caught.exception))
+        linux_receipt = json.loads(json.dumps(receipt))
+        linux_receipt["platform"] = "linux-amd64"
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_installation(
+                linux_receipt, commit, tree, components, expected_platform="darwin-arm64")
+        self.assertIn("does not match host", str(caught.exception))
+        self.assertEqual(self.journey.host_install_platform("linux", "x86_64"), "linux-amd64")
+        self.assertEqual(self.journey.host_install_platform("linux", "aarch64"), "linux-arm64")
+        self.assertEqual(self.journey.host_install_platform("darwin", "arm64"), "darwin-arm64")
+        for bad_os, bad_arch in (("darwin", "x86_64"), ("freebsd", "x86_64")):
+            with self.assertRaises(RuntimeError):
+                self.journey.host_install_platform(bad_os, bad_arch)
+        stale = json.loads(json.dumps(receipt))
+        stale["source"]["commit"] = "e" * 40
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_idle_installation(stale, commit, tree, components)
+        self.assertIn("candidate", str(caught.exception))
+        dirty = json.loads(json.dumps(receipt))
+        dirty["source"]["clean"] = False
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(dirty, commit, tree, components)
+        drifted = json.loads(json.dumps(receipt))
+        drifted["source"]["tree"] = "f" * 40
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(drifted, commit, tree, components)
+        unsigned = json.loads(json.dumps(receipt))
+        unsigned["runtime"]["parity"] = False
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(unsigned, commit, tree, components)
+        replaced = json.loads(json.dumps(receipt))
+        replaced["runtime"]["built_sha256"] = "sha256:" + "a" * 64
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(replaced, commit, tree, components)
+        swapped = json.loads(json.dumps(receipt))
+        swapped["components_sha256"] = "sha256:" + "b" * 64
+        with self.assertRaises(RuntimeError):
+            self.journey.require_idle_installation(swapped, commit, tree, components)
+        for platform in (None, "", "Linux"):
+            blank = json.loads(json.dumps(receipt))
+            blank["platform"] = platform
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_installation(blank, commit, tree, components)
+            self.assertIn("platform", str(caught.exception))
+        for conflicting in (
+            {**receipt, "runtime": {**receipt["runtime"], "cargo_profile": "dev"}},
+            {**receipt, "runtime": {**receipt["runtime"], "cargo_profile": "release"}},
+            {**receipt, "cargo_profile": "dev"},
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_installation(conflicting, commit, tree, components)
+            self.assertIn("conflicts with build provenance", str(caught.exception))
+        for extra_shape in (
+            {**receipt, "runtime": {**receipt["runtime"], "extra": True}},
+            {**receipt, "source": {**receipt["source"], "extra": True}},
+            {**receipt, "extra": True},
+            {**receipt, "schema": "wrong/v0"},
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_installation(extra_shape, commit, tree, components)
+            self.assertIn("candidate", str(caught.exception))
+
+    def _mock_proc_exe(self, mapping=None):
+        """Isolate synthetic PIDs from the host's /proc/<pid>/exe links."""
+        targets = {} if mapping is None else dict(mapping)
+        real_readlink = os.readlink
+
+        def readlink(path, *args, **kwargs):
+            text = os.fspath(path)
+            if text.startswith("/proc/") and text.endswith("/exe"):
+                pid_text = text[len("/proc/"):-len("/exe")]
+                if pid_text.isdigit() and int(pid_text) in targets:
+                    value = targets[int(pid_text)]
+                    if isinstance(value, BaseException):
+                        raise value
+                    return value
+                raise OSError(errno.ENOENT, "no synthetic proc entry", text)
+            return real_readlink(path, *args, **kwargs)
+
+        return mock.patch.object(os, "readlink", side_effect=readlink)
+
+    def _install_idle_providers(self, platform):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        for name in self.journey.idle_provider_names(platform):
+            path = bindir / name
+            path.write_bytes(b"provider")
+            path.chmod(0o700)
+        return bindir
+
+    def test_idle_providers_must_be_running_before_a_sample(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        owned = {}
+        for name in self.journey.idle_provider_names("linux-amd64"):
+            owned[len(owned) + 1] = {"role": name.replace("-", "_"), "command": str(bindir / name)}
+        with self._mock_proc_exe():
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            stopped = dict(owned)
+            stopped.pop(1)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(stopped, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            extra = bindir / "did-provider-extra"
+            extra.write_bytes(b"not-did-provider")
+            decoy = {pid: dict(row) for pid, row in owned.items()}
+            decoy[1] = {"role": "did_provider", "command": str(extra)}
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(decoy, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            # An unrelated helper that merely names the provider binary in its arguments must fail.
+            helper_arg = {pid: dict(row) for pid, row in owned.items()}
+            helper_arg[1] = {"role": "other", "command": "/usr/bin/helper --input " + str(bindir / "did-provider")}
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(helper_arg, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            sandbox_arg = {pid: dict(row) for pid, row in owned.items()}
+            sandbox_arg[1] = {
+                "role": "other",
+                "command": "sandbox-exec -p (allow default) /usr/bin/helper --input " + str(bindir / "did-provider"),
+            }
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(sandbox_arg, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            (bindir / "did-provider").unlink()
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertIn("missing", str(caught.exception))
+            arm = self.root / "arm"
+            arm.mkdir()
+            self.root = arm
+            self._install_idle_providers("linux-amd64")
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, arm, "darwin-arm64")
+            self.assertIn("browser-engine-adapter", str(caught.exception))
+
+    def test_idle_provider_accepts_a_private_exec_copy(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        copy_dir = self.root / "provider-copies" / "elastos-provider-abc123"
+        copy_dir.mkdir(parents=True)
+        copy = copy_dir / "provider"
+        copy.write_bytes((bindir / "did-provider").read_bytes())
+        owned = {}
+        for name in self.journey.idle_provider_names("linux-amd64"):
+            command = str(bindir / name)
+            if name == "did-provider":
+                command = "sandbox-exec -p (allow default) " + str(copy)
+            owned[len(owned) + 1] = {"role": "other", "command": command}
+        with self._mock_proc_exe():
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            # Real Seatbelt flags (-p with multiple S-expressions and -D defines) and -- are accepted when the copy is the executable.
+            owned[1] = {
+                "role": "other",
+                "command": (
+                    '/usr/bin/sandbox-exec -p (version 1) (deny default) '
+                    '(allow process-exec (literal (param "PROVIDER_EXECUTABLE"))) '
+                    f'-D PROVIDER_EXECUTABLE={copy} {copy} --stdio'
+                ),
+            }
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            owned[1] = {"role": "other", "command": f"sandbox-exec -- {copy}"}
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            # Direct execution of the verified copy is accepted, but a helper naming the copy as an argument is refused.
+            owned[1] = {"role": "other", "command": str(copy) + " --stdio"}
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            for decoy_command in (
+                "/usr/bin/helper --input " + str(copy),
+                "sandbox-exec -p (allow default) /usr/bin/helper --input " + str(copy),
+                "sandbox-exec -p (allow default) helper --input " + str(copy),
+                f"sandbox-exec -p (allow default) -D PROVIDER_EXECUTABLE={copy} /usr/bin/helper --input {copy}",
+                f"sandbox-exec -p (allow default) -D FOO=/tmp/x helper --input {copy}",
+                f"sandbox-exec -p (unclosed {copy}",
+            ):
+                with self.subTest(decoy_command=decoy_command):
+                    owned[1] = {"role": "other", "command": decoy_command}
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+                    self.assertIn("did not start", str(caught.exception))
+            owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
+            copy.write_bytes(b"different-bytes")
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            short = self.root / "provider-copies" / "elastos-provider-abcd" / "provider"
+            short.parent.mkdir(parents=True)
+            short.write_bytes((bindir / "did-provider").read_bytes())
+            owned[1] = {"role": "other", "command": "sandbox-exec " + str(short)}
+            with self.assertRaises(RuntimeError):
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            legacy = self.root / "elastos-exec-abc123" / "executable"
+            legacy.parent.mkdir()
+            legacy.write_bytes((bindir / "did-provider").read_bytes())
+            owned[1] = {"role": "other", "command": "sandbox-exec " + str(legacy)}
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+
+    def test_idle_provider_accepts_a_proc_executable(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        owned = {}
+        for name in self.journey.idle_provider_names("linux-amd64"):
+            command = str(bindir / name)
+            if name == "did-provider":
+                command = "/proc/self/fd/9"
+            owned[len(owned) + 1] = {"role": "other", "command": command}
+        with self._mock_proc_exe({1: str(bindir / "did-provider")}):
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
+        # When /proc/<pid>/exe resolves to another executable, command text must not override it.
+        spoofed = {pid: dict(row) for pid, row in owned.items()}
+        spoofed[1] = {"role": "other", "command": str(bindir / "did-provider")}
+        with self._mock_proc_exe({1: "/usr/bin/helper"}):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(spoofed, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+        # /proc/<pid>/exe pointing to a verified provider copy is accepted.
+        copy_dir = self.root / "provider-copies" / "elastos-provider-xyz789"
+        copy_dir.mkdir(parents=True)
+        copy = copy_dir / "provider"
+        copy.write_bytes((bindir / "did-provider").read_bytes())
+        with self._mock_proc_exe({1: str(copy)}):
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertEqual(owned[1]["role"], "did_provider")
+        with self._mock_proc_exe():
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertIn("did not start", str(caught.exception))
+
+    def test_idle_provider_records_the_matched_role(self):
+        bindir = self._install_idle_providers("linux-amd64")
+        names = self.journey.idle_provider_names("linux-amd64")
+        owned = {}
+        for name in names:
+            owned[len(owned) + 1] = {"role": "other", "command": str(bindir / name)}
+        with self._mock_proc_exe():
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        self.assertEqual(
+            [owned[index]["role"] for index in range(1, len(names) + 1)],
+            [name.replace("-", "_") for name in names])
+        self.assertNotIn("other", [row["role"] for row in owned.values()])
+
+    def test_idle_provider_accepts_a_spaced_home_provider_copy(self):
+        data = self.root / "Library/Application Support/elastos"
+        data.mkdir(parents=True)
+        saved = self.root
+        self.root = data
+        try:
+            bindir = self._install_idle_providers("linux-amd64")
+        finally:
+            self.root = saved
+        names = self.journey.idle_provider_names("linux-amd64")
+        owned = {}
+        for name in names:
+            owned[len(owned) + 1] = {
+                "role": "other",
+                "command": os.path.realpath(bindir / name),
+            }
+        with self._mock_proc_exe():
+            self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            self.assertIn("Application Support", owned[1]["command"])
+            copy = data / "provider-copies" / "elastos-provider-Ab12Cd" / "provider"
+            copy.parent.mkdir(parents=True)
+            copy.write_bytes((bindir / "did-provider").read_bytes())
+            storage_root = data / "did"
+            storage_root.mkdir()
+            owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
+            self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            owned[1] = {
+                "role": "other",
+                "command": (
+                    f"/usr/bin/sandbox-exec -p (version 1) (deny default) "
+                    f"-D STORAGE_ROOT={storage_root} -D PROVIDER_EXECUTABLE={copy} {copy} --stdio"
+                ),
+            }
+            self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            owned[1] = {
+                "role": "other",
+                "command": (
+                    f"/usr/bin/sandbox-exec -p (version 1) (deny default) "
+                    f"-D STORAGE_ROOT={storage_root} -D PROVIDER_EXECUTABLE={copy} "
+                    f"/usr/bin/helper --input {copy}"
+                ),
+            }
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            linked = self.root / "link-elastos"
+            linked.symlink_to(data)
+            owned[1] = {"role": "other", "command": "sandbox-exec " + os.path.realpath(copy)}
+            self.journey.require_idle_providers(owned, linked, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            copy.write_bytes(b"different-bytes")
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+
+    def test_perf_idle_ram_one_argument_is_bound_under_nounset(self):
+        text = (REPO / "scripts/ci-installed-journeys.sh").read_text(encoding="utf-8")
+        marker = "    perf-idle-ram)\n"
+        arm = text.split(marker, 1)[1].split("\n        ;;", 1)[0]
+        self.assertNotIn("${@:", arm)
+        self.assertTrue(arm.lstrip().startswith("shift\n"))
+        self.assertIn('"$@"', arm)
+
+        def run_arm(arguments):
+            body = "\n".join((
+                "set -euo pipefail",
+                "python3() { printf '%s\\n' \"$@\"; }",
+                "CI_HOME=/home",
+                "DATA='/home/Library/Application Support/elastos'",
+                "EVIDENCE=/evidence",
+                "set -- " + arguments,
+                arm,
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                capture_output=True, text=True, check=False)
+
+        one = run_arm("perf-idle-ram")
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertEqual(one.stdout.splitlines(), [
+            "scripts/ci-installed-journeys.py",
+            "/home",
+            "/home/Library/Application Support/elastos",
+            "/evidence/perf-idle-ram",
+            "--perf-idle-ram",
+        ])
+        gated = run_arm("perf-idle-ram --release-gate")
+        self.assertEqual(gated.returncode, 0, gated.stderr)
+        self.assertEqual(gated.stdout.splitlines()[-2:], ["--perf-idle-ram", "--release-gate"])
+
+    def test_owned_processes_name_provider_basenames(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = bindir / "elastos"
+        runtime.write_bytes(b"runtime")
+        (bindir / "did-provider").write_bytes(b"did")
+        (bindir / "wallet-provider").write_bytes(b"wallet")
+        (bindir / "did-provider-extra").write_bytes(b"extra")
+        rows = {
+            4: {"ppid": 1, "start": "boot", "command": str(runtime) + " gateway"},
+            5: {"ppid": 4, "start": "boot", "command": str(bindir / "did-provider")},
+            6: {"ppid": 4, "start": "boot", "command": "sandbox-exec " + str(bindir / "wallet-provider")},
+            7: {"ppid": 4, "start": "boot", "command": str(bindir / "did-provider-extra")},
+            8: {"ppid": 4, "start": "boot", "command": "/proc/self/fd/9"},
+        }
+        with self._mock_proc_exe():
+            owned = self.journey.owned_processes(rows, 4, self.root)
+        self.assertEqual(owned[4]["role"], "runtime")
+        self.assertEqual(owned[5]["role"], "did_provider")
+        self.assertEqual(owned[6]["role"], "wallet_provider")
+        self.assertEqual(owned[7]["role"], "did_provider_extra")
+        self.assertEqual(owned[8]["role"], "other")
+        counts = self.journey.process_counts(owned)
+        self.assertEqual(counts["runtime"], 1)
+        self.assertEqual(counts["other"], 4)
+        self.assertEqual(set(counts), set(self.journey.CENSUS_ROLES))
+        info = (bindir / "did-provider").lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+
+    def test_browser_cleanup_requires_registration_harness_ownership(self):
+        uid = os.geteuid()
+        profile = self.root / "Application Support" / "idle-browser-profile"
+        profile.mkdir(parents=True)
+        marker = "--elastos-idle-passkey=" + "a1b2c3d4" * 4
+        rows = {
+            500: {"ppid": 1, "uid": uid, "start": "t0", "command": f"du -sh {profile}"},
+            501: {"ppid": 500, "uid": uid, "start": "t0", "command": f"find {profile}"},
+            502: {"ppid": 1, "uid": uid, "start": "t0", "command": f"chromium --user-data-dir={profile} {marker}"},
+            503: {"ppid": 502, "uid": uid, "start": "t0", "command": "crashpad-handler"},
+            504: {"ppid": 1, "uid": uid + 1, "start": "t0", "command": f"chromium {marker}"},
+            505: {"ppid": 1, "uid": uid, "start": "t0", "command": f"chromium {marker}-extra"},
+            506: {"ppid": 1, "uid": uid, "start": "t0", "command": f"chromium {marker.upper()}"},
+            507: {"ppid": 1, "uid": uid, "start": "t0", "command": "node idle-passkey.private.mjs"},
+            508: {"ppid": 507, "uid": uid, "start": "t0", "command": "detached-browser"},
+        }
+        owner = mock.Mock(pid=507)
+        owner.poll.return_value = None
+        known = {}
+        matched = self.journey._remember_owned_browser_processes(
+            known, owner_proc=owner, marker=marker, rows=rows)
+        self.assertEqual(set(matched), {502, 503, 507, 508})
+        # Unrelated processes mentioning the profile path, different UIDs, or partial markers stay untouched.
+        for excluded in (500, 501, 504, 505, 506):
+            self.assertNotIn(excluded, matched)
+
+    def test_passkey_timeout_kills_the_browser_process_group(self):
+        bindir = self.root / "node-bin"
+        bindir.mkdir()
+        node_file = self.root / "node.json"
+        detached_file = self.root / "detached.json"
+        detached_script = self.root / "detached-browser.py"
+        detached_script.write_text(
+            "import json, os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "grandchild = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)',\n"
+            "])\n"
+            "payload = json.dumps({'pid': os.getpid(), 'pgid': os.getpgid(0), 'grandchild': grandchild.pid})\n"
+            "target = os.environ['PASSKEY_DETACHED_FILE']\n"
+            "tmp = target + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as out:\n"
+            "    out.write(payload)\n"
+            "os.replace(tmp, target)\n"
+            "time.sleep(120)\n",
+            encoding="utf-8")
+        node = bindir / "node"
+        node.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "profile = sys.argv[3]\n"
+            "in_group = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)',\n"
+            "])\n"
+            "subprocess.Popen(\n"
+            "    [sys.executable, os.environ['PASSKEY_DETACHED_SCRIPT'], f'--user-data-dir={profile}'],\n"
+            "    start_new_session=True)\n"
+            "payload = json.dumps({'node_pgid': os.getpgid(0), 'in_group': in_group.pid})\n"
+            "target = os.environ['PASSKEY_NODE_FILE']\n"
+            "tmp = target + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as out:\n"
+            "    out.write(payload)\n"
+            "os.replace(tmp, target)\n"
+            "time.sleep(120)\n",
+            encoding="utf-8")
+        node.chmod(0o700)
+
+        def cleanup_pids():
+            for path, keys in ((node_file, ("in_group",)), (detached_file, ("pid", "grandchild"))):
+                if not path.is_file():
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                for key in keys:
+                    pid = data.get(key)
+                    if isinstance(pid, int) and pid > 1:
+                        try:
+                            os.kill(pid, 9)
+                        except OSError:
+                            pass
+
+        self.addCleanup(cleanup_pids)
+        home = self.root / "passkey home"
+        home.mkdir()
+        profile = home / "idle-browser-profile"
+        profile.mkdir()
+        # An unrelated process mentioning the profile path (like `du -sh <profile>`) must survive cleanup.
+        unrelated = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)", str(profile)],
+            start_new_session=True)
+
+        def stop_unrelated():
+            if unrelated.poll() is None:
+                unrelated.kill()
+                unrelated.wait(timeout=5)
+
+        self.addCleanup(stop_unrelated)
+        env = dict(os.environ)
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        env["PASSKEY_NODE_FILE"] = str(node_file)
+        env["PASSKEY_DETACHED_FILE"] = str(detached_file)
+        env["PASSKEY_DETACHED_SCRIPT"] = str(detached_script)
+        started = time.monotonic()
+        with mock.patch.object(self.journey, "PASSKEY_REGISTRATION_S", 2):
+            with mock.patch.object(self.journey, "PASSKEY_GROUP_STOP_S", 1):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.register_configured_home(home, "localhost:1", env, profile)
+        self.assertEqual(str(caught.exception), "passkey registration failed")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertIsNone(unrelated.poll(), "browser cleanup terminated an unrelated process naming the profile path")
+        self.assertTrue(node_file.is_file(), "fake node did not record its group child")
+        self.assertTrue(detached_file.is_file(), "detached browser did not start before timeout")
+        node_info = json.loads(node_file.read_text(encoding="utf-8"))
+        detached_info = json.loads(detached_file.read_text(encoding="utf-8"))
+        self.assertNotEqual(
+            node_info["node_pgid"], detached_info["pgid"],
+            "detached browser must run in its own process group like Playwright Chromium")
+        for label, pid in (
+            ("in-group child", node_info["in_group"]),
+            ("detached browser", detached_info["pid"]),
+            ("detached browser grandchild", detached_info["grandchild"]),
+        ):
+            deadline = time.monotonic() + 5
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"passkey timeout left {label} running")
+
+    def test_idle_ram_invalidates_stale_receipt_and_publishes_after_cleanup(self):
+        measure = self.journey.perf_module()
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        receipt_path = evidence / "perf-idle-ram.json"
+        # An existing passing receipt must be invalidated when a later run fails early.
+        receipt_path.write_text(json.dumps({"pass": True}) + "\n", encoding="utf-8")
+        source_home = self.root / "source-home"
+        source_home.mkdir()
+        existing_dest = self.root / "idle-ram-home"
+        existing_dest.mkdir()
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.run_perf_idle_ram(source_home, source_home / "data", evidence, False, measure)
+        self.assertIn("fresh Home", str(caught.exception))
+        self.assertTrue(receipt_path.exists(), "early failure left no idle memory receipt")
+        early = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertFalse(early["pass"])
+        self.assertIn("fresh Home", early["cause"])
+        self.assertNotIn("peak_bytes", early)
+        existing_dest.rmdir()
+
+        # Under-budget sampling followed by a cleanup failure must publish pass=False after cleanup.
+        commit, tree = "a" * 40, "b" * 40
+        host = self.journey.host_install_platform()
+        for cleanup_mode in ("failed_status", "raised"):
+            with self.subTest(cleanup_mode=cleanup_mode):
+                run_root = self.root / f"case-{cleanup_mode}"
+                run_home = run_root / "home"
+                run_ev = run_root / "evidence"
+                run_home.mkdir(parents=True)
+                run_ev.mkdir()
+                run_receipt = run_ev / "perf-idle-ram.json"
+                run_receipt.write_text(json.dumps({"pass": True, "stale": True}) + "\n", encoding="utf-8")
+
+                def fake_fresh(_home, _data, dest, include_engine=False):
+                    dest.mkdir(parents=True, mode=0o700)
+                    copied = dest / "data"
+                    (copied / "bin").mkdir(parents=True)
+                    (copied / "receipts").mkdir(parents=True)
+                    runtime = copied / "bin/elastos"
+                    runtime.write_bytes(b"runtime-bytes")
+                    runtime.chmod(0o700)
+                    components = copied / "components.json"
+                    components.write_text("{}\n", encoding="utf-8")
+                    runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+                    comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+                    (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+                        "source": {"commit": commit, "tree": tree, "clean": True},
+                        "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+                        "components_sha256": comp_sha,
+                        "platform": host,
+                    }) + "\n", encoding="utf-8")
+                    return copied
+
+                saw_no_receipt_during_cleanup = []
+
+                def failing_cleanup(*_args, **_kwargs):
+                    saw_no_receipt_during_cleanup.append(not run_receipt.exists())
+                    if cleanup_mode == "raised":
+                        raise OSError("cleanup crashed")
+                    return {"status": "failed"}
+
+                fake_measure = dict(measure)
+                fake_measure["sample_process"] = lambda _pid: {"checked_bytes": 1024, "rss_bytes": 1024}
+                fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 1024, "peak_bytes": 1024}
+
+                fake_pid = os.getpid() + 100000
+
+                class FakeFinite:
+                    def __init__(self, *_args, **_kwargs):
+                        self.pid = fake_pid
+                        self.error = None
+                        self.group = run_root / "cgroup"
+
+                    def start(self):
+                        return self
+
+                    def finish(self):
+                        return failing_cleanup()
+
+                fake_child = mock.Mock(pid=fake_pid)
+                patches = (
+                    mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+                    mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+                    mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+                    mock.patch.object(self.journey, "sign_fixture_install"),
+                    mock.patch.object(self.journey, "free_port", return_value=12345),
+                    mock.patch.object(self.journey, "wait_healthy"),
+                    mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+                    mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+                    mock.patch.object(self.journey, "process_rows", return_value={}),
+                    mock.patch.object(self.journey, "owned_processes", return_value={fake_pid: {"role": "runtime", "command": "elastos"}}),
+                    mock.patch.object(self.journey, "require_idle_providers"),
+                    mock.patch.object(self.journey.time, "sleep"),
+                    mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+                    mock.patch.object(self.journey, "cleanup_runtime", side_effect=failing_cleanup),
+                    mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+                )
+                with ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
+                self.assertEqual(str(caught.exception), "idle memory journey did not stop cleanly")
+                self.assertEqual(saw_no_receipt_during_cleanup, [True])
+                published = json.loads(run_receipt.read_text(encoding="utf-8"))
+                self.assertFalse(published["pass"])
+                self.assertFalse(published["cleanup_passed"])
+                self.assertIn("stop cleanly", published["cause"])
+
+    def test_idle_budget_is_bound_to_the_candidate_tree(self):
+        measure = self.journey.perf_module()
+        canonical = (REPO / "elastos/perf-budgets.json").read_bytes()
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+        self.assertEqual(self.journey.git_show(head, "elastos/perf-budgets.json"), canonical)
+        live_bound, live_text = self.journey.require_candidate_idle_budget(head)
+        self.assertEqual(live_bound, 250 * 1024 * 1024)
+        self.assertEqual(live_text.encode("utf-8"), canonical)
+        edited = self.root / "edited-budgets.json"
+        edited.write_text(json.dumps({
+            "capsule_cold_start_ms": 500,
+            "confined_worker_rss_overhead_mib": 24,
+            "standard_app_bundle_mib": 2,
+            "home_idle_ram_mib": 300,
+        }) + "\n", encoding="utf-8")
+        with mock.patch.object(self.journey, "git_show", return_value=canonical):
+            bound, text = self.journey.require_candidate_idle_budget(
+                "a" * 40, working_path=REPO / "elastos/perf-budgets.json")
+        self.assertEqual(bound, 250 * 1024 * 1024)
+        self.assertEqual(text.encode("utf-8"), canonical)
+        with mock.patch.object(self.journey, "git_show", return_value=canonical):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_candidate_idle_budget("a" * 40, working_path=edited)
+        self.assertEqual(str(caught.exception), "performance budget does not match this candidate")
+        over = 251 * 1024 * 1024
+        refused = measure["judge_samples"](
+            [{
+                "checked_bytes": over,
+                "process_bytes": over,
+                "cgroup_bytes": None,
+                "processes": [{"role": "runtime", "bytes": over, "rss_bytes": over}],
+                "rss_bytes": over,
+            }] * 3,
+            candidate="a" * 40, platform=self.journey.host_install_platform(),
+            binary_sha256="sha256:" + "c" * 64, require_cgroup=False,
+            budgets_text=canonical.decode("utf-8"))
+        self.assertFalse(refused["pass"])
+        self.assertEqual(refused["budget_mib"], 250)
+        source = inspect.getsource(self.journey.run_perf_idle_ram)
+        for word in ("require_candidate_idle_budget", "judge_samples"):
+            self.assertIn(word, source)
+            missing = source.replace(word, "")
+            self.assertNotIn(word, missing)
+            with self.assertRaises(AssertionError):
+                self.assertIn(word, missing)
+        self.assertLess(source.index("require_candidate_idle_budget"), source.index("judge_samples"))
+        oversized = b"x" * (self.journey.MAX_BUDGET_BYTES + 1)
+        with mock.patch.object(self.journey.subprocess, "check_output", return_value=oversized):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.git_show("a" * 40, "elastos/perf-budgets.json")
+        self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        with mock.patch.object(self.journey.subprocess, "check_output", return_value=b""):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.git_show("a" * 40, "elastos/perf-budgets.json")
+        self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        with mock.patch.object(self.journey.subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "git")):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.git_show("a" * 40, "elastos/perf-budgets.json")
+        self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        for bad_rev, bad_path in (
+            ("", "elastos/perf-budgets.json"),
+            ("HEAD", "elastos/perf-budgets.json"),
+            ("A" * 40, "elastos/perf-budgets.json"),
+            ("a" * 39, "elastos/perf-budgets.json"),
+            ("a" * 40 + "?", "elastos/perf-budgets.json"),
+            ("a" * 40 + "#", "elastos/perf-budgets.json"),
+            ("../" + "a" * 37, "elastos/perf-budgets.json"),
+            ("a" * 40, ""),
+            ("a" * 40, "."),
+            ("a" * 40, ".."),
+            ("a" * 40, "elastos/perf-budgets.json.bak"),
+            ("a" * 40, "Elastos/perf-budgets.json"),
+        ):
+            with self.subTest(revision=bad_rev, path=bad_path):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.git_show(bad_rev, bad_path)
+                self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        missing = self.root / "missing-budgets.json"
+        with mock.patch.object(self.journey, "git_show", return_value=canonical):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_candidate_idle_budget("a" * 40, working_path=missing)
+        self.assertEqual(str(caught.exception), "performance budget file is unreadable")
+
+    def test_idle_ram_writes_a_failure_receipt_when_a_sample_is_unreadable(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        host = self.journey.host_install_platform()
+        run_home = self.root / "home"
+        run_ev = self.root / "evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        run_receipt = run_ev / "perf-idle-ram.json"
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            dest.mkdir(parents=True, mode=0o700)
+            copied = dest / "data"
+            (copied / "bin").mkdir(parents=True)
+            (copied / "receipts").mkdir(parents=True)
+            runtime = copied / "bin/elastos"
+            runtime.write_bytes(b"runtime-bytes")
+            runtime.chmod(0o700)
+            components = copied / "components.json"
+            components.write_text("{}\n", encoding="utf-8")
+            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+                "source": {"commit": commit, "tree": tree, "clean": True},
+                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+                "components_sha256": comp_sha,
+                "platform": host,
+            }) + "\n", encoding="utf-8")
+            return copied
+
+        fake_pid = os.getpid() + 100000
+
+        class FakeFinite:
+            def __init__(self, *_args, **_kwargs):
+                self.pid = fake_pid
+                self.error = None
+                self.group = self.root / "cgroup"
+
+            def start(self):
+                return self
+
+            def finish(self):
+                return {"status": "passed"}
+
+        FakeFinite.root = self.root
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = lambda _pid: (_ for _ in ()).throw(
+            measure["MeasurementError"]("owned process memory sample is missing"))
+        fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 1024, "peak_bytes": 1024}
+        fake_child = mock.Mock(pid=fake_pid)
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", return_value={}),
+            mock.patch.object(self.journey, "owned_processes", return_value={fake_pid: {"role": "runtime", "command": "elastos"}}),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(measure["MeasurementError"]) as caught:
+                self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
+        self.assertEqual(str(caught.exception), "owned process memory sample is missing")
+        self.assertTrue(run_receipt.is_file(), "unreadable sample left no idle memory receipt")
+        published = json.loads(run_receipt.read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertTrue(published["cleanup_passed"])
+        self.assertEqual(published["cause"], "owned process memory sample is missing")
+        self.assertEqual(published["candidate"], commit)
+        self.assertNotIn("peak_bytes", published)
+        self.assertNotIn("processes", published)
 
 
 if __name__ == "__main__":

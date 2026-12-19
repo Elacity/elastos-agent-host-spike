@@ -1,0 +1,6 @@
+{
+  "capsule_cold_start_ms": 500,
+  "confined_worker_rss_overhead_mib": 24,
+  "standard_app_bundle_mib": 2,
+  "home_idle_ram_mib": 250
+}

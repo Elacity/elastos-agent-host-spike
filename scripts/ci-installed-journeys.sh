@@ -11,7 +11,7 @@ export CI_MODEL_INPUTS="${CI_HOME}/model-inputs/inputs"
 mkdir -p "$EVIDENCE"
 # A journey can fail before it writes its first receipt.
 case "${1:-}" in
-    documents|home|home-repeat|model-repair|two-home-messages) touch "$EVIDENCE/.started" ;;
+    documents|home|home-repeat|model-repair|two-home-messages|perf-idle-ram) touch "$EVIDENCE/.started" ;;
 esac
 
 case "${1:-}" in
@@ -112,6 +112,10 @@ PYDOCS
     home-repeat)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/engine-absent-home" --home-only
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE" --repeat 3
+        ;;
+    perf-idle-ram)
+        shift
+        python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/perf-idle-ram" --perf-idle-ram "$@"
         ;;
     summary)
         python3 - "$EVIDENCE" "$DATA" <<'PY'
@@ -272,5 +276,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|documents|model-repair|two-home-messages|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|documents|model-repair|two-home-messages|perf-idle-ram|summary" >&2; exit 2 ;;
 esac

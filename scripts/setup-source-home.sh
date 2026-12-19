@@ -1709,7 +1709,363 @@ if [[ -n "${ELASTOS_BROWSER_VM_CONTROL_SOCKET:-}" || -n "${ELASTOS_BROWSER_VM_CO
     start_browser_runtime_turn
     install_browser_source_home_config
 fi
+stamp_source_home_build_provenance() {
+    python3 - "${DATA_DIR}" "$(source_home_runtime_bin)" "${SOURCE_HOME_BINARY_NAMES_JSON}" "${ROOT:-}" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+data_dir = pathlib.Path(sys.argv[1])
+runtime_bin = pathlib.Path(sys.argv[2])
+binary_names = json.loads(sys.argv[3])
+source_root = pathlib.Path(sys.argv[4]).resolve() if len(sys.argv) > 4 and sys.argv[4] else None
+MAX_CARGO_CONFIG_BYTES = 1024 * 1024
+
+
+def benign_rustflags(text):
+    tokens = text.strip().split()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-Dwarnings", "--deny=warnings"):
+            index += 1
+        elif token in ("-D", "--deny") and index + 1 < len(tokens) and tokens[index + 1] == "warnings":
+            index += 2
+        else:
+            return False
+    return True
+
+
+def env_build_overrides():
+    overrides = []
+    for key, value in os.environ.items():
+        if value == "":
+            continue
+        upper = key.upper()
+        if (
+            upper.startswith("CARGO_PROFILE_RELEASE_")
+            or upper == "CARGO_BUILD_RUSTFLAGS"
+            or (upper.startswith("CARGO_TARGET_") and upper.endswith("_RUSTFLAGS"))
+            or upper == "CARGO_ENCODED_RUSTFLAGS"
+            or upper == "CARGO_BUILD_TARGET"
+            or upper.startswith("CARGO_UNSTABLE_")
+        ):
+            overrides.append(key)
+        elif upper in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"):
+            if value.strip().lower() not in ("0", "false"):
+                overrides.append(key)
+        elif upper == "RUSTC_BOOTSTRAP":
+            if value.strip() != "0":
+                overrides.append(key)
+        elif upper == "RUSTFLAGS" and not benign_rustflags(value):
+            overrides.append(key)
+    return overrides
+
+
+def scan_toml_overrides(text):
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+        except ValueError:
+            return ["cargo-config:unreadable"]
+        found = []
+        profile = parsed.get("profile")
+        if isinstance(profile, dict) and "release" in profile:
+            found.append("cargo-config:profile.release")
+        build = parsed.get("build")
+        if isinstance(build, dict):
+            if "rustflags" in build:
+                found.append("cargo-config:build.rustflags")
+            if "incremental" in build and build["incremental"] is not False:
+                found.append("cargo-config:build.incremental")
+            if "target" in build:
+                found.append("cargo-config:build.target")
+        targets = parsed.get("target")
+        if isinstance(targets, dict):
+            for table in targets.values():
+                if isinstance(table, dict) and "rustflags" in table:
+                    found.append("cargo-config:target.rustflags")
+                    break
+        if "unstable" in parsed:
+            found.append("cargo-config:unstable")
+        return found
+
+    found = []
+    section = []
+
+    def split_toml_path(value):
+        segments = []
+        index = 0
+        length = len(value)
+        if not value.strip():
+            return None
+        while index < length:
+            while index < length and value[index].isspace():
+                index += 1
+            if index >= length:
+                return None
+            if value[index] in ('"', "'"):
+                quote = value[index]
+                index += 1
+                chars = []
+                escaped = False
+                closed = False
+                while index < length:
+                    ch = value[index]
+                    if quote == '"' and escaped:
+                        chars.append(ch)
+                        escaped = False
+                    elif quote == '"' and ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        closed = True
+                        index += 1
+                        break
+                    else:
+                        chars.append(ch)
+                    index += 1
+                if not closed:
+                    return None
+                segments.append("".join(chars))
+            else:
+                start = index
+                while index < length and value[index] not in ". \t":
+                    index += 1
+                token = value[start:index]
+                if not token:
+                    return None
+                segments.append(token)
+            while index < length and value[index].isspace():
+                index += 1
+            if index >= length:
+                break
+            if value[index] != ".":
+                return None
+            index += 1
+            if index >= length or not value[index:].strip():
+                return None
+        return segments or None
+
+    def flag_path(parts, val_norm):
+        if not parts:
+            return
+        if parts[0] == "profile" and (
+            (len(parts) == 1 and "release" in val_norm)
+            or (len(parts) >= 2 and parts[1] == "release")
+        ):
+            found.append("cargo-config:profile.release")
+        elif parts[0] == "build" and (
+            (len(parts) == 1 and "rustflags" in val_norm) or parts[1:] == ["rustflags"]
+        ):
+            found.append("cargo-config:build.rustflags")
+        elif parts[0] == "build" and (
+            (len(parts) == 1 and "incremental" in val_norm)
+            or (parts[1:] == ["incremental"] and val_norm.lower() != "false")
+        ):
+            found.append("cargo-config:build.incremental")
+        elif parts[0] == "build" and (
+            (len(parts) == 1 and "target" in val_norm) or parts[1:] == ["target"]
+        ):
+            found.append("cargo-config:build.target")
+        elif parts[0] == "target" and (
+            (len(parts) == 1 and "rustflags" in val_norm) or (len(parts) >= 2 and parts[-1] == "rustflags")
+        ):
+            found.append("cargo-config:target.rustflags")
+        elif parts[0] == "unstable":
+            found.append("cargo-config:unstable")
+
+    for raw_line in text.splitlines():
+        chars = []
+        quote = None
+        escaped = False
+        for ch in raw_line:
+            if quote:
+                chars.append(ch)
+                if quote == '"' and escaped:
+                    escaped = False
+                elif quote == '"' and ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+                chars.append(ch)
+            elif ch == "#":
+                break
+            else:
+                chars.append(ch)
+        if quote is not None:
+            return ["cargo-config:unreadable"]
+        stripped = "".join(chars).strip()
+        if not stripped:
+            continue
+        if stripped.startswith("["):
+            if stripped.startswith("[["):
+                if not stripped.endswith("]]"):
+                    return ["cargo-config:unreadable"]
+                inner = stripped[2:-2]
+            else:
+                if not stripped.endswith("]"):
+                    return ["cargo-config:unreadable"]
+                inner = stripped[1:-1]
+            section = split_toml_path(inner.strip())
+            if section is None:
+                return ["cargo-config:unreadable"]
+            flag_path(section, "")
+            continue
+        if "=" not in stripped:
+            continue
+        key_part, val_part = stripped.split("=", 1)
+        key_parts = split_toml_path(key_part.strip())
+        if key_parts is None:
+            return ["cargo-config:unreadable"]
+        flag_path(section + key_parts, val_part.strip())
+    return found
+
+
+def cargo_config_overrides():
+    candidates = []
+    cargo_home = os.environ.get("CARGO_HOME", "").strip()
+    if cargo_home:
+        base = pathlib.Path(cargo_home)
+        candidates.extend((base / "config.toml", base / "config"))
+    elif os.environ.get("HOME", "").strip():
+        base = pathlib.Path(os.environ["HOME"]) / ".cargo"
+        candidates.extend((base / "config.toml", base / "config"))
+    if source_root is not None:
+        walk_dirs = [source_root / "elastos", source_root, *source_root.parents]
+        for directory in walk_dirs:
+            candidates.extend((directory / ".cargo" / "config.toml", directory / ".cargo" / "config"))
+    overrides = []
+    seen = set()
+    for path in candidates:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            overrides.append("cargo-config:unreadable")
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            overrides.append("cargo-config:unreadable")
+            continue
+        key = (info.st_dev, info.st_ino)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CARGO_CONFIG_BYTES:
+            overrides.append("cargo-config:unreadable")
+            continue
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_CARGO_CONFIG_BYTES + 1)
+            if len(raw) > MAX_CARGO_CONFIG_BYTES:
+                overrides.append("cargo-config:unreadable")
+                continue
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError):
+            overrides.append("cargo-config:unreadable")
+            continue
+        overrides.extend(scan_toml_overrides(text))
+    return overrides
+
+
+override_keys = sorted(set(env_build_overrides() + cargo_config_overrides()))
+release_settings = "shipped" if not override_keys else "overridden"
+
+
+def regular_sha256(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise SystemExit(f"build provenance requires a regular binary: {path.name}") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise SystemExit(f"build provenance requires a regular binary: {path.name}")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
+def entry(path, override_env):
+    if override_env and os.environ.get(override_env):
+        return {
+            "sha256": regular_sha256(path),
+            "cargo_profile": "override",
+            "release_settings": "unverified",
+            "profile_overrides": [override_env],
+        }
+    return {
+        "sha256": regular_sha256(path),
+        "cargo_profile": "release",
+        "release_settings": release_settings,
+        "profile_overrides": list(override_keys),
+    }
+
+
+binaries = {
+    "elastos": entry(runtime_bin, "SETUP_SOURCE_HOME_RUNTIME_BIN"),
+    "shell": entry(data_dir / "bin" / "shell", None),
+}
+for name in binary_names:
+    override = "SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN" if name == "ipfs-provider" else None
+    binaries[name] = entry(data_dir / "bin" / name, override)
+
+receipts_dir = data_dir / "receipts"
+target = receipts_dir / "source-home-build-provenance.json"
+try:
+    existing = target.lstat()
+except FileNotFoundError:
+    existing = None
+if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.geteuid()):
+    raise SystemExit("build provenance destination is unsafe")
+
+payload = (json.dumps({
+    "schema": "elastos.source-home.build-provenance/v1",
+    "binaries": binaries,
+}, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+fd, tmp_name = tempfile.mkstemp(prefix=".source-home-provenance.", dir=receipts_dir)
+tmp_path = pathlib.Path(tmp_name)
+try:
+    os.fchmod(fd, 0o600)
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+    os.fsync(fd)
+    os.close(fd)
+    fd = -1
+    os.replace(tmp_path, target)
+except Exception:
+    if fd >= 0:
+        os.close(fd)
+    tmp_path.unlink(missing_ok=True)
+    raise
+PY
+}
+
 install_collaboration_startup_config
+stamp_source_home_build_provenance
 # On Linux cargo hardlinks target/release/elastos to its deps/ twin, and the
 # installer's artifact gate rejects any multi-link source (hardlink-swap
 # defense, st_nlink must be 1). Hand it a private single-link copy staged
