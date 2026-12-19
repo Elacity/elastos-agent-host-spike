@@ -1823,6 +1823,7 @@ impl Drop for ClearHeld {
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
+    #[cfg(test)] managed_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
@@ -1918,6 +1919,24 @@ fn migrate_localhost_files_to_file_key(
         }
         #[cfg(test)]
         run_before_marker();
+        #[cfg(test)]
+        if let Some(create_roots) = managed_roots {
+            // Host -> migration lock -> file-move claim. Keep the claim
+            // through folder creation and the final rename. Auth runs later.
+            if !encrypted_roots_absent(data_dir)? {
+                anyhow::bail!("Local app folders changed during startup. Restart Home.");
+            }
+            match read_marker_plan(&marker, &file_key)? {
+                // Once any folder exists a foreign marker would block retry.
+                // The old, unfingerprinted record already means Write.
+                MarkerPlan::Mismatch => {
+                    write_localhost_marker(&marker, LOCALHOST_MIGRATION_RECORD)?
+                }
+                MarkerPlan::Keep => return Err(localhost_refused(&marker, "changed")),
+                MarkerPlan::Write => {}
+            }
+            create_roots()?;
+        }
         write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
     }
     Ok(plan)
@@ -1943,7 +1962,12 @@ pub(crate) fn localhost_provider_bridge_config(
     #[cfg(unix)]
     let (device_key_hex, given_file_key) = {
         use zeroize::Zeroize;
-        migrate_localhost_files_to_file_key(data_dir, device_key)?;
+        migrate_localhost_files_to_file_key(
+            data_dir,
+            device_key,
+            #[cfg(test)]
+            None,
+        )?;
         let mut file_key = localhost_file_key(device_key)?;
         let file_key_hex = hex::encode(file_key);
         file_key.zeroize();
@@ -2031,6 +2055,7 @@ fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<Mark
 pub(crate) fn prepare_managed_localhost_files(
     data_dir: &Path,
     device_key: &[u8; 32],
+    create_roots: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<StartupMarker> {
     set_migration_root(data_dir);
     // Existing roots leave the walk to bringup. A deferred walk publishes
@@ -2038,7 +2063,8 @@ pub(crate) fn prepare_managed_localhost_files(
     // report a completed marker.
     let result = encrypted_roots_absent(data_dir).and_then(|absent| {
         if absent {
-            return migrate_localhost_files_to_file_key(data_dir, device_key).map(Some);
+            return migrate_localhost_files_to_file_key(data_dir, device_key, Some(&create_roots))
+                .map(Some);
         }
 
         // Agent recovery can create ElastOS between the two prepares. Confirm
