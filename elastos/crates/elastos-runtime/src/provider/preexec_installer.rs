@@ -94,8 +94,8 @@ pub(super) struct Prepared {
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
     fds: Vec<i32>,
-    /// Engine launches only: the child enters a private network namespace
-    /// before it installs this plan.
+    /// Engines and offline helpers enter a private network namespace before install.
+    pub(super) helper_netns: bool,
     isolate_netns: Option<super::super::engine_plan::Netns>,
 }
 
@@ -221,6 +221,7 @@ fn assemble_filter(
         filters,
         fds,
         worker,
+        helper_netns: false,
         isolate_netns: None,
     })
 }
@@ -267,6 +268,7 @@ pub(super) fn prepare_helper(
         false,
     )?;
     if helper.network == super::super::helper_plan::NetworkPolicy::None {
+        prepared.helper_netns = true;
         prepared.isolate_netns = Some(super::super::engine_plan::Netns::default());
     }
     Ok(prepared)

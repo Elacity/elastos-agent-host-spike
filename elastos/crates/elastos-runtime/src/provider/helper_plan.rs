@@ -331,7 +331,7 @@ fn hold_grant(path: &Path, data: &Path, write: bool) -> Result<HeldGrant, String
     if super::path_allow::reaches_device_key(data, &canonical) {
         return Err("helper start refused: path reaches identity/device.key".into());
     }
-    refuse_device_key_inode(data, &meta)?;
+    refuse_identity_overlap(data, &canonical, &meta)?;
     let is_dir = meta.is_dir();
     if write && !is_dir {
         return Err("helper start refused: path is not a directory".into());
@@ -395,18 +395,34 @@ fn hold_grant(path: &Path, data: &Path, write: bool) -> Result<HeldGrant, String
         )
     )
 ))]
-fn refuse_device_key_inode(data: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+fn refuse_identity_overlap(
+    data: &Path,
+    grant: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    // Follow the Home's paths so an alias of either object gets the same refusal.
+    // A missing object is valid during setup. An existing link must resolve.
+    let mut inside_identity = false;
     for name in ["identity", "identity/device.key"] {
-        match std::fs::metadata(data.join(name)) {
-            Ok(found) if found.dev() == meta.dev() && found.ino() == meta.ino() => {
-                return Err("helper start refused: path reaches identity/device.key".into());
-            }
+        let path = data.join(name);
+        let inspect = |_| format!("helper start refused: cannot inspect {name}");
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(inspect(error)),
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(format!("helper start refused: cannot inspect {name}")),
         }
+        let resolved = std::fs::canonicalize(&path).map_err(inspect)?;
+        let found = std::fs::metadata(&resolved).map_err(inspect)?;
+        if (found.dev() == meta.dev() && found.ino() == meta.ino())
+            || (meta.is_dir() && resolved.starts_with(grant))
+        {
+            return Err("helper start refused: path reaches identity/device.key".into());
+        }
+        // Check both inodes before reporting a descendant, including on case-insensitive hosts.
+        inside_identity |= grant.starts_with(&resolved);
+    }
+    if inside_identity {
+        return Err("helper start refused: path is inside the identity directory".into());
     }
     Ok(())
 }
@@ -776,6 +792,93 @@ int main(void) {
         plan.read_write = vec![data.clone()];
         let error = plan.check(&data).unwrap_err();
         assert!(error.contains("identity/device.key"), "{error}");
+    }
+
+    fn check_resolved_grant(data: &Path, grant: &Path, reason: &str) {
+        let executable = pin(Path::new("/bin/echo"), data);
+        for write in [false, true] {
+            let mut plan = empty_plan();
+            if write {
+                plan.read_write.push(grant.to_owned());
+                plan.sockets.push(grant.join("relay.sock"));
+            } else {
+                plan.read_only.push(grant.to_owned());
+            }
+            assert_eq!(plan.check(data).unwrap_err(), reason);
+            assert_eq!(start(&plan, &executable).err().as_deref(), Some(reason));
+            assert!(!data.join("provider-copies").exists());
+            assert!(!grant.join("relay.sock").exists());
+        }
+    }
+
+    #[test]
+    fn helper_plan_refuses_ancestors_of_resolved_identity_and_key() {
+        for link_directory in [true, false] {
+            let temp = owned_temp();
+            let data = temp.path().canonicalize().unwrap();
+            let store = data.join("Store");
+            let nested = store.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            let key = nested.join("device.key");
+            std::fs::write(&key, b"canary").unwrap();
+            if link_directory {
+                std::os::unix::fs::symlink("Store/./nested", data.join("identity")).unwrap();
+            } else {
+                std::fs::create_dir(data.join("identity")).unwrap();
+                std::os::unix::fs::symlink(
+                    "../Store//nested/device.key",
+                    data.join("identity/device.key"),
+                )
+                .unwrap();
+            }
+            let reason = "helper start refused: path reaches identity/device.key";
+            check_resolved_grant(&data, &store, reason);
+            check_resolved_grant(&data, &nested.join(".."), reason);
+            let mut plan = empty_plan();
+            for name in [
+                "Stores",
+                "STORE backup: ?# 🦀",
+                "storeName",
+                "Store/neighbor",
+            ] {
+                let sibling = data.join(name);
+                std::fs::create_dir(&sibling).unwrap();
+                plan.read_write.push(sibling);
+            }
+            plan.check(&data).unwrap();
+        }
+    }
+
+    #[test]
+    fn helper_plan_refuses_descendants_of_resolved_identity() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let actual = data.join("Identity Store");
+        let inside = actual.join("child");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(&actual, data.join("identity")).unwrap();
+        let reason = "helper start refused: path is inside the identity directory";
+        check_resolved_grant(&data, &inside, reason);
+        check_resolved_grant(&data, &data.join("identity/child"), reason);
+    }
+
+    #[test]
+    fn helper_plan_refuses_unresolved_identity_links() {
+        for name in ["identity", "identity/device.key"] {
+            let temp = owned_temp();
+            let data = temp.path().canonicalize().unwrap();
+            let store = data.join("Store");
+            std::fs::create_dir(&store).unwrap();
+            if name != "identity" {
+                std::fs::create_dir(data.join("identity")).unwrap();
+            }
+            std::os::unix::fs::symlink(store.join("missing"), data.join(name)).unwrap();
+            check_resolved_grant(
+                &data,
+                &store,
+                &format!("helper start refused: cannot inspect {name}"),
+            );
+        }
     }
 
     #[test]
@@ -1352,16 +1455,121 @@ int main(void) {{
         });
     }
 
+    fn compile_rust_probe(data: &Path, code: &str) -> PathBuf {
+        let source = data.join("probe.rs");
+        let probe = data.join("probe");
+        std::fs::write(&source, code).unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        probe
+    }
+
+    #[tokio::test]
+    async fn helper_outbound_accepts_and_forwards_local_exit_traffic() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Keep the canonical socket name under macOS's 104-byte limit.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let relay = data.join("relay");
+        std::fs::create_dir(&relay).unwrap();
+        std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = relay.join("relay.sock");
+        std::fs::create_dir(data.join("identity")).unwrap();
+        let key = data.join("identity/device.key");
+        std::fs::write(&key, b"canary").unwrap();
+        std::fs::write(
+            data.join("forward.rs"),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tools/browser-local-exit/src/forward.rs"
+            )),
+        )
+        .unwrap();
+        let probe = compile_rust_probe(
+            &data,
+            r#"
+mod forward;
+use std::{io::Read, net::ToSocketAddrs, os::unix::net::UnixListener, time::Duration};
+fn main() {
+    let error = std::fs::File::open(std::env::var("KEY").unwrap()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    let listener = UnixListener::bind(std::env::var("SOCKET").unwrap()).unwrap();
+    let port: u16 = std::env::var("PORT").unwrap().parse().unwrap();
+    let addr = ("localhost", port).to_socket_addrs().unwrap()
+        .find(|addr| addr.ip() == std::net::Ipv4Addr::LOCALHOST).unwrap();
+    let remote = forward::dial(&addr, Duration::from_secs(1)).unwrap();
+    remote.set_nodelay(true).unwrap();
+    let (runtime, _) = listener.accept().unwrap();
+    // Keep one descriptor open so the parent sees EOF only if shutdown succeeded.
+    let _held = runtime.try_clone().unwrap();
+    forward::forward_pair(runtime, remote, 4096).unwrap();
+    assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+}
+"#,
+        );
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plan = HelperPlan {
+            read_only: vec![],
+            read_write: vec![relay],
+            sockets: vec![socket.clone()],
+            network: NetworkPolicy::Outbound,
+            env: vec![
+                ("KEY".into(), key.display().to_string()),
+                ("SOCKET".into(), socket.display().to_string()),
+                (
+                    "PORT".into(),
+                    target.local_addr().unwrap().port().to_string(),
+                ),
+            ],
+            tty: false,
+        };
+        let child = start(&plan, &pin(&probe, &data)).unwrap();
+        // The TCP connection signals bind completion without polling. One 1 s dial
+        // and the production 250 ms reads fit inside the 5 s exchange deadline.
+        let exchange = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut target, _) = target.accept().await?;
+            let mut client = tokio::net::UnixStream::connect(socket).await?;
+            client.write_all(b"ping").await?;
+            let mut bytes = [0; 4];
+            target.read_exact(&mut bytes).await?;
+            let ping = bytes;
+            target.write_all(b"pong").await?;
+            client.read_exact(&mut bytes).await?;
+            target.shutdown().await?;
+            let eof = client.read(&mut [0]).await?;
+            std::io::Result::Ok((ping, bytes, eof))
+        })
+        .await;
+        if !matches!(exchange, Ok(Ok(_))) {
+            child.request_stop();
+        }
+        let status = wait_exit(child).await;
+        assert_eq!(
+            exchange.expect("relay timed out").unwrap(),
+            (*b"ping", *b"pong", 0)
+        );
+        assert_eq!(status, 0);
+    }
+
     #[tokio::test]
     async fn helper_outbound_connect_timeout_and_sleep() {
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let source = data.join("dial.rs");
-        let probe = data.join("dial");
         // The 1 s dial and 100 ms backoff fit inside wait_exit's 5 s deadline.
-        std::fs::write(
-            &source,
+        let probe = compile_rust_probe(
+            &data,
             r#"
 use std::{io::Read, net::TcpStream, time::{Duration, Instant}};
 fn main() {
@@ -1374,18 +1582,6 @@ fn main() {
     assert!(start.elapsed() >= delay);
 }
 "#,
-        )
-        .unwrap();
-        let compiled = std::process::Command::new("rustc")
-            .arg(&source)
-            .arg("-o")
-            .arg(&probe)
-            .output()
-            .unwrap();
-        assert!(
-            compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compiled.stderr)
         );
         let mut plan = empty_plan();
         plan.network = NetworkPolicy::Outbound;

@@ -344,6 +344,7 @@ pub(super) fn start_generic(
         .as_ref()
         .map_err(|error| LaunchError::BeforeFork(error.clone()))?;
     let isolate_netns = prepared.isolate_netns();
+    let helper_netns = prepared.helper_netns;
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     launcher
         .send(Job {
@@ -362,8 +363,34 @@ pub(super) fn start_generic(
     let (pid, prepared) = result
         .recv()
         .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))??;
+    let network = confirm_network(pid, isolate_netns, helper_netns)?;
+    Ok(super::super::child::Started {
+        launched: super::Launched {
+            pid,
+            prepared,
+            to_child: stdio.to_child,
+            from_child: stdio.from_child,
+            omitted_libraries: landlock_plan::take_omitted_libraries(),
+            stderr: None,
+        },
+        network,
+    })
+}
+
+fn confirm_network(
+    pid: libc::pid_t,
+    isolate_netns: Option<super::super::engine_plan::Netns>,
+    helper_netns: bool,
+) -> Result<super::super::engine_plan::NetworkIsolation, LaunchError> {
     let network = match isolate_netns {
         None => Default::default(),
+        Some(_) if helper_netns => engine_network(pid).ok_or_else(|| {
+            reap_unconfined(pid);
+            LaunchError::ChildFailed {
+                pid,
+                reason: "helper start refused: the private network namespace is unconfirmed".into(),
+            }
+        })?,
         Some(_) => match engine_network(pid) {
             Some(network) => network,
             None => {
@@ -377,17 +404,7 @@ pub(super) fn start_generic(
             }
         },
     };
-    Ok(super::super::child::Started {
-        launched: super::Launched {
-            pid,
-            prepared,
-            to_child: stdio.to_child,
-            from_child: stdio.from_child,
-            omitted_libraries: landlock_plan::take_omitted_libraries(),
-            stderr: None,
-        },
-        network,
-    })
+    Ok(network)
 }
 
 fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
@@ -1197,7 +1214,11 @@ fn decode_with_sysctl(
             "provider start is refused: the process group could not be set: errno {errno}"
         );
     }
-    if matches!(tag, NETNS_TAG | ID_MAP_TAG) && matches!(errno, libc::EPERM | libc::EACCES) {
+    let helper = prepared.is_some_and(|plan| plan.helper_netns);
+    if !helper
+        && matches!(tag, NETNS_TAG | ID_MAP_TAG)
+        && matches!(errno, libc::EPERM | libc::EACCES)
+    {
         return if std::fs::read_to_string(sysctl).is_ok_and(|value| value.trim() == "1") {
             super::super::engine_plan::APPARMOR_USERNS_REFUSAL
         } else {
@@ -1205,14 +1226,15 @@ fn decode_with_sysctl(
         }
         .into();
     }
+    let subject = if helper { "helper" } else { "engine" };
     if tag == NETNS_TAG {
         return format!(
-            "engine start refused: the private network namespace could not be created: errno {errno}"
+            "{subject} start refused: the private network namespace could not be created: errno {errno}"
         );
     }
     if tag == ID_MAP_TAG {
         return format!(
-            "engine start refused: the namespace id maps could not be written: errno {errno}"
+            "{subject} start refused: the namespace id maps could not be written: errno {errno}"
         );
     }
     if tag == 3 {
@@ -2140,6 +2162,72 @@ mod tests {
         }
         assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
         assert_eq!(engine_network(pid), None);
+    }
+
+    #[test]
+    fn helper_namespace_reports_the_failed_step_and_errno() {
+        use super::super::super::helper_plan::{HelperPlan, NetworkPolicy};
+        let temp = tempfile::tempdir().unwrap();
+        let helper = HelperPlan {
+            read_only: vec![],
+            read_write: vec![],
+            sockets: vec![],
+            network: NetworkPolicy::None,
+            env: vec![],
+            tty: false,
+        }
+        .admit(temp.path())
+        .unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&binary).unwrap();
+        let prepared = landlock_plan::with_kernel_abi_for_test(Ok(3), || {
+            landlock_plan::with_interpreter_fd(file.as_raw_fd(), || {
+                preexec_installer::prepare_helper(&helper, &binary)
+            })
+        })
+        .unwrap();
+        assert!(prepared.isolate_netns().is_some());
+        for (tag, cause) in [
+            (
+                NETNS_TAG,
+                "the private network namespace could not be created",
+            ),
+            (ID_MAP_TAG, "the namespace id maps could not be written"),
+        ] {
+            for errno in [libc::EPERM, libc::EACCES, libc::ENOSPC] {
+                assert_eq!(
+                    decode(&error_record(tag, errno), Some(&prepared)),
+                    format!("helper start refused: {cause}: errno {errno}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_helper_namespace_reaps_and_names_the_helper() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        let result = confirm_network(pid, Some(Default::default()), true);
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let Err(LaunchError::ChildFailed {
+            pid: refused,
+            reason,
+        }) = result
+        else {
+            panic!("expected a refused helper")
+        };
+        assert_eq!(refused, pid);
+        assert_eq!(
+            reason,
+            "helper start refused: the private network namespace is unconfirmed"
+        );
     }
 
     #[test]

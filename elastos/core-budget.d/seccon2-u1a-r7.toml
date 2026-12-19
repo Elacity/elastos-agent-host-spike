@@ -1,0 +1,2 @@
+delta = 39
+reason = "SEC-CON-2 unit 1 checks helper grants against resolved Home identity paths and distinguishes Linux helper namespace failures from engine failures."
