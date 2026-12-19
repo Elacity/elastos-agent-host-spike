@@ -35,44 +35,68 @@ enum BoundedLine {
     Io,
 }
 
-/// Readers that can wait with a deadline expose a Unix fd; others never block.
+/// Readers that can wait with a deadline implement wait_readable.
+/// Others never block, so the default wait returns at once.
 pub trait FrameSource: Send {
-    fn raw_fd(&self) -> Option<i32> {
-        None
-    }
     fn buffered_len(&self) -> usize {
         0
+    }
+    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
+        let _ = deadline;
+        Ok(())
     }
 }
 
 impl<T: AsRef<[u8]> + Send> FrameSource for std::io::Cursor<T> {}
 
 impl<R: std::io::Read + FrameSource> FrameSource for std::io::BufReader<R> {
-    fn raw_fd(&self) -> Option<i32> {
-        self.get_ref().raw_fd()
-    }
     fn buffered_len(&self) -> usize {
-        self.buffer().len()
+        let outer = self.buffer().len();
+        if outer > 0 {
+            outer
+        } else {
+            self.get_ref().buffered_len()
+        }
+    }
+    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
+        self.get_ref().wait_readable(deadline)
     }
 }
 
 #[cfg(unix)]
 impl FrameSource for std::io::PipeReader {
-    fn raw_fd(&self) -> Option<i32> {
+    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
-        Some(self.as_raw_fd())
+        wait_readable_fd(self.as_raw_fd(), deadline)
     }
 }
 
-#[cfg(not(unix))]
-impl FrameSource for std::io::PipeReader {}
+#[cfg(windows)]
+impl FrameSource for std::io::PipeReader {
+    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
+        wait_readable_pipe(self, deadline)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl FrameSource for std::io::PipeReader {
+    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
+        // This OS has no poll or PeekNamedPipe. Time out at the deadline so
+        // spawn_blocking joins; fill_buf is not started after this wait.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            std::thread::sleep(left);
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+    }
+}
 
 #[cfg(unix)]
-fn wait_readable(fd: i32, deadline: Instant) -> Result<(), BoundedLine> {
+fn wait_readable_fd(fd: i32, deadline: Instant) -> std::io::Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(BoundedLine::Timeout);
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
         let timeout_ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         let mut poll_fd = libc::pollfd {
@@ -86,12 +110,59 @@ fn wait_readable(fd: i32, deadline: Instant) -> Result<(), BoundedLine> {
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(BoundedLine::Io);
+            return Err(error);
         }
         if ready == 0 {
-            return Err(BoundedLine::Timeout);
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
         return Ok(());
+    }
+}
+
+#[cfg(windows)]
+fn wait_readable_pipe(pipe: &std::io::PipeReader, deadline: Instant) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            h_named_pipe: *mut std::ffi::c_void,
+            lp_buffer: *mut std::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let handle = pipe.as_raw_handle();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
+        let mut avail = 0u32;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BROKEN_PIPE {
+                return Ok(());
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+        if avail > 0 {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
     }
 }
 
@@ -200,16 +271,17 @@ fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant
         if Instant::now() >= deadline {
             return BoundedLine::Timeout;
         }
-        #[cfg(unix)]
         if reader.buffered_len() == 0 {
-            if let Some(fd) = reader.raw_fd() {
-                if let Err(frame) = wait_readable(fd, deadline) {
-                    return frame;
+            if let Err(error) = reader.wait_readable(deadline) {
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
                 }
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    return BoundedLine::Timeout;
+                }
+                return BoundedLine::Io;
             }
         }
-        #[cfg(not(unix))]
-        let _ = reader.raw_fd();
         let available = match reader.fill_buf() {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -231,16 +303,23 @@ fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant
 
 async fn read_bounded_line_async(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    deadline: Instant,
 ) -> BoundedLine {
     use tokio::io::AsyncBufReadExt;
     let mut buf = Vec::new();
     let mut pending_cr = false;
     loop {
+        if Instant::now() >= deadline {
+            return BoundedLine::Timeout;
+        }
         let available = match reader.fill_buf().await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return BoundedLine::Io,
         };
+        if Instant::now() >= deadline {
+            return BoundedLine::Timeout;
+        }
         let step = step_bounded_line(&mut buf, &mut pending_cr, available);
         match step {
             LineStep::More(consume) => reader.consume(consume),
@@ -357,10 +436,14 @@ impl CapsuleIoBridge {
         mut writer: impl tokio::io::AsyncWrite + Unpin,
     ) {
         loop {
-            // One FRAME_READ_TIMEOUT covers the whole frame, including later bytes.
+            // Inner Instant deadline and outer tokio timeout are both
+            // FRAME_READ_TIMEOUT (15s). The Instant check covers a reader that
+            // stays Ready and never yields; the tokio timeout covers a pending
+            // fill_buf. fill_buf is not started while holding a lock.
+            let deadline = Instant::now() + FRAME_READ_TIMEOUT;
             let frame = match tokio::time::timeout(
                 FRAME_READ_TIMEOUT,
-                read_bounded_line_async(&mut reader),
+                read_bounded_line_async(&mut reader, deadline),
             )
             .await
             {
@@ -383,30 +466,21 @@ impl CapsuleIoBridge {
     {
         let mut reader = Some(reader);
         loop {
-            // One FRAME_READ_TIMEOUT (15s) covers the whole sync frame. Unix pipes
-            // wait in poll(2) so the blocking read returns at the deadline.
+            // One FRAME_READ_TIMEOUT (15s) covers the whole sync frame. The
+            // reader wait returns at the deadline so spawn_blocking is joined
+            // and the reader is dropped.
             let deadline = Instant::now() + FRAME_READ_TIMEOUT;
             let mut current = reader.take().expect("reader present");
             let read = tokio::task::spawn_blocking(move || {
                 let frame = read_bounded_line(&mut current, deadline);
                 (current, frame)
             });
-            #[cfg(unix)]
             let frame = match read.await {
                 Ok((next, frame)) => {
                     reader = Some(next);
                     frame
                 }
                 Err(_) => break,
-            };
-            #[cfg(not(unix))]
-            let frame = match tokio::time::timeout(FRAME_READ_TIMEOUT, read).await {
-                Ok(Ok((next, frame))) => {
-                    reader = Some(next);
-                    frame
-                }
-                Ok(Err(_)) => break,
-                Err(_) => BoundedLine::Timeout,
             };
             if !self.write_frame_reply(frame, &mut writer).await {
                 break;
@@ -1031,7 +1105,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_sync_timeout_releases_reader() {
         use std::io::Write;
@@ -1053,8 +1126,11 @@ mod tests {
             }
         }
         impl<R: FrameSource> FrameSource for Tracked<R> {
-            fn raw_fd(&self) -> Option<i32> {
-                self.inner.raw_fd()
+            fn buffered_len(&self) -> usize {
+                self.inner.buffered_len()
+            }
+            fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
+                self.inner.wait_readable(deadline)
             }
         }
 
@@ -1100,5 +1176,92 @@ mod tests {
             }
             other => panic!("expected request_timeout, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_ready_reader_honors_deadline() {
+        struct ReadySlowBytes {
+            sent: usize,
+        }
+        impl tokio::io::AsyncRead for ReadySlowBytes {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if buf.remaining() == 0 {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                if self.sent >= 900 {
+                    return std::task::Poll::Ready(Err(std::io::Error::other(
+                        "ready reader passed the deadline guard",
+                    )));
+                }
+                // Stay Ready on every poll so tokio::time::timeout never sees Pending.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                buf.put_slice(b"a");
+                self.sent += 1;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let (bridge, _) = create_test_bridge().await;
+        let mut output = Vec::new();
+        let start = std::time::Instant::now();
+        bridge
+            .process_lines_async(
+                tokio::io::BufReader::new(ReadySlowBytes { sent: 0 }),
+                &mut output,
+            )
+            .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= FRAME_READ_TIMEOUT,
+            "async ready read returned too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "async ready read took {elapsed:?}"
+        );
+        let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+        match reply.response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_limit_nested_bufreader_reads_inner_buffer() {
+        use std::io::Write;
+        let (bridge, _) = create_test_bridge().await;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write
+            .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n")
+            .unwrap();
+        // Keep the writer open past the frame deadline so poll cannot see EOF
+        // while the inner BufReader still holds the rest of the ping.
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(18));
+            drop(write);
+        });
+        let mut output = Vec::new();
+        bridge
+            .process_lines(
+                BufReader::with_capacity(1, BufReader::with_capacity(8192, read)),
+                &mut output,
+            )
+            .await;
+        holder.join().unwrap();
+        let first = output.split(|b| *b == b'\n').next().unwrap();
+        let reply: ResponseEnvelope = serde_json::from_slice(first).unwrap();
+        assert_eq!(reply.id, 3);
+        assert!(
+            matches!(reply.response, RuntimeResponse::Pong),
+            "nested reader timed out with data still buffered: {:?}",
+            reply.response
+        );
     }
 }
