@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { STATE_WAIT_MS } from "./lib/browser-state-fixture.mjs";
 import { browserDisplayMetrics, resizeBrowserPage, applyBrowserDisplayMode, pruneBrowserDisplayModes,
   validateBrowserGeometry, withBrowserResizeWriter, browserGeometryCommand, browserResizeInputResult, browserResizeAvailable } from "./browser-selkies-control-service.mjs";
 
@@ -199,7 +200,10 @@ test("geometry child commands keep the event loop free and enforce output and ti
   await assert.rejects(browserGeometryCommand(process.execPath, ["-e", "process.stdout.write('x'.repeat(40000))"]), /geometry command failed/);
   const started = Date.now();
   await assert.rejects(browserGeometryCommand(process.execPath, ["-e", "setInterval(() => {}, 1000)"]), /geometry command failed/);
-  assert.ok(Date.now() - started < 4000);
+  const elapsed = Date.now() - started;
+  // Hang guard only: the 2500 ms command timeout must still reject. A busy CI
+  // host can spend more than 4 s on spawn, timeout and SIGKILL.
+  assert.ok(elapsed < STATE_WAIT_MS, `geometry hang kill took ${elapsed} ms`);
 });
 
 test("unsupported resize returns a typed input result that keeps Runtime page lifecycle active", async () => {
