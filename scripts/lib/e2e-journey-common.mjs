@@ -24,11 +24,17 @@ const RAW_Z_IDENTITY = /\bz[1-9A-HJ-NP-Za-km-z]{40,}\b/;
 
 // Same secret, path, and URL-userinfo rules as scripts/ci-installed-journeys.py.
 // A secret name is a whole word, so authority, author, and tokenizer stay
-// readable. token, password, session, and home_token still scrub.
+// readable. CamelCase is its own word boundary, so homeToken, accessToken,
+// and APIKey scrub, while homeAuthority stays readable. token, password,
+// session, and home_token still scrub.
 const SECRET_WORDS = new Set([
   "token", "secret", "password", "passwd", "passphrase", "apikey",
   "privatekey", "credential", "cookie", "session", "signature", "auth",
 ]);
+// homeToken splits before Token. HTTPToken splits before Token. A lower
+// letter before an upper letter, or an upper run before an upper+lower
+// pair, is the boundary. home and authority are not secret words.
+const CAMEL_BOUNDARY = "(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])";
 const PATH_TAIL = "(?:[^\\r\\n'\"`,;()\\[\\]{}<>|\\s:]"
   + "|:(?!\\s|$)"
   + "|[ \\t]+(?=[^\\r\\n'\"`,;()\\[\\]{}<>|\\s:]|:(?!\\s|$)))*";
@@ -58,7 +64,11 @@ const CID_VALUE = /^(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,128})$/;
 const SCREENSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.png$/;
 
 function nameParts(name) {
-  return String(name).toLowerCase().split(/[^a-z0-9]+/).filter((part) => part.length > 0);
+  return String(name)
+    .replace(new RegExp(CAMEL_BOUNDARY, "g"), " ")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((part) => part.length > 0);
 }
 
 function isSecretName(name) {
@@ -78,12 +88,41 @@ function isSecretFieldName(name) {
   return typeof name === "string" && /^[A-Za-z0-9_.-]+$/.test(name) && isSecretName(name);
 }
 
+function caseFoldWord(word) {
+  return Array.from(word, (ch) => {
+    const lower = ch.toLowerCase();
+    const upper = ch.toUpperCase();
+    return lower === upper ? ch : `[${upper}${lower}]`;
+  }).join("");
+}
+
+function secretKeyPattern() {
+  const words = [
+    "passphrase", "credential", "privatekey", "signature", "password",
+    "session", "apikey", "secret", "passwd", "cookie", "token", "auth",
+  ].map(caseFoldWord);
+  const boundary = `(?:[-_.]+|${CAMEL_BOUNDARY})`;
+  const compounds = ["api", "private"].map((stem) => (
+    `${caseFoldWord(stem)}${boundary}${caseFoldWord("key")}`
+  ));
+  const core = `(?:${words.join("|")}|${compounds.join("|")})`;
+  return `${core}(?:${boundary}[A-Za-z0-9]+)*`;
+}
+
 function secretValuePattern() {
-  return new RegExp(
-    String.raw`\b([A-Za-z0-9_.-]+)(\\*["']?\s*[=:]\s*)`
-      + String.raw`(?:(\\*["'])(?:.*?(?<!\\)\3|.*)|(?!(?:Bearer|Basic|Token)\s)[^\s'"\`,;}\]]+)`,
-    "gi",
-  );
+  // The key is a secret word only. A URL scheme or a quoted label is not a
+  // match, so the search continues and still finds token= or password= inside
+  // it. The value half is the same shape as SECRET_VALUE in
+  // scripts/ci-installed-journeys.py. The match may start at the secret word
+  // (Token inside homeToken); the prefix stays in the text.
+  // Group 1 is the key, group 2 the separator, group 3 the value quote.
+  const scheme = ["Bearer", "Basic", "Token"].map(caseFoldWord).join("|");
+  const anchor = `(?:(?<![A-Za-z0-9])|${CAMEL_BOUNDARY})`;
+  const head = `${anchor}(${secretKeyPattern()})`;
+  const sep = String.raw`(\\*["']?\s*[=:]\s*)`;
+  const quoted = String.raw`(?:(\\*["'])(?:.*?(?<!\\)\3|.*)|(?!(?:`;
+  const bare = String.raw`)\s)[^\s'"\`,;}\]]+)`;
+  return new RegExp(`${head}${sep}${quoted}${scheme}${bare}`, "g");
 }
 
 function escapeRegExp(value) {
@@ -135,8 +174,7 @@ function redactText(text, options = {}) {
   const paths = new RegExp(`(?:${PATH_START})${PATH_TAIL}`, "g");
   value = value.replace(paths, (found) => redactedPath(found));
   value = value.replace(/\b(Bearer|Basic|Token)\s+(?![=:])[^\s'",;]+/gi, "$1 <redacted>");
-  value = value.replace(secretValuePattern(), (match, key, sep, quote) => {
-    if (!isSecretName(key)) return match;
+  value = value.replace(secretValuePattern(), (_match, key, sep, quote) => {
     const q = quote || "";
     return `${key}${sep}${q}<redacted>${q}`;
   });

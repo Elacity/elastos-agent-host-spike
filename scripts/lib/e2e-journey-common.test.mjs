@@ -684,6 +684,120 @@ test("writeRedactedE2eReceipt redacts every secret-named value", () => {
   }
 });
 
+test("writeRedactedE2eReceipt redacts secrets inside URLs and quoted errors", () => {
+  // Paths stay short of the 20-character token rule, so only the secret-key
+  // rule can hide fixture-secret. The marketplace URL is the long form a
+  // Playwright timeout actually writes; its path is a long token and the
+  // fragment secret is still scrubbed on its own.
+  const cases = [
+    [
+      "frame.waitForURL: timeout at http://127.0.0.1:8090/x/#token=fixture-secret",
+      "frame.waitForURL: timeout at http://127.0.0.1:8090/x/#token=<redacted>",
+    ],
+    [
+      "http://127.0.0.1:8090/x/?session=abc-session",
+      "http://127.0.0.1:8090/x/?session=<redacted>",
+    ],
+    [
+      "http://127.0.0.1:8090/x/?api_key=fixture-key",
+      "http://127.0.0.1:8090/x/?api_key=<redacted>",
+    ],
+    [
+      "cookie=maya-cookie",
+      "cookie=<redacted>",
+    ],
+    [
+      'error="login failed: password=maya-password"',
+      'error="login failed: password=<redacted>"',
+    ],
+    [
+      '{"error":"auth failed: token=secret123"}',
+      '{"error":"auth failed: token=<redacted>"}',
+    ],
+    [
+      'error="token=secret123 password=maya-password"',
+      'error="token=<redacted> password=<redacted>"',
+    ],
+    [
+      "frame.waitForURL: timeout at http://localhost:123/apps/marketplace/#token=fixture-secret",
+      "frame.waitForURL: timeout at http://localhost:<redacted>#token=<redacted>",
+    ],
+    [
+      "GET http://127.0.0.1:8090/api/health returned 503",
+      "GET http://127.0.0.1:8090/api/health returned 503",
+    ],
+    [
+      'tokenizer="plain" author=Maya home_authority=signed',
+      'tokenizer="plain" author=Maya home_authority=signed',
+    ],
+  ];
+  const leaks = ["fixture-secret", "abc-session", "fixture-key", "maya-cookie", "maya-password", "secret123"];
+  const receipt = tempReceipt();
+  try {
+    for (const [input, expected] of cases) {
+      writeRedactedE2eReceipt(receipt.path, input);
+      const saved = readFileSync(receipt.path, "utf8");
+      assert.equal(saved, expected, input);
+      for (const leak of leaks) {
+        assert.equal(saved.includes(leak), false, `${input} leaked ${leak}`);
+      }
+    }
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt redacts camelCase secret fields and assignments", () => {
+  const receipt = tempReceipt();
+  try {
+    // Each assignment is under 20 characters, so the long-token rule cannot
+    // hide it. homeAuthority and tokenizer stay, because they are not secret words.
+    const assignments = [
+      ["accessToken=s3cret", "accessToken=<redacted>"],
+      ["userPassword=pw9", "userPassword=<redacted>"],
+      ["sessionId=abc9", "sessionId=<redacted>"],
+      ["HTTPToken=t9", "HTTPToken=<redacted>"],
+      ["APIKey=k9", "APIKey=<redacted>"],
+      ["privateKey=k9", "privateKey=<redacted>"],
+      ["homeAuthority=signed", "homeAuthority=signed"],
+      ["tokenizer=plain", "tokenizer=plain"],
+    ];
+    for (const [input, expected] of assignments) {
+      writeRedactedE2eReceipt(receipt.path, input);
+      assert.equal(readFileSync(receipt.path, "utf8"), expected, input);
+    }
+    writeRedactedE2eReceipt(receipt.path, {
+      homeToken: "fixture-secret",
+      userPassword: "maya-password",
+      sessionId: "abc-session",
+      apiKey: "fixture-key",
+      privateKey: "secret123",
+      homeAuthority: "signed",
+      tokenizer: "plain",
+      author: "Maya",
+      tokenCap: 2000,
+      signatureVerified: true,
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.homeToken, "<redacted>");
+    assert.equal(saved.userPassword, "<redacted>");
+    assert.equal(saved.sessionId, "<redacted>");
+    assert.equal(saved.apiKey, "<redacted>");
+    assert.equal(saved.privateKey, "<redacted>");
+    assert.equal(saved.homeAuthority, "signed");
+    assert.equal(saved.tokenizer, "plain");
+    assert.equal(saved.author, "Maya");
+    assert.equal(saved.tokenCap, 2000);
+    assert.equal(saved.signatureVerified, true);
+    const body = readFileSync(receipt.path, "utf8");
+    for (const leak of ["fixture-secret", "maya-password", "abc-session", "fixture-key", "secret123"]) {
+      assert.equal(body.includes(leak), false, leak);
+    }
+  } finally {
+    receipt.cleanup();
+  }
+});
+
 test("writeRedactedE2eReceipt redacts operator paths and URL userinfo", () => {
   const cases = [
     ["/Users/Jane Doe/Home", "<path>"],
