@@ -1,0 +1,250 @@
+//! A host double for native tests of UI state and refusals.
+
+use std::future::Future;
+
+use elastos_frame_rules::action_refusal;
+
+use crate::host::{
+    check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
+};
+use crate::ui::Document;
+
+#[derive(Clone, Debug, Default)]
+pub struct FakeHost {
+    pub now: u64,
+    pub random: Vec<u8>,
+    pub info: RuntimeInfo,
+    pub identity: IdentityContext,
+    pub bytes: Vec<u8>,
+    pub deny_grants: bool,
+    pub deny_present: bool,
+    grants: Vec<Grant>,
+    presented: Vec<Document>,
+}
+
+impl FakeHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn grants(&self) -> &[Grant] {
+        &self.grants
+    }
+
+    pub fn presented(&self) -> &[Document] {
+        &self.presented
+    }
+}
+
+impl Bus for FakeHost {
+    fn request_grant<'a>(
+        &'a mut self,
+        resource: &'a str,
+        actions: &'a [&'a str],
+        reason: &'a str,
+    ) -> impl Future<Output = Result<Grant, HostError>> + 'a {
+        std::future::ready(self.grant(resource, actions, reason))
+    }
+
+    fn read_bytes<'a>(
+        &'a mut self,
+        grant: &'a str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a {
+        std::future::ready(self.read(grant, max_bytes))
+    }
+
+    fn present<'a>(
+        &'a mut self,
+        document: &'a Document,
+    ) -> impl Future<Output = Result<(), HostError>> + 'a {
+        std::future::ready(self.show(document))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.now
+    }
+
+    fn random_fill(&mut self, len: u32) -> Vec<u8> {
+        let mut out = self.random.clone();
+        out.resize(len as usize, 0);
+        out
+    }
+
+    fn runtime_info(&self) -> RuntimeInfo {
+        self.info.clone()
+    }
+
+    fn identity_context(&self) -> IdentityContext {
+        self.identity.clone()
+    }
+}
+
+impl FakeHost {
+    fn grant(
+        &mut self,
+        resource: &str,
+        actions: &[&str],
+        reason: &str,
+    ) -> Result<Grant, HostError> {
+        check_rooted_uri(resource).map_err(|why| HostError::Invalid(why.to_string()))?;
+        check_utf8_text(reason.as_bytes()).map_err(HostError::Invalid)?;
+        let bad = actions.is_empty() || actions.iter().any(|act| action_refusal(act).is_some());
+        if bad {
+            let why = "an action has 1 to 64 bytes from [a-z0-9._-]";
+            return Err(HostError::Invalid(why.to_string()));
+        }
+        if self.deny_grants {
+            return Err(HostError::Denied("the host refused the grant".to_string()));
+        }
+        let grant = Grant {
+            id: format!("g{}", self.grants.len()),
+            resource: resource.to_string(),
+            actions: actions.iter().map(|act| (*act).to_string()).collect(),
+            expires_at_ms: None,
+        };
+        self.grants.push(grant.clone());
+        Ok(grant)
+    }
+
+    fn read(&self, grant: &str, max_bytes: usize) -> Result<Vec<u8>, HostError> {
+        let Some(held) = self.grants.iter().find(|held| held.id == grant) else {
+            return Err(HostError::Denied("the grant is not held".to_string()));
+        };
+        if !held.actions.iter().any(|act| act == "read") {
+            return Err(HostError::Denied(
+                "the grant does not allow read".to_string(),
+            ));
+        }
+        if max_bytes == 0 {
+            return Err(HostError::Invalid(
+                "a read names a positive byte cap".to_string(),
+            ));
+        }
+        if self.bytes.len() > max_bytes {
+            return Err(HostError::Invalid(
+                "the read is over its byte cap".to_string(),
+            ));
+        }
+        Ok(self.bytes.clone())
+    }
+
+    fn show(&mut self, document: &Document) -> Result<(), HostError> {
+        if document.blocks().is_empty() || self.deny_present {
+            return Err(HostError::Denied(
+                "the host refused the document".to_string(),
+            ));
+        }
+        self.presented.push(document.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{check_rooted_uri, check_utf8_text};
+    use crate::ui::Block;
+    use std::task::{Context, Poll};
+
+    fn drive<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("the fake host finishes in one poll"),
+        }
+    }
+
+    #[test]
+    fn fake_host_denies_grant_read_and_present() {
+        assert!(check_rooted_uri("localhost://Users/self/note.txt").is_ok());
+        assert!(check_rooted_uri("elastos://namespace/item").is_ok());
+        for uri in [
+            "https://example",
+            "localhost://",
+            "localhost://Users/../x",
+            "nope",
+        ] {
+            assert!(check_rooted_uri(uri).is_err(), "{uri}");
+        }
+        assert_eq!(check_utf8_text(b"ok\n\t").unwrap(), "ok\n\t");
+        assert!(check_utf8_text(&[0xff]).is_err());
+        assert!(check_utf8_text(&[0x01]).is_err());
+
+        let mut host = FakeHost::new();
+        assert!(drive(host.request_grant("https://example", &["read"], "show")).is_err());
+        assert!(host.grants().is_empty());
+        host.deny_grants = true;
+        let note = "localhost://Users/note";
+        assert!(drive(host.request_grant(note, &["read"], "show")).is_err());
+        host.deny_grants = false;
+        let grant = drive(host.request_grant(note, &["read"], "show")).unwrap();
+        host.bytes = b"abcd".to_vec();
+        assert!(drive(host.read_bytes("missing", 4)).is_err());
+        assert!(drive(host.read_bytes(&grant.id, 3)).is_err());
+        assert_eq!(drive(host.read_bytes(&grant.id, 4)).unwrap(), b"abcd");
+        assert!(drive(host.present(&Document::new())).is_err());
+        let mut document = Document::new();
+        document.push(Block::Rule).unwrap();
+        host.deny_present = true;
+        assert!(drive(host.present(&document)).is_err());
+        assert!(host.presented().is_empty());
+        host.deny_present = false;
+        drive(host.present(&document)).unwrap();
+        assert_eq!(host.presented().len(), 1);
+        host.now = 9;
+        host.random = vec![1, 2];
+        assert_eq!(host.now_ms(), 9);
+        assert_eq!(host.random_fill(3), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn rooted_uri_allows_space_and_colon_segments() {
+        for uri in [
+            "localhost://Users/alice/Documents/My Report.md",
+            "localhost://WebSpaces/Cloud Drive/Project X/file.pdf",
+            "localhost://ElastOS/Documents/did:key:z6Mkexample",
+            "elastos://did/did:key:z6Mkexample",
+        ] {
+            assert!(check_rooted_uri(uri).is_ok(), "{uri}");
+        }
+        for uri in [
+            "localhost://Users/alice/Documents/My\tReport.md",
+            "localhost://Users/alice/Documents/My\nReport.md",
+            "localhost://Users/alice/a%20b",
+            "localhost://Users/alice/a?b",
+            "localhost://Users/alice/a#b",
+            "localhost://Users/alice/a\\b",
+        ] {
+            assert!(check_rooted_uri(uri).is_err(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn fake_host_read_requires_read_action_and_positive_cap() {
+        let mut host = FakeHost::new();
+        let note = "localhost://Users/note";
+        let write_only = drive(host.request_grant(note, &["write"], "save")).unwrap();
+        host.bytes = b"abcd".to_vec();
+        assert!(matches!(
+            drive(host.read_bytes(&write_only.id, 4)),
+            Err(HostError::Denied(_))
+        ));
+        let read_grant = drive(host.request_grant(note, &["read"], "show")).unwrap();
+        assert!(matches!(
+            drive(host.read_bytes(&read_grant.id, 0)),
+            Err(HostError::Invalid(_))
+        ));
+        assert_eq!(drive(host.read_bytes(&read_grant.id, 4)).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn check_utf8_text_refuses_over_max_text_bytes() {
+        let over = vec![b'a'; elastos_frame_rules::MAX_TEXT_BYTES + 1];
+        let err = check_utf8_text(&over).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+        assert!(err.contains("bytes"), "{err}");
+    }
+}
