@@ -1470,11 +1470,12 @@ impl CollaborationDirectMessageService {
     ) -> anyhow::Result<DirectDeliveryStatus> {
         let raw: SignedCollaborationMessage =
             serde_json::from_slice(message).context("invalid direct message envelope")?;
-        let recipient_profile = context
-            .contact_store
-            .accepted_profile(&raw.payload.recipient.id)?
-            .ok_or_else(|| anyhow::anyhow!("direct message recipient Profile is not accepted"))?;
-        if recipient_profile.sole_endpoint_did()? != recipient_endpoint_did {
+        let (recipient_profile, bound_device_did) =
+            crate::did_route_resolver::device_did_for_accepted_profile(
+                &context.contact_store,
+                &raw.payload.recipient.id,
+            )?;
+        if bound_device_did != recipient_endpoint_did {
             anyhow::bail!("direct message route does not match the recipient Profile");
         }
         let message_hash = collaboration_message_envelope_sha256(message);
