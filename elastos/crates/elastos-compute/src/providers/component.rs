@@ -677,6 +677,8 @@ pub struct ComponentProvider {
     /// The next v2 start task panics. Tests and the server's fixture feature set it.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub panic_next_v2: AtomicBool,
+    #[cfg(feature = "test-fixtures")]
+    pub close_next_picker_pipe: AtomicBool,
     /// v2 guest threads that have entered their run and not left it.
     #[cfg(test)]
     threads_live: Arc<AtomicUsize>,
@@ -726,6 +728,8 @@ impl ComponentProvider {
             worker_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-fixtures"))]
             panic_next_v2: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            close_next_picker_pipe: AtomicBool::new(false),
             #[cfg(test)]
             threads_live: Arc::new(AtomicUsize::new(0)),
         }
@@ -942,6 +946,14 @@ impl ComponentProvider {
             .as_ref()
             .filter(|sender| !sender.is_closed())
             .ok_or("the guest event pipe is closed")?;
+        // Exercise the real send error after issue, without stopping the test guest.
+        #[cfg(feature = "test-fixtures")]
+        let (pipe, receiver) = (matches!(input, FrameInput::Picker(PickerInput::Select { .. }))
+            && self.close_next_picker_pipe.swap(false, Ordering::Relaxed))
+        .then(mpsc::unbounded_channel)
+        .unzip();
+        #[cfg(feature = "test-fixtures")]
+        let sender = pipe.as_ref().unwrap_or(sender);
         let mut frames = self.host_state.frames.lock().expect("frames");
         let stored = frames.get_mut(app).ok_or("the app has no frame")?;
         if stored.principal.as_deref() != caller {
@@ -1033,6 +1045,8 @@ impl ComponentProvider {
             },
             _ => return Err("the control is not declared"),
         };
+        #[cfg(feature = "test-fixtures")]
+        drop(receiver);
         sender
             .send(event)
             .map_err(|_| "the guest event pipe is closed")?;

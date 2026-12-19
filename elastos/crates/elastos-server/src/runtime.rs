@@ -1228,6 +1228,43 @@ struct InstanceAuthority {
     persist_revocations: bool,
 }
 
+/// Keep the issuing authority and exact row together until the guest accepts the event.
+pub(crate) struct FrameFileGrant {
+    authority: InstanceAuthority,
+    request: elastos_runtime::capability::pending::RequestId,
+    token: elastos_runtime::capability::CapabilityToken,
+}
+
+impl FrameFileGrant {
+    pub(crate) fn encode(&self) -> std::result::Result<(String, String), &'static str> {
+        let grant = self
+            .token
+            .to_base64()
+            .map_err(|_| "Home could not issue the grant")?;
+        Ok((grant, self.token.resource().to_string()))
+    }
+
+    pub(crate) async fn revoke(self, reason: &str) {
+        // A failed save still revokes in memory. Settle the row in both cases.
+        if let Err(error) = self
+            .authority
+            .capability_manager
+            .revoke(*self.token.id(), reason)
+            .await
+        {
+            tracing::error!(%error, "could not save the picker revocation");
+        }
+        self.authority
+            .pending_store
+            .revoke_request_by(
+                self.request.as_str(),
+                reason,
+                elastos_runtime::capability::Settler::Runtime,
+            )
+            .await;
+    }
+}
+
 impl InstanceAuthority {
     /// `Some` for Home's runtime. `None` for the agent plane, whose
     /// revocations stay in the memory store this authority already holds.
@@ -2529,7 +2566,7 @@ impl Runtime {
         app: &str,
         principal: &str,
         relative: &str,
-    ) -> std::result::Result<(String, String), &'static str> {
+    ) -> std::result::Result<FrameFileGrant, &'static str> {
         use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
 
         let authority = self.instance_authority.read().expect("instance authority");
@@ -2555,8 +2592,8 @@ impl Runtime {
         }) {
             return Err("the app cannot read this file");
         }
-        let resource = ResourceId::new(uri.clone());
-        let token = authority.pending_store.record_approved_session_grant(
+        let resource = ResourceId::new(uri);
+        let (request, token) = authority.pending_store.record_approved_session_grant(
             elastos_runtime::session::SessionId(app.to_owned()),
             resource.clone(),
             Action::Read,
@@ -2571,12 +2608,11 @@ impl Runtime {
                 )
             },
         )?;
-        Ok((
-            token
-                .to_base64()
-                .map_err(|_| "Home could not issue the grant")?,
-            uri,
-        ))
+        Ok(FrameFileGrant {
+            authority: authority.clone(),
+            request,
+            token,
+        })
     }
 
     /// Create a new runtime with a single compute provider (backward compatible)

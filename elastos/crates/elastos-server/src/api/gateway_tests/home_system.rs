@@ -1757,21 +1757,141 @@ async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str
     );
 }
 
+#[tokio::test]
+async fn gateway_picker_authenticates_before_parsing() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    // Call the handler directly so outer gateway admission cannot mask an extractor error.
+    let app = axum::Router::new()
+        .route(
+            "/picker",
+            axum::routing::post(gateway_home_system::home_v2_frame_picker),
+        )
+        .with_state(test_state(dir.path()));
+    for (token, expected, detail) in [
+        (
+            "invalid",
+            StatusCode::FORBIDDEN,
+            "invalid home launch token",
+        ),
+        (
+            owner.home_token.as_str(),
+            StatusCode::BAD_REQUEST,
+            "Failed to parse the request body as JSON",
+        ),
+    ] {
+        let request = test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri("/picker")
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let reply = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), expected);
+        let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(detail), "{body:?}");
+    }
+}
+
+#[tokio::test]
+async fn resident_picker_authenticates_before_parsing() {
+    use crate::api::server;
+    let dir = tempfile::tempdir().unwrap();
+    let config = server::tests::server_config(&dir).await;
+    let sessions = config.session_registry;
+    let owner = sessions
+        .create_session(elastos_runtime::session::SessionType::Shell, None)
+        .await;
+    let shells = crate::api::handlers::attach::AttachShells::default();
+    shells.note_frame(&owner.token, "owner");
+    let app = server::resident_frame_routes(config.runtime, sessions, shells);
+    for (token, expected, detail) in [
+        ("invalid", StatusCode::UNAUTHORIZED, "no session"),
+        (
+            owner.token.as_str(),
+            StatusCode::BAD_REQUEST,
+            "Failed to parse the request body as JSON",
+        ),
+    ] {
+        let request = Request::post("/api/residents/frame/picker")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let reply = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), expected);
+        let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).starts_with(detail),
+            "{body:?}"
+        );
+    }
+    for (content_type, body, expected) in [
+        (
+            "text/plain",
+            "{}".into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "application/json",
+            " ".repeat(8193),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "application/json",
+            "{}".into(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let request = Request::post("/api/residents/frame/picker")
+            .header(AUTHORIZATION, format!("Bearer {}", owner.token))
+            .header(CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+    }
+}
+
+#[cfg(unix)]
+enum PickerCase {
+    Gateway,
+    Resident,
+    ClosedPipe,
+    Spent,
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn picker_revokes_only_the_undelivered_choice_when_the_pipe_closes() {
+    managed_picker_journey(PickerCase::ClosedPipe).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn picker_reclaims_spent_once_grants_before_selecting() {
+    managed_picker_journey(PickerCase::Spent).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn gateway_picker_forwards_the_home_choice_to_the_managed_runtime() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
-    managed_picker_journey(true).await;
+    managed_picker_journey(PickerCase::Gateway).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn resident_picker_uses_parent_files_and_revokes_the_named_apps_read() {
-    managed_picker_journey(false).await;
+    managed_picker_journey(PickerCase::Resident).await;
 }
 
 #[cfg(unix)]
-async fn managed_picker_journey(gateway: bool) {
+async fn managed_picker_journey(case: PickerCase) {
+    let gateway = matches!(case, PickerCase::Gateway);
     use crate::api::server;
     use elastos_compute::providers::{bus2_ui::Block, ComponentProvider};
     use elastos_runtime::capability::Action;
@@ -1821,6 +1941,7 @@ async fn managed_picker_journey(gateway: bool) {
     config.data_dir = Some(parent.to_owned());
     let secret = "picker-fixture";
     config.attach_secret = Some(secret.into());
+    let store = config.capability_store.clone();
     let manager = config.capability_manager.clone();
     let pending = config.pending_store.clone();
     runtime
@@ -1868,16 +1989,19 @@ async fn managed_picker_journey(gateway: bool) {
             .status,
         "running"
     );
-    provider.testing_store_v2_frame(
-        id,
-        Some(principal),
-        vec![Block::FilePickerIntent {
-            action: "attach".into(),
-            spans: vec![],
-            grant: None,
-            disabled: false,
-        }],
-    );
+    let present = || {
+        provider.testing_store_v2_frame(
+            id,
+            Some(principal),
+            vec![Block::FilePickerIntent {
+                action: "attach".into(),
+                spans: vec![],
+                grant: None,
+                disabled: false,
+            }],
+        )
+    };
+    present();
     let revision = provider
         .read_v2_frame(Some(principal), id)
         .await
@@ -1909,7 +2033,7 @@ async fn managed_picker_journey(gateway: bool) {
     } else {
         (server.clone(), None)
     };
-    let pick = |target: &str, choice: Value| {
+    let answer = |target: &str, choice: Value, revision: u64| {
         let request = if gateway {
             test_browser_request("localhost:61180", "http://localhost:61180")
                 .method("POST")
@@ -1933,6 +2057,7 @@ async fn managed_picker_journey(gateway: bool) {
             (status, String::from_utf8(body.to_vec()).unwrap())
         }
     };
+    let pick = |target: &str, choice: Value| answer(target, choice, revision);
     let browse = json!({"kind":"browse","directory":"Documents"});
     let (status, body) = pick(if gateway { name } else { id }, browse).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1948,6 +2073,76 @@ async fn managed_picker_journey(gateway: bool) {
         (StatusCode::CONFLICT, "the app cannot read this file".into())
     );
     assert!(pending.list_requests().await.is_empty());
+    if matches!(case, PickerCase::Spent) {
+        use elastos_runtime::capability::{
+            pending::{MAX_PENDING_PER_SESSION, MAX_PENDING_REQUESTS},
+            GrantDuration, ResourceId, TokenConstraints,
+        };
+        use elastos_runtime::session::SessionId;
+        let resource = ResourceId::new("localhost://old");
+        for n in 0..MAX_PENDING_REQUESTS {
+            let session = if n == 0 {
+                id.to_owned()
+            } else {
+                format!("used-{}", n / MAX_PENDING_PER_SESSION)
+            };
+            let request = pending
+                .create_request(SessionId(session.clone()), resource.clone(), Action::Read)
+                .await;
+            let token = manager.grant(
+                &session,
+                resource.clone(),
+                Action::Read,
+                TokenConstraints::new(0, false, None, Some(1)),
+                None,
+            );
+            pending
+                .grant_request(request.id.as_str(), token, GrantDuration::Once)
+                .await
+                .unwrap();
+        }
+        let full = pending.list_requests().await;
+        assert_eq!(full.len(), MAX_PENDING_REQUESTS);
+        // A guest can still hold a spent token for an open stream.
+        let held = full.iter().find(|r| r.session_id.as_str() == id).unwrap();
+        let token = held.granted_token().unwrap();
+        manager
+            .validate(token, id, Action::Read, &resource, None)
+            .await
+            .unwrap();
+        let encoded = token.to_base64().unwrap();
+        provider
+            .testing_hold_grant(&handle.id, &encoded, resource.as_str(), "read")
+            .await;
+        // Store retention protects decisions made in the current second.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            pick(name, select(chosen)).await,
+            (StatusCode::CONFLICT, "the capability store is full".into())
+        );
+        assert!(pending
+            .get_request(held.id.as_str())
+            .await
+            .unwrap()
+            .is_granted());
+        runtime.host_state().revoke_grant(&handle.id, &encoded);
+        for row in full.iter().filter(|r| r.id != held.id) {
+            let token = row.granted_token().unwrap();
+            manager
+                .validate(
+                    token,
+                    row.session_id.as_str(),
+                    Action::Read,
+                    &resource,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!manager.can_still_validate(token).await);
+        }
+        assert_eq!(pick(name, json!({"kind":"browse"})).await.0, StatusCode::OK);
+        assert!(pending.list_requests().await.iter().all(|r| r.is_granted()));
+    }
     assert_eq!(
         pick(name, select(chosen)).await,
         (StatusCode::OK, r#"{"answered":true}"#.into())
@@ -1972,6 +2167,62 @@ async fn managed_picker_journey(gateway: bool) {
             .await,
         Err("denied: the grant does not read that resource".into())
     );
+
+    if matches!(case, PickerCase::ClosedPipe) {
+        use elastos_runtime::capability::{token::TokenId, RequestStatus, Settler};
+        use elastos_runtime::primitives::audit::AuditEvent;
+        present();
+        let next = provider
+            .read_v2_frame(Some(principal), id)
+            .await
+            .unwrap()
+            .revision;
+        provider
+            .close_next_picker_pipe
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            answer(name, select(chosen), next).await,
+            (
+                StatusCode::CONFLICT,
+                "the guest event pipe is closed".into()
+            )
+        );
+        let rows = pending.list_requests().await;
+        assert_eq!(rows.len(), 2);
+        let failed = rows.iter().find(|r| r.id != row.id).unwrap();
+        assert!(
+            matches!(&failed.status, RequestStatus::Denied { reason, settled_by: Settler::Runtime }
+            if reason == "the guest event pipe is closed"),
+            "Runtime should deny the undelivered choice"
+        );
+        let failed_id = manager
+            .audit_log()
+            .recent_events(16)
+            .into_iter()
+            .find_map(|event| match event {
+                AuditEvent::CapabilityGrant {
+                    token_id,
+                    capsule_id,
+                    ..
+                } if capsule_id == id && token_id != token.id().to_string() => {
+                    Some(TokenId::from_hex(&token_id).unwrap())
+                }
+                _ => None,
+            })
+            .expect("the second grant was issued before the receiver closed");
+        assert!(store.is_token_revoked(&failed_id).await);
+        assert!(manager.can_still_validate(token).await);
+        assert!(pending
+            .get_request(row.id.as_str())
+            .await
+            .unwrap()
+            .is_granted());
+        assert_eq!(read().await.unwrap(), chosen.as_bytes());
+        assert_eq!(
+            answer(name, json!({"kind":"cancelled"}), next).await,
+            (StatusCode::OK, r#"{"answered":true}"#.into())
+        );
+    }
 
     let answer = server
         .oneshot(

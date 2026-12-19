@@ -439,6 +439,17 @@ pub(crate) struct ResidentFramePicker {
     choice: FrameFileChoice,
 }
 
+impl ResidentFramePicker {
+    // Defer Axum's bounded JSON extractor until the caller has a frame principal.
+    pub(crate) async fn parse(
+        request: axum::extract::Request,
+    ) -> Result<Self, axum::extract::rejection::JsonRejection> {
+        use axum::extract::FromRequest;
+        let Json(pick) = Json::<Self>::from_request(request, &()).await?;
+        Ok(pick)
+    }
+}
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum FrameFileChoice {
@@ -459,11 +470,15 @@ pub(crate) async fn resident_frame_picker(
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
     Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
     headers: HeaderMap,
-    Json(pick): Json<ResidentFramePicker>,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use elastos_compute::providers::PickerInput;
     let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
         Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let pick = match ResidentFramePicker::parse(request).await {
+        Ok(pick) => pick,
         Err(refusal) => return refusal.into_response(),
     };
     if !valid_frame_action(&pick.app, &pick.action) {
@@ -472,11 +487,32 @@ pub(crate) async fn resident_frame_picker(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    // Retirement checks guest books, so finish it before taking the delivery
+    // locks (instances, book, frames, then the two non-blocking store writes).
+    if matches!(pick.choice, FrameFileChoice::Selected { .. }) {
+        if let Some((store, manager, _)) = runtime.instance_authority_plane() {
+            if let Some(rows) = store.picker_retirement_candidates() {
+                crate::api::handlers::capability::retire_dead_grants(
+                    &store,
+                    &manager,
+                    Some(&runtime.host_state()),
+                    rows,
+                )
+                .await;
+            }
+        }
+    }
+    // Resolve after retirement so a stop opened during cleanup still wins.
     let app = match resolve_app(&runtime, &pick.app, &principal).await {
         Ok(id) => id,
         Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
-    let issue = |uri: &str| runtime.grant_frame_file(&app, &principal, uri);
+    let issued = std::sync::OnceLock::new();
+    let issue =
+        |uri: &str| match issued.get_or_init(|| runtime.grant_frame_file(&app, &principal, uri)) {
+            Ok(grant) => grant.encode(),
+            Err(reason) => Err(*reason),
+        };
     let input = match &pick.choice {
         FrameFileChoice::Browse { .. } => PickerInput::Browse,
         FrameFileChoice::Cancelled => PickerInput::Cancel,
@@ -489,6 +525,10 @@ pub(crate) async fn resident_frame_picker(
         .pick_v2_frame(&principal, &app, pick.revision, &pick.action, input)
         .await
     {
+        // The guest never received this token. All delivery locks are now free.
+        if let Some(Ok(grant)) = issued.into_inner() {
+            grant.revoke(reason).await;
+        }
         return (StatusCode::CONFLICT, reason).into_response();
     }
     if let FrameFileChoice::Browse { directory, start } = pick.choice {

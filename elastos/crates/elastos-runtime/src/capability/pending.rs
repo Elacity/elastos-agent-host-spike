@@ -358,6 +358,14 @@ impl PendingRequestStore {
         request
     }
 
+    /// Snapshot at most MAX_PENDING_REQUESTS rows before entering the picker
+    /// delivery gate. Contention leaves the final decision to the two try-writes.
+    pub fn picker_retirement_candidates(&self) -> Option<Vec<PendingCapabilityRequest>> {
+        let rows = self.requests.try_read().ok()?;
+        (rows.len() >= MAX_PENDING_REQUESTS)
+            .then(|| rows.values().take(MAX_PENDING_REQUESTS).cloned().collect())
+    }
+
     /// Record an already approved session grant without exposing a second
     /// approval request. The caller holds the delivery gate, so do not wait.
     pub fn record_approved_session_grant(
@@ -367,7 +375,7 @@ impl PendingRequestStore {
         action: Action,
         reason: String,
         issue: impl FnOnce() -> CapabilityToken,
-    ) -> Result<CapabilityToken, &'static str> {
+    ) -> Result<(RequestId, CapabilityToken), &'static str> {
         let busy = "the capability store is busy";
         // Under the delivery gate, take the session index then requests, both without waiting.
         let mut sessions = self.session_requests.try_write().map_err(|_| busy)?;
@@ -416,8 +424,9 @@ impl PendingRequestStore {
             .entry(session.0)
             .or_default()
             .push(row.id.0.clone());
-        requests.insert(row.id.0.clone(), row);
-        Ok(token)
+        let id = row.id.clone();
+        requests.insert(id.0.clone(), row);
+        Ok((id, token))
     }
 
     /// Get a request by ID
@@ -837,7 +846,12 @@ mod tests {
                 },
             )
         };
-        let first = pick().unwrap();
+        assert_eq!(
+            store.picker_retirement_candidates().unwrap().len(),
+            MAX_PENDING_REQUESTS
+        );
+        let (first_id, first) = pick().unwrap();
+        assert!(store.picker_retirement_candidates().is_none());
         assert!(store.get_request(&live).await.unwrap().is_granted());
         for id in [&revoked, &expired.id.0, &timed_out.id.0, &lapsed.id.0] {
             assert!(store.get_request(id).await.is_none());
@@ -848,6 +862,7 @@ mod tests {
         let picked = &sessions["picker"];
         assert_eq!(picked.len(), 1);
         let row = store.get_request(&picked[0]).await.unwrap();
+        assert_eq!(row.id, first_id);
         assert_eq!(row.granted_token().unwrap().id(), first.id());
         assert!(matches!(
             row.status,
@@ -864,6 +879,25 @@ mod tests {
         assert_eq!(pick().unwrap_err(), "the capability store is full");
         assert_eq!(issued.get(), 4);
         assert_eq!(store.list_requests().await.len(), MAX_PENDING_REQUESTS);
+        // Even if concurrent ordinary requests crossed the capacity check,
+        // cap the snapshot and refuse the next selection before issuing.
+        let extra = PendingCapabilityRequest::new(
+            SessionId::from_string("extra"),
+            resource.clone(),
+            Action::Read,
+            DEFAULT_REQUEST_TIMEOUT_SECS,
+        );
+        store
+            .requests
+            .write()
+            .await
+            .insert(extra.id.0.clone(), extra);
+        assert_eq!(
+            store.picker_retirement_candidates().unwrap().len(),
+            MAX_PENDING_REQUESTS
+        );
+        assert_eq!(pick().unwrap_err(), "the capability store is full");
+        assert_eq!(issued.get(), 4);
     }
 
     #[tokio::test]
@@ -882,6 +916,7 @@ mod tests {
         assert_eq!(pick().unwrap_err(), "the capability store is busy");
         drop(sessions);
         let requests = store.requests.write().await;
+        assert!(store.picker_retirement_candidates().is_none());
         assert_eq!(pick().unwrap_err(), "the capability store is busy");
         assert!(store.session_requests.try_write().unwrap().is_empty());
         assert!(requests.is_empty());
