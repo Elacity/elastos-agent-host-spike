@@ -16,6 +16,7 @@ pub mod browser_app_hosts;
 pub mod bundle_admission;
 #[cfg(test)]
 mod bundle_start_tests;
+pub mod capability_summary;
 pub(crate) mod capsule_record;
 pub mod carrier;
 #[cfg(test)]

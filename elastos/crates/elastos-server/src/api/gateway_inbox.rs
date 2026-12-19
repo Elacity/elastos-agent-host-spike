@@ -139,13 +139,26 @@ pub(super) async fn append_inbox_requests(
                     (Some(request.clone()), "Update details could not be read. Review the full request below or deny this update.\n")
                 }
             };
-            let shown = delta.as_ref().unwrap_or(&request);
+            let summary =
+                crate::capability_summary::summarize_provider_install(&request, delta.as_ref());
             notifications.entries.push(HomeNotificationEntrySummary {
-                id: format!("provider-install-request:{}", request.bundle_cid), source_app: "inbox".into(),
-                kind: "provider_install_request".into(), title: format!("{} {}", if delta.is_some() { "Update" } else { "Install" }, request.scheme),
-                body: format!("{notice}Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", shown.scheme, shown.operations.iter().map(|op| op.escape_debug().to_string()).collect::<Vec<_>>().join(", "), shown.asks.join(", "), shown.rights.iter().map(|right| right.escape_debug().to_string()).collect::<Vec<_>>().join(", "), request.bundle_cid, request.publisher_did),
-                action_ref: Some(HomeNotificationActionSummary { app: "inbox".into(), action_id: format!("provider-install-approve:{}", request.bundle_cid) }),
-                request_binding: serde_json::to_value(&request).ok(), severity: "attention".into(), read: false, created_at: 0,
+                id: format!("provider-install-request:{}", request.bundle_cid),
+                source_app: "inbox".into(),
+                kind: "provider_install_request".into(),
+                title: format!(
+                    "{} {}",
+                    if delta.is_some() { "Update" } else { "Install" },
+                    request.scheme
+                ),
+                body: format!("{notice}{}", summary.render()),
+                action_ref: Some(HomeNotificationActionSummary {
+                    app: "inbox".into(),
+                    action_id: format!("provider-install-approve:{}", request.bundle_cid),
+                }),
+                request_binding: serde_json::to_value(&request).ok(),
+                severity: "attention".into(),
+                read: false,
+                created_at: 0,
                 ..Default::default()
             });
             notifications.unread_count += 1;
@@ -2056,5 +2069,59 @@ mod tests {
             message: "runtime failed".to_string(),
         });
         assert!(!plane_conflict(&other));
+    }
+
+    /// CC-3 unit 1: Inbox provider cards use plain-word capability asks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_install_inbox_card_uses_human_readable_capability_summary() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let request = crate::provider_install::InstallRequest {
+            bundle_cid: "bafy-acme-notes".into(),
+            publisher_did: "did:key:publisher".into(),
+            scheme: "acme-notes".into(),
+            operations: vec!["get".into(), "put".into()],
+            asks: vec!["localhost://Users/me/Notes [read]".into()],
+            rights: vec!["storage".into()],
+        };
+        crate::provider_install::plant_pending_install_for_test(dir, request);
+        let now = crate::auth::now_ts();
+        let principal = crate::auth::upsert_principal_for_binding_as_role(
+            dir,
+            elastos_runtime::auth::ProofBinding::passkey_webauthn(
+                elastos_runtime::auth::PasskeyWebAuthnBinding {
+                    credential_id: "cc3-u1-owner".into(),
+                    public_key: "cc3-u1-test-key".into(),
+                    sign_count: 1,
+                    user_verified: true,
+                    origin: "http://localhost:61180".into(),
+                    rp_id: "localhost".into(),
+                    created_at: now,
+                    last_used_at: now,
+                    revoked_at: None,
+                },
+            ),
+            crate::auth::passkey_credential_principal_id("localhost", "cc3-u1-owner").unwrap(),
+            crate::auth::RuntimePrincipalRole::Admin,
+            now,
+        )
+        .unwrap();
+        let cards = inbox_request_entries_for_test(
+            dir,
+            &principal.principal_id,
+            Some(&principal.proof_binding_id),
+            crate::auth::PrincipalKind::Human,
+        )
+        .await;
+        let body = cards
+            .into_iter()
+            .find(|card| card.1 == "provider_install_request")
+            .expect("provider install card")
+            .2;
+        assert_eq!(
+            body,
+            "This provider offers the acme-notes service.\nIt can run: get, put.\nRead personal files in me's Notes folder.\nKeep files in its own isolated storage.\nBundle CID: bafy-acme-notes\nPublisher: did:key:publisher"
+        );
     }
 }

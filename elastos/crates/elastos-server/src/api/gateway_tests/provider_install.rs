@@ -131,7 +131,12 @@ async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["title"], "Install example");
-    assert_eq!(cards[0]["body"], format!("Scheme: example\nOperations: get\nAsks: elastos://network/photos/* (read)\nRights: storage\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"));
+    assert_eq!(
+        cards[0]["body"],
+        format!(
+            "This provider offers the example service.\nIt can run: get.\nRead the network/photos/* service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"
+        )
+    );
     assert_eq!(cards[0]["request_binding"], request);
     assert_eq!(cards[0]["source_app"], "inbox");
     assert_eq!(cards[0]["read"], false);
@@ -429,7 +434,16 @@ async fn provider_install_operations_cannot_create_extra_fact_labels() {
         6,
         "An operation created a false authority fact: {body}"
     );
-    assert!(body.contains("Operations: get\\nRights: none\\r\\nPublisher: attacker"));
+    assert!(
+        body.contains("It can run: get\\nRights: none\\r\\nPublisher: attacker."),
+        "operation controls must stay on one escaped line: {body}"
+    );
+    assert!(
+        !body
+            .lines()
+            .any(|line| line.starts_with("Rights:") || line.starts_with("Publisher: attacker")),
+        "operation newlines must not forge fact labels: {body}"
+    );
     assert_eq!(cards[0]["request_binding"]["operations"][0], operation);
 }
 
