@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 
 product_data() {
   python3 scripts/capsule-authority-stable-check.py
+  python3 -I scripts/capsule-builder-recipe-test.py
   bash scripts/vendor-ui-tokens.sh --check
   python3 scripts/check-carrier-vendor.py
   python3 scripts/check-carrier-vendor-test.py
