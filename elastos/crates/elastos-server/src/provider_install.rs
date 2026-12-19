@@ -348,18 +348,27 @@ pub(crate) fn stage_provider<T>(
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
         }
-        let prior = name.and_then(|name| {
-            store.grants.iter().find_map(|(old_cid, grant)| {
-                if grant.request.publisher_did != publisher {
-                    return None;
-                }
-                let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                if bundle.manifest.name != name || bundle.kind != kind {
-                    return None;
-                }
-                Some((old_cid.clone(), grant.clone(), bundle.surface))
+        // A Carrier library is not a stdio child. Slice 8 owns library load,
+        // so a later library is a new install, not a replacement. Recording
+        // `replacements` would leave that cutover unsettled: reconcile skips
+        // the library, the next same-name library cannot stage, and
+        // `watch_updates` keeps polling the successor.
+        let prior = if kind == crate::bundle_admission::BundleKind::CarrierLibrary {
+            None
+        } else {
+            name.and_then(|name| {
+                store.grants.iter().find_map(|(old_cid, grant)| {
+                    if grant.request.publisher_did != publisher {
+                        return None;
+                    }
+                    let bundle = stored_provider(data, &grant.request.bundle_cid)?;
+                    if bundle.manifest.name != name || bundle.kind != kind {
+                        return None;
+                    }
+                    Some((old_cid.clone(), grant.clone(), bundle.surface))
+                })
             })
-        });
+        };
         if let Some((old, mut grant, previous_surface)) = prior {
             verify_saved_approval(data, &grant.request, &grant)?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
@@ -1566,7 +1575,9 @@ pub fn stored_bundle_is_provider(data_dir: &Path, cid: &str) -> bool {
 
 /// `runtime_abi` from `capsule.json` only. This is not a bundle walk.
 /// A missing or unreadable manifest is not a library provider.
-fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
+/// The read uses the same byte cap as capsule admission, so a valid
+/// library manifest is not missed when it is larger than 64 KiB.
+pub(crate) fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
     use std::io::Read;
     let Ok(cid) = cid.parse::<elastos_bundle_identity::LabCid>() else {
         return false;
@@ -1576,8 +1587,12 @@ fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
+    let cap = elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES;
+    if file.metadata().map(|meta| meta.len() > cap).unwrap_or(true) {
+        return false;
+    }
     let mut bytes = Vec::new();
-    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
+    if file.take(cap).read_to_end(&mut bytes).is_err() {
         return false;
     }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -1672,11 +1687,26 @@ async fn reconcile_providers(
                 };
                 // A library provider is not a stdio child. Starting it fails
                 // closed, and that failure drops an approved update grant.
+                // Slice 8 owns library load, so a leftover replacement is
+                // settled here without dropping either approved grant.
                 if stored_bundle_is_carrier_library(data_dir, &cid)
                     || old.as_ref().is_some_and(|predecessor| {
                         stored_bundle_is_carrier_library(data_dir, predecessor)
                     })
                 {
+                    if old.is_some() {
+                        if let Err(error) = with_store(data_dir, false, |s| {
+                            s.replacements.remove(&cid);
+                            s.update_cards.remove(&cid);
+                            Ok(((), true))
+                        }) {
+                            healthy = false;
+                            tracing::warn!(
+                                %error,
+                                "Library replacement record could not be settled"
+                            );
+                        }
+                    }
                     continue;
                 }
                 let started = runtime

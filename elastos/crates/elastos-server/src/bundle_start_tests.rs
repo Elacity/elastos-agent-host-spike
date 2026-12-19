@@ -6221,9 +6221,9 @@ async fn stage_signed_library(
     cid
 }
 
-/// An approved library update stays in `grants` when Home reconciles
-/// providers. The library is not a stdio child, so the start refusal must
-/// not roll the new grant back.
+/// An approved library stays in `grants` when Home reconciles providers.
+/// A later library is a new install, not a stdio replacement, so the start
+/// refusal must not roll that grant back.
 ///
 /// Falsifier: delete the library skip in `reconcile_providers`. This test
 /// then sees the new grant gone.
@@ -6240,17 +6240,26 @@ async fn carrier_library_reconcile_keeps_the_approved_update_grant() {
     let second = stage_signed_library(&home, &publisher, "library-v2", b"carrier-v2").await;
     install::with_store(&home.data(), false, |store| {
         assert!(
-            store.grants.contains_key(&second),
-            "a same-shape library update is approved before reconcile"
+            store.pending.contains_key(&second),
+            "a later library is a new install, not an auto-approved replacement"
         );
-        assert_eq!(
-            store.replacements.get(&second).map(String::as_str),
-            Some(first.as_str())
+        assert!(
+            store.replacements.is_empty(),
+            "staging a later library recorded a replacement: {:?}",
+            store.replacements
         );
         Ok(((), false))
     })
     .unwrap();
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &second).await;
     assert!(install::pending(&home.data()).unwrap().is_empty());
+    // A leftover replacement from the stdio cutover path must not make
+    // reconcile treat the library as a failed successor and drop its grant.
+    install::with_store(&home.data(), false, |store| {
+        store.replacements.insert(second.clone(), first.clone());
+        Ok(((), true))
+    })
+    .unwrap();
 
     let _host =
         crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "library-update")
@@ -6264,9 +6273,10 @@ async fn carrier_library_reconcile_keeps_the_approved_update_grant() {
             store.grants.keys().collect::<Vec<_>>()
         );
         assert!(store.grants.contains_key(&first));
-        assert_eq!(
-            store.replacements.get(&second).map(String::as_str),
-            Some(first.as_str())
+        assert!(
+            store.replacements.is_empty(),
+            "reconcile left a library replacement: {:?}",
+            store.replacements
         );
         Ok(((), false))
     })
@@ -6316,6 +6326,123 @@ async fn carrier_library_prior_match_requires_the_same_bundle_kind() {
         Ok(((), false))
     })
     .unwrap();
+}
+
+/// After an approved library update, a third same-name library still stages.
+/// A leftover `replacements` entry must not block v3, and Home must not keep
+/// that successor on the 250 ms update poll.
+///
+/// Falsifier: record `replacements` for `BundleKind::CarrierLibrary` in
+/// `stage_provider`. This test then sees leftover replacements after
+/// reconcile, or a replacement recorded when v3 stages.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_stages_a_third_version_after_an_approved_update() {
+    use crate::provider_install as install;
+
+    let publisher = key(223);
+    let home = Home::trusting(&[&publisher]).await;
+    let first = stage_signed_library(&home, &publisher, "library-seq-v1", b"carrier-seq-v1").await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &first).await;
+    let second = stage_signed_library(&home, &publisher, "library-seq-v2", b"carrier-seq-v2").await;
+    if install::pending(&home.data())
+        .unwrap()
+        .iter()
+        .any(|request| request.bundle_cid == second)
+    {
+        crate::api::gateway::approve_bundle_for_start_test(&home.data(), &second).await;
+    }
+
+    let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "library-seq")
+        .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.replacements.is_empty(),
+            "a library update left an unsettled replacement: {:?}",
+            store.replacements
+        );
+        assert!(store.grants.contains_key(&first));
+        assert!(store.grants.contains_key(&second));
+        Ok(((), false))
+    })
+    .unwrap();
+
+    let third = stage_signed_library(&home, &publisher, "library-seq-v3", b"carrier-seq-v3").await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.pending.contains_key(&third) || store.grants.contains_key(&third),
+            "v3 was not staged: pending={:?} grants={:?}",
+            store.pending.keys().collect::<Vec<_>>(),
+            store.grants.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            store.replacements.is_empty(),
+            "staging v3 recorded a library replacement: {:?}",
+            store.replacements
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(registry.schemes().await.is_empty());
+    assert!(home.calls().is_empty());
+}
+
+/// A library whose `capsule.json` is larger than 64 KiB is still a library.
+/// Admission accepts that size, so the reconcile skip must read it too.
+///
+/// Falsifier: cap the library sniff at 64 KiB. This test then sees the
+/// helper return false for a staged library.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_manifest_over_64_kib_is_still_a_library() {
+    let publisher = key(224);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-large-manifest";
+    let mut manifest = carrier_library_manifest();
+    manifest["authority"]["reason"] = "R".repeat(70_000).into();
+    assert!(
+        manifest.to_string().len() > 64 * 1024,
+        "the fixture must exceed the old 64 KiB sniff"
+    );
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "library-large-manifest",
+        &manifest,
+        shipped,
+        Some(&record),
+    );
+    let cid = home.stage(&folder, &publisher).await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &cid).await;
+    assert!(
+        crate::provider_install::stored_bundle_is_carrier_library(&home.data(), &cid),
+        "a library manifest over 64 KiB was not recognised"
+    );
+
+    let _host = crate::host_lock::acquire_host_process_lock(
+        &home.data(),
+        "gateway",
+        "library-large-manifest",
+    )
+    .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    crate::provider_install::start_all_approved_providers(&home.runtime, &registry, &home.data())
+        .await;
+    crate::provider_install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.grants.contains_key(&cid),
+            "reconcile dropped the large-manifest library grant"
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(registry.schemes().await.is_empty());
 }
 
 #[tokio::test]
