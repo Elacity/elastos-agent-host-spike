@@ -23,6 +23,7 @@ import hashlib
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -88,32 +89,58 @@ def is_unsplit_unit(unit: str) -> bool:
     return UNSPLIT_UNIT in unit
 
 
+def is_list_header(line: str) -> str | None:
+    stripped = line.strip()
+    if stripped.startswith("Running "):
+        return "harness"
+    if stripped.startswith("Doc-tests ") and stripped.split(None, 1)[0] == "Doc-tests":
+        return "doc"
+    return None
+
+
+def is_list_summary(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.endswith(", 0 benchmarks") and (
+        stripped.endswith(" tests, 0 benchmarks")
+        or stripped.endswith(" test, 0 benchmarks")
+    )
+
+
 def unsplit_names_from_list(text: str) -> set[str]:
     names: set[str] = set()
     unit = ""
-    mode = "harness"
+    in_unit = False
+    pending: list[str] = []
     for raw in _strip_ansi(text).splitlines():
         line = raw.strip()
-        if line.startswith("Doc-tests ") and line.split(None, 1)[0] == "Doc-tests":
-            mode = "doc"
-            continue
-        if line.startswith("Running "):
-            unit = line
-            mode = "harness"
-            continue
-        # Cargo can flush the next binary's stdout `: test` row before that
-        # binary's stderr `Running` header. The summary line ends this unit.
-        if line.endswith(", 0 benchmarks") and (
-            line.endswith(" tests, 0 benchmarks")
-            or line.endswith(" test, 0 benchmarks")
-        ):
+        header = is_list_header(line)
+        if header == "doc":
             unit = ""
+            in_unit = False
+            pending = []
+            continue
+        if header == "harness":
+            # Cargo can flush this binary's stdout `: test` rows before its
+            # stderr `Running` header. Those names wait here for the header.
+            if is_unsplit_unit(line):
+                names.update(pending)
+            unit = line
+            in_unit = True
+            pending = []
+            continue
+        # The summary line ends this unit. A later stdout row belongs to the
+        # next header, not to the binary that just finished.
+        if is_list_summary(line):
+            unit = ""
+            in_unit = False
             continue
         name = test_name(line)
-        if name is None or mode != "harness":
+        if name is None:
             continue
-        if is_unsplit_unit(unit):
+        if in_unit and is_unsplit_unit(unit):
             names.add(name)
+        elif not in_unit:
+            pending.append(name)
     return names
 
 
@@ -137,22 +164,96 @@ def parse_cargo_list(text: str) -> tuple[list[str], list[str]]:
     harness: list[str] = []
     docs: list[str] = []
     mode = "harness"
+    section_closed = False
+    seen_header = False
+    pending: list[str] = []
     for raw in _strip_ansi(text).splitlines():
         line = raw.strip()
-        if line.startswith("Doc-tests ") and line.split(None, 1)[0] == "Doc-tests":
-            mode = "doc"
+        header = is_list_header(line)
+        if header:
+            if pending:
+                if header == "doc":
+                    docs.extend(pending)
+                else:
+                    harness.extend(pending)
+                pending = []
+            mode = header
+            section_closed = False
+            seen_header = True
             continue
-        if line.startswith("Running "):
-            mode = "harness"
+        if is_list_summary(line):
+            section_closed = True
             continue
         name = test_name(line)
         if name is None:
             continue
-        if mode == "doc":
+        # Rows can flush before the first header, and again after a summary
+        # until the next header arrives. Hold them for that header.
+        if not seen_header or section_closed:
+            pending.append(name)
+        elif mode == "doc":
             docs.append(name)
         else:
             harness.append(name)
+    if pending:
+        if not seen_header:
+            harness.extend(pending)
+        else:
+            raise ShardSplitError(
+                "cargo list has test rows after the last section header: "
+                + sample(pending)
+            )
     return harness, docs
+
+
+def merge_list_streams(stderr_text: str, stdout_text: str) -> str:
+    """Rebuild a list file with each stderr header before its stdout rows.
+
+    Cargo writes `Running` and `Doc-tests` on stderr and `: test` rows on
+    stdout. A merged capture can flush those streams in either order. Each
+    stream keeps its own order, so pairing headers with stdout summaries
+    restores a list the parsers can read.
+    """
+    err_raw = stderr_text.splitlines()
+    out_raw = stdout_text.splitlines()
+    headers = [
+        index
+        for index, line in enumerate(err_raw)
+        if is_list_header(_strip_ansi(line))
+    ]
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in out_raw:
+        current.append(line)
+        if is_list_summary(_strip_ansi(line)):
+            sections.append(current)
+            current = []
+    if not headers:
+        if sections or current:
+            raise ShardSplitError(
+                "cargo list stdout has test rows but stderr has no "
+                "Running or Doc-tests headers"
+            )
+        parts = [text for text in (stderr_text, stdout_text) if text]
+        return "".join(parts)
+    if current:
+        raise ShardSplitError("cargo list stdout has lines after the last summary")
+    if len(sections) != len(headers):
+        raise ShardSplitError(
+            "cargo list headers "
+            f"({len(headers)}) do not match stdout sections ({len(sections)})"
+        )
+    merged: list[str] = []
+    section_i = 0
+    header_at = set(headers)
+    for index, line in enumerate(err_raw):
+        merged.append(line)
+        if index in header_at:
+            merged.extend(sections[section_i])
+            section_i += 1
+    if not merged:
+        return ""
+    return "\n".join(merged) + "\n"
 
 
 def sample(names: list[str]) -> str:
@@ -213,17 +314,23 @@ def verify_shard_lists(shard: int, full_text: str, shard_text: str, doc_text: st
     if doc_h:
         raise ShardSplitError("doctest list selected a harness test: " + sample(doc_h))
     unsplit = unsplit_names_from_list(full_text)
+    if UNSPLIT_UNIT in _strip_ansi(full_text) and not unsplit:
+        raise ShardSplitError("browser-vz-engine-supervisor tests were not listed")
     left, right = partition(full_h, unsplit=unsplit)
-    if unsplit and not unsplit <= set(left):
-        raise ShardSplitError(
-            "browser-vz-engine-supervisor tests must stay on shard 0: "
-            + sample(sorted(unsplit - set(left)))
-        )
-    if unsplit & set(right):
-        raise ShardSplitError(
-            "shard 1 listed a browser-vz-engine-supervisor test: "
-            + sample(sorted(unsplit & set(right)))
-        )
+    if shard == UNSPLIT_SHARD:
+        missing_unsplit = sorted(unsplit - set(shard_h))
+        if missing_unsplit:
+            raise ShardSplitError(
+                "browser-vz-engine-supervisor tests must stay on shard 0: "
+                + sample(missing_unsplit)
+            )
+    else:
+        listed_unsplit = sorted(unsplit & set(shard_h))
+        if listed_unsplit:
+            raise ShardSplitError(
+                "shard 1 listed a browser-vz-engine-supervisor test: "
+                + sample(listed_unsplit)
+            )
     assert_harness_union(full_h, left, right)
     expected = left if shard == 0 else right
     missing, extra = multiset_diff(expected, shard_h)
@@ -325,20 +432,47 @@ def planned_runs(
 
 def _capture(command: list[str], destination: Path, append: bool) -> None:
     # Cargo writes "Running" and "Doc-tests" on stderr and the `: test` rows
-    # on stdout. Both streams go into the list file. Without the headers,
-    # shard 0 treats doctests as harness tests and stops before it runs any.
+    # on stdout. Capture the streams apart, then write each header before its
+    # rows. A merged capture can flush stdout first, and then shard 0 treats
+    # doctests as harness tests and drops the supervisor unsplit set.
     mode = "a" if append else "w"
     before = destination.stat().st_size if append and destination.exists() else 0
-    with destination.open(mode, encoding="utf-8") as handle:
-        result = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / "stdout.txt"
+        err_path = Path(tmp) / "stderr.txt"
+        with out_path.open("w", encoding="utf-8") as out_handle, err_path.open(
+            "w", encoding="utf-8"
+        ) as err_handle:
+            result = subprocess.run(command, stdout=out_handle, stderr=err_handle)
+        stdout_text = out_path.read_text(encoding="utf-8")
+        stderr_text = err_path.read_text(encoding="utf-8")
     if result.returncode != 0:
-        # The compiler text is in the list file with the headers. Repeat the
-        # new bytes on stderr so the step log still names the failure.
+        text = stderr_text + stdout_text
+        with destination.open(mode, encoding="utf-8") as handle:
+            handle.write(text)
+        # Repeat the new bytes on stderr so the step log still names the failure.
         added = destination.read_bytes()[before:]
-        text = added.decode("utf-8", errors="replace")
-        if text:
-            sys.stderr.write(text if text.endswith("\n") else text + "\n")
+        shown = added.decode("utf-8", errors="replace")
+        if shown:
+            sys.stderr.write(shown if shown.endswith("\n") else shown + "\n")
         raise ShardSplitError(f"{command[0]} {command[1]} exited {result.returncode}")
+    stderr_has_header = any(
+        is_list_header(_strip_ansi(line)) for line in stderr_text.splitlines()
+    )
+    stdout_has_header = any(
+        is_list_header(_strip_ansi(line)) for line in stdout_text.splitlines()
+    )
+    if stderr_has_header:
+        merged = merge_list_streams(stderr_text, stdout_text)
+    elif stdout_has_header:
+        # A wrapper or `2>&1` can already merge the streams onto stdout.
+        merged = stdout_text if stdout_text.endswith("\n") else stdout_text + "\n"
+        if stderr_text:
+            merged = stderr_text + merged
+    else:
+        merged = merge_list_streams(stderr_text, stdout_text)
+    with destination.open(mode, encoding="utf-8") as handle:
+        handle.write(merged)
 
 
 def _run_all(commands: list[list[str]]) -> None:
@@ -373,8 +507,24 @@ def write_lists(shard: int, list_dir: Path) -> tuple[list[str], list[str]]:
     batches = harness_batches(owned, held)
     if not batches:
         raise ShardSplitError(f"shard {shard} has no harness tests")
-    for index, batch in enumerate(batches):
-        _capture(harness_list_command(batch), shard_path, append=index > 0)
+    # Parse each --exact batch on its own. Cargo still prints Doc-tests
+    # headers after a harness batch, and a combined parse would stay in doc
+    # mode when the next batch's rows arrive.
+    shard_chunks: list[str] = []
+    with tempfile.TemporaryDirectory() as batch_dir:
+        for index, batch in enumerate(batches):
+            batch_path = Path(batch_dir) / f"batch-{index}.txt"
+            _capture(harness_list_command(batch), batch_path, append=False)
+            batch_text = batch_path.read_text(encoding="utf-8")
+            _batch_h, batch_d = parse_cargo_list(batch_text)
+            if batch_d:
+                raise ShardSplitError(
+                    "exact list selected a doctest: " + sample(batch_d)
+                )
+            shard_chunks.append(
+                batch_text if batch_text.endswith("\n") else batch_text + "\n"
+            )
+    shard_path.write_text("".join(shard_chunks), encoding="utf-8")
     if shard == 0:
         _capture(doc_list_command(), doc_path, append=False)
     else:

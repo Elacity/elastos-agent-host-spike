@@ -87,6 +87,8 @@ def rows(chosen):
         out(f"{name}: test")
     count = len(chosen)
     noun = "test" if count == 1 else "tests"
+    if chosen:
+        out("")
     out(f"{count} {noun}, 0 benchmarks")
 
 
@@ -101,6 +103,62 @@ elif mode == "harness":
 elif mode == "doc":
     err("   Doc-tests demo")
     rows(SPEC["docs"])
+else:
+    sys.stderr.write("unknown list mode\n")
+    sys.exit(2)
+"""
+
+# Stdout rows flush before the matching stderr header, including the
+# supervisor binary and a trailing Doc-tests section on every --exact batch.
+REORDER_SHIM = r"""
+import json
+import sys
+
+SPEC = json.loads(sys.argv[1])
+mode = sys.argv[2]
+names = sys.argv[3:]
+VZ_UNIT = (
+    "     Running unittests src/bin/browser-vz-engine-supervisor.rs "
+    "(target/debug/deps/browser_vz_engine_supervisor-hash)"
+)
+
+
+def err(line):
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
+
+
+def out(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def rows(chosen):
+    for name in chosen:
+        out(f"{name}: test")
+    count = len(chosen)
+    noun = "test" if count == 1 else "tests"
+    if chosen:
+        out("")
+    out(f"{count} {noun}, 0 benchmarks")
+
+
+if mode == "full":
+    rows(SPEC["harness"])
+    err("     Running unittests src/lib.rs (target/debug/deps/crate-hash)")
+    if SPEC.get("vz"):
+        rows(SPEC["vz"])
+        err(VZ_UNIT)
+    rows(SPEC["docs"])
+    err("   Doc-tests demo")
+elif mode == "harness":
+    rows(names)
+    err("     Running unittests src/lib.rs (target/debug/deps/crate-hash)")
+    rows([])
+    err("   Doc-tests demo")
+elif mode == "doc":
+    rows(SPEC["docs"])
+    err("   Doc-tests demo")
 else:
     sys.stderr.write("unknown list mode\n")
     sys.exit(2)
@@ -131,6 +189,29 @@ class ParseTests(unittest.TestCase):
         harness, docs = shard.parse_cargo_list("1 test, 0 benchmarks\n0 tests, 0 benchmarks\n")
         self.assertEqual(harness, [])
         self.assertEqual(docs, [])
+
+    def test_reordered_doctest_rows_before_header_stay_doctests(self):
+        text = (
+            "     Running unittests src/lib.rs (target/debug/deps/crate-hash)\n"
+            "other::independent_1: test\n"
+            "1 test, 0 benchmarks\n"
+            "src/lib.rs - f (line 1): test\n"
+            "1 test, 0 benchmarks\n"
+            "   Doc-tests demo\n"
+        )
+        harness, docs = shard.parse_cargo_list(text)
+        self.assertEqual(harness, ["other::independent_1"])
+        self.assertEqual(docs, ["src/lib.rs - f (line 1)"])
+
+    def test_doctest_rows_before_the_first_header_stay_doctests(self):
+        text = (
+            "src/lib.rs - f (line 1): test\n"
+            "1 test, 0 benchmarks\n"
+            "   Doc-tests demo\n"
+        )
+        harness, docs = shard.parse_cargo_list(text)
+        self.assertEqual(harness, [])
+        self.assertEqual(docs, ["src/lib.rs - f (line 1)"])
 
     def test_non_sgr_ansi_does_not_eat_the_test_name(self):
         text = "\x1b[2Ktests::kept_after_erase: test\n"
@@ -193,6 +274,22 @@ class SplitTests(unittest.TestCase):
             {VZ_LOCK, VZ_SPAWN, VZ_LINUX},
         )
         self.assertNotIn("other::independent_1", shard.unsplit_names_from_list(text))
+
+    def test_stdout_before_supervisor_running_header_keeps_unsplit_names(self):
+        text = (
+            "     Running unittests src/lib.rs (target/debug/deps/crate-hash)\n"
+            "other::independent_1: test\n"
+            "1 test, 0 benchmarks\n"
+            + f"{VZ_LOCK}: test\n"
+            + f"{VZ_SPAWN}: test\n"
+            + "2 tests, 0 benchmarks\n"
+            + VZ_UNIT
+            + "\n"
+        )
+        self.assertEqual(
+            shard.unsplit_names_from_list(text),
+            {VZ_LOCK, VZ_SPAWN},
+        )
 
     def test_stdout_row_after_supervisor_summary_is_not_unsplit(self):
         text = (
@@ -339,6 +436,101 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(harness, [])
         self.assertEqual(parsed, docs)
 
+    def test_capture_keeps_supervisor_names_when_stdout_flushes_first(self):
+        vz = [VZ_LOCK, VZ_SPAWN]
+        payload = json.dumps(
+            {"harness": ["other::independent_1"], "docs": [], "vz": vz}
+        )
+        command = [sys.executable, "-c", REORDER_SHIM, payload, "full"]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "full-list.txt"
+            shard._capture(command, dest, append=False)
+            text = dest.read_text(encoding="utf-8")
+        self.assertEqual(shard.unsplit_names_from_list(text), set(vz))
+        harness, docs = shard.parse_cargo_list(text)
+        self.assertEqual(harness, ["other::independent_1", *vz])
+        self.assertEqual(docs, [])
+        self.assertLess(text.index("browser-vz-engine-supervisor.rs"), text.index(VZ_LOCK))
+
+    def test_capture_keeps_doctest_rows_when_stdout_flushes_first(self):
+        docs = ["src/lib.rs - f (line 1)"]
+        payload = json.dumps(
+            {"harness": ["other::independent_1"], "docs": docs, "vz": []}
+        )
+        command = [sys.executable, "-c", REORDER_SHIM, payload, "full"]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "full-list.txt"
+            shard._capture(command, dest, append=False)
+            text = dest.read_text(encoding="utf-8")
+        harness, parsed = shard.parse_cargo_list(text)
+        self.assertEqual(harness, ["other::independent_1"])
+        self.assertEqual(parsed, docs)
+        self.assertLess(text.index("Doc-tests demo"), text.index(docs[0]))
+
+    def test_capture_accepts_headers_already_merged_on_stdout(self):
+        command = [
+            sys.executable,
+            "-c",
+            "print('     Running unittests src/lib.rs (crate-hash)'); "
+            "print('other::independent_1: test'); "
+            "print('1 test, 0 benchmarks'); "
+            "print('   Doc-tests demo'); "
+            "print('src/lib.rs - f (line 1): test'); "
+            "print('1 test, 0 benchmarks')",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "full-list.txt"
+            shard._capture(command, dest, append=False)
+            text = dest.read_text(encoding="utf-8")
+        harness, docs = shard.parse_cargo_list(text)
+        self.assertEqual(harness, ["other::independent_1"])
+        self.assertEqual(docs, ["src/lib.rs - f (line 1)"])
+
+    def test_capture_refuses_list_stdout_without_matching_headers(self):
+        command = [
+            sys.executable,
+            "-c",
+            "print('orphan: test'); print('1 test, 0 benchmarks')",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "list.txt"
+            with self.assertRaises(shard.ShardSplitError) as caught:
+                shard._capture(command, dest, append=False)
+            self.assertIn("headers", str(caught.exception))
+            self.assertIn("stdout", str(caught.exception))
+
+    def test_write_lists_keeps_reordered_exact_batches_apart(self):
+        names = [f"n{index:03d}_" + ("x" * 8000) for index in range(40)]
+        docs = ["src/lib.rs - f (line 1)"]
+        left, _right = shard.partition(names)
+        self.assertGreater(len(shard.harness_batches(left)), 1)
+        payload = json.dumps({"harness": names, "docs": docs, "vz": []})
+        base = [sys.executable, "-c", REORDER_SHIM, payload]
+        originals = (
+            shard.full_list_command,
+            shard.harness_list_command,
+            shard.doc_list_command,
+        )
+        shard.full_list_command = lambda: [*base, "full"]
+        shard.harness_list_command = lambda batch: [*base, "harness", *batch]
+        shard.doc_list_command = lambda: [*base, "doc"]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                list_dir = Path(tmp) / "elastos-lists"
+                full_h, owned = shard.write_lists(0, list_dir)
+                shard_text = (list_dir / shard.SHARD_NAME).read_text(encoding="utf-8")
+        finally:
+            (
+                shard.full_list_command,
+                shard.harness_list_command,
+                shard.doc_list_command,
+            ) = originals
+        self.assertEqual(full_h, names)
+        self.assertEqual(owned, left)
+        harness, parsed = shard.parse_cargo_list(shard_text)
+        self.assertEqual(sorted(harness), sorted(left))
+        self.assertEqual(parsed, [])
+
     def test_capture_keeps_a_failing_commands_stderr_in_the_list_file(self):
         fail = [
             sys.executable,
@@ -423,6 +615,39 @@ class UnionFileTests(unittest.TestCase):
                 listed([], self.docs),
             )
 
+    def test_supervisor_unit_without_unsplit_names_fails_closed(self):
+        extra = [f"case_{index:03d}" for index in range(40)]
+        full = listed(extra) + VZ_UNIT + "\n0 tests, 0 benchmarks\n" + listed([], self.docs)
+        self.assertIn("browser-vz-engine-supervisor.rs", full)
+        self.assertEqual(shard.unsplit_names_from_list(full), set())
+        left, right = shard.partition(extra)
+        with self.assertRaises(shard.ShardSplitError) as caught:
+            shard.verify_shard_lists(0, full, listed(left, ()), listed([], self.docs))
+        self.assertIn("browser-vz-engine-supervisor tests were not listed", str(caught.exception))
+        with self.assertRaises(shard.ShardSplitError) as caught:
+            shard.verify_shard_lists(
+                1, full, listed(right, ()), "shard 1 runs no doctests\n"
+            )
+        self.assertIn("browser-vz-engine-supervisor tests were not listed", str(caught.exception))
+
+    def test_shard_0_list_missing_a_vz_supervisor_name_fails(self):
+        vz = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX]
+        extra = [f"case_{index:03d}" for index in range(40)]
+        names = extra + vz
+        full = listed(extra) + listed_vz(vz, self.docs)
+        unsplit = set(vz)
+        left, _right = shard.partition(names, unsplit=unsplit)
+        dropped = [name for name in left if name != VZ_LOCK]
+        with self.assertRaises(shard.ShardSplitError) as caught:
+            shard.verify_shard_lists(
+                0,
+                full,
+                listed(dropped, ()),
+                listed([], self.docs),
+            )
+        self.assertIn("must stay on shard 0", str(caught.exception))
+        self.assertIn(VZ_LOCK, str(caught.exception))
+
     def test_shard_1_listing_a_vz_supervisor_name_fails(self):
         vz = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX]
         extra = [f"case_{index:03d}" for index in range(40)]
@@ -431,22 +656,17 @@ class UnionFileTests(unittest.TestCase):
         unsplit = set(vz)
         left, right = shard.partition(names, unsplit=unsplit)
         moved = right + [VZ_LOCK]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with self.assertRaises(shard.ShardSplitError) as caught:
-                shard.verify_shard_lists(
-                    1,
-                    full,
-                    listed(moved, ()),
-                    "shard 1 runs no doctests\n",
-                )
-            message = str(caught.exception)
-            self.assertTrue(
-                "browser-vz-engine-supervisor" in message or "differs" in message,
-                message,
+        with self.assertRaises(shard.ShardSplitError) as caught:
+            shard.verify_shard_lists(
+                1,
+                full,
+                listed(moved, ()),
+                "shard 1 runs no doctests\n",
             )
-            self.assertIn(VZ_LOCK, left)
-            self.assertNotIn(VZ_LOCK, right)
+        message = str(caught.exception)
+        self.assertIn("browser-vz-engine-supervisor", message)
+        self.assertIn(VZ_LOCK, left)
+        self.assertNotIn(VZ_LOCK, right)
 
     def test_a_dropped_harness_name_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
