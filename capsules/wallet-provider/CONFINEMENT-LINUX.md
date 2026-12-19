@@ -219,9 +219,13 @@ caller alone, because the journey runs the probe only when the provider is
 wallet. In that 31 Oct run the did caller also stopped earlier, at the
 `fchmodat` block recorded below, which is since resolved.
 
-The wallet run requires `init` `ok` with the launch's own config; `status` `ok`
-naming `wallet-provider`, with storage and managed wallets configured and each
-of its five counts zero; then twenty-nine answers under the filter through
+The wallet provider uses `read` and `write` on the inherited pipes. The
+filter keeps `fcntl` outside its allow list. The current journey checks that
+`init` leaves the key file absent. The harness plants a legacy `wallet-key.hex`
+and checks that `status` reports a locked provider with storage configured
+and all five counts zero. It supplies a separate fixture key through
+`unlock`, checks the status after unlock and lock, then unlocks again.
+It checks twenty-nine answers under the filter through
 `wallet_standin_linux_only_operations` and `assert_suite_outcomes`, which are
 the cases of `WALLET_LINUX_ONLY_CASES`: `create_managed_account` `ok` with the
 new account, `list_accounts`, `rename_account`, `set_default_account` and
@@ -238,11 +242,10 @@ exactly: its response schema and protocol version, and the handler's own fields,
 including the managed key's address, the stored label, the default account, each
 proof hash, the approval status transitions, the transaction handoff, the
 recovered account labels, and the managed signature, which recovers from the
-signed message to that account's address. It also requires a `wallet-key.hex` of
-64 hex digits and a newline under `STORAGE_ROOT`, no profile written, and the
-named sibling `seccomp-outside-write` outside `STORAGE_ROOT` absent after the
-run. The file evidence is those named fixture paths; a seccomp filter carries
-syscall policy, not path policy, so no run claims a general file boundary.
+signed message to that account's address. The legacy fixture must keep its
+original bytes. The profile directory stays empty. The harness checks that
+`seccomp-outside-write` is absent outside `STORAGE_ROOT` after the run.
+Seccomp controls system calls. The file checks cover only the named paths.
 
 The effectful calls write their store. `save_store` replaces `wallet-state.json`
 by writing a staging file beside it and calling `std::fs::rename`, which is the
@@ -253,15 +256,14 @@ each launch list holds exactly its own form and `wallet.admits` refuses the
 other. A run that removed both rows from the wallet's set failed both
 `seccomp_wallet_program_equals_its_golden_copy` and
 `seccomp_wallet_program_adds_only_the_store_replace`, and no other test changed
-colour. With the rows present every operation in the table answers `ok` under
-the filter, so every Linux cell of `../wallet-provider/CONFINEMENT.md` cites this
-journey and none stays `designed, not enforced`. The file row is separate: its
-launch adds Landlock and needs ABI 5, and its recorded run is the one "The file
-row" names.
+colour. The recorded journey predates the lock controls. The Linux cells for
+`unlock` and `lock` in `CONFINEMENT.md` remain `designed, not enforced`.
+The separate file test adds Landlock and needs ABI 5. See "The file row"
+for the recorded run.
 
 On 2026-11-13 the same wallet journey ran on `elastos-bvm`, a Lima virtual
 machine on the Mac: `aarch64`, Debian, kernel `6.1.0-49-cloud-arm64`, 8 cores,
-unprivileged. The run passed all twenty-nine answers, the `init` key file, the
+unprivileged. That earlier build passed the twenty-nine checks, its key file check, the
 absent outside sibling and the mode read, and it printed
 `launcher marker: before -22, after -13`, so `create_managed_account` replaced
 the store under the filter. The earlier runs in this section used
@@ -324,8 +326,8 @@ did operations, and the ten-call run on the host "The file row" names is the
 evidence for the ten Linux cells of `../did-provider/CONFINEMENT.md`. It is lab
 stand-in evidence on those hosts, not Runtime acceptance.
 
-The current journey also compares the key's final bytes with the bytes captured
-immediately after `init`. The key check requires the trailing newline.
+The wallet fixture comparison includes the trailing newline in the legacy
+file that the harness writes after `init`.
 
 The launched child's own `/proc/<pid>/status` reports `Seccomp: 2`
 (`SECCOMP_MODE_FILTER`) in the recorded runs. That mode alone also accepts an inherited
@@ -497,7 +499,7 @@ wallet profile holds:
 
 | Allow form | Rights the row carries |
 | --- | --- |
-| `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))` | read-file, read-dir, write-file, remove-file, remove-dir, make-dir and make-reg, truncate, because `init` creates the wallet directory and its key file inside the root |
+| `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))` | read-file, read-dir, write-file, remove-file, remove-dir, make-dir and make-reg, truncate, because `init` creates the wallet directory and later writes replace `wallet-state.json` inside it |
 | `(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))` | `EXECUTE` and `READ_FILE`, as "The bound-executable right" explains |
 | `(allow file-read* (literal (param "STORAGE_PARENT")))` | none: a directory grant covers the whole tree beneath the parent |
 | `(allow file-read* (literal "/"))` | none: a read rule on `/` would grant the whole filesystem |
@@ -976,9 +978,9 @@ where this lane's gate runs.
   write. Falsifier for the loader reads: refuse the fact syscalls the loader
   uses; the test fails because the provider cannot start.
 - `confined_provider_serves_wallet_operations_under_its_root` (Linux
-  counterpart) drives `Init`, `status`, `CreateManagedAccount` and
-  `ListAccounts`, and requires the account and the storage key under the wallet
-  root. The test harness places a copy of `PROVIDER_EXECUTABLE` in
+  counterpart) drives `Init`, `unlock`, `status`, `CreateManagedAccount` and
+  `ListAccounts`. It checks the saved account and the absence of a plaintext
+  key file under the wallet root. The test harness places a copy of `PROVIDER_EXECUTABLE` in
   `STORAGE_ROOT`, under a name other than the original, before the confined
   probe starts and outside the policy.
   The harness then checks, outside the policy and before the confined probe
@@ -1024,7 +1026,7 @@ where this lane's gate runs.
 - `outside_read_denied` and `confined_outside_read_is_denied` (Linux
   counterparts) plant a readable file beneath `STORAGE_PARENT`, outside
   `STORAGE_ROOT`, and reach it through a link from inside the root: did's at
-  `STORAGE_PARENT/<sibling>/did/nickname.enc`, wallet's storage key under
+  `STORAGE_PARENT/<sibling>/did/nickname.enc`, wallet's `wallet-state.json` under
   `STORAGE_PARENT/<sibling>/Wallet`. Under the design no read rule covers
   `STORAGE_PARENT`, so the read is refused and the provider stays in service.
   Falsifier: add the `STORAGE_PARENT` read rule; the planted read succeeds and
