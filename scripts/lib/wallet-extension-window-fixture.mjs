@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { STATE_WAIT_MS, waitForBrowserState } from './browser-state-fixture.mjs';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { resolve, extname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -64,7 +65,13 @@ function installProvider({ kind, address, dualAlt = false, wallets }) {
   if (kind === 'unisat') window.unisat = provider;
 }
 
-export async function fixture(browser, kind, { saved = false, requests = false, recording, mutate, oldHost = false, oldWindow = false, readFailure = null, launch = true, noHomeWallet = false, extraHomeAccount = false, pictures = true, pictureContext = null, dualAlt = false, wallets, hostSource, realExtension = false, stateTimeout = 3000 } = {}) {
+export function waitForWindowState(frame, expected, stateTimeout = STATE_WAIT_MS) {
+  const selector = `main[data-state="${expected}"]`;
+  return waitForBrowserState(selector, timeout =>
+    frame.locator(selector).waitFor({ state: 'visible', timeout }), stateTimeout);
+}
+
+export async function fixture(browser, kind, { saved = false, requests = false, recording, mutate, oldHost = false, oldWindow = false, readFailure = null, launch = true, noHomeWallet = false, extraHomeAccount = false, pictures = true, pictureContext = null, dualAlt = false, wallets, hostSource, realExtension = false, stateTimeout = STATE_WAIT_MS } = {}) {
   const address = kind === 'metamask' ? A : U;
   const context = await browser.newContext({ viewport: { width: 480, height: 560 }, colorScheme: 'dark' });
   const replay = recording ? await replayInput(recording) : null;
@@ -180,7 +187,11 @@ export function renderConnection(document,view) {
     if (path.endsWith('/extension-window.mjs')) {
       const source=body.toString(),marker='finally { refreshing = null; }';
       assert(source.includes(marker),'whole-module read completion probe applies');
-      body=Buffer.from(source.replace(marker,'finally { refreshing = null; window.__windowReadsFinished = (window.__windowReadsFinished || 0) + 1; }'));
+      body=Buffer.from(source.replace(marker,`finally {
+        refreshing = null;
+        window.__windowReadsFinished = (window.__windowReadsFinished || 0) + 1;
+        window.__windowReadPending = () => Boolean(refreshing);
+      }`));
     }
     return route.fulfill({ body, contentType: ({ '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.woff2': 'font/woff2' })[extname(path)] || 'application/octet-stream' });
   });
@@ -191,7 +202,14 @@ export function renderConnection(document,view) {
   assert.deepEqual(await frame.evaluate(() => ({width:innerWidth,height:innerHeight})), {width:480,height:522});
   if (recording) await top.evaluate(() => __walletReplay.advance(1000));
   const action = id => frame.locator(`[data-action="${id}"]`);
-  const state = async expected => { try { await frame.locator(`main[data-state="${expected}"]`).waitFor({ timeout: stateTimeout }); } catch (e) { throw Error(e.message + JSON.stringify(await frame.locator('body').innerText()) + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})))) }
+  const state = async expected => {
+    try {
+      await waitForWindowState(frame, expected, stateTimeout);
+    } catch (error) {
+      error.message += JSON.stringify(await frame.evaluate(() => document.body?.innerText))
+        + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})));
+      throw error;
+    }
     if (process.env.EXTENSION_WINDOW_PICTURES && pictures && !mutate && !oldHost && !oldWindow) {
       const receipts = process.env.EXTENSION_WINDOW_RECEIPTS || process.env.EXTENSION_WINDOW_PICTURES;
       const dir = join(receipts, 'window-extensions-captures', randomUUID());

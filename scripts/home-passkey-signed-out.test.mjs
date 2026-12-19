@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions, playwrightCoreDir } from "./product-smoke-browser.mjs";
 
 // Import the complete smoke with its CLI entry disabled, as in the host tests.
@@ -30,7 +31,36 @@ hooks.deregister();
 if (previousProfile === undefined) delete process.env.HOME_VIRTUAL_AUTH_PROFILE;
 else process.env.HOME_VIRTUAL_AUTH_PROFILE = previousProfile;
 
-test("passkey smoke accepts empty signed-out documents and rejects a mounted shell in Chromium", { timeout: 30_000 }, async () => {
+test("a hidden signed-out frame can clear after five seconds without a paint", async () => {
+  const document = { URL: "about:blank", head: { childNodes: [] }, body: { childNodes: ["mounted"] } };
+  const frame = {
+    waitForFunction(predicate, _, { timeout, polling }) {
+      const empty = runInNewContext(predicate.toString(), { document });
+      assert.equal(empty(), false);
+      // Simulate navigation completing just beyond the old deadline. Hidden
+      // frames need not receive animation frames while the host is dormant.
+      assert.ok(timeout >= 5_001, "the frame must still be checked at 5001 ms");
+      assert.ok(Number.isFinite(polling) && polling > 0, "poll without a paint");
+      document.body.childNodes = [];
+      assert.equal(empty(), true);
+    },
+  };
+  const page = { locator: () => ({ elementHandle: () => ({ contentFrame: () => frame }) }) };
+  const state = {
+    authority: "unsigned", shell: "resolving", gui: "dormant",
+    activeShellRootHidden: true, activeShellFrameHidden: true, activeShellFrameSrc: "about:blank",
+  };
+  await assertSignedOutShell(page, state);
+  assert.deepEqual(document.body.childNodes, []);
+  frame.waitForFunction = () => { throw Object.assign(new Error("still mounted"), { name: "TimeoutError" }); };
+  await assert.rejects(assertSignedOutShell(page, state), {
+    code: "ERR_ASSERTION", message: "Timeout waiting for an empty #active-shell-frame after 30000 ms: still mounted",
+  });
+});
+
+// 30 s per state, including the deliberately mounted document. Allow 240 s
+// for startup, host readiness, the five frame checks and cleanup.
+test("passkey smoke accepts empty signed-out documents and rejects a mounted shell in Chromium", { timeout: 240_000 }, async () => {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   try {
     const page = await browser.newPage();
@@ -76,12 +106,15 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
     await iframe.evaluate(element => { element.dataset.route = ""; element.srcdoc = "<script>setInterval(() => {}, 10)</script>"; });
     state = await homeState(page);
     await assert.rejects(() => assertSignedOutShell(page, state), /remained mounted/);
+    const frame = await (await iframe.elementHandle()).contentFrame();
+    await frame.waitForURL("about:srcdoc", { waitUntil: "commit" });
     await iframe.evaluate(element => element.removeAttribute("srcdoc"));
     state = await homeState(page);
     await assertSignedOutShell(page, state);
-    const frame = await (await iframe.elementHandle()).contentFrame();
     await frame.evaluate(() => { document.body.textContent = "shell still mounted"; });
-    await assert.rejects(() => assertSignedOutShell(page, state), /Timeout/);
+    await assert.rejects(() => assertSignedOutShell(page, state), {
+      code: "ERR_ASSERTION", message: /Timeout waiting for an empty #active-shell-frame/,
+    });
   } finally {
     await browser.close();
   }

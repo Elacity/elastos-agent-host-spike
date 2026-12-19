@@ -1,8 +1,48 @@
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { requireProductSmokePlaywright } from './product-smoke-browser.mjs';
-import { fixture as baseFixture } from './lib/wallet-extension-window-fixture.mjs';
+import { fixture as baseFixture, waitForWindowState } from './lib/wallet-extension-window-fixture.mjs';
+import { STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
+
+// A focus event during a read joins the old read. Dispatch it once, in the
+// same turn that observes an idle window after the first read.
+function focusAfterRead() {
+  if (!window.__windowReadsFinished || window.__windowReadPending()) return false;
+  dispatchEvent(new Event('focus'));
+  return true;
+}
+
+test('a new request gets one focus event after the previous read finishes', () => {
+  const events = [], window = {};
+  const poll = runInNewContext(`(${focusAfterRead})`, { window, Event, dispatchEvent: e => events.push(e.type) });
+  assert.equal(poll(), false);
+  window.__windowReadsFinished = 1;
+  window.__windowReadPending = () => true;
+  assert.equal(poll(), false);
+  assert.deepEqual(events, []);
+  window.__windowReadPending = () => false;
+  assert.equal(poll(), true);
+  assert.deepEqual(events, ['focus']);
+});
+
+test('a missing request-waiting window fails with its visible state and deadline', async () => {
+  const frame = { locator(selector) {
+    assert.equal(selector, 'main[data-state="request-waiting"]');
+    return { waitFor(options) {
+      assert.deepEqual(options, { state: 'visible', timeout: STATE_WAIT_MS });
+      throw Object.assign(new Error('still account-unavailable'), { name: 'TimeoutError' });
+    } };
+  } };
+  await assert.rejects(waitForWindowState(frame, 'request-waiting'), {
+    code: 'ERR_ASSERTION',
+    message: `Timeout waiting for main[data-state="request-waiting"] after ${STATE_WAIT_MS} ms: still account-unavailable`,
+  });
+  const closed = new Error('frame closed');
+  frame.locator = () => ({ waitFor() { throw closed; } });
+  await assert.rejects(waitForWindowState(frame, 'request-waiting'), error => error === closed);
+});
 const breaks = {
   Y11:s=>s.replace("let providerAvailability = 'unknown';", "let providerAvailability = 'found';"),
   'Y11-discovery':s=>s.replaceAll("providerAvailability = 'found';", "providerAvailability = 'unknown';"),
@@ -119,7 +159,7 @@ async function assertReadAfter(f,before) {
   await f.frame.waitForFunction(target=>{
     if((window.__windowReadsFinished||0)>=target)return true;
     dispatchEvent(new Event('focus'));return false;
-  },before+2,{timeout:5000});
+  },before+2,{timeout:STATE_WAIT_MS});
 }
 
 async function preflight(f, kind, fault, type) {
@@ -167,7 +207,7 @@ async function keepSecondCopy(f,kind) {
       const key=await f.frame.evaluate(()=>document.activeElement.dataset.focusKey);
       await f.context.route('**/accounts',route=>route.fulfill({json:{accounts:[{address:kind==='metamask'?'0x'+'1'.repeat(40):'bc1q'+'a'.repeat(38),connector_id:'wallet-'+kind,chain_namespace:kind==='metamask'?'eip155:20':'bip122:000000000019d6689c085ae165831e93'},{address:other(kind),connector_id:'wallet-'+kind,chain_namespace:kind==='metamask'?'eip155:20':'bip122:000000000019d6689c085ae165831e93'},{address:kind==='metamask'?'0x'+'3'.repeat(40):'bc1q'+'c'.repeat(38),connector_id:'wallet-'+kind,chain_namespace:kind==='metamask'?'eip155:20':'bip122:000000000019d6689c085ae165831e93'}]}}));
       await f.frame.evaluate(()=>dispatchEvent(new Event('focus')));
-      await f.frame.waitForFunction(()=>{if(document.querySelectorAll('[data-action="copy-address"]').length===3)return true;dispatchEvent(new Event('focus'));return false;},null,{timeout:3000});
+      await f.frame.waitForFunction(()=>{if(document.querySelectorAll('[data-action="copy-address"]').length===3)return true;dispatchEvent(new Event('focus'));return false;},null,{timeout:STATE_WAIT_MS});
       assert.equal(await f.frame.evaluate(()=>document.activeElement.dataset.focusKey),key);
 }
 
@@ -309,7 +349,8 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
           testState.accountDuringChallenge=null;testState.walletAddress=testState.address;testState.linked=true;
           testState.requests=[{request_id:'arrived',capsule_id:'browser',connector_id:'wallet-'+kind,intent:kind==='metamask'?'browser_personal_sign':'bitcoin_bip322_proof',proof_type:kind==='metamask'?'siwe':'bip322_simple',address:testState.address,chain_namespace:kind==='metamask'?'eip155:1':'bip122:000000000019d6689c085ae165831e93',status:'pending',reason:'Arrived after link failure',expires_at:Math.floor(Date.now()/1000)+300}];
         },kind);
-        await f.frame.evaluate(()=>dispatchEvent(new Event('focus')));await f.state('request-waiting');
+        await f.frame.waitForFunction(focusAfterRead, null, { timeout: STATE_WAIT_MS });
+        await f.state('request-waiting');
         await f.action('send-request').click();await f.state('request-done');assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);
         assert.deepEqual(await f.top.evaluate(()=>testState.effects.map(e=>e.action.kind)),['link','approve']);
       }],
@@ -319,13 +360,15 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
         await f.frame.evaluate(()=>dispatchEvent(new Event('focus')));await f.state('wallet-unavailable');
         await delivered(f,()=>f.top.evaluate(value=>emitWallet('accountsChanged',[value]),other(kind)));await f.state('account-unavailable');
         await f.top.evaluate(()=>testState.mode='pending');await f.action('connect').click();
-        await f.top.waitForFunction(()=>testState.effects.length===2,null,{timeout:1000});assert.equal(await f.top.evaluate(()=>testState.effects[1].action.kind),'link');
+        await f.top.waitForFunction(()=>testState.effects.length===2,null,{timeout:STATE_WAIT_MS});assert.equal(await f.top.evaluate(()=>testState.effects[1].action.kind),'link');
       }],
       ...(kind==='metamask'?[['network',{saved:true,requests:'transaction'},async f=>{await f.state('transaction-waiting');assert.match(await f.frame.locator('.connection-request-account').innerText(),/Elastos Smart Chain/);}]]:[]),
     ];
     for(const [id,options,oracle] of cases) {
       const good=await baseFixture(browser,kind,options);try{await oracle(good);}finally{await good.close();}
-      const bad=await baseFixture(browser,kind,{...options,mutate:source=>{const broken=breaks[id](source);assert.notEqual(broken,source,id+' applies');return broken;}});
+      // Only the deliberately broken copy expects unreachable states. Keep
+      // its original bound so these negative checks fit the 180 s suite.
+      const bad=await baseFixture(browser,kind,{...options,stateTimeout:3000,mutate:source=>{const broken=breaks[id](source);assert.notEqual(broken,source,id+' applies');return broken;}});
       try {await assert.rejects(oracle(bad),e=>e.code==='ERR_ASSERTION'||/(?:locator.waitFor|page.waitForFunction): Timeout/.test(e.message),id+' must fail its live oracle');}finally{await bad.close();}
       t.diagnostic(id+': clean oracle passed; deliberate break failed');
     }

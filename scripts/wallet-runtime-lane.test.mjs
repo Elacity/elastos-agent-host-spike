@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runtimeView, permissionEntry, packets } from "./lib/wallet-runtime-browser.mjs";
+import { STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 
 const requestFixture = () => ({ ...packets.n7PrivateSummaries.find(f => f.id === "site-wallet").summary, created_at:Math.floor(Date.now()/1000),
   requesting_app_name:"Browser", chain_namespace: "eip155:20", expires_at: Math.floor(Date.now() / 1000) + 600 });
@@ -56,6 +57,46 @@ test("n5_inbox_action_by_kind_and_409: decision and conflict", async t => {
   });
 });
 
+async function answeredCardBox(card, requestId, now = () => performance.now()) {
+  const label = `visible Wallet card ${requestId} with a bounding box`;
+  // Wallet can replace the card between visibility and measurement. Resolve
+  // the locator again on a null box. Both calls share one 30 s deadline.
+  const deadline = now() + STATE_WAIT_MS;
+  const remaining = () => {
+    const ms = Math.ceil(deadline - now());
+    assert.ok(ms > 0, `Timeout waiting for ${label} after ${STATE_WAIT_MS} ms`);
+    return ms;
+  };
+  return waitForBrowserState(label, async () => {
+    for (;;) {
+      // Playwright visibility requires an attached element with layout.
+      await card.waitFor({ state: "visible", timeout: remaining() });
+      const box = await card.boundingBox({ timeout: remaining() });
+      if (box && now() < deadline) return box;
+    }
+  });
+}
+
+test("answered Wallet card waits through replacement and names a missing box", async () => {
+  const box = { y: 10, height: 100 };
+  const calls = [];
+  let time = 0;
+  const card = {
+    waitFor({ state, timeout }) { calls.push([state, timeout]); },
+    boundingBox({ timeout }) { calls.push(["box", timeout]); return ++time === 2 ? box : null; },
+  };
+  assert.equal(await answeredCardBox(card, "replaced", () => time), box);
+  assert.deepEqual(calls, [["visible", STATE_WAIT_MS], ["box", STATE_WAIT_MS],
+    ["visible", STATE_WAIT_MS - 1], ["box", STATE_WAIT_MS - 1]]);
+  for (const result of [null, box]) {
+    card.boundingBox = () => { time += STATE_WAIT_MS + 1; return result; };
+    await assert.rejects(answeredCardBox(card, "missing", () => time), {
+      code: "ERR_ASSERTION",
+      message: `Timeout waiting for visible Wallet card missing with a bounding box after ${STATE_WAIT_MS} ms`,
+    });
+  }
+});
+
 test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
   for (const dismissed of [false, true]) for (const failedRefresh of [false, "transport", "unavailable"]) await t.test(`${dismissed ? "Dismiss" : "Reject"}${failedRefresh ? ` / ${failedRefresh}` : ""}`, async t => {
     const request = { ...requestFixture(),
@@ -65,11 +106,12 @@ test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
     const r = await runtimeView(t, "wallet", { approvals: [request], summaryFailureAfterDecision:failedRefresh });
     await r.frame.getByRole("button", { name: dismissed ? "Dismiss" : "Reject", exact: true }).click();
     const card = r.frame.locator(`[data-wallet-request-id="${request.request_id}"]`);
-    await card.locator("[role=status]").waitFor({ timeout: 3000 });
+    await waitForBrowserState(`Wallet card ${request.request_id} status`, timeout =>
+      card.locator("[role=status]").waitFor({ state: "visible", timeout }));
     assert.match(await card.textContent(), dismissed ? /Request dismissed/ : /Request rejected/);
     assert.equal(await card.locator("button,.wallet-request-time").count(), 0);
     assert.equal(await card.getByText(request.reason, { exact: true }).count(), 1);
-    const box = await card.boundingBox();
+    const box = await answeredCardBox(card, request.request_id);
     assert(box.y >= 0 && box.y + box.height <= 682, "the whole answered card, including identity and outcome, remains in view");
     if (failedRefresh) await r.frame.locator("#wallet-status").filter({ hasText:"Wallet could not refresh other requests." }).waitFor();
     assert.equal(await r.frame.locator("#wallet-approvals-badge").isVisible(), false, "a known decision clears the badge even when the next read fails");

@@ -9,6 +9,49 @@ const A = '0x' + '1'.repeat(40), B = '0x' + '2'.repeat(40);
 const U = 'bc1q' + 'a'.repeat(38), V = 'bc1q' + 'b'.repeat(38);
 
 import { fixture } from './lib/wallet-extension-window-fixture.mjs';
+import { STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
+
+// 30 s for one browser state, 60 s per recording (including setup and
+// teardown), 360 s total for four recordings, launch and browser cleanup.
+const recordingMs = 2 * STATE_WAIT_MS;
+const replayTestMs = 6 * recordingMs;
+
+async function replayStep(name, run, timings) {
+  const start = performance.now();
+  let phase = 'open window', timer;
+  const elapsed = () => Math.round(performance.now() - start);
+  try {
+    await Promise.race([
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`exceeded ${recordingMs} ms`)), recordingMs);
+      }),
+      run(label => { phase = label; }),
+    ]);
+    timings.push(`${name} ${elapsed()} ms`);
+  } catch (error) {
+    assert.fail([...timings, `${name} / ${phase} after ${elapsed()} ms: ${error.message}`].join('; '));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('a stalled replay names the recording, phase and elapsed time', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const timings = [];
+  await replayStep('decline', async () => { elapsed += 25; }, timings);
+  const stalled = replayStep('closed prompt', async mark => {
+    mark('provider request');
+    await new Promise(() => {});
+  }, timings);
+  elapsed += recordingMs + 1;
+  t.mock.timers.tick(recordingMs + 1);
+  await assert.rejects(stalled, {
+    code: 'ERR_ASSERTION',
+    message: 'decline 25 ms; closed prompt / provider request after 60001 ms: exceeded 60000 ms',
+  });
+});
 
 async function secondRequest(f) {
   await f.state('request-list');
@@ -203,28 +246,51 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
     } finally { await browser.close(); }
   });
 
-  test(`${engine} ${kind}: recorded decline, closed prompt, missing extension and stalled provider`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
-    const browser = await playwright[engine].launch({ headless: true });
+  test(`${engine} ${kind}: recorded decline, closed prompt, missing extension and stalled provider`, { timeout: replayTestMs, skip: engineSkip(engine) }, async t => {
+    const browser = await playwright[engine].launch({ headless: true, timeout: STATE_WAIT_MS });
+    const timings = [];
+    const replay = (recording, check) => replayStep(recording, async mark => {
+      const f = await fixture(browser, kind, { recording });
+      try {
+        mark('connect');
+        await f.action('connect').click();
+        await check(f, mark);
+        mark('close window');
+      } finally { await f.close(); }
+    }, timings);
     try {
       for (const [recording, person] of [[`${kind}-connect-declined`, 'declines'], [`${kind}-native-connect-close`, 'closes the prompt']]) {
-        const f = await fixture(browser, kind, { recording });
-        try {
-          await f.action('connect').click(); await f.state('extension-wait');
-          await f.top.waitForFunction(() => __walletReplay.requests.length === 1);
+        await replay(recording, async (f, mark) => {
+          mark('extension-wait');
+          await f.state('extension-wait');
+          mark('provider request');
+          await f.top.waitForFunction(() => __walletReplay.requests.length === 1, null, { timeout: STATE_WAIT_MS });
+          mark('advance recorded clock');
           await f.top.clock.runFor(Math.min(60001, Math.ceil(f.peerElapsed)));
           await f.top.evaluate(person => { __walletReplay.person(person); return __walletReplay.advance(200000); }, person);
-          await f.state(f.peerElapsed > 60000 ? 'extension-timeout' : 'link-declined');
+          const outcome = f.peerElapsed > 60000 ? 'extension-timeout' : 'link-declined';
+          mark(outcome);
+          await f.state(outcome);
           assert.equal(await f.top.evaluate(() => testState.receipts.length), 0);
-        } finally { await f.close(); }
+        });
       }
-      const missing = await fixture(browser, kind, { recording: 'private-no-extension' });
-      try { await missing.action('connect').click(); await missing.state('extension-missing'); assert.doesNotMatch(await missing.frame.locator('body').innerText(), /enable|reload/i, 'absence cannot prove extensions can run in this window'); } finally { await missing.close(); }
-      const silent = await fixture(browser, kind, { recording: kind === 'metamask' ? 'metamask-disabled-stale' : 'unisat-connect-pending' });
-      try {
-        await silent.action('connect').click(); await silent.state('extension-wait');
-        await silent.top.clock.runFor(61000); await silent.state('extension-timeout');
+      await replay('private-no-extension', async (missing, mark) => {
+        mark('extension-missing');
+        await missing.state('extension-missing');
+        assert.doesNotMatch(await missing.frame.locator('body').innerText(), /enable|reload/i, 'absence cannot prove extensions can run in this window');
+      });
+      await replay(kind === 'metamask' ? 'metamask-disabled-stale' : 'unisat-connect-pending', async (silent, mark) => {
+        mark('extension-wait');
+        await silent.state('extension-wait');
+        mark('provider request');
+        await silent.top.waitForFunction(() => __walletReplay.requests.length === 1, null, { timeout: STATE_WAIT_MS });
+        mark('advance stalled clock');
+        await silent.top.clock.runFor(61000);
+        mark('extension-timeout');
+        await silent.state('extension-timeout');
         assert.equal(await silent.top.evaluate(() => __walletReplay.requests.length), 1);
-      } finally { await silent.close(); }
+      });
+      t.diagnostic(timings.join('; '));
     } finally { await browser.close(); }
   });
 }
@@ -373,7 +439,8 @@ test('live-window regression oracle rejects deliberate breaks', { timeout: 50000
       const source = await readFile('capsules/wallet-metamask/browser/extension-window.mjs', 'utf8');
       assert.notEqual(mutate(source), source, name + ' mutation applies');
       const requestPair = ['wrong linked signer', 'expiry hidden by wallet state', 'overdue event before timer'].includes(name);
-      const f = await fixture(browser, 'metamask', { saved: !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), requests: requestPair ? 'multiple' : !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), extraHomeAccount: requestPair, mutate });
+      // This suite deliberately removes expected states in several copies.
+      const f = await fixture(browser, 'metamask', { stateTimeout: 3000, saved: !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), requests: requestPair ? 'multiple' : !['state mapped wrong', 'accepted proof after disconnect', 'inactive window revived', 'background focus stolen'].includes(name), extraHomeAccount: requestPair, mutate });
       try { await assert.rejects(oracle(f), undefined, name + ' must fail the live oracle'); }
       finally { await f.close(); }
     }
