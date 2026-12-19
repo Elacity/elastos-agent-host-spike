@@ -23,7 +23,19 @@ impl std::fmt::Display for WalletMetadataUnsupported {
 }
 impl std::error::Error for WalletMetadataUnsupported {}
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    unix,
+    feature = "passphrase-unlock",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(in crate::api) use tests::test_authority;
 
 /// Private Runtime adapter for authority-bound Wallet Bus v2 calls.

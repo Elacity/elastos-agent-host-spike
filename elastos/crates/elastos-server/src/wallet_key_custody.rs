@@ -6,13 +6,14 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Result};
 use elastos_runtime::provider::{ProviderBridge, ProviderError, ProviderRegistry};
 use elastos_wallet_contract::WipingJson;
 use rand::RngCore;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -34,7 +35,12 @@ const PERMISSIONS: &str = "the wallet key file permissions must be 0600";
 const OWNER: &str = "another user owns the wallet key file";
 const LINKS: &str = "the wallet key file must have one link";
 const STORE_NEEDS_KEY: &str = "the wallet store needs its existing key";
-static BRIDGES: LazyLock<Mutex<std::collections::HashMap<PathBuf, Arc<ProviderBridge>>>> =
+const STORE_SYMLINK: &str = "the wallet store is a symlink";
+const STORE_NOT_REGULAR: &str = "the wallet store is not a regular file";
+const STORE_TOO_LARGE: &str = "the wallet store is too large";
+const STORE_UNREADABLE: &str = "the wallet store cannot be read";
+const MAX_WALLET_STORE_BYTES: u64 = 64 * 1024 * 1024;
+static BRIDGES: LazyLock<Mutex<std::collections::HashMap<PathBuf, Weak<ProviderBridge>>>> =
     LazyLock::new(Mutex::default);
 static MIGRATIONS: HomeMutexes = OnceLock::new();
 static OPERATIONS: LazyLock<
@@ -42,7 +48,7 @@ static OPERATIONS: LazyLock<
 > = LazyLock::new(Mutex::default);
 
 pub fn remember_wallet_bridge(dir: &Path, bridge: Arc<ProviderBridge>) {
-    bridges().insert(home_key(dir), bridge);
+    bridges().insert(home_key(dir), Arc::downgrade(&bridge));
 }
 
 pub async fn deliver_unlocked_home_key(dir: &Path, bridge: &ProviderBridge) -> Result<()> {
@@ -94,18 +100,7 @@ pub(crate) fn recovery_archive_envelope_missing(dir: &Path) -> Result<bool> {
 /// Another live human session keeps the wallet open. A read that cannot
 /// prove one remains does not keep it open.
 pub(crate) fn human_sessions_remain(dir: &Path) -> bool {
-    let Ok(state) = crate::auth::load_auth_state(dir) else {
-        return false;
-    };
-    let now = crate::auth::now_ts();
-    state.sessions.iter().any(|session| {
-        session.revoked_at.is_none()
-            && session.grant.expires_at > now
-            && state.principals.iter().any(|principal| {
-                principal.principal_id == session.grant.principal_id
-                    && principal.kind == crate::auth::PrincipalKind::Human
-            })
-    })
+    crate::auth::reads::human_sessions_remain(dir)
 }
 
 pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
@@ -149,12 +144,65 @@ pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
     }
 }
 
+#[derive(Deserialize)]
+struct WalletStoreCustodyView {
+    #[serde(default)]
+    managed_wallets: Vec<Value>,
+    #[serde(default)]
+    recovery_check: Option<Value>,
+}
+
 fn refuse_fresh_key_when_store_exists(dir: &Path) -> Result<()> {
     let path = dir.join("ElastOS/SystemServices/Wallet/wallet-state.json");
-    match std::fs::symlink_metadata(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-        Ok(_) => anyhow::bail!("{STORE_NEEDS_KEY}"),
+    let Some(bytes) = read_wallet_store(&path)? else {
+        return Ok(());
+    };
+    let store: WalletStoreCustodyView =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("{STORE_UNREADABLE}"))?;
+    // A challenge or linked external account writes this file while Home is
+    // still locked. Those rows do not need the storage key. Managed secrets
+    // and a recovery check do, so a missing wrap must not invent a new key.
+    if store.recovery_check.is_some() || !store.managed_wallets.is_empty() {
+        anyhow::bail!("{STORE_NEEDS_KEY}");
+    }
+    Ok(())
+}
+
+fn read_wallet_store(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => anyhow::bail!("{STORE_UNREADABLE}"),
+        Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!("{STORE_SYMLINK}"),
+        Ok(meta) if !meta.is_file() => anyhow::bail!("{STORE_NOT_REGULAR}"),
+        Ok(meta) if meta.len() > MAX_WALLET_STORE_BYTES => anyhow::bail!("{STORE_TOO_LARGE}"),
+        Ok(_) => {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|err| {
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        anyhow!("{STORE_SYMLINK}")
+                    } else {
+                        anyhow!("{STORE_UNREADABLE}")
+                    }
+                })?;
+            let opened = file.metadata().map_err(|_| anyhow!("{STORE_UNREADABLE}"))?;
+            if opened.file_type().is_symlink() {
+                anyhow::bail!("{STORE_SYMLINK}");
+            }
+            ensure!(opened.is_file(), "{STORE_NOT_REGULAR}");
+            ensure!(opened.len() <= MAX_WALLET_STORE_BYTES, "{STORE_TOO_LARGE}");
+            let mut bytes = Vec::new();
+            file.take(MAX_WALLET_STORE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| anyhow!("{STORE_UNREADABLE}"))?;
+            ensure!(
+                bytes.len() as u64 <= MAX_WALLET_STORE_BYTES,
+                "{STORE_TOO_LARGE}"
+            );
+            Ok(Some(bytes))
+        }
     }
 }
 
@@ -372,8 +420,12 @@ fn finish_wipe(held: &mut HeldLegacy) -> Result<()> {
 }
 
 fn bridges(
-) -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, Arc<ProviderBridge>>> {
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, Weak<ProviderBridge>>> {
     BRIDGES.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn remembered_bridge(dir: &Path) -> Option<Arc<ProviderBridge>> {
+    bridges().get(&home_key(dir)).and_then(Weak::upgrade)
 }
 
 fn operation(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -417,8 +469,7 @@ async fn send_bridge(bridge: &ProviderBridge, request: &Value) -> Result<()> {
 }
 
 async fn send_remembered(dir: &Path, request: &Value) -> Result<()> {
-    let bridge = bridges().get(&home_key(dir)).cloned();
-    match bridge {
+    match remembered_bridge(dir) {
         Some(bridge) => send_bridge(&bridge, request).await,
         None => Ok(()),
     }
@@ -436,15 +487,17 @@ fn accepted(response: &Value) -> Result<()> {
 }
 
 async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Result<()> {
+    // Hold the upgraded bridge across unregister so Drop still owns the child
+    // if the registry releases its last strong Arc first.
+    let held = remembered_bridge(dir);
     let request = json!({"op": "lock"});
     let sent = match registry {
         Some(registry) => send_registry(registry, &request).await,
         None => send_remembered(dir, &request).await,
     };
     if sent.is_ok() {
-        if registry.is_none() {
-            bridges().remove(&home_key(dir));
-        }
+        bridges().remove(&home_key(dir));
+        drop(held);
         return Ok(());
     }
     let stopped = shutdown_remembered(dir).await;
@@ -452,6 +505,7 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
         let _ = registry.unregister_sub_provider("wallet").await;
     }
     bridges().remove(&home_key(dir));
+    drop(held);
     if stopped {
         return Ok(());
     }
@@ -459,7 +513,8 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
 }
 
 async fn shutdown_remembered(dir: &Path) -> bool {
-    let bridge = bridges().remove(&home_key(dir));
+    let bridge = remembered_bridge(dir);
+    bridges().remove(&home_key(dir));
     match bridge {
         Some(bridge) => {
             // A confined shutdown waits until the child is reaped. The first
@@ -662,5 +717,100 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(error, PERMISSIONS);
+    }
+
+    fn write_store(dir: &Path, body: &[u8]) -> PathBuf {
+        let wallet = dir.join("ElastOS/SystemServices/Wallet");
+        std::fs::create_dir_all(&wallet).unwrap();
+        let path = wallet.join("wallet-state.json");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn empty_wallet_store_without_managed_keys_allows_the_first_wrap() {
+        let (_home, dir) = unlocked_home();
+        write_store(
+            &dir,
+            br#"{"accounts":[{"account_id":"wallet:ext"}],"managed_wallets":[],"challenges":[{"challenge_id":"c1"}]}"#,
+        );
+        load_or_create_wallet_storage_key(&dir).unwrap();
+        assert!(wallet_paths(&dir).unwrap().1.exists());
+    }
+
+    #[test]
+    fn corrupt_wallet_store_refuses_a_fresh_wrap() {
+        let (_home, dir) = unlocked_home();
+        write_store(&dir, b"{");
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_UNREADABLE);
+        assert!(!wallet_paths(&dir).unwrap().1.exists());
+    }
+
+    #[test]
+    fn symlink_wallet_store_refuses_a_fresh_wrap() {
+        let (_home, dir) = unlocked_home();
+        let wallet = dir.join("ElastOS/SystemServices/Wallet");
+        std::fs::create_dir_all(&wallet).unwrap();
+        let target = wallet.join("wallet-state.real");
+        std::fs::write(&target, br#"{"managed_wallets":[]}"#).unwrap();
+        std::os::unix::fs::symlink(&target, wallet.join("wallet-state.json")).unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_SYMLINK);
+        assert!(!wallet_paths(&dir).unwrap().1.exists());
+    }
+
+    #[test]
+    fn oversized_wallet_store_refuses_a_fresh_wrap() {
+        let (_home, dir) = unlocked_home();
+        let path = write_store(&dir, b"{}");
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_WALLET_STORE_BYTES + 1).unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_TOO_LARGE);
+        assert!(!wallet_paths(&dir).unwrap().1.exists());
+    }
+
+    #[test]
+    fn recovery_check_without_a_wrap_refuses_a_fresh_key() {
+        let (_home, dir) = unlocked_home();
+        write_store(
+            &dir,
+            br#"{"managed_wallets":[],"recovery_check":{"nonce":[0,0,0,0,0,0,0,0,0,0,0,0],"tag":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#,
+        );
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_NEEDS_KEY);
+        assert!(!wallet_paths(&dir).unwrap().1.exists());
+    }
+
+    #[test]
+    fn managed_wallets_without_a_wrap_refuse_a_fresh_key() {
+        let (_home, dir) = unlocked_home();
+        write_store(&dir, br#"{"managed_wallets":[{}],"recovery_check":null}"#);
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_NEEDS_KEY);
+        assert!(!wallet_paths(&dir).unwrap().1.exists());
+    }
+
+    #[test]
+    fn directory_wallet_store_refuses_a_fresh_wrap() {
+        let (_home, dir) = unlocked_home();
+        let wallet = dir.join("ElastOS/SystemServices/Wallet");
+        std::fs::create_dir_all(wallet.join("wallet-state.json")).unwrap();
+        let error = load_or_create_wallet_storage_key(&dir)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, STORE_NOT_REGULAR);
+        assert!(!wallet_paths(&dir).unwrap().1.exists());
     }
 }

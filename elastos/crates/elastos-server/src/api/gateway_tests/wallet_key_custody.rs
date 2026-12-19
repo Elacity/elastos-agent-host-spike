@@ -12,6 +12,7 @@ use elastos_runtime::provider::{
     Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
 };
 use serde_json::{json, Value};
+use sha3::{Digest, Keccak256};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -658,12 +659,67 @@ mod confined {
         )
         .await
         .expect("list after unlock");
-        match listed.result {
+        let account = match listed.result {
             WalletResultV2::Ok { data } => {
-                assert!(!data["accounts"].as_array().unwrap().is_empty(), "{data}");
+                let accounts = data["accounts"].as_array().expect("accounts");
+                assert!(!accounts.is_empty(), "{data}");
+                accounts
+                    .iter()
+                    .find(|account| account["signing_available"] == true)
+                    .cloned()
+                    .expect("migrated account can sign")
             }
             other => panic!("list failed: {other:?}"),
-        }
+        };
+        assert_eq!(account["signing_available"], true, "{account}");
+        let account_id = account["account_id"].as_str().unwrap().to_string();
+        let address = account["address"].as_str().unwrap().to_string();
+        let message = "migrated managed account signs";
+        let requested = invoke(
+            registry,
+            WalletProviderOperationV2::RequestApproval {
+                account_id: account_id.clone(),
+                chain_namespace: "eip155:20".into(),
+                intent: "browser_personal_sign".into(),
+                resource: "elastos://wallet/eip155:20/sign/browser_personal_sign".into(),
+                reason: "migrated managed account signs".into(),
+                payload: json!({
+                    "schema": "elastos.browser.wallet-signature-request/v1",
+                    "method": "personal_sign",
+                    "params": [message, address],
+                    "message": message,
+                    "address": address,
+                    "account_id": account_id,
+                    "chain_namespace": "eip155:20",
+                    "page_url": "https://dapp.example/sign",
+                    "origin": "https://dapp.example",
+                    "requires_wallet_approval": true
+                }),
+                expires_at: crate::auth::now_ts().saturating_add(600),
+            },
+        )
+        .await
+        .expect("approval request after unlock");
+        let request_id = match requested.result {
+            WalletResultV2::Ok { data } => data["approval_request"]["request_id"]
+                .as_str()
+                .expect("request id")
+                .to_string(),
+            other => panic!("approval request failed: {other:?}"),
+        };
+        let signed = invoke(
+            registry,
+            WalletProviderOperationV2::ApproveAndSignManaged {
+                request_id,
+                reason: "migrated managed account signs".into(),
+            },
+        )
+        .await
+        .expect("sign with the migrated key");
+        assert!(
+            matches!(signed.result, WalletResultV2::Ok { .. }),
+            "{signed:?}"
+        );
         let again = invoke(registry, create_managed(true))
             .await
             .expect("create while unlocked");
@@ -706,7 +762,13 @@ async fn home_unlock_migrates_wallet_key_and_lock_refuses_signing() {
     let hex_path = write_legacy_hex(&root, &format!("{legacy}\n"));
     let enc_path = hex_path.with_extension("enc");
     let mut running = confined::spawn_wallet(&root).await;
+    let owners = Arc::strong_count(&running.bridge);
     crate::wallet_key_custody::remember_wallet_bridge(&root, Arc::clone(&running.bridge));
+    assert_eq!(
+        Arc::strong_count(&running.bridge),
+        owners,
+        "BRIDGES must not keep a strong ProviderBridge"
+    );
     let mut state = super::test_state(&root);
     let registry = Arc::new(ProviderRegistry::new());
     register(&registry, running.provider.take().unwrap()).await;
@@ -992,4 +1054,535 @@ async fn unsupported_passphrase_settings_are_not_unauthorized() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body, "unsupported Home passphrase settings");
+}
+
+#[tokio::test]
+async fn empty_external_wallet_store_allows_the_first_home_unlock() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let wallet = root.join("ElastOS/SystemServices/Wallet");
+    private_dir(&wallet);
+    std::fs::write(
+        wallet.join("wallet-state.json"),
+        br#"{"accounts":[{"account_id":"wallet:ext"}],"managed_wallets":[],"challenges":[{"challenge_id":"c1"}]}"#,
+    )
+    .unwrap();
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.oneshot(post_json(
+            "/api/auth/home/unlock",
+            &phrase_body(),
+            Some(&owner.home_token),
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(root
+        .join("ElastOS/SystemServices/Wallet/wallet-key.enc")
+        .exists());
+    assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn sign_out_leaves_the_wallet_open_while_a_wallet_signin_session_remains() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let grant =
+        crate::auth::load_active_session_grant(&root, &owner.session_id, crate::auth::now_ts())
+            .unwrap();
+    let wallet_session =
+        crate::auth::wallet_signin::tests::enabled_session_for_actor(&root, &grant);
+    let wallet_token = super::issue_home_launch_token_for_auth_grant(
+        &root,
+        super::HOME_CAPSULE_ID,
+        &wallet_session,
+    )
+    .unwrap();
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/sessions/sign-out",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    let (status, body) = status_body(
+        app.oneshot(post_json(
+            "/api/auth/sessions/sign-out",
+            "{}",
+            Some(&wallet_token),
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn failed_lock_still_finishes_passkey_revoke_follow_up() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    super::add_second_active_passkey(
+        &root,
+        &owner.principal_id,
+        crate::auth::RuntimePrincipalRole::Admin,
+    );
+    let (app, registry) = router(&root);
+    register(&registry, Arc::new(FailingLock)).await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id);
+    let (status, body) = status_body(
+        app.oneshot(post_json(&path, "", Some(&owner.home_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("wallet provider did not acknowledge lock"),
+        "{body}"
+    );
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    let audit = crate::auth::load_auth_state(&root).unwrap().audit;
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.event_type == "auth.passkey.revoked"),
+        "{body} {audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_lock_still_retires_after_the_last_human_signs_out() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    register(&registry, Arc::new(FailingLock)).await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = status_body(
+        app.oneshot(post_json(
+            "/api/auth/sessions/sign-out",
+            "{}",
+            Some(&owner.home_token),
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("wallet provider did not acknowledge lock"),
+        "{body}"
+    );
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    assert!(crate::auth::load_active_session_grant(
+        &root,
+        &owner.session_id,
+        crate::auth::now_ts()
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn failed_lock_still_revokes_the_last_human_session() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    register(&registry, Arc::new(FailingLock)).await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = format!("/api/auth/sessions/{}/revoke", owner.session_id);
+    let (status, body) = status_body(
+        app.oneshot(post_json(&path, "{}", Some(&owner.home_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("wallet provider did not acknowledge lock"),
+        "{body}"
+    );
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    assert!(crate::auth::load_active_session_grant(
+        &root,
+        &owner.session_id,
+        crate::auth::now_ts()
+    )
+    .is_err());
+}
+
+struct LockedWalletRestore;
+
+#[async_trait]
+impl Provider for LockedWalletRestore {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+    fn name(&self) -> &'static str {
+        "locked-wallet-restore"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        if request.get("op").and_then(Value::as_str) == Some("wallet_contract") {
+            return Ok(json!({
+                "status": "error",
+                "code": "wallet_locked",
+                "message": "Unlock the wallet first"
+            }));
+        }
+        match request.get("op").and_then(Value::as_str) {
+            Some("unlock") => Ok(json!({"status": "ok"})),
+            Some("lock") => Ok(json!({"status": "ok"})),
+            _ => Err(ProviderError::Provider("unexpected wallet op".into())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn locked_wallet_restore_reports_wallet_locked() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let registry = Arc::new(ProviderRegistry::new());
+    register(&registry, Arc::new(LockedWalletRestore)).await;
+    let mut state = super::test_state(&root);
+    state.provider_registry = Some(Arc::clone(&registry));
+    let token = owner.home_token.clone();
+    let authority = super::require_runtime_wallet_authority(
+        &root,
+        &{
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::HOST,
+                axum::http::HeaderValue::from_static("localhost:61180"),
+            );
+            headers.insert(
+                "origin",
+                axum::http::HeaderValue::from_static("http://localhost:61180"),
+            );
+            headers.insert(
+                "x-elastos-home-token",
+                axum::http::HeaderValue::from_str(&token).unwrap(),
+            );
+            headers
+        },
+        &[super::HOME_CAPSULE_ID],
+    )
+    .unwrap();
+    let (status, reason) = crate::api::auth_gateway::restore_managed_recovery_set_for_test(
+        &state,
+        &authority,
+        elastos_wallet_contract::ManagedRecoverySetV1::new(Vec::new()).unwrap(),
+    )
+    .await;
+    assert_eq!(reason, "wallet_locked");
+    assert_eq!(status, "incomplete");
+}
+
+fn posted_origin(
+    origin: &'static str,
+    path: &str,
+    body: &str,
+    token: Option<&str>,
+) -> Request<Body> {
+    posted(origin, path, body, token)
+}
+
+fn wallet_sign(key: &k256::ecdsa::SigningKey, message: &str) -> String {
+    let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
+    let (sig, id) = key.sign_prehash_recoverable(&hash).unwrap();
+    let mut bytes = sig.to_bytes().to_vec();
+    bytes.push(id.to_byte() + 27);
+    format!("0x{}", hex::encode(bytes))
+}
+
+async fn wallet_json(
+    app: &axum::Router,
+    origin: &'static str,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let (status, text) = status_body(
+        app.clone()
+            .oneshot(posted_origin(origin, path, &body.to_string(), token))
+            .await
+            .unwrap(),
+    )
+    .await;
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({"text": text})),
+    )
+}
+
+const WALLET_ORIGIN: &str = "http://localhost:61180";
+const WALLET_BROWSER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+async fn add_and_signin_wallet(
+    app: &axum::Router,
+    root: &Path,
+    owner: &super::TestPasskeyAuthority,
+) -> (String, String) {
+    let key = k256::ecdsa::SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let point = key.verifying_key().to_encoded_point(false);
+    let address = format!(
+        "0x{}",
+        hex::encode(&Keccak256::digest(&point.as_bytes()[1..])[12..])
+    );
+    let (status, begin) = wallet_json(
+        app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet-methods/begin",
+        json!({
+            "action": "add",
+            "proof_binding_id": "",
+            "connector": "wallet-metamask",
+            "address": address,
+            "chain_id": 20,
+            "browser_secret": WALLET_BROWSER
+        }),
+        Some(&owner.home_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let approval = super::issue_passkey_step_up_token_for_test(
+        root,
+        &owner.home_token,
+        super::HOME_CAPSULE_ID,
+        crate::auth::wallet_signin::OPERATION,
+        &begin["approval"]["request"],
+    )
+    .unwrap();
+    let (status, added) = wallet_json(
+        app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet-methods/complete",
+        json!({
+            "ceremony_id": begin["ceremony_id"],
+            "browser_secret": WALLET_BROWSER,
+            "signature": wallet_sign(&key, begin["message"].as_str().unwrap()),
+            "signature_type": "personal_sign",
+            "step_up_token": approval
+        }),
+        Some(&owner.home_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let (status, begin) = wallet_json(
+        app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet/signin/begin",
+        json!({
+            "connector": "wallet-metamask",
+            "address": address,
+            "chain_id": 20,
+            "browser_secret": WALLET_BROWSER
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let ceremony_id = begin["ceremony_id"].as_str().unwrap().to_string();
+    let (status, session) = wallet_json(
+        app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet/signin/complete",
+        json!({
+            "ceremony_id": ceremony_id,
+            "browser_secret": WALLET_BROWSER,
+            "signature": wallet_sign(&key, begin["message"].as_str().unwrap()),
+            "signature_type": "personal_sign"
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    (
+        ceremony_id,
+        added["proof_binding_id"].as_str().unwrap_or("").to_string(),
+    )
+}
+
+#[tokio::test]
+async fn cancelling_the_last_wallet_signin_locks_the_wallet() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (ceremony_id, _) = add_and_signin_wallet(&app, &root, &owner).await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/sessions/sign-out",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    let (status, cancelled) = wallet_json(
+        &app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet/cancel",
+        json!({"ceremony_id": ceremony_id, "browser_secret": WALLET_BROWSER}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn removing_the_last_wallet_method_locks_the_wallet() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_ceremony, method_id) = add_and_signin_wallet(&app, &root, &owner).await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/sessions/sign-out",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    let grant =
+        crate::auth::wallet_signin::sessions(&root, &crate::auth::load_auth_state(&root).unwrap())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("wallet session");
+    let wallet_token =
+        super::issue_home_launch_token_for_auth_grant(&root, super::HOME_CAPSULE_ID, &grant.grant)
+            .unwrap();
+    let (status, begin) = wallet_json(
+        &app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet-methods/begin",
+        json!({
+            "action": "remove",
+            "proof_binding_id": method_id,
+            "connector": "wallet-metamask",
+            "address": "",
+            "chain_id": 20,
+            "browser_secret": WALLET_BROWSER
+        }),
+        Some(&wallet_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let approval = super::issue_passkey_step_up_token_for_test(
+        &root,
+        &wallet_token,
+        super::HOME_CAPSULE_ID,
+        crate::auth::wallet_signin::OPERATION,
+        &begin["approval"]["request"],
+    )
+    .unwrap();
+    let key = k256::ecdsa::SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let (status, removed) = wallet_json(
+        &app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet-methods/complete",
+        json!({
+            "ceremony_id": begin["ceremony_id"],
+            "browser_secret": WALLET_BROWSER,
+            "signature": wallet_sign(&key, begin["message"].as_str().unwrap_or("")),
+            "signature_type": "personal_sign",
+            "step_up_token": approval
+        }),
+        Some(&wallet_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["status"], "removed", "{removed}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
 }

@@ -66,6 +66,7 @@ const WALLET_RESTORE_REASON_PROVIDER_UNAVAILABLE: &str = "wallet_provider_unavai
 const WALLET_RESTORE_REASON_PROVIDER_INVALID_RESPONSE: &str = "wallet_provider_invalid_response";
 const WALLET_RESTORE_REASON_PROVIDER_REJECTED: &str = "wallet_provider_rejected";
 const WALLET_RESTORE_REASON_AUTHORITY_INVALID: &str = "wallet_authority_invalid";
+const WALLET_RESTORE_REASON_WALLET_LOCKED: &str = "wallet_locked";
 const RUNTIME_AUDIT_COMPLETE: &str = "complete";
 const RUNTIME_AUDIT_INCOMPLETE: &str = "incomplete";
 const RUNTIME_AUDIT_REASON_NONE: &str = "none";
@@ -1239,10 +1240,9 @@ pub async fn revoke_session(
                 }),
             );
             super::gateway::drop_frame_shells_for(&target.principal_id).await;
-            if let Err(err) = lock_wallet_when_no_human_remains(&state).await {
-                return auth_error_response(err);
-            }
-            if let Err(err) = super::gateway::retire_inactive_walletconnect_attempts(&state).await {
+            let locked = lock_wallet_when_no_human_remains(&state).await;
+            let retired = super::gateway::retire_inactive_walletconnect_attempts(&state).await;
+            if let Err(err) = locked.and(retired) {
                 return auth_error_response(err);
             }
             Json(AuthRevokeResponse {
@@ -1260,13 +1260,11 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((response, principal)) => {
             super::gateway::drop_frame_shells_for(&principal).await;
-            if let Err(err) = lock_wallet_when_no_human_remains(&state).await {
-                auth_error_response(err)
-            } else {
-                match super::gateway::retire_inactive_walletconnect_attempts(&state).await {
-                    Ok(()) => Json(response).into_response(),
-                    Err(err) => auth_error_response(err),
-                }
+            let locked = lock_wallet_when_no_human_remains(&state).await;
+            let retired = super::gateway::retire_inactive_walletconnect_attempts(&state).await;
+            match locked.and(retired) {
+                Ok(()) => Json(response).into_response(),
+                Err(err) => auth_error_response(err),
             }
         }
         Err(err) => auth_error_response(err),
@@ -1277,7 +1275,9 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     http_response
 }
 
-async fn lock_wallet_when_no_human_remains(state: &GatewayState) -> anyhow::Result<()> {
+pub(in crate::api) async fn lock_wallet_when_no_human_remains(
+    state: &GatewayState,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
     if !crate::wallet_key_custody::human_sessions_remain(&state.data_dir) {
         crate::lock_home_wallet(&state.data_dir, state.provider_registry.as_deref()).await?;
@@ -1734,7 +1734,9 @@ async fn passkey_revoke_scoped_inner(
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
-    lock_wallet_when_no_human_remains(state).await?;
+    // A failed wallet lock still leaves the vault locked. Agent stop, credential
+    // removal, WalletConnect retirement and the audit row still run after it.
+    let locked = lock_wallet_when_no_human_remains(state).await;
     // The agent stop, credential removal and audit row below still run when
     // retiring WalletConnect attempts fails; its error is reported after them.
     let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;
@@ -1789,6 +1791,7 @@ async fn passkey_revoke_scoped_inner(
     stopped.and(follow_up)?;
     still_admin?;
     retired?;
+    locked?;
 
     let clear_current_cookie = (request.remove_account && context.principal_id() == account_id)
         || context.proof_binding_id() == Some(proof_binding_id.as_str());
@@ -3437,6 +3440,16 @@ fn replacement_wallet_authority(
     Ok(authority)
 }
 
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(in crate::api) async fn restore_managed_recovery_set_for_test(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    recovery_set: ManagedRecoverySetV1,
+) -> (&'static str, &'static str) {
+    let outcome = restore_managed_recovery_set(state, authority, recovery_set).await;
+    (outcome.status, outcome.reason_code)
+}
+
 async fn restore_managed_recovery_set(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -3455,7 +3468,9 @@ async fn restore_managed_recovery_set(
     {
         Ok(response) => response,
         Err(err) => {
-            let reason_code = if wallet_adapter_error_is_invalid_response(&err) {
+            let reason_code = if err.to_string() == "wallet_locked" {
+                WALLET_RESTORE_REASON_WALLET_LOCKED
+            } else if wallet_adapter_error_is_invalid_response(&err) {
                 WALLET_RESTORE_REASON_PROVIDER_INVALID_RESPONSE
             } else {
                 WALLET_RESTORE_REASON_PROVIDER_UNAVAILABLE
