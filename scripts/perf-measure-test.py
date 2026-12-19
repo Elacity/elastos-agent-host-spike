@@ -766,6 +766,116 @@ class MeasureTest(unittest.TestCase):
                     measure.assert_release_binaries(self.root)
                 self.assertIn("shipped release settings", str(caught.exception))
 
+    def test_setup_source_home_refuses_escaped_and_inline_cargo_overrides(self):
+        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
+        start = setup.index("stamp_source_home_build_provenance() {")
+        end = setup.index("\ninstall_collaboration_startup_config", start)
+        function = setup[start:end]
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (self.root / "receipts").mkdir()
+        runtime = self._release_file("elastos", b"runtime-bytes")
+        self._release_file("shell", b"shell-bytes")
+        self._release_file("did-provider", b"did-bytes")
+        cargo_home = self.root / "cargo-home"
+        cargo_home.mkdir()
+        stamp_home = self.root / "stamp-home"
+        stamp_home.mkdir()
+        fake_repo = self.root / "repo"
+        fake_repo.mkdir()
+        shadow = self.root / "no-tomllib"
+        shadow.mkdir()
+        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
+
+        def run_stamp():
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith((
+                    "CARGO_PROFILE_RELEASE_",
+                    "CARGO_TARGET_",
+                    "CARGO_BUILD_",
+                    "CARGO_UNSTABLE_",
+                    "SETUP_SOURCE_HOME_",
+                ))
+                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
+            }
+            env["CARGO_HOME"] = str(cargo_home)
+            env["HOME"] = str(stamp_home)
+            env["PYTHONPATH"] = str(shadow)
+            body = "\n".join((
+                "set -euo pipefail",
+                f'ROOT="{fake_repo}"',
+                f'DATA_DIR="{self.root}"',
+                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
+                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
+                function,
+                "stamp_source_home_build_provenance",
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                env=env, capture_output=True, text=True, check=False, timeout=15)
+
+        cargo_cfg = cargo_home / "config.toml"
+        for bad_toml, needle in (
+            ('[profile."rele\\u0061se"]\nopt-level = 0\n', "cargo-config:profile.release"),
+            ('[profile."\\u0072elease"]\nopt-level = 0\ndebug-assertions = true\n', "cargo-config:profile.release"),
+            ('target.x86_64-unknown-linux-gnu = { rustflags = ["-C", "opt-level=0"] }\n',
+             "cargo-config:target.rustflags"),
+            ('target.aarch64-apple-darwin = { rustflags = ["-C", "link-arg=-fuse-ld=lld"] }\n',
+             "cargo-config:target.rustflags"),
+        ):
+            with self.subTest(bad_toml=bad_toml):
+                cargo_cfg.write_text(bad_toml, encoding="utf-8")
+                stamped = run_stamp()
+                self.assertEqual(stamped.returncode, 0, stamped.stderr)
+                provenance = json.loads(
+                    (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+                overrides = provenance["binaries"]["elastos"]["profile_overrides"]
+                self.assertTrue(
+                    needle in overrides or "cargo-config:unreadable" in overrides,
+                    overrides)
+                self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
+                with self.assertRaises(measure.MeasurementError) as caught:
+                    measure.assert_release_binaries(self.root)
+                self.assertIn("shipped release settings", str(caught.exception))
+        cargo_cfg.write_text(
+            'target.x86_64-unknown-linux-musl = { linker = "musl-gcc" }\n', encoding="utf-8")
+        self.assertEqual(run_stamp().returncode, 0)
+        measure.assert_release_binaries(self.root)
+        cargo_cfg.write_text('[profile."rele\\u0061se"\nopt-level = 0\n', encoding="utf-8")
+        self.assertEqual(run_stamp().returncode, 0)
+        provenance = json.loads(
+            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+        self.assertIn("cargo-config:unreadable", provenance["binaries"]["elastos"]["profile_overrides"])
+
+    def test_release_gate_requires_every_provenance_binary_on_disk(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = self._release_file("elastos", b"release-bytes")
+        provider = self._release_file("model-provider", b"release-provider")
+        self._provenance_receipt()
+        measure.assert_release_binaries(self.root, required_binaries=("elastos", "model-provider"))
+        path = self.root / "receipts" / "source-home-build-provenance.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["binaries"]["shell"] = {
+            "sha256": "sha256:" + hashlib.sha256(b"shell-bytes").hexdigest(),
+            "cargo_profile": "dev",
+            "release_settings": "shipped",
+            "profile_overrides": [],
+        }
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, required_binaries=("elastos", "model-provider"))
+        self.assertIn("shell", str(caught.exception))
+        self._release_file("shell", b"shell-bytes")
+        payload["binaries"]["shell"]["sha256"] = "sha256:" + hashlib.sha256(b"shell-bytes").hexdigest()
+        payload["binaries"]["shell"]["cargo_profile"] = "release"
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        measure.assert_release_binaries(self.root, required_binaries=("elastos", "model-provider", "shell"))
+        runtime_sha = "sha256:" + hashlib.sha256(runtime.read_bytes()).hexdigest()
+        self.assertEqual(measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": runtime_sha}}), runtime_sha)
+        self.assertTrue(provider.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

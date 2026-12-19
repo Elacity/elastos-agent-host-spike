@@ -1163,7 +1163,7 @@ def engine_receipt(data):
 
 
 def process_rows():
-    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+    output = subprocess.check_output(["ps", "-axww", "-o", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)
@@ -3261,7 +3261,14 @@ def stop_process_group(proc, wait_s=None):
     pid = proc.pid
     if not isinstance(pid, int) or pid <= 1:
         return
+    # poll() reaps an exited leader. Its former group id can then be reused, so
+    # never killpg after the owner is gone. Remaining owned browsers are stopped
+    # by pid, start time, and command in stop_owned_browser_processes.
+    if proc.poll() is not None:
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        if proc.poll() is not None:
+            return
         try:
             os.killpg(pid, sig)
         except OSError:
@@ -3269,14 +3276,8 @@ def stop_process_group(proc, wait_s=None):
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                break
+                return
             time.sleep(0.05)
-        if proc.poll() is not None:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                pass
-            return
     try:
         proc.wait(timeout=wait_s)
     except subprocess.TimeoutExpired:
@@ -3381,13 +3382,15 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         if receipt_path.is_dir() and not receipt_path.is_symlink():
             raise RuntimeError("idle memory evidence path is a directory")
         receipt_path.unlink()
-    destination = home.parent / "idle-ram-home"
+    destination = home.parent / ("idle-ram-home-" + secrets.token_hex(16))
+    owned_fixture = False
     candidate = platform = binary = None
     finite = child = log = receipt = failure = cleanup_failure = None
     budget_text = None
     try:
         if destination.exists() or destination.is_symlink():
             raise RuntimeError("idle memory journey requires a fresh Home")
+        owned_fixture = True
         data = fresh_fixture(home, data, destination, include_engine=False)
         home = destination
         try:
@@ -3404,7 +3407,8 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         _budget_bytes, budget_text = require_candidate_idle_budget(candidate)
         binary = measure["runtime_sha256"](data / "bin/elastos", installation)
         if release_gate:
-            measure["assert_release_binaries"](data, required_binaries=("elastos", *idle_provider_names(platform)))
+            measure["assert_release_binaries"](
+                data, required_binaries=("elastos", "shell", *idle_provider_names(platform)))
         # Native providers start only from a signed release digest, also in dev_mode.
         sign_fixture_install(home, data)
         number = free_port()
@@ -3440,7 +3444,16 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                 cgroup = measure["read_cgroup_memory"](finite.group)
                 if cgroup is None:
                     raise RuntimeError("cgroup memory sample is unreadable")
-                cgroup_bytes = cgroup["current_bytes"]
+                binding = getattr(finite, "binding", None)
+                helper_text = binding.get("MainPID") if isinstance(binding, dict) else None
+                if not isinstance(helper_text, str) or not helper_text.isdigit() or int(helper_text) <= 1:
+                    raise RuntimeError("cgroup memory sample is unreadable")
+                helper = measure["sample_process"](int(helper_text))
+                helper_rss = helper.get("rss_bytes") if isinstance(helper, dict) else None
+                if type(helper_rss) is not int or helper_rss < 0 or helper_rss > cgroup["current_bytes"]:
+                    raise RuntimeError("cgroup memory sample is unreadable")
+                # Plan: exclude the observer. The systemd helper shares this cgroup.
+                cgroup_bytes = cgroup["current_bytes"] - helper_rss
             samples.append(measure["collect_sample"](owned, measure["sample_process"], cgroup_bytes))
         receipt = measure["judge_samples"](
             samples, candidate=candidate, platform=platform, binary_sha256=binary,
@@ -3461,6 +3474,13 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
         if log is not None:
             log.close()
+        if owned_fixture and (destination.exists() or destination.is_symlink()):
+            try:
+                if destination.is_symlink() or not destination.is_dir():
+                    raise RuntimeError("idle memory journey did not stop cleanly")
+                shutil.rmtree(destination)
+            except Exception:
+                cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
     cleanup_passed = cleanup_failure is None
     if receipt is None:
         cause = _idle_failure_cause(cleanup_failure if failure is None else failure)

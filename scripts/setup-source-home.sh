@@ -1802,6 +1802,32 @@ def scan_toml_overrides(text):
     found = []
     section = []
 
+    def decode_basic_escape(text, index):
+        if index >= len(text):
+            return None, index
+        marker = text[index]
+        simple = {
+            "b": "\b",
+            "t": "\t",
+            "n": "\n",
+            "f": "\f",
+            "r": "\r",
+            '"': '"',
+            "\\": "\\",
+        }
+        if marker in simple:
+            return simple[marker], index + 1
+        width = 4 if marker == "u" else 8 if marker == "U" else 0
+        if width == 0 or index + width >= len(text):
+            return None, index
+        digits = text[index + 1:index + 1 + width]
+        if any(ch not in "0123456789abcdefABCDEF" for ch in digits):
+            return None, index
+        code = int(digits, 16)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return None, index
+        return chr(code), index + 1 + width
+
     def split_toml_path(value):
         segments = []
         index = 0
@@ -1817,21 +1843,20 @@ def scan_toml_overrides(text):
                 quote = value[index]
                 index += 1
                 chars = []
-                escaped = False
                 closed = False
                 while index < length:
                     ch = value[index]
-                    if quote == '"' and escaped:
-                        chars.append(ch)
-                        escaped = False
-                    elif quote == '"' and ch == "\\":
-                        escaped = True
-                    elif ch == quote:
+                    if quote == '"' and ch == "\\":
+                        decoded, index = decode_basic_escape(value, index + 1)
+                        if decoded is None:
+                            return None
+                        chars.append(decoded)
+                        continue
+                    if ch == quote:
                         closed = True
                         index += 1
                         break
-                    else:
-                        chars.append(ch)
+                    chars.append(ch)
                     index += 1
                 if not closed:
                     return None
@@ -1877,7 +1902,9 @@ def scan_toml_overrides(text):
         ):
             found.append("cargo-config:build.target")
         elif parts[0] == "target" and (
-            (len(parts) == 1 and "rustflags" in val_norm) or (len(parts) >= 2 and parts[-1] == "rustflags")
+            (len(parts) == 1 and "rustflags" in val_norm)
+            or (len(parts) >= 2 and parts[-1] == "rustflags")
+            or (len(parts) >= 2 and "rustflags" in val_norm)
         ):
             found.append("cargo-config:target.rustflags")
         elif parts[0] == "unstable":

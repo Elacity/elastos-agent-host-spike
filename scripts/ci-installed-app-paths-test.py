@@ -911,17 +911,20 @@ class IdleRamJourneyTest(unittest.TestCase):
         receipt_path.write_text(json.dumps({"pass": True}) + "\n", encoding="utf-8")
         source_home = self.root / "source-home"
         source_home.mkdir()
-        existing_dest = self.root / "idle-ram-home"
-        existing_dest.mkdir()
-        with self.assertRaises(RuntimeError) as caught:
-            self.journey.run_perf_idle_ram(source_home, source_home / "data", evidence, False, measure)
-        self.assertIn("fresh Home", str(caught.exception))
+        leftover = self.root / "idle-ram-home"
+        leftover.mkdir()
+        with mock.patch.object(
+                self.journey, "fresh_fixture",
+                side_effect=RuntimeError("installation receipt is unreadable")):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.run_perf_idle_ram(source_home, source_home / "data", evidence, False, measure)
+        self.assertIn("unreadable", str(caught.exception))
         self.assertTrue(receipt_path.exists(), "early failure left no idle memory receipt")
         early = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assertFalse(early["pass"])
-        self.assertIn("fresh Home", early["cause"])
+        self.assertIn("unreadable", early["cause"])
         self.assertNotIn("peak_bytes", early)
-        existing_dest.rmdir()
+        self.assertTrue(leftover.is_dir())
 
         # Under-budget sampling followed by a cleanup failure must publish pass=False after cleanup.
         commit, tree = "a" * 40, "b" * 40
@@ -975,6 +978,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                         self.pid = fake_pid
                         self.error = None
                         self.group = run_root / "cgroup"
+                        self.binding = {"MainPID": str(fake_pid + 1)}
 
                     def start(self):
                         return self
@@ -1132,6 +1136,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.pid = fake_pid
                 self.error = None
                 self.group = self.root / "cgroup"
+                self.binding = {"MainPID": str(fake_pid + 1)}
 
             def start(self):
                 return self
@@ -1176,6 +1181,193 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertEqual(published["candidate"], commit)
         self.assertNotIn("peak_bytes", published)
         self.assertNotIn("processes", published)
+
+    def test_process_rows_keeps_untruncated_arguments(self):
+        captured = {}
+
+        def fake_check_output(cmd, **_kwargs):
+            captured["cmd"] = list(cmd)
+            return "11 1 Mon Jan  1 00:00:00 2026 /usr/bin/elastos gateway\n"
+
+        with mock.patch.object(self.journey.subprocess, "check_output", side_effect=fake_check_output):
+            rows = self.journey.process_rows()
+        self.assertEqual(rows[11]["command"], "/usr/bin/elastos gateway")
+        command = captured.get("cmd") or []
+        self.assertTrue(
+            any(token in ("-axww", "-ww") or token.endswith("ww") for token in command),
+            "process_rows must ask ps for untruncated arguments")
+        long_arg = "W" * 180
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", long_arg],
+            start_new_session=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        deadline = time.monotonic() + 5
+        seen = ""
+        while time.monotonic() < deadline:
+            live = self.journey.process_rows().get(child.pid, {})
+            seen = live.get("command", "")
+            if long_arg in seen:
+                break
+            time.sleep(0.05)
+        self.assertIn(long_arg, seen)
+        child.kill()
+        child.wait(timeout=5)
+
+    def test_stop_process_group_skips_a_reaped_owner(self):
+        owner = mock.Mock(pid=424242)
+        owner.poll.return_value = 0
+        owner.wait.return_value = 0
+        with mock.patch.object(self.journey.os, "killpg") as killpg:
+            self.journey.stop_process_group(owner, wait_s=0)
+        killpg.assert_not_called()
+        live = mock.Mock(pid=424243)
+        alive = {"value": True}
+        live.poll.side_effect = lambda: None if alive["value"] else 0
+        live.wait.return_value = 0
+
+        def stop_live(pid, _sig):
+            self.assertEqual(pid, 424243)
+            alive["value"] = False
+
+        with mock.patch.object(self.journey.os, "killpg", side_effect=stop_live) as killpg:
+            with mock.patch.object(self.journey.time, "sleep"):
+                self.journey.stop_process_group(live, wait_s=0)
+        self.assertTrue(killpg.called)
+        self.assertEqual(killpg.call_args_list[0][0][0], 424243)
+
+    def test_idle_ram_cgroup_excludes_the_measurement_helper(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        host = self.journey.host_install_platform()
+        run_home = self.root / "home"
+        run_ev = self.root / "evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        helper_pid = os.getpid() + 100001
+        runtime_pid = os.getpid() + 100000
+        seen = []
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            dest.mkdir(parents=True, mode=0o700)
+            copied = dest / "data"
+            (copied / "bin").mkdir(parents=True)
+            (copied / "receipts").mkdir(parents=True)
+            runtime = copied / "bin/elastos"
+            runtime.write_bytes(b"runtime-bytes")
+            runtime.chmod(0o700)
+            components = copied / "components.json"
+            components.write_text("{}\n", encoding="utf-8")
+            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+                "source": {"commit": commit, "tree": tree, "clean": True},
+                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+                "components_sha256": comp_sha,
+                "platform": self.journey.host_install_platform(),
+            }) + "\n", encoding="utf-8")
+            return copied
+
+        class FakeFinite:
+            def __init__(self, *_args, **_kwargs):
+                self.pid = runtime_pid
+                self.error = None
+                self.group = run_home / "cgroup"
+                self.binding = {"MainPID": str(helper_pid)}
+
+            def start(self):
+                return self
+
+            def finish(self):
+                return {"status": "passed"}
+
+        def sample_process(pid):
+            if pid == helper_pid:
+                return {"checked_bytes": 40, "rss_bytes": 50}
+            return {"checked_bytes": 10, "rss_bytes": 10}
+
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = sample_process
+        fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 80, "peak_bytes": 80}
+        real_collect = measure["collect_sample"]
+
+        def capture_collect(owned, read_pid, cgroup_bytes=None):
+            seen.append(cgroup_bytes)
+            return real_collect(owned, read_pid, cgroup_bytes)
+
+        fake_measure["collect_sample"] = capture_collect
+        fake_child = mock.Mock(pid=runtime_pid)
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", return_value={}),
+            mock.patch.object(self.journey, "owned_processes", return_value={runtime_pid: {"role": "runtime", "command": "elastos"}}),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+            mock.patch.object(self.journey.sys, "platform", "linux"),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
+        self.assertEqual(seen, [30, 30, 30])
+
+    def test_idle_ram_uses_a_fresh_directory_and_cleans_it_up(self):
+        measure = self.journey.perf_module()
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        source_home = self.root / "source-home"
+        source_home.mkdir()
+        leftover = self.root / "idle-ram-home"
+        leftover.mkdir()
+        (leftover / "keep").write_text("old", encoding="utf-8")
+        created = []
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            created.append(Path(dest))
+            dest.mkdir(parents=True, mode=0o700)
+            copied = dest / "data"
+            (copied / "bin").mkdir(parents=True)
+            (copied / "receipts").mkdir(parents=True)
+            runtime = copied / "bin/elastos"
+            runtime.write_bytes(b"runtime-bytes")
+            runtime.chmod(0o700)
+            components = copied / "components.json"
+            components.write_text("{}\n", encoding="utf-8")
+            commit, tree = "a" * 40, "b" * 40
+            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+                "source": {"commit": commit, "tree": tree, "clean": True},
+                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+                "components_sha256": comp_sha,
+                "platform": self.journey.host_install_platform(),
+            }) + "\n", encoding="utf-8")
+            raise RuntimeError("installation receipt is unreadable")
+
+        with mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh):
+            with self.assertRaises(RuntimeError):
+                self.journey.run_perf_idle_ram(source_home, source_home / "data", evidence, False, measure)
+            with self.assertRaises(RuntimeError):
+                self.journey.run_perf_idle_ram(source_home, source_home / "data", evidence, False, measure)
+        self.assertEqual(len(created), 2)
+        self.assertNotEqual(created[0], created[1])
+        self.assertNotEqual(created[0], leftover)
+        self.assertTrue(leftover.is_dir())
+        self.assertEqual((leftover / "keep").read_text(encoding="utf-8"), "old")
+        for dest in created:
+            self.assertFalse(dest.exists(), "idle memory fixture was left behind")
+        receipt = json.loads((evidence / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertFalse(receipt["pass"])
+        self.assertNotIn("fresh Home", receipt["cause"])
 
 
 if __name__ == "__main__":

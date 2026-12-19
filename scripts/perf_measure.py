@@ -454,4 +454,15 @@ def assert_release_binaries(data, required_binaries=None):
             raise MeasurementError(f"installed binary {name} is not a release build")
         if entry.get("release_settings") != "shipped" or entry.get("profile_overrides") != []:
             raise MeasurementError(f"installed binary {name} did not use shipped release settings")
+    missing_recorded = []
+    for name in provenance:
+        if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+            raise MeasurementError("build provenance receipt is invalid")
+        if name not in digests:
+            missing_recorded.append(name)
+    if missing_recorded:
+        raise MeasurementError("installed release binary is missing: " + ", ".join(sorted(missing_recorded)))
+    extra_recorded = sorted(name for name in digests if name not in provenance)
+    if extra_recorded:
+        raise MeasurementError("installed binary " + extra_recorded[0] + " has no build provenance")
     _check_installation_receipt_conflict(root, digests["elastos"])
