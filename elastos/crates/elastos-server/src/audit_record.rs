@@ -128,13 +128,53 @@ fn open(root: &Path, name: &str) -> std::io::Result<File> {
         }
         parents.push(f);
     }
-    parents.pop().ok_or(std::io::ErrorKind::InvalidInput.into())
+    parents
+        .pop()
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(windows)]
+fn windows_report_id(file: &File) -> Result<(u64, [u8; 16]), AuditRecordError> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    // FILE_ID_INFO includes the full 128-bit ID, including on ReFS.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileIdInfo::default();
+    // SAFETY: file owns the live handle. The output matches FileIdInfo's
+    // C layout and stays writable for the duration of the synchronous call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info,
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    require(ok != 0, "Cannot identify audit report file")?;
+    Ok((info.volume, info.id))
 }
 
 struct Evidence {
     bytes: Vec<u8>,
     #[cfg(unix)]
     identity: (u64, u64),
+    #[cfg(windows)]
+    file: File,
 }
 
 impl Evidence {
@@ -154,7 +194,7 @@ fn read(root: &Path, name: &str) -> Result<Evidence, AuditRecordError> {
     let meta = file.metadata().map_err(failed)?;
     require(meta.is_file(), "Expected a regular file")?;
     let mut bytes = Vec::new();
-    let mut reader = file.take(FILE_LIMIT + 1);
+    let mut reader = (&file).take(FILE_LIMIT + 1);
     reader.read_to_end(&mut bytes).map_err(failed)?;
     require(bytes.len() as u64 <= FILE_LIMIT, "Evidence exceeds 4 MiB")?;
     Ok(Evidence {
@@ -164,6 +204,8 @@ fn read(root: &Path, name: &str) -> Result<Evidence, AuditRecordError> {
             use std::os::unix::fs::MetadataExt;
             (meta.dev(), meta.ino())
         },
+        #[cfg(windows)]
+        file,
     })
 }
 
@@ -213,7 +255,6 @@ pub fn verify_signed_audit_record(
     require(signer == signoff.custodian_did, "Signoff mismatch")?;
     let reviewers = &record.reviewers;
     let mut reports = HashSet::new();
-    #[cfg(unix)]
     let mut report_files = HashSet::new();
     let families = reviewers.each_ref().map(|r| r.family.as_str());
     let complete = FAMILIES.iter().all(|f| families.contains(f));
@@ -227,11 +268,14 @@ pub fn verify_signed_audit_record(
             r.report_path.starts_with(REPORTS) && reports.insert(r.report_path.to_lowercase());
         require(valid, "Invalid report path")?;
         let report = read(root, &r.report_path)?;
-        // APFS can resolve distinct Unicode spellings to the same file.
+        // Hard links, short names and Unicode aliases can name the same file.
         // Use the handle that supplied the bytes, without reopening the path.
         #[cfg(unix)]
+        let identity = report.identity;
+        #[cfg(windows)]
+        let identity = windows_report_id(&report.file)?;
         require(
-            report_files.insert(report.identity),
+            report_files.insert(identity),
             "Reviewers share a report file",
         )?;
         require(report.digest() == r.report_sha256, "Report digest mismatch")?;
@@ -367,6 +411,15 @@ pub(crate) mod tests {
         reject!("/findings/0/status", "Open" => "Finding requires a fix");
         reject!("/findings/0/id", " \t" => "Missing finding id");
         reject!("/findings/0/regression_test", " " => "Missing regression test");
+        reject!("/findings/0/severity", "Unknown" => "Finding requires a fix");
+        let mut critical = v.clone();
+        critical["findings"][0]["severity"] = json!("Critical");
+        check(dir.path(), &critical).unwrap();
+        critical["findings"][0]["regression_test"] = json!(" \t");
+        assert_eq!(
+            check(dir.path(), &critical).unwrap_err().0,
+            "Missing regression test"
+        );
         for name in ["ADMISSION", "AdMission", "admissions", "paidProof"] {
             reject!("/reviewers/0/surfaces", [name] => "Invalid review scope");
         }
@@ -419,7 +472,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn report_file_identity() {
         let (dir, mut v) = setup();
@@ -430,10 +482,10 @@ pub(crate) mod tests {
         v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
         fs::write(root.join(REPORTS).join("deepseek.md"), "grok").unwrap();
         check(root, &v).unwrap();
-        for name in ["gro\u{308}k.md", "another.md"] {
+        for name in ["another.md", "gro\u{308}k.md"] {
             let alias = format!("{REPORTS}{name}");
             // APFS resolves the decomposed spelling directly. Use the same
-            // inode on filesystems that store the two spellings separately.
+            // file via a hard link where the two spellings are distinct.
             if !root.join(&alias).try_exists().unwrap() {
                 fs::hard_link(root.join(&path), root.join(&alias)).unwrap();
             }
@@ -443,6 +495,16 @@ pub(crate) mod tests {
                 "Reviewers share a report file"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn report_id_unavailable() {
+        let device = File::open("NUL").unwrap();
+        assert_eq!(
+            windows_report_id(&device).unwrap_err().0,
+            "Cannot identify audit report file"
+        );
     }
 
     #[test]
@@ -469,6 +531,11 @@ pub(crate) mod tests {
 
     #[test]
     fn paths() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
         let (dir, mut v) = setup();
         let mut report = v.clone();
         for path in [
@@ -482,18 +549,14 @@ pub(crate) mod tests {
             let err = check(dir.path(), &v).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
         }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).unwrap();
-            v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
-            let err = check(dir.path(), &v).unwrap_err();
-            assert_eq!(err.0, "Cannot read audit evidence");
-            std::os::unix::fs::symlink("grok.md", dir.path().join(REPORTS).join("link.md"))
-                .unwrap();
-            report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}link.md"));
-            let err = check(dir.path(), &report).unwrap_err();
-            assert_eq!(err.0, "Cannot read audit evidence");
-        }
+        symlink_dir(dir.path(), dir.path().join("link")).unwrap();
+        v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
+        let err = check(dir.path(), &v).unwrap_err();
+        assert_eq!(err.0, "Cannot read audit evidence");
+        symlink_file("grok.md", dir.path().join(REPORTS).join("link.md")).unwrap();
+        report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}link.md"));
+        let err = check(dir.path(), &report).unwrap_err();
+        assert_eq!(err.0, "Cannot read audit evidence");
     }
 
     #[test]
