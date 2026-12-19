@@ -97,12 +97,33 @@ fn compile_hosted_probe(base: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(binary)
 }
 
+// The 120 s row deadline covers launch and forwarding under load. The bridge
+// keeps its own 10 s init and 30 s request deadlines. Cleanup runs afterwards.
+pub(crate) const HOSTED_ROW_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub(crate) struct HostedBroker {
     operation: &'static str,
     bridge: Option<Arc<ProviderBridge>>,
+    spawn_slot: Option<tokio::sync::MutexGuard<'static, ()>>,
+}
+
+impl HostedBroker {
+    fn finish_spawn(&mut self) {
+        drop(self.spawn_slot.take());
+    }
 }
 
 pub(crate) async fn with_hosted_broker_timeout<T>(
+    budget: Duration,
+    prepare: impl FnOnce() -> anyhow::Result<T>,
+    forward: impl AsyncFnOnce(&HeavyTestPermit, T, &mut HostedBroker) -> anyhow::Result<String>,
+) -> Result<String, ProviderError> {
+    static SPAWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    with_spawn_slot(&SPAWN, budget, prepare, forward).await
+}
+
+async fn with_spawn_slot<T>(
+    slot: &'static tokio::sync::Mutex<()>,
     budget: Duration,
     prepare: impl FnOnce() -> anyhow::Result<T>,
     forward: impl AsyncFnOnce(&HeavyTestPermit, T, &mut HostedBroker) -> anyhow::Result<String>,
@@ -118,9 +139,12 @@ pub(crate) async fn with_hosted_broker_timeout<T>(
     let heavy = crate::test_support::enter_heavy_test().await;
     eprintln!("{row}: acquired heavy permit after {:?}", waiting.elapsed());
     let probe = prepare().map_err(|_| failed("probe compilation"))?;
+    // Take the heavy permit first, then the hosted spawn slot. Neither wait
+    // spends the row budget. Only launches compete for this slot.
     let mut broker = HostedBroker {
         operation: "confined model spawn",
         bridge: None,
+        spawn_slot: Some(slot.lock().await),
     };
     let result = tokio::time::timeout(budget, forward(&heavy, probe, &mut broker)).await;
     if let Some(bridge) = broker.bridge {
@@ -134,6 +158,90 @@ pub(crate) async fn with_hosted_broker_timeout<T>(
             ProviderError::Provider("hosted broker timed out".to_string())
         })?
         .map_err(|_| failed(broker.operation))
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_row_allows_a_slow_spawn_but_bounds_a_stall() {
+    let reply = with_hosted_broker_timeout(
+        HOSTED_ROW_TIMEOUT,
+        || Ok(()),
+        async |_, (), _| {
+            tokio::time::sleep(Duration::from_secs(21)).await;
+            Ok("ready".to_owned())
+        },
+    )
+    .await;
+    assert!(matches!(&reply, Ok(value) if value == "ready"), "{reply:?}");
+
+    let stalled = with_hosted_broker_timeout(
+        HOSTED_ROW_TIMEOUT,
+        || Ok(()),
+        async |_, (), _| {
+            tokio::time::sleep(Duration::from_secs(121)).await;
+            Ok("late".to_owned())
+        },
+    )
+    .await;
+    assert!(matches!(
+        stalled,
+        Err(ProviderError::Provider(message)) if message == "hosted broker timed out"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_row_spawns_do_not_overlap() {
+    // Both calls reuse this thread's permit, even if other rows fill the gate.
+    let _permit = crate::test_support::enter_heavy_test().await;
+    let spawning = std::sync::atomic::AtomicBool::new(false);
+    let run = || {
+        with_hosted_broker_timeout(
+            HOSTED_ROW_TIMEOUT,
+            || Ok(()),
+            async |_, (), _| {
+                use std::sync::atomic::Ordering;
+                assert!(!spawning.swap(true, Ordering::SeqCst), "overlapping spawns");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                spawning.store(false, Ordering::SeqCst);
+                Ok("ready".to_owned())
+            },
+        )
+    };
+    let (first, second) = tokio::join!(run(), run());
+    assert_eq!(first.unwrap(), "ready");
+    assert_eq!(second.unwrap(), "ready");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_row_wait_excludes_spawn_queue_and_forwarding_can_overlap() {
+    // An unrelated executor could hold the shared slot while this paused
+    // clock jumps to the first call's deadline. Keep both waiters local.
+    static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _permit = crate::test_support::enter_heavy_test().await;
+    let forwarding = tokio::sync::Barrier::new(2);
+    let first = with_spawn_slot(
+        &SLOT,
+        HOSTED_ROW_TIMEOUT,
+        || Ok(()),
+        async |_, (), broker| {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            broker.finish_spawn();
+            forwarding.wait().await;
+            Ok("first".to_owned())
+        },
+    );
+    let second = with_spawn_slot(
+        &SLOT,
+        Duration::from_secs(1),
+        || Ok(()),
+        async |_, (), broker| {
+            broker.finish_spawn();
+            forwarding.wait().await;
+            Ok("second".to_owned())
+        },
+    );
+    let (first, second) = tokio::join!(biased; first, second);
+    assert_eq!(first.unwrap(), "first");
+    assert_eq!(second.unwrap(), "second");
 }
 
 #[tokio::test(start_paused = true)]
@@ -225,6 +333,7 @@ pub(crate) async fn forward_hosted_text_for_test(
             other => break other,
         }
     };
+    broker.finish_spawn();
     let (bridge, _, _, confined_config, listener) =
         spawned.map_err(|err| anyhow::anyhow!("confined model spawn failed: {err}"))?;
     let bridge = Arc::new(bridge);
