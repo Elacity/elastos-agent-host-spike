@@ -105,7 +105,7 @@ impl AccessProof {
         if self.expires_at == 0 {
             return Err(AccessProofError::InvalidField("expires_at"));
         }
-        validate_nonce(&self.nonce)?;
+        validate_nonce(&self.nonce, "nonce")?;
         let _ = decode_did_key_point(&self.signer_did)?;
         Ok(())
     }
@@ -185,14 +185,14 @@ pub fn verify(
     validate_text_field(challenge.expected_item_id, "expected_item_id")?;
     validate_text_field(challenge.expected_holder_did, "expected_holder_did")?;
     validate_text_field(challenge.expected_session, "expected_session")?;
-    validate_nonce(challenge.expected_nonce)?;
+    validate_nonce(challenge.expected_nonce, "expected_nonce")?;
     validate_text_field(&proof.item_id, "item_id")?;
     validate_text_field(&proof.holder_did, "holder_did")?;
     validate_text_field(&proof.session, "session")?;
     if proof.expires_at == 0 {
         return Err(AccessProofError::InvalidField("expires_at"));
     }
-    validate_nonce(&proof.nonce)?;
+    validate_nonce(&proof.nonce, "nonce")?;
 
     let (signer_pubkey, signer_point) = decode_did_key_point(&proof.signer_did)?;
     let trusted = challenge
@@ -244,11 +244,11 @@ fn validate_text_field(value: &str, field: &'static str) -> Result<(), AccessPro
     Ok(())
 }
 
-fn validate_nonce(nonce: &[u8]) -> Result<(), AccessProofError> {
+fn validate_nonce(nonce: &[u8], field: &'static str) -> Result<(), AccessProofError> {
     let len_ok =
         (MIN_ACCESS_PROOF_NONCE_BYTES..=MAX_ACCESS_PROOF_NONCE_BYTES).contains(&nonce.len());
     if !len_ok || nonce.iter().all(|&byte| byte == 0) {
-        return Err(AccessProofError::InvalidField("nonce"));
+        return Err(AccessProofError::InvalidField(field));
     }
     Ok(())
 }
@@ -1003,9 +1003,70 @@ mod tests {
         sig
     }
 
+    // Six parent fields, then a big-endian length-prefixed nonce.
+    // The Unit 1 parent has write_str and no nonce field, so this builder
+    // stays on those symbols and the failing-first test compiles there.
+    fn hand_built_access_proof_bytes(signer_did: &str, nonce: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(ACCESS_PROOF_DOMAIN.as_bytes());
+        bytes.push(0);
+        write_str(&mut bytes, "ab", "item_id").unwrap();
+        write_str(&mut bytes, "cd", "holder_did").unwrap();
+        bytes.extend_from_slice(&77u64.to_be_bytes());
+        write_str(&mut bytes, "sess", "session").unwrap();
+        bytes.extend_from_slice(&2_000u64.to_be_bytes());
+        write_str(&mut bytes, signer_did, "signer_did").unwrap();
+        let len = u16::try_from(nonce.len()).unwrap();
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(nonce);
+        bytes
+    }
+
+    #[test]
+    fn access_proof_from_canonical_bytes_accepts_hand_built_trailing_nonce() {
+        // PAID-1-U1 failing-first: parent compiles this and returns TrailingBytes.
+        let (_, signer_did) = test_signer([0x55; 32]);
+        let nonce = [0xABu8; 32];
+        let bytes = hand_built_access_proof_bytes(&signer_did, &nonce);
+        let mut expected_suffix = vec![0x00, 0x20];
+        expected_suffix.extend_from_slice(&nonce);
+        assert_eq!(
+            &bytes[bytes.len() - expected_suffix.len()..],
+            expected_suffix.as_slice()
+        );
+        let parsed = AccessProof::from_canonical_bytes(&bytes).map(|proof| {
+            (
+                proof.item_id,
+                proof.holder_did,
+                proof.block,
+                proof.session,
+                proof.expires_at,
+                proof.signer_did,
+            )
+        });
+        assert_eq!(
+            parsed,
+            Ok((
+                "ab".to_string(),
+                "cd".to_string(),
+                77,
+                "sess".to_string(),
+                2_000,
+                signer_did,
+            ))
+        );
+        let mut extra = bytes;
+        extra.push(0);
+        assert_eq!(
+            AccessProof::from_canonical_bytes(&extra),
+            Err(AccessProofError::TrailingBytes)
+        );
+    }
+
     #[test]
     fn access_proof_canonical_bytes_accept_trailing_length_prefixed_nonce() {
-        // PAID-1-U1 failing-first: parent TrailingBytes; now round-trips + nonce refusals.
+        // Unit 1 expansion: nonce refusals, bounds, and the canonical item id.
+        // The parent TrailingBytes case is the hand-built test above.
         let (seed, signer_did) = test_signer([0x55; 32]);
         let nonce = vec![0xABu8; 32];
         let proof = AccessProof {
@@ -1017,8 +1078,16 @@ mod tests {
             signer_did: signer_did.clone(),
             nonce: nonce.clone(),
         };
+        let encoded = proof.canonical_bytes().unwrap();
+        let mut expected_suffix = vec![0x00, 0x20];
+        expected_suffix.extend_from_slice(&nonce);
         assert_eq!(
-            AccessProof::from_canonical_bytes(&proof.canonical_bytes().unwrap()),
+            &encoded[encoded.len() - expected_suffix.len()..],
+            expected_suffix.as_slice()
+        );
+        assert_eq!(encoded, hand_built_access_proof_bytes(&signer_did, &nonce));
+        assert_eq!(
+            AccessProof::from_canonical_bytes(&encoded),
             Ok(proof.clone())
         );
         let signature = sign_proof(&seed, &proof);
@@ -1048,14 +1117,18 @@ mod tests {
         ] {
             assert_eq!(
                 verify!(&proof, &signature, &trusted, "ab", "cd", "sess", &bad, 1_999),
+                Err(AccessProofError::InvalidField("expected_nonce"))
+            );
+            let bad_proof = AccessProof {
+                nonce: bad,
+                ..proof.clone()
+            };
+            assert_eq!(
+                verify!(&bad_proof, &signature, &trusted, "ab", "cd", "sess", &nonce, 1_999),
                 Err(AccessProofError::InvalidField("nonce"))
             );
             assert_eq!(
-                AccessProof {
-                    nonce: bad,
-                    ..proof.clone()
-                }
-                .validate(),
+                bad_proof.validate(),
                 Err(AccessProofError::InvalidField("nonce"))
             );
         }
@@ -1074,13 +1147,53 @@ mod tests {
             ),
             Err(AccessProofError::InvalidSignature)
         );
+        let zero_expiry = AccessProof {
+            expires_at: 0,
+            ..proof.clone()
+        };
         assert_eq!(
-            AccessProof {
-                expires_at: 0,
-                ..proof
-            }
-            .validate(),
+            zero_expiry.validate(),
             Err(AccessProofError::InvalidField("expires_at"))
+        );
+        assert_eq!(
+            verify!(
+                &zero_expiry,
+                &signature,
+                &trusted,
+                "ab",
+                "cd",
+                "sess",
+                &nonce,
+                1_999
+            ),
+            Err(AccessProofError::InvalidField("expires_at"))
+        );
+        for len in [16usize, 64] {
+            let boundary = vec![0xABu8; len];
+            let built = hand_built_access_proof_bytes(&signer_did, &boundary);
+            let parsed = AccessProof::from_canonical_bytes(&built).unwrap();
+            assert_eq!(parsed.nonce, boundary);
+            let boundary_sig = sign_proof(&seed, &parsed);
+            assert_eq!(
+                verify!(
+                    &parsed,
+                    &boundary_sig,
+                    &trusted,
+                    "ab",
+                    "cd",
+                    "sess",
+                    &boundary,
+                    1_999
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            AccessProof::from_canonical_bytes(&hand_built_access_proof_bytes(
+                &signer_did,
+                &[0u8; 32],
+            )),
+            Err(AccessProofError::InvalidField("nonce"))
         );
         let policy = AccessPolicy {
             chain: "esc".into(),
