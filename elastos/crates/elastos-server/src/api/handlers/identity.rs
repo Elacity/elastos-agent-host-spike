@@ -254,7 +254,7 @@ pub async fn register_complete(
     headers: HeaderMap,
     session: axum::Extension<Session>,
     Json(response): Json<Option<RegistrationResponse>>,
-) -> Result<Json<UserIdResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let rp =
         derive_rp(&headers).map_err(|e| error_response(StatusCode::FORBIDDEN, &e.to_string()))?;
     let loopback =
@@ -296,11 +296,14 @@ pub async fn register_complete(
             response.as_ref(),
         );
         drop(manager);
+        crate::api::gateway::remove_device_launch_grant(&state.data_dir);
         state
             .session_registry
             .get_session_mut(&session.token, |session| session.set_owner(user_id.clone()))
             .await;
-        return Ok(Json(user_id_response(user_id, grant)));
+        let mut response = Json(user_id_response(user_id, grant)).into_response();
+        crate::api::auth_gateway::clear_owner_claim_cookie(&headers, &mut response);
+        return Ok(response);
     }
     require_existing_registration_authority(&manager, &session)?;
     require_guest_registration_policy(&state.data_dir)?;
@@ -338,7 +341,7 @@ pub async fn register_complete(
                 );
             }
 
-            Ok(Json(user_id_response(user_id, grant)))
+            Ok(Json(user_id_response(user_id, grant)).into_response())
         }
         Err(e) => Err(error_response(StatusCode::BAD_REQUEST, &e.to_string())),
     }

@@ -24,6 +24,10 @@ use super::{
     ModelDispatchBudget, RunKey, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
 };
 #[cfg(target_os = "macos")]
+use crate::api::model_provider_egress::hosted_forward::{
+    forward_hosted_text_for_test, prepare_hosted_probe, with_hosted_broker_timeout,
+};
+#[cfg(target_os = "macos")]
 use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
@@ -91,20 +95,29 @@ impl Provider for BrokerModel {
             serde_json::from_value::<RuntimeCreateBinding>(request["runtime_binding"].clone())
                 .map_err(|err| ProviderError::Provider(err.to_string()))?;
         let run_id = elastos_model_contract::model_run_id(&binding);
-        let forwarded = tokio::time::timeout(
+        let forwarded = with_hosted_broker_timeout(
             std::time::Duration::from_secs(20),
-            crate::api::model_provider_egress::hosted_forward::forward_hosted_text_for_test(
-                &self.data_dir,
-                request,
-                &run_id,
-                &binding.request_id,
-            ),
+            || prepare_hosted_probe(self.data_dir.path()),
+            async |heavy, probe, broker| {
+                forward_hosted_text_for_test(
+                    heavy,
+                    probe,
+                    broker,
+                    &self.data_dir,
+                    request,
+                    &run_id,
+                    &binding.request_id,
+                )
+                .await
+            },
         )
-        .await
-        .map_err(|_| ProviderError::Provider("hosted broker timed out".to_string()))?
-        .map_err(|err| ProviderError::Provider(err.to_string()))?;
+        .await?;
         *self.reply.lock().unwrap() = forwarded.clone();
         if !forwarded.starts_with("HTTP/1.1 200") {
+            eprintln!(
+                "{}: broker refused the request",
+                std::thread::current().name().unwrap_or("hosted agent")
+            );
             return Ok(serde_json::json!({
                 "status": "error",
                 "code": "broker_refused",
@@ -444,24 +457,24 @@ async fn agent_hosted_run_reaches_the_egress_broker_once() {
     .await;
     assert_eq!(listed["response"]["result"]["status"], "ok", "{listed}");
     let created = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8").await;
-    assert_eq!(created["response"]["result"]["status"], "ok", "{created}");
+    assert_eq!(created["response"]["result"]["status"], "ok");
     assert_eq!(home.creates.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(home.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     let secret = HOSTED_SECRET.to_ascii_lowercase();
     let captured = home.captured.lock().unwrap().to_ascii_lowercase();
     assert!(
         captured.contains("authorization") && captured.contains(&secret),
-        "the fixture secret did not reach the upstream request: {captured}"
+        "the fixture secret did not reach the upstream request"
     );
     let guest = created.to_string().to_ascii_lowercase();
     assert!(
         !guest.contains("authorization") && !guest.contains(&secret),
-        "the guest result carried the hosted credential: {guest}"
+        "the guest result carried the hosted credential"
     );
     let reply = home.reply.lock().unwrap().to_ascii_lowercase();
     assert!(
         !reply.contains("authorization") && !reply.contains(&secret),
-        "the broker reply carried the hosted credential: {reply}"
+        "the broker reply carried the hosted credential"
     );
     assert_eq!(
         home.account.held_for_test(&home.agent_key),
@@ -595,9 +608,9 @@ async fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third() {
     .await;
     assert_eq!(listed["response"]["result"]["status"], "ok", "{listed}");
     let first = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8").await;
-    assert_eq!(first["response"]["result"]["status"], "ok", "{first}");
+    assert_eq!(first["response"]["result"]["status"], "ok");
     let second = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8b").await;
-    assert_eq!(second["response"]["result"]["status"], "ok", "{second}");
+    assert_eq!(second["response"]["result"]["status"], "ok");
     assert_eq!(home.creates.load(std::sync::atomic::Ordering::SeqCst), 2);
     let third = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8c").await;
     let message = third["response"]["message"].as_str().unwrap_or("");
@@ -623,7 +636,7 @@ async fn spent_total_survives_a_new_runtime_and_blocks_the_next_create() {
     .await;
     assert_eq!(listed["response"]["result"]["status"], "ok", "{listed}");
     let created = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8").await;
-    assert_eq!(created["response"]["result"]["status"], "ok", "{created}");
+    assert_eq!(created["response"]["result"]["status"], "ok");
     let offers = home.ctx.model_budget.as_ref().unwrap().offers.clone();
     let data_dir = home.ctx.data_dir.clone().unwrap();
     let restarted = std::sync::Arc::new(ModelBudget::new());

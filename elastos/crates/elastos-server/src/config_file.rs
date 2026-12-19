@@ -19,12 +19,25 @@ pub fn read(data_dir: &Path) -> anyhow::Result<toml::Table> {
     Ok(text.parse()?)
 }
 
+pub fn browser_exit_binding(data_dir: &Path) -> anyhow::Result<exit_provider::ExitBinding> {
+    let table = read(data_dir)?;
+    let Some(number) = table.get("browser_exit_number") else {
+        return Ok(exit_provider::ExitBinding::default());
+    };
+    let number = number
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("browser_exit_number must be a string"))?;
+    exit_provider::ExitBinding::numbered(number).map_err(anyhow::Error::msg)
+}
+
 /// A busy writer fails before reading or changing settings. Callers can retry.
 pub fn update(
     data_dir: &Path,
     change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
+    // Keep the lock, read and replacement on the same Home.
+    let data_dir = &std::fs::canonicalize(data_dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -44,4 +57,23 @@ pub fn update(
         "config.toml exceeds size limit"
     );
     crate::auth::atomic_write(&data_dir.join("config.toml"), text.as_bytes())
+}
+
+#[cfg(test)]
+pub(crate) fn exit_cases() -> impl IntoIterator<Item = (&'static str, &'static str, bool)> {
+    let bound = "browser_exit_number = '01-02'";
+    let numbered = "elastos://exit:01-02/open_stream";
+    let alias = "elastos://exit/open_stream";
+    [
+        ("", alias, true),
+        (bound, alias, true),
+        (bound, numbered, true),
+        ("", numbered, false),
+        (bound, "elastos://exit:1-2/open_stream", false),
+        (bound, "elastos://EXIT:01-02/open_stream", false),
+        (bound, "elastos://peer/browser-exit", false),
+        ("browser_exit_number = 1", alias, false),
+        ("browser_exit_number = '1--2'", alias, false),
+        ("[invalid", numbered, false),
+    ]
 }

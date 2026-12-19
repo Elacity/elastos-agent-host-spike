@@ -1,6 +1,7 @@
 //! Browser Net/Exit stream gateway helpers.
 
 use super::*;
+use crate::carrier::BrowserExitPermit;
 #[cfg(unix)]
 use crate::carrier::{open_browser_carrier_stream_on_endpoint, BrowserCarrierStreamRequest};
 use anyhow::Context as _;
@@ -224,6 +225,7 @@ impl Drop for BrowserMediaSessionDiagnostic {
 }
 
 pub(in crate::api::gateway) async fn browser_reserve_stream_session(
+    state: &GatewayState,
     registry: &ProviderRegistry,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, anyhow::Error)> {
@@ -257,7 +259,8 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
                     anyhow::anyhow!("net provider returned an invalid stream response"),
                 )
             })?;
-            return validate_browser_stream_receipt(receipt).map_err(|err| ("net", err));
+            return validate_browser_stream_receipt(&state.data_dir, receipt)
+                .map_err(|err| ("net", err));
         }
         Some("error")
             if validation.get("code").and_then(|value| value.as_str())
@@ -323,11 +326,32 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
             anyhow::anyhow!("exit provider returned an invalid stream response"),
         )
     })?;
-    validate_browser_stream_receipt(receipt).map_err(|err| ("exit", err))
+    // The owner can rebind between provider refresh and receipt validation.
+    // Release the old reservation so it cannot keep the next refresh busy.
+    let cleanup = browser_stream_cleanup(&receipt);
+    let result = validate_browser_stream_receipt(&state.data_dir, receipt);
+    if result.is_err() {
+        let _ = close_browser_stream_cleanup(state, cleanup).await;
+    }
+    result.map_err(|err| ("exit", err))
 }
 
+#[cfg(all(test, unix))]
 pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
     data_dir: &FsPath,
+    receipt: serde_json::Value,
+    carrier_endpoint: Option<&iroh::Endpoint>,
+    internet: gateway_browser_internet::BrowserInternetEffect,
+) -> anyhow::Result<serde_json::Value> {
+    let permit = (receipt["byte_transport"] == "adapter_ipc")
+        .then(|| BrowserExitPermit::admit(data_dir))
+        .transpose()?;
+    attach_browser_stream_with_permit(data_dir, permit, receipt, carrier_endpoint, internet).await
+}
+
+pub(super) async fn attach_browser_stream_with_permit(
+    data_dir: &FsPath,
+    local_exit: Option<BrowserExitPermit>,
     mut receipt: serde_json::Value,
     carrier_endpoint: Option<&iroh::Endpoint>,
     internet: gateway_browser_internet::BrowserInternetEffect,
@@ -339,14 +363,16 @@ pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
     let target = match byte_transport {
         "adapter_ipc" => {
             let relay = browser_stream_relay(&receipt)?;
-            BrowserRuntimeStreamTarget::LocalRelay(relay)
+            let permit = local_exit.context("Local Browser Exit was not selected")?;
+            permit.check()?;
+            BrowserRuntimeStreamTarget::LocalRelay(relay, permit)
         }
         "carrier_stream"
             if receipt.get("schema").and_then(|value| value.as_str())
                 == Some(EXIT_REMOTE_CARRIER_SESSION_SCHEMA) =>
         {
             BrowserRuntimeStreamTarget::Carrier {
-                route: browser_carrier_exit_route(&receipt)?,
+                route: browser_carrier_exit_route(data_dir, &receipt)?,
                 endpoint: carrier_endpoint
                     .context("Browser remote Exit requires the owning Runtime Carrier endpoint")?
                     .clone(),
@@ -715,7 +741,7 @@ enum BrowserRuntimeStreamTarget {
         stream_id: String,
         endpoint: iroh::Endpoint,
     },
-    LocalRelay(Option<BrowserExitRelay>),
+    LocalRelay(Option<BrowserExitRelay>, BrowserExitPermit),
     Carrier {
         route: BrowserCarrierExitRoute,
         endpoint: iroh::Endpoint,
@@ -985,6 +1011,7 @@ fn browser_stream_relay(receipt: &serde_json::Value) -> anyhow::Result<Option<Br
 }
 
 fn browser_carrier_exit_route(
+    data_dir: &FsPath,
     receipt: &serde_json::Value,
 ) -> anyhow::Result<BrowserCarrierExitRoute> {
     let carrier = receipt
@@ -1017,15 +1044,12 @@ fn browser_carrier_exit_route(
             ticket.to_string()
         }
     };
+    let binding = crate::config_file::browser_exit_binding(data_dir)?;
     let carrier_service = carrier
         .get("carrier_service")
         .and_then(|value| value.as_str())
-        .filter(|value| *value == "elastos://exit/open_stream")
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "remote Carrier exit carrier_service must be elastos://exit/open_stream"
-            )
-        })?;
+        .filter(|value| binding.accepts(value))
+        .context("remote Carrier exit carrier_service is not bound on this Home")?;
     let grant_id = carrier
         .get("grant_id")
         .and_then(|value| value.as_str())
@@ -1071,6 +1095,7 @@ async fn bridge_browser_runtime_stream_to_local_relay(
     session_path: &FsPath,
     stream: &mut UnixStream,
     relay: Option<BrowserExitRelay>,
+    permit: &BrowserExitPermit,
     internet: &gateway_browser_internet::BrowserInternetEffect,
 ) -> anyhow::Result<()> {
     let Some(relay) = relay else {
@@ -1083,8 +1108,7 @@ async fn bridge_browser_runtime_stream_to_local_relay(
     let (open_line, open_log) = read_browser_relay_open_line(stream).await?;
     validate_browser_runtime_relay_open(&open_log)?;
     let guard = internet.fence.enter().await.map_err(anyhow::Error::msg)?;
-    let mut relay_stream = UnixStream::connect(&relay.path).await?;
-    relay_stream.write_all(&open_line).await?;
+    let mut relay_stream = permit.connect(&relay.path, &open_line).await?;
     drop(guard);
     match copy_bidirectional(stream, &mut relay_stream).await {
         Ok((to_relay, to_engine)) => {
@@ -1314,8 +1338,16 @@ async fn spawn_browser_runtime_stream_listener_with_accept_timeout(
         let mut internet_cancelled = internet.as_ref().map(|internet| internet.cancelled.clone());
         let mut accepted_any = false;
         let mut sessions = tokio::task::JoinSet::new();
+        let exit_off = async {
+            match &target {
+                BrowserRuntimeStreamTarget::LocalRelay(_, permit) => permit.cancelled().await,
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::pin!(exit_off);
         loop {
             tokio::select! {
+                _ = &mut exit_off => break,
                 _ = cancelled.changed() => break,
                 _ = async {
                     match internet_cancelled.as_mut() {
@@ -1346,13 +1378,14 @@ async fn spawn_browser_runtime_stream_listener_with_accept_timeout(
                                     tracing::warn!(%error, "Runtime remote Engine egress closed");
                                 }
                             }
-                            BrowserRuntimeStreamTarget::LocalRelay(relay) => {
-                                if let Err(err) = bridge_browser_runtime_stream_to_local_relay(
+                            BrowserRuntimeStreamTarget::LocalRelay(relay, permit) => {
+                                if let Err(err) = permit.until_off(bridge_browser_runtime_stream_to_local_relay(
                                     &session_path,
                                     &mut stream,
                                     relay,
+                                    &permit,
                                     internet.as_ref().expect("local relay authority"),
-                                )
+                                ))
                                 .await
                                 {
                                     tracing::warn!(
@@ -1603,6 +1636,7 @@ fn ensure_private_stream_dir(_path: &FsPath) -> anyhow::Result<()> {
 }
 
 pub(in crate::api::gateway) fn validate_browser_stream_receipt(
+    data_dir: &FsPath,
     receipt: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     match receipt.get("schema").and_then(|value| value.as_str()) {
@@ -1613,7 +1647,7 @@ pub(in crate::api::gateway) fn validate_browser_stream_receipt(
                 .and_then(|value| value.as_str())
                 == Some("carrier_stream")
             {
-                browser_carrier_exit_route(&receipt)?;
+                browser_carrier_exit_route(data_dir, &receipt)?;
                 return Ok(receipt);
             }
             anyhow::bail!("remote Carrier exit receipt must use carrier_stream byte_transport");
@@ -1734,6 +1768,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn home_with_exit() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("browser-exit-enabled.json"), b"true").unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn review559_stream_receipts_require_a_guarded_transport() {
         let dir = tempfile::tempdir().unwrap();
@@ -1805,7 +1845,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_runtime_stream_path_repairs_adapter_ipc_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let receipt = json!({
             "schema": EXIT_STREAM_SESSION_SCHEMA,
             "byte_transport": "adapter_ipc",
@@ -1891,13 +1931,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn accepted_runtime_stream_listener_survives_multiple_accept_timeouts() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let runtime_path = dir.path().join("runtime.sock");
         let relay_path = dir.path().join("relay.sock");
         let relay_listener = UnixListener::bind(&relay_path).unwrap();
         spawn_browser_runtime_stream_listener_with_accept_timeout(
             &runtime_path,
-            BrowserRuntimeStreamTarget::LocalRelay(Some(BrowserExitRelay { path: relay_path })),
+            BrowserRuntimeStreamTarget::LocalRelay(
+                Some(BrowserExitRelay { path: relay_path }),
+                BrowserExitPermit::admit(dir.path()).unwrap(),
+            ),
             Duration::from_millis(100),
             Some(gateway_browser_internet::transport_fixture()),
         )
@@ -1947,8 +1990,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runtime_stream_socket_ownership_is_data_root_scoped_and_live_safe() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
+        let first = home_with_exit();
+        let second = home_with_exit();
         let stream_id = "stream:two-runtime-roots";
         let first_path = browser_runtime_stream_socket_path(first.path(), stream_id).unwrap();
         let second_path = browser_runtime_stream_socket_path(second.path(), stream_id).unwrap();
@@ -1957,7 +2000,10 @@ mod tests {
         let foreign = std::os::unix::net::UnixListener::bind(&first_path).unwrap();
         let error = spawn_browser_runtime_stream_listener(
             &first_path,
-            BrowserRuntimeStreamTarget::LocalRelay(None),
+            BrowserRuntimeStreamTarget::LocalRelay(
+                None,
+                BrowserExitPermit::admit(first.path()).unwrap(),
+            ),
             Some(gateway_browser_internet::transport_fixture()),
         )
         .await
@@ -1967,7 +2013,10 @@ mod tests {
 
         spawn_browser_runtime_stream_listener(
             &second_path,
-            BrowserRuntimeStreamTarget::LocalRelay(None),
+            BrowserRuntimeStreamTarget::LocalRelay(
+                None,
+                BrowserExitPermit::admit(second.path()).unwrap(),
+            ),
             Some(gateway_browser_internet::transport_fixture()),
         )
         .await
@@ -2047,7 +2096,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_runtime_stream_path_preserves_existing_adapter_ipc_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let existing_path = dir.path().join("adapter.sock");
         let existing_path = existing_path.to_string_lossy().to_string();
         let receipt = json!({
@@ -2085,6 +2134,141 @@ mod tests {
     }
 
     #[test]
+    fn numbered_exit_sender_checks_the_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        for (config, service, accepted) in crate::config_file::exit_cases() {
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            let receipt = json!({
+                "schema": EXIT_REMOTE_CARRIER_SESSION_SCHEMA, "byte_transport":"carrier_stream",
+                "stream_id":"stream-1", "target":"tls://example.com:443",
+                "carrier":{"schema":"elastos.exit.remote-carrier/v1", "transport":"carrier_stream",
+                    "peer_did":"did:key:z6Mkpeer", "carrier_service":service, "grant_id":"grant-1"}
+            });
+            let result = validate_browser_stream_receipt(dir.path(), receipt);
+            assert_eq!(result.is_ok(), accepted, "{config} {service}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebind_releases_the_reservation_when_the_receipt_is_refused() {
+        use elastos_runtime::provider::{
+            Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
+        };
+
+        struct ExitDouble {
+            ops: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ExitDouble {
+            async fn handle(
+                &self,
+                _request: ResourceRequest,
+            ) -> Result<ResourceResponse, ProviderError> {
+                Err(ProviderError::Provider(
+                    "this double serves raw operations only".into(),
+                ))
+            }
+
+            fn schemes(&self) -> Vec<&'static str> {
+                vec!["net", "exit"]
+            }
+
+            fn name(&self) -> &'static str {
+                "exit-rebind-double"
+            }
+
+            async fn send_raw(
+                &self,
+                request: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                let op = request
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.ops.lock().unwrap().push(op.clone());
+                match op.as_str() {
+                    "stream" => Ok(json!({
+                        "status": "error",
+                        "code": "exit_unavailable",
+                        "message": "handoff"
+                    })),
+                    "open_stream" => Ok(json!({
+                        "status": "ok",
+                        "data": {
+                            "schema": EXIT_REMOTE_CARRIER_SESSION_SCHEMA,
+                            "byte_transport": "carrier_stream",
+                            "stream_id": "stream-rebind",
+                            "principal_id": "person:local:owner",
+                            "target": "tls://example.com:443",
+                            "carrier": {
+                                "schema": "elastos.exit.remote-carrier/v1",
+                                "transport": "carrier_stream",
+                                "peer_did": "did:key:z6Mkpeer",
+                                "carrier_service": "elastos://exit:01-02/open_stream",
+                                "grant_id": "grant-1"
+                            }
+                        }
+                    })),
+                    "close_stream" => Ok(json!({"status": "ok"})),
+                    other => Err(ProviderError::Provider(format!(
+                        "unexpected operation {other}"
+                    ))),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "browser_exit_number = '09-09'\n",
+        )
+        .unwrap();
+        let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = ProviderRegistry::new();
+        let double = std::sync::Arc::new(ExitDouble { ops: ops.clone() });
+        registry
+            .register_sub_provider("net", double.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("exit", double)
+            .await
+            .unwrap();
+        let state = GatewayState {
+            provider_registry: Some(std::sync::Arc::new(registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cache_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+        };
+        let (provider, err) = browser_reserve_stream_session(
+            &state,
+            state.provider_registry.as_ref().unwrap(),
+            &json!({
+                "target": "tls://example.com:443",
+                "principal_id": "person:local:owner",
+                "reason": "open page",
+                "stream_nonce": "nonce-rebind"
+            }),
+        )
+        .await
+        .expect_err("the old number is refused after rebind");
+        assert_eq!(provider, "exit");
+        assert!(err.to_string().contains("not bound"), "{err}");
+        assert_eq!(
+            ops.lock().unwrap().as_slice(),
+            ["stream", "open_stream", "close_stream"]
+        );
+    }
+
+    #[test]
     fn carrier_exit_route_dials_by_peer_when_the_ticket_is_absent() {
         let receipt = json!({
             "carrier": {
@@ -2098,15 +2282,16 @@ mod tests {
             "stream_id": "stream-1",
             "target": "tls://example.com:443",
         });
-        let route = browser_carrier_exit_route(&receipt).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let route = browser_carrier_exit_route(dir.path(), &receipt).unwrap();
         assert!(route.connect_ticket.is_empty());
         assert_eq!(route.peer_did.as_deref(), Some("did:key:z6Mkpeer"));
         let mut blank = receipt.clone();
         blank["carrier"]["connect_ticket"] = json!("");
-        assert!(browser_carrier_exit_route(&blank).is_err());
+        assert!(browser_carrier_exit_route(dir.path(), &blank).is_err());
         let mut spaced = receipt;
         spaced["carrier"]["connect_ticket"] = json!(" ticket");
-        assert!(browser_carrier_exit_route(&spaced).is_err());
+        assert!(browser_carrier_exit_route(dir.path(), &spaced).is_err());
     }
 
     #[test]
@@ -2233,7 +2418,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn local_runtime_bridge_rejects_raw_http_before_exit_relay() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let relay = Some(BrowserExitRelay {
             path: dir.path().join("missing-exit.sock"),
         });
@@ -2249,6 +2434,7 @@ mod tests {
             &session_path,
             &mut runtime_side,
             relay,
+            &BrowserExitPermit::admit(dir.path()).unwrap(),
             &gateway_browser_internet::transport_fixture(),
         )
         .await
