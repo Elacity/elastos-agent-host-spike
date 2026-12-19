@@ -298,41 +298,26 @@ fn open_epoch_temp(path: &Path) -> std::io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    #[cfg(unix)]
-    let preexisting = epoch_temp_already_regular(path)?;
     let file = options.open(path)?;
     #[cfg(unix)]
-    tighten_epoch_temp(&file, preexisting)?;
+    tighten_epoch_temp(&file)?;
     Ok(file)
 }
 
+/// Refuse a fifo that `O_NONBLOCK` could open, and set the temp file to `0o600`.
 #[cfg(unix)]
-fn epoch_temp_already_regular(path: &Path) -> std::io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("capability state unreadable: {error}"),
-        )),
-    }
-}
-
-/// Refuse a fifo that `O_NONBLOCK` could open, and tighten a reused temp file.
-#[cfg(unix)]
-fn tighten_epoch_temp(file: &fs::File, preexisting: bool) -> std::io::Result<()> {
+fn tighten_epoch_temp(file: &fs::File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "capability state path is not a regular file",
         ));
     }
-    if preexisting {
+    if meta.permissions().mode() & 0o777 != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
@@ -427,21 +412,47 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// Force the common umask so a missing `mode(0o600)` shows up as `0o644`.
+    /// Force the common umask so a missing tighten-to-`0o600` shows up as `0o644`.
+    /// `umask(2)` is process-global, so these tests take one mutex first.
     #[cfg(unix)]
-    struct RestoreUmask(libc::mode_t);
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    struct RestoreUmask {
+        previous: libc::mode_t,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
 
     #[cfg(unix)]
     impl RestoreUmask {
         fn group_read() -> Self {
-            Self(unsafe { libc::umask(0o022) })
+            let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self {
+                previous: unsafe { libc::umask(0o022) },
+                _lock: lock,
+            }
         }
     }
 
     #[cfg(unix)]
     impl Drop for RestoreUmask {
         fn drop(&mut self) {
-            unsafe { libc::umask(self.0) };
+            unsafe { libc::umask(self.previous) };
+        }
+    }
+
+    /// Restore a directory mode even when an assertion fails.
+    #[cfg(unix)]
+    struct RestoreDirMode {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
         }
     }
 
@@ -662,9 +673,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn advance_epoch_creates_epoch_file_mode_0600() {
-        let _umask = RestoreUmask::group_read();
         let dir = tempfile::tempdir().unwrap();
         let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let _umask = RestoreUmask::group_read();
         assert_eq!(store.advance_epoch(), 1);
         assert_eq!(
             file_mode(&dir.path().join("epoch")),
@@ -689,6 +700,67 @@ mod tests {
             "an existing epoch.tmp must be tightened before it becomes epoch"
         );
         assert_eq!(fs::read_to_string(dir.path().join("epoch")).unwrap(), "1");
+    }
+
+    /// Opening the store directory after the rename can leave epoch `1` on disk
+    /// while `advance_epoch` still returns `0`. Mode `0o300` lets rename run and
+    /// refuses a directory open, so this fails if that open moves after rename.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_leaves_epoch_untouched_when_directory_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "this test needs a non-root user so mode 0o300 refuses a directory open"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let original = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreDirMode {
+            path: dir.path().to_path_buf(),
+            mode: original,
+        };
+        assert_eq!(
+            store.advance_epoch(),
+            0,
+            "a directory that cannot be opened must abort the advance"
+        );
+        assert_eq!(store.current_epoch(), 0);
+        drop(_restore);
+        assert!(
+            !dir.path().join("epoch").exists(),
+            "epoch must stay untouched when the directory cannot be opened"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_leaves_epoch_untouched_when_directory_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "this test needs a non-root user so mode 0o300 refuses a directory open"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let original = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreDirMode {
+            path: dir.path().to_path_buf(),
+            mode: original,
+        };
+        assert!(
+            store.persist().await.is_err(),
+            "persist must fail when the directory cannot be opened"
+        );
+        drop(_restore);
+        assert!(
+            !dir.path().join("epoch").exists(),
+            "persist must not publish epoch when the directory cannot be opened"
+        );
     }
 
     #[cfg(unix)]
