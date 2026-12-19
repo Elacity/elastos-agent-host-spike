@@ -147,6 +147,10 @@ async fn with_spawn_slot<T>(
         spawn_slot: Some(slot.lock().await),
     };
     let result = tokio::time::timeout(budget, forward(&heavy, probe, &mut broker)).await;
+    // Drop the spawn slot before cleanup. A fixture that already released it
+    // is a no-op. Inner deadlines stay 10 s init and 30 s request. The outer
+    // row budget is 120 s. Lock order is the heavy permit, then the spawn slot.
+    broker.finish_spawn();
     if let Some(bridge) = broker.bridge {
         if bridge.shutdown().await.is_err() {
             eprintln!("{row}: provider cleanup failed");
