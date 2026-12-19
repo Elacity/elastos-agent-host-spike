@@ -139,6 +139,7 @@ mod tests {
         let response = supervisor
             .handle_request(SupervisorRequest::LaunchCapsule {
                 name: "fixture".into(),
+                admitted_cid: None,
                 guest_payload: serde_json::Value::Null,
                 interactive: false,
                 capsule_args: Vec::new(),

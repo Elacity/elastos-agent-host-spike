@@ -312,7 +312,7 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
         &object_data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: object_data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&object_data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -516,7 +516,7 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         &data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -1023,7 +1023,7 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
         &data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -1168,7 +1168,9 @@ async fn musl_release_helpers_start_under_the_fence() {
     if std::env::var_os("ELASTOS_MUSL_HELPER_FENCE").is_none() {
         return;
     }
+    eprintln!("musl helper fence: waiting for test admission");
     let heavy = crate::test_support::enter_heavy_test().await;
+    use self::exchange_ok as exchange;
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     use std::io::Write as _;
@@ -1198,16 +1200,6 @@ async fn musl_release_helpers_start_under_the_fence() {
         .unwrap()
     }
 
-    async fn exchange(
-        bridge: &elastos_runtime::provider::ProviderBridge,
-        request: serde_json::Value,
-    ) -> serde_json::Value {
-        bridge
-            .send_raw(&request)
-            .await
-            .unwrap_or_else(|err| panic!("{request}: {err}"))
-    }
-
     let localhost_bin = binary("ELASTOS_MUSL_LOCALHOST");
     let object_bin = binary("ELASTOS_MUSL_OBJECT");
     let chain_bin = binary("ELASTOS_MUSL_CHAIN");
@@ -1221,6 +1213,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::write(data.join("ElastOS/musl-note.txt"), b"musl-localhost").unwrap();
+    eprintln!("musl helper fence: localhost");
     let localhost = spawn_confined_for_test(
         &heavy,
         std::slice::from_ref(&home),
@@ -1347,6 +1340,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         !data.join("ElastOS/System").exists(),
         "the object proof starts with no ElastOS/System directory"
     );
+    eprintln!("musl helper fence: object");
     let object = spawn_confined_for_test(
         &heavy,
         std::slice::from_ref(&home),
@@ -1356,7 +1350,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         &data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(&did),
+            extra: crate::library::object_helper_init_extra(&data, &did).unwrap(),
             ..Default::default()
         },
     )
@@ -1475,6 +1469,11 @@ async fn musl_release_helpers_start_under_the_fence() {
     let _ = renamed_uri;
     bridge.shutdown().await.unwrap();
 
+    eprintln!("musl helper fence: chain");
+    // The DNS probe cannot exercise HTTP backoff. Force a 429 on loopback
+    // even on hosts without a loopback nameserver.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = format!("http://{}/rpc", listener.local_addr().unwrap());
     let chain = spawn_confined_for_test(
         &heavy,
         std::slice::from_ref(&home),
@@ -1495,6 +1494,16 @@ async fn musl_release_helpers_start_under_the_fence() {
                     "mainnet": false,
                     "explorer_url": null,
                     "rpc_url": "https://musl-fence.invalid/rpc"
+                }, {
+                    "id": "retry-probe",
+                    "display_name": "Retry Probe",
+                    "kind": "evm_json_rpc",
+                    "chain_id": 1,
+                    "native_symbol": "ETH",
+                    "provider": "probe",
+                    "mainnet": false,
+                    "explorer_url": null,
+                    "rpc_url": rpc
                 }]
             }),
             ..Default::default()
@@ -1507,6 +1516,44 @@ async fn musl_release_helpers_start_under_the_fence() {
         listed["status"], "ok",
         "musl chain networks after start: {listed}"
     );
+    {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::time::{Duration, Instant};
+
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let app = Router::new().route(
+            "/rpc",
+            post(move || async move {
+                let mut times = seen.lock().unwrap();
+                times.push(Instant::now());
+                if times.len() == 1 {
+                    (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::Value::Null))
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x10"})),
+                    )
+                }
+            }),
+        );
+        eprintln!("musl helper fence: chain HTTP 429 retry");
+        let request = serde_json::json!({"op": "block_number", "network": "retry-probe"});
+        let reply = tokio::select! {
+            result = axum::serve(listener, app) => panic!("retry fixture stopped: {result:?}"),
+            reply = exchange(chain.bridge(), request) => reply,
+        };
+        assert_eq!(
+            reply["data"]["block_number"], 16,
+            "musl chain retry: {reply}"
+        );
+        let times = attempts.lock().unwrap();
+        assert_eq!(times.len(), 2, "expected one rate-limited retry");
+        assert!(
+            times[1] - times[0] >= Duration::from_millis(250),
+            "chain skipped the backoff"
+        );
+    }
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let loopback_nameserver = resolv.lines().any(|line| {
         let mut parts = line.split_whitespace();
@@ -1518,6 +1565,7 @@ async fn musl_release_helpers_start_under_the_fence() {
             "musl fence: this machine has no loopback nameserver, so the chain DNS leg is not run"
         );
     } else {
+        eprintln!("musl helper fence: chain DNS");
         let lookup = exchange(
             chain.bridge(),
             serde_json::json!({"op": "status", "network": "dns-probe"}),
@@ -1537,6 +1585,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         );
     }
     chain.bridge().shutdown().await.unwrap();
+    eprintln!("musl helper fence: object recovery kit");
     recovery_kit_round_trip(&heavy, &object_bin).await;
     eprintln!("musl helper fence: started");
 }
@@ -1653,10 +1702,17 @@ async fn exchange_ok(
     bridge: &elastos_runtime::provider::ProviderBridge,
     request: serde_json::Value,
 ) -> serde_json::Value {
-    bridge
-        .send_raw(&request)
-        .await
-        .unwrap_or_else(|err| panic!("{request}: {err}"))
+    use std::time::Duration;
+    let op = request["op"].as_str().unwrap_or("unknown");
+    match tokio::time::timeout(Duration::from_secs(45), bridge.send_raw(&request)).await {
+        Ok(reply) => reply.unwrap_or_else(|err| panic!("fenced helper {op} failed: {err}")),
+        Err(_) => {
+            // Cancelling send_raw leaves a task draining the pipe. Shut the
+            // helper down before unwinding, while the test runtime is alive.
+            let cleanup = tokio::time::timeout(Duration::from_secs(20), bridge.shutdown()).await;
+            panic!("fenced helper {op} timed out after 45s, shutdown: {cleanup:?}");
+        }
+    }
 }
 
 #[cfg(any(
@@ -1674,6 +1730,15 @@ async fn spawn_object(
     data: &Path,
     did: &str,
 ) -> elastos_runtime::provider::Confined {
+    let extra = crate::library::object_helper_init_extra(data, did).unwrap();
+    let key = recovery_key_path(data);
+    if key.exists() {
+        assert_eq!(
+            file_mode(&key),
+            0o600,
+            "Runtime prepares the key before launch"
+        );
+    }
     spawn_confined_for_test(
         heavy,
         std::slice::from_ref(hold),
@@ -1683,7 +1748,7 @@ async fn spawn_object(
         data,
         elastos_runtime::provider::BridgeProviderConfig {
             base_path: data.display().to_string(),
-            extra: crate::library::object_helper_init_extra(did),
+            extra,
             ..Default::default()
         },
     )
@@ -1869,7 +1934,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
         .await;
         assert_eq!(wrote["status"], "ok", "{name}: {wrote}");
         if name == "rename.txt" {
-            assert_eq!(file_mode(&key), 0o644, "the helper does not write Auth");
+            assert_eq!(file_mode(&key), 0o600, "the helper does not write Auth");
         }
         let published = runtime(&data, &registry, principal, "publish", &uri).await;
         assert_eq!(published["status"], "ok", "{name}: {published}");
@@ -1991,8 +2056,8 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     again.shutdown().await.unwrap();
 }
 
-/// One write and one read with a Recovery Kit already on disk. The key is
-/// widened to 0644 first. The helper reads it and leaves that mode.
+/// Runtime repairs the Recovery Kit key from 0644 to 0600 before launch.
+/// The helper leaves it at 0600 through one write and one read.
 #[cfg(any(
     all(not(elastos_unsupported_os_check), target_os = "macos"),
     all(
@@ -2035,14 +2100,14 @@ async fn recovery_kit_touch(heavy: &crate::test_support::HeavyTestPermit, binary
     assert_eq!(read["data"]["data"], payload);
     assert_eq!(
         file_mode(&key),
-        0o644,
+        0o600,
         "the helper does not write the recovery key"
     );
     assert_eq!(std::fs::read(&key).unwrap().len(), 32);
     bridge.shutdown().await.unwrap();
 }
 
-/// Protected root, key present and then created by the helper. List, read,
+/// Protected root, key present and then restored by Runtime. List, read,
 /// write, rename, delete, archive preview, and the desktop list the summary
 /// sends all go through the fenced object helper.
 #[cfg(any(
@@ -2087,7 +2152,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     )
     .await;
     assert_eq!(wrote["status"], "ok", "{wrote}");
-    assert_eq!(file_mode(&key), 0o644, "the helper does not write Auth");
+    assert_eq!(file_mode(&key), 0o600, "the helper does not write Auth");
     assert_eq!(std::fs::read(&key).unwrap(), key_before);
     let read = exchange_ok(
         bridge,
@@ -2214,6 +2279,18 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     assert!(!key.exists(), "the helper created the recovery key");
     std::fs::write(&key, &key_before).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = exchange_ok(
+        bridge,
+        serde_json::json!({"op": "write", "principal_id": principal, "uri": format!("{root}/after-key.txt"), "data": payload}),
+    ).await;
+    assert_ne!(refused["status"], "ok", "{refused}");
+    assert_eq!(
+        file_mode(&key),
+        0o644,
+        "the helper leaves repair to Runtime"
+    );
+    crate::auth::load_or_create_recovery_archive_key(&data).unwrap();
+    assert_eq!(file_mode(&key), 0o600);
     let created = exchange_ok(
         bridge,
         serde_json::json!({
@@ -2225,7 +2302,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     )
     .await;
     assert_eq!(created["status"], "ok", "{created}");
-    assert_eq!(file_mode(&key), 0o644, "the helper does not write Auth");
+    assert_eq!(file_mode(&key), 0o600, "the helper does not write Auth");
     assert_eq!(std::fs::read(&key).unwrap(), key_before);
     let created_read = exchange_ok(
         bridge,
