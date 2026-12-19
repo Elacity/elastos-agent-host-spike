@@ -2,10 +2,10 @@
 //!
 //! Peer and carrier resource URIs that carry a host, port, or URL are refused
 //! before any provider call. Production sources in the component worker,
-//! compute crate, and the three Bus modules must not name raw socket or HTTP
-//! client primitives.
+//! compute crate (including Cargo `src/bin` targets), and the three Bus
+//! modules must not name raw socket or HTTP client primitives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +25,113 @@ fn crates_dir() -> PathBuf {
         .parent()
         .expect("crates directory")
         .to_path_buf()
+}
+
+fn read_crate_manifest(crate_dir: &Path) -> toml::Value {
+    let path = crate_dir.join("Cargo.toml");
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    toml::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
+}
+
+fn package_flag(manifest: &toml::Value, key: &str, default: bool) -> bool {
+    manifest
+        .get("package")
+        .and_then(|package| package.get(key))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn push_existing_root(roots: &mut BTreeSet<PathBuf>, path: PathBuf) {
+    if path.is_file() {
+        roots.insert(path);
+    }
+}
+
+fn push_required_root(roots: &mut BTreeSet<PathBuf>, path: PathBuf) {
+    if !path.is_file() {
+        panic!("missing {}", path.display());
+    }
+    roots.insert(path);
+}
+
+fn default_bin_path(crate_dir: &Path, name: &str) -> PathBuf {
+    let named = crate_dir.join("src/bin").join(format!("{name}.rs"));
+    if named.is_file() {
+        return named;
+    }
+    let nested = crate_dir.join("src/bin").join(name).join("main.rs");
+    if nested.is_file() {
+        return nested;
+    }
+    let package_main = crate_dir.join("src/main.rs");
+    if package_main.is_file() {
+        return package_main;
+    }
+    named
+}
+
+fn collect_auto_bins(crate_dir: &Path, roots: &mut BTreeSet<PathBuf>) {
+    push_existing_root(roots, crate_dir.join("src/main.rs"));
+    let bin_dir = crate_dir.join("src/bin");
+    if !bin_dir.is_dir() {
+        return;
+    }
+    let entries =
+        fs::read_dir(&bin_dir).unwrap_or_else(|err| panic!("read {}: {err}", bin_dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| panic!("read {} entry: {err}", bin_dir.display()));
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            roots.insert(path);
+        } else if path.is_dir() {
+            push_existing_root(roots, path.join("main.rs"));
+        }
+    }
+}
+
+/// Library, binary, `src/bin`, and explicit Cargo target roots for one crate.
+fn crate_production_roots(crate_dir: &Path) -> Vec<PathBuf> {
+    let manifest = read_crate_manifest(crate_dir);
+    let mut roots = BTreeSet::new();
+    if let Some(path) = manifest
+        .get("lib")
+        .and_then(|lib| lib.get("path"))
+        .and_then(toml::Value::as_str)
+    {
+        push_required_root(&mut roots, crate_dir.join(path));
+    } else if package_flag(&manifest, "autolib", true) {
+        push_existing_root(&mut roots, crate_dir.join("src/lib.rs"));
+    }
+    if let Some(bins) = manifest.get("bin").and_then(toml::Value::as_array) {
+        for bin in bins {
+            if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
+                push_required_root(&mut roots, crate_dir.join(path));
+            } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
+                push_required_root(&mut roots, default_bin_path(crate_dir, name));
+            }
+        }
+    }
+    if package_flag(&manifest, "autobins", true) {
+        collect_auto_bins(crate_dir, &mut roots);
+    }
+    if roots.is_empty() {
+        panic!("no production roots in {}", crate_dir.display());
+    }
+    roots.into_iter().collect()
+}
+
+fn tripwire_production_roots(crates: &Path) -> Vec<PathBuf> {
+    let mut roots = crate_production_roots(&crates.join("elastos-compute"));
+    roots.extend(crate_production_roots(
+        &crates.join("elastos-component-worker"),
+    ));
+    roots.extend([
+        crates.join("elastos-server/src/component.rs"),
+        crates.join("elastos-server/src/resource_bridge.rs"),
+        crates.join("elastos-server/src/provider_resource.rs"),
+    ]);
+    roots
 }
 
 fn bridge_context() -> BridgeContext {
@@ -281,6 +388,7 @@ fn forbidden_source_needles() -> Vec<String> {
         needle(&["std", "::", "net"]),
         needle(&["tokio", "::", "net", "::", "Tcp"]),
         needle(&["tokio", "::", "net", "::", "Udp"]),
+        needle(&["rustix", "::", "net"]),
         needle(&["libc", "::", "socket"]),
         needle(&["libc", "::", "connect"]),
         needle(&["libc", "::", "bind"]),
@@ -354,6 +462,8 @@ fn forbidden_manifest_features() -> Vec<(String, Vec<&'static str>)> {
     vec![
         (needle(&["tok", "io"]), vec!["net", "full"]),
         (needle(&["ni", "x"]), vec!["net", "socket"]),
+        // rustix `net` exposes sockets. `io_uring` and `all-apis` enable `net`.
+        (needle(&["rust", "ix"]), vec!["net", "io_uring", "all-apis"]),
     ]
 }
 
@@ -595,16 +705,7 @@ fn manifest_hits(manifest: &str) -> Vec<String> {
 #[test]
 fn no_tcp_tripwire_source_census() {
     let crates = crates_dir();
-    let sources = production_sources_from(
-        &crates,
-        vec![
-            crates.join("elastos-compute/src/lib.rs"),
-            crates.join("elastos-component-worker/src/main.rs"),
-            crates.join("elastos-server/src/component.rs"),
-            crates.join("elastos-server/src/resource_bridge.rs"),
-            crates.join("elastos-server/src/provider_resource.rs"),
-        ],
-    );
+    let sources = production_sources_from(&crates, tripwire_production_roots(&crates));
     for expected in [
         "elastos-compute/src/lib.rs",
         "elastos-compute/src/providers/component.rs",
@@ -869,6 +970,16 @@ fn census_manifest_sees_dotted_dependency_tables() {
     let underscore = "[dependencies]\nwasmtime_wasi_http = \"48\"\n";
     let tokio_net = "[dependencies]\ntokio = { version = \"1\", features = [\"net\"] }\n";
     let tokio_full = "[dependencies]\ntokio = { version = \"1\", features = [\"full\"] }\n";
+    let rustix_net = "[dependencies]\nrustix = { version = \"1.1.4\", features = [\"net\"] }\n";
+    let rustix_all =
+        "[dependencies]\nrustix = { version = \"1.1.4\", features = [\"all-apis\"] }\n";
+    let rustix_uring =
+        "[dependencies]\nrustix = { version = \"1.1.4\", features = [\"io_uring\"] }\n";
+    let renamed_rustix =
+        "[dependencies]\nsys = { package = \"rustix\", version = \"1.1.4\", features = [\"NET\"] }\n";
+    let dotted_rustix = "[dependencies.rustix]\nversion = \"1.1.4\"\nfeatures = [\"net\"]\n";
+    let rustix_process =
+        "[dependencies]\nrustix = { version = \"1.1.4\", features = [\"process\"] }\n";
     let dev = concat!(
         "[dev-dependencies]\n",
         "reqwest = \"0.12\"\n",
@@ -890,6 +1001,15 @@ fn census_manifest_sees_dotted_dependency_tables() {
     assert_eq!(manifest_hits(underscore), vec!["wasmtime-wasi-http"]);
     assert_eq!(manifest_hits(tokio_net), vec!["tokio:net"]);
     assert_eq!(manifest_hits(tokio_full), vec!["tokio:full"]);
+    assert_eq!(manifest_hits(rustix_net), vec!["rustix:net"]);
+    assert_eq!(manifest_hits(rustix_all), vec!["rustix:all-apis"]);
+    assert_eq!(manifest_hits(rustix_uring), vec!["rustix:io_uring"]);
+    assert_eq!(manifest_hits(renamed_rustix), vec!["rustix:net"]);
+    assert_eq!(manifest_hits(dotted_rustix), vec!["rustix:net"]);
+    assert!(
+        manifest_hits(rustix_process).is_empty(),
+        "rustix without a socket feature must pass"
+    );
     assert!(
         manifest_hits(dev).is_empty(),
         "dev-dependencies stay outside production manifest scope"
@@ -929,6 +1049,186 @@ fn census_manifest_needles_each_fire() {
             );
         }
     }
+}
+
+/// Cargo compiles `src/bin` targets apart from `lib.rs` / `main.rs`. The
+/// tripwire roots must include those files so a socket call there fails.
+#[test]
+fn crate_production_roots_include_src_bin_targets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crate_dir = dir.path().join("elastos-compute");
+    fs::create_dir_all(crate_dir.join("src/bin/helper")).expect("mkdir crate");
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"elastos-compute\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(crate_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+    fs::write(
+        crate_dir.join("src/bin/sidecar.rs"),
+        concat!(
+            "fn main() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write sidecar.rs");
+    fs::write(
+        crate_dir.join("src/bin/helper/main.rs"),
+        concat!(
+            "fn main() {\n",
+            "    let _ = rustix::",
+            "net::socket();\n",
+            "}\n",
+        ),
+    )
+    .expect("write helper/main.rs");
+
+    let roots = crate_production_roots(&crate_dir);
+    let root_names: Vec<String> = roots
+        .iter()
+        .map(|path| {
+            path.strip_prefix(&crate_dir)
+                .expect("root under crate")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert!(
+        root_names.iter().any(|name| name == "src/lib.rs"),
+        "library root missing: {root_names:?}"
+    );
+    assert!(
+        root_names.iter().any(|name| name == "src/bin/sidecar.rs"),
+        "src/bin/sidecar.rs missing from production roots: {root_names:?}"
+    );
+    assert!(
+        root_names
+            .iter()
+            .any(|name| name == "src/bin/helper/main.rs"),
+        "src/bin/helper/main.rs missing from production roots: {root_names:?}"
+    );
+
+    let sources = production_sources_from(&crate_dir, roots);
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let sidecar = hits
+        .get("src/bin/sidecar.rs")
+        .expect("src/bin sidecar socket use must trip the census");
+    assert!(
+        sidecar.contains(&needle(&["Tcp", "Stream"])),
+        "expected TcpStream hit in sidecar, got {sidecar:?}"
+    );
+    let helper = hits
+        .get("src/bin/helper/main.rs")
+        .expect("nested src/bin socket use must trip the census");
+    assert!(
+        helper.contains(&needle(&["rustix", "::", "net"])),
+        "expected rustix::net hit in helper bin, got {helper:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let linked = crate_dir.join("src/bin/linked.rs");
+        std::os::unix::fs::symlink("sidecar.rs", &linked).expect("symlink bin");
+        let linked_roots = crate_production_roots(&crate_dir);
+        assert!(
+            linked_roots.iter().any(|path| path.ends_with("linked.rs")),
+            "symlinked src/bin target missing: {linked_roots:?}"
+        );
+        let linked_sources = production_sources_from(&crate_dir, linked_roots);
+        let linked_hits = scan_production_sources(&linked_sources, &forbidden_source_needles());
+        assert!(
+            linked_hits.contains_key("src/bin/linked.rs")
+                || linked_hits
+                    .keys()
+                    .any(|file| file.ends_with("sidecar.rs") || file.ends_with("linked.rs")),
+            "symlinked bin socket use must trip the census: {linked_hits:?}"
+        );
+    }
+}
+
+/// An explicit `[[bin]] path` outside `src/bin` is still a production target.
+#[test]
+fn crate_production_roots_include_explicit_bin_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crate_dir = dir.path().join("elastos-component-worker");
+    fs::create_dir_all(crate_dir.join("src")).expect("mkdir src");
+    fs::create_dir_all(crate_dir.join("tools")).expect("mkdir tools");
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"elastos-component-worker\"\n",
+            "version = \"0.0.0\"\nedition = \"2021\"\nautobins = false\n\n",
+            "[[bin]]\nname = \"tool\"\npath = \"tools/tool.rs\"\n",
+        ),
+    )
+    .expect("write Cargo.toml");
+    fs::write(crate_dir.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    fs::write(
+        crate_dir.join("tools/tool.rs"),
+        concat!(
+            "fn main() {\n",
+            "    let _ = std::net::Tcp",
+            "Listener::bind(\"127.0.0.1:0\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write tool.rs");
+
+    let roots = crate_production_roots(&crate_dir);
+    assert!(
+        roots.iter().any(|path| path.ends_with("tools/tool.rs")),
+        "explicit [[bin]] path missing: {roots:?}"
+    );
+    assert!(
+        !roots.iter().any(|path| path.ends_with("src/main.rs")),
+        "autobins = false must not add src/main.rs: {roots:?}"
+    );
+    let sources = production_sources_from(&crate_dir, roots);
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let tool = hits
+        .get("tools/tool.rs")
+        .expect("explicit bin socket use must trip the census");
+    assert!(
+        tool.contains(&needle(&["Tcp", "Listener"])),
+        "expected TcpListener hit in explicit bin, got {tool:?}"
+    );
+}
+
+/// Live tripwire roots follow each crate's Cargo production targets, not a
+/// fixed pair of library/binary files.
+#[test]
+fn tripwire_production_roots_cover_compute_and_worker_targets() {
+    let crates = crates_dir();
+    let roots = tripwire_production_roots(&crates);
+    for crate_name in ["elastos-compute", "elastos-component-worker"] {
+        for root in crate_production_roots(&crates.join(crate_name)) {
+            assert!(
+                roots.contains(&root),
+                "{crate_name} production root {} missing from tripwire roots",
+                root.display()
+            );
+        }
+    }
+}
+
+/// rustix `net` is a raw socket dependency even when Tokio and Nix stay clean.
+#[test]
+fn census_manifest_rejects_rustix_net_feature() {
+    let planted = "[dependencies]\nrustix = { version = \"1.1.4\", features = [\"net\"] }\n";
+    let hits = manifest_hits(planted);
+    assert_eq!(
+        hits,
+        vec!["rustix:net"],
+        "rustix net feature must trip the manifest census, got {hits:?}"
+    );
+    let allowed =
+        "[dependencies]\nrustix = { version = \"1.1.4\", features = [\"fs\", \"process\"] }\n";
+    assert!(
+        manifest_hits(allowed).is_empty(),
+        "rustix fs/process features must stay allowed"
+    );
 }
 
 /// The attached-bridge loopback client is the one allowed `reqwest` site,
