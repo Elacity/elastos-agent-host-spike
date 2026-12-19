@@ -1502,6 +1502,14 @@ fn handle_library_request_in_context(
                     continue;
                 }
                 let child_uri = format!("{}/{}", target.uri.trim_end_matches('/'), name);
+                // Ancestors of the signing-key folder stay listable. The
+                // custody child itself is omitted, the same way `.AppData`
+                // is omitted from the principal root listing.
+                // Test `library_refuses_archive_replace_and_mutations_on_agent_signing_custody_ancestors`
+                // fails if this skip is removed.
+                if crate::provider_resource::in_agent_signing_custody(&child_uri) {
+                    continue;
+                }
                 objects.push(library_object_in_context(data_dir, context, &child_uri)?);
             }
             objects.sort_by(|a, b| {
@@ -1695,10 +1703,8 @@ fn handle_library_request_in_context(
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library Trash objects can be restored or deleted permanently");
             }
-            if is_runtime_private_uri(&target.localhost_root, &target.uri)
-                || crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
-            {
-                bail!("runtime-private Library objects cannot be renamed");
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
+                bail!("This folder holds an agent's signing key and cannot be renamed");
             }
             let parent_uri = target
                 .uri
@@ -1706,10 +1712,8 @@ fn handle_library_request_in_context(
                 .map(|(parent, _)| parent)
                 .ok_or_else(|| anyhow!("library rename target has no parent"))?;
             let new_uri = child_uri(parent_uri, &name)?;
-            if is_runtime_private_uri(&target.localhost_root, &new_uri)
-                || crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri)
-            {
-                bail!("runtime-private Library objects cannot be renamed");
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri) {
+                bail!("This folder holds an agent's signing key and cannot be renamed");
             }
             move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
             let object = library_object_in_context(data_dir, context, &new_uri)?;
@@ -1743,10 +1747,8 @@ fn handle_library_request_in_context(
             {
                 bail!("library Trash objects can be moved only through trash or restore");
             }
-            if is_runtime_private_uri(&target.localhost_root, &target.uri)
-                || crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
-            {
-                bail!("runtime-private Library objects cannot be moved");
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
+                bail!("This folder holds an agent's signing key and cannot be moved");
             }
             if parent.uri == target.uri || parent.uri.starts_with(&(target.uri.clone() + "/")) {
                 bail!("library object cannot be moved inside itself");
@@ -1758,10 +1760,8 @@ fn handle_library_request_in_context(
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
             let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
-            if is_runtime_private_uri(&target.localhost_root, &new_uri)
-                || crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri)
-            {
-                bail!("runtime-private Library objects cannot be moved");
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri) {
+                bail!("This folder holds an agent's signing key and cannot be moved");
             }
             move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
             let object = library_object_in_context(data_dir, context, &new_uri)?;
@@ -1795,6 +1795,11 @@ fn handle_library_request_in_context(
                 || is_trash_uri(&parent.localhost_root, &parent.uri)
             {
                 bail!("library Trash objects cannot be copied directly");
+            }
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
+                || crate::provider_resource::is_agent_signing_custody_ancestor(&parent.uri)
+            {
+                bail!("This folder holds an agent's signing key and cannot be copied");
             }
             if parent.uri == target.uri || parent.uri.starts_with(&(target.uri.clone() + "/")) {
                 bail!("library object cannot be copied inside itself");
@@ -1832,10 +1837,11 @@ fn handle_library_request_in_context(
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library object is already in Trash");
             }
-            if is_runtime_private_uri(&target.localhost_root, &target.uri)
-                || crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
-            {
+            if is_runtime_private_uri(&target.localhost_root, &target.uri) {
                 bail!("runtime-private Library objects cannot be moved to Trash");
+            }
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
+                bail!("This folder holds an agent's signing key and cannot be moved to Trash");
             }
             refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             let name = target
@@ -1906,7 +1912,7 @@ fn handle_library_request_in_context(
                 bail!("library restore target cannot be inside Trash");
             }
             if crate::provider_resource::is_agent_signing_custody_ancestor(&restore_target.uri) {
-                bail!("paths holding .AppData/ElastOS/Agent/ cannot be restore targets");
+                bail!("This folder holds an agent's signing key and cannot be a restore target");
             }
             move_library_object_in_context(data_dir, context, &target.uri, &restore_target.uri)?;
             remove_trash_record_in_context(data_dir, context, &target.uri)?;
@@ -5106,7 +5112,7 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
         bail!("Agent journals under .AppData/Agents/ are not Library objects");
     }
     if crate::provider_resource::in_agent_signing_custody(&uri) {
-        bail!("paths under .AppData/ElastOS/Agent/ are not Library objects");
+        bail!("Library cannot use an agent's signing key");
     }
     Ok(uri)
 }
@@ -5630,7 +5636,7 @@ fn write_library_file_bytes_in_context(
         bail!("library Trash accepts objects only through delete");
     }
     if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
-        bail!("paths holding .AppData/ElastOS/Agent/ cannot be overwritten");
+        bail!("This folder holds an agent's signing key and cannot be overwritten");
     }
     if create_only && if_revision.is_some_and(|value| !value.trim().is_empty()) {
         bail!("library create-only write does not accept if_revision");
@@ -7399,7 +7405,7 @@ fn selected_archive_conflict_uri(
 ) -> anyhow::Result<Option<String>> {
     let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
     if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
-        bail!("paths holding .AppData/ElastOS/Agent/ cannot be replaced or overwritten");
+        bail!("This folder holds an agent's signing key and cannot be replaced");
     }
     if !target.path.exists() {
         return Ok(Some(candidate_uri.to_string()));
@@ -9235,7 +9241,7 @@ fn move_library_object_in_context(
     if crate::provider_resource::is_agent_signing_custody_ancestor(&from.uri)
         || crate::provider_resource::is_agent_signing_custody_ancestor(&to.uri)
     {
-        bail!("paths holding .AppData/ElastOS/Agent/ cannot be moved");
+        bail!("This folder holds an agent's signing key and cannot be moved");
     }
     if !from.path.exists() {
         bail!("library source object not found");
@@ -15751,13 +15757,22 @@ mod r5a_tests {
                     }),
                 );
                 assert_eq!(reply["status"], "error", "{op} {uri}: {reply}");
-                assert!(
-                    reply["message"]
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("paths under .AppData/ElastOS/Agent/ are not Library objects"),
-                    "{op} {uri}: {reply}"
-                );
+                let message = reply["message"].as_str().unwrap_or("");
+                if op == "list" {
+                    // List wraps the custody refusal, so the public sentence
+                    // is the list wrapper. The protected file must stay put.
+                    assert_eq!(
+                        message,
+                        format!("Library list at {uri}"),
+                        "{op} {uri}: {reply}"
+                    );
+                } else {
+                    assert!(
+                        message.contains("Library cannot use an agent's signing key"),
+                        "{op} {uri}: {reply}"
+                    );
+                }
+                assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
             }
             let write_reply = super::handle_object_provider_raw_request(
                 dir.path(),
@@ -15773,9 +15788,10 @@ mod r5a_tests {
                 write_reply["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("paths under .AppData/ElastOS/Agent/ are not Library objects"),
+                    .contains("Library cannot use an agent's signing key"),
                 "write {uri}: {write_reply}"
             );
+            assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
         }
 
         // Ordinary valid Library writes and reads under the same agent root still pass.
@@ -15869,9 +15885,7 @@ mod r5a_tests {
             assert_eq!(reply["status"], "error", "replace {entry}: {reply}");
             let message = reply["message"].as_str().unwrap_or("");
             assert!(
-                message.contains(
-                    "paths holding .AppData/ElastOS/Agent/ cannot be replaced or overwritten"
-                ),
+                message.contains("This folder holds an agent's signing key and cannot be replaced"),
                 "replace {entry}: {reply}"
             );
             assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
@@ -15898,7 +15912,7 @@ mod r5a_tests {
                 wrote["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("paths holding .AppData/ElastOS/Agent/ cannot be overwritten"),
+                    .contains("This folder holds an agent's signing key and cannot be overwritten"),
                 "write {uri}: {wrote}"
             );
 
@@ -15916,7 +15930,7 @@ mod r5a_tests {
                 renamed["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("cannot be renamed"),
+                    .contains("This folder holds an agent's signing key and cannot be renamed"),
                 "rename {uri}: {renamed}"
             );
 
@@ -15934,7 +15948,7 @@ mod r5a_tests {
                 moved["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("cannot be moved"),
+                    .contains("This folder holds an agent's signing key and cannot be moved"),
                 "move {uri}: {moved}"
             );
 
@@ -15987,7 +16001,7 @@ mod r5a_tests {
                 renamed["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("cannot be renamed"),
+                    .contains("This folder holds an agent's signing key and cannot be renamed"),
                 "rename onto {bad_name}: {renamed}"
             );
         }
@@ -16020,14 +16034,212 @@ mod r5a_tests {
                 "restore {target_uri}: {restored}"
             );
             assert!(
-                restored["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("paths holding .AppData/ElastOS/Agent/ cannot be restore targets"),
+                restored["message"].as_str().unwrap_or("").contains(
+                    "This folder holds an agent's signing key and cannot be a restore target"
+                ),
                 "restore {target_uri}: {restored}"
             );
         }
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+
+        // Ancestors stay listable; listing them must not hide or move the key.
+        for uri in [
+            root.to_string(),
+            format!("{root}/.AppData"),
+            format!("{root}/.AppData/ElastOS"),
+        ] {
+            let listed = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "list",
+                    "principal_id": principal,
+                    "uri": uri,
+                }),
+            );
+            assert_eq!(listed["status"], "ok", "list {uri}: {listed}");
+            let names: Vec<&str> = listed["data"]["objects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|object| object["name"].as_str())
+                .collect();
+            assert!(
+                !names.iter().any(|name| name.eq_ignore_ascii_case("Agent")
+                    || name.eq_ignore_ascii_case("signing-key.json")),
+                "list {uri} leaked custody names: {listed}"
+            );
+        }
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+
+        // Copy of an ancestor would duplicate the signing key outside custody.
+        for uri in [
+            format!("{root}/.AppData"),
+            format!("{root}/.AppData/ElastOS"),
+        ] {
+            let copied = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "copy",
+                    "principal_id": principal,
+                    "uri": uri,
+                    "target_parent_uri": format!("{root}/Documents"),
+                }),
+            );
+            assert_eq!(copied["status"], "error", "copy {uri}: {copied}");
+            assert!(
+                copied["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("This folder holds an agent's signing key and cannot be copied"),
+                "copy {uri}: {copied}"
+            );
+        }
+        let copy_into = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "copy",
+                "principal_id": principal,
+                "uri": format!("{root}/Documents/hostile.zip"),
+                "target_parent_uri": format!("{root}/.AppData"),
+            }),
+        );
+        assert_eq!(copy_into["status"], "error", "{copy_into}");
+        assert!(
+            copy_into["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("This folder holds an agent's signing key and cannot be copied"),
+            "{copy_into}"
+        );
+        let downloaded = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "download",
+                "principal_id": principal,
+                "uri": format!("{root}/.AppData"),
+            }),
+        );
+        assert_eq!(downloaded["status"], "error", "{downloaded}");
+        assert!(
+            downloaded["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("runtime-private Library folders cannot be downloaded"),
+            "{downloaded}"
+        );
+        let trashed_root = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "trash",
+                "principal_id": principal,
+                "uri": root,
+            }),
+        );
+        assert_eq!(trashed_root["status"], "error", "{trashed_root}");
+        assert!(
+            trashed_root["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("This folder holds an agent's signing key and cannot be moved to Trash"),
+            "{trashed_root}"
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+
+        // A sibling under .AppData/ElastOS that is not the signing-key folder
+        // stays a normal Library object: rename and move still succeed.
+        let notes_uri = format!("{root}/.AppData/ElastOS/notes/hello.txt");
+        let notes = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": notes_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"hello notes"),
+            }),
+        );
+        assert_eq!(notes["status"], "ok", "{notes}");
+        let renamed_notes = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "rename",
+                "principal_id": principal,
+                "uri": notes_uri,
+                "name": "hello-renamed.txt",
+            }),
+        );
+        assert_eq!(renamed_notes["status"], "ok", "{renamed_notes}");
+        let moved_notes = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "move",
+                "principal_id": principal,
+                "uri": format!("{root}/.AppData/ElastOS/notes/hello-renamed.txt"),
+                "target_parent_uri": format!("{root}/Documents"),
+            }),
+        );
+        assert_eq!(moved_notes["status"], "ok", "{moved_notes}");
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_rename_and_move_still_allow_human_appdata_files() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::r4_fixture::store(dir.path(), crate::auth::PrincipalKind::Human);
+        let principal = crate::auth::r4_fixture::ID;
+        let root = crate::auth::r4_fixture::HUMAN_ROOT;
+        let note_uri = format!("{root}/.AppData/ElastOS/notes/human note:1.txt");
+        let wrote = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": note_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"human note"),
+            }),
+        );
+        assert_eq!(wrote["status"], "ok", "{wrote}");
+        let renamed = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "rename",
+                "principal_id": principal,
+                "uri": note_uri,
+                "name": "human-renamed.txt",
+            }),
+        );
+        assert_eq!(renamed["status"], "ok", "{renamed}");
+        let moved = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "move",
+                "principal_id": principal,
+                "uri": format!("{root}/.AppData/ElastOS/notes/human-renamed.txt"),
+                "target_parent_uri": format!("{root}/Documents"),
+            }),
+        );
+        assert_eq!(moved["status"], "ok", "{moved}");
+        let notes_again = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": format!("{root}/.AppData/ElastOS/notes/keep.txt"),
+                "data": base64::engine::general_purpose::STANDARD.encode(b"keep"),
+            }),
+        );
+        assert_eq!(notes_again["status"], "ok", "{notes_again}");
+        let copied = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "copy",
+                "principal_id": principal,
+                "uri": format!("{root}/Documents/human-renamed.txt"),
+                "target_parent_uri": format!("{root}/.AppData/ElastOS/notes"),
+            }),
+        );
+        assert_eq!(copied["status"], "ok", "{copied}");
     }
 }
 

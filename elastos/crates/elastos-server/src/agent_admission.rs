@@ -113,10 +113,10 @@ impl AdmissionContext {
 
     /// The exact manifest and entrypoint bytes admission walked. The loader
     /// compiles these and reads neither back from the folder. `actor_did` is
-    /// set only by `admit_launch` after `sign_agent_envelope` verifies the
-    /// sealed key and domain-signs; later units bind it onto grants. Reading
-    /// it here keeps the field live in non-test builds without panicking on
-    /// the launch path.
+    /// set only by `admit_launch` after `verify_agent_signing_key` opens the
+    /// sealed key and matches the recorded DID; later units bind it onto
+    /// grants. Reading it here keeps the field live in non-test builds
+    /// without panicking on the launch path.
     pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
         let _ = self.actor_did();
         (self.manifest, self.entrypoint, self.manifest_bytes)
@@ -306,6 +306,8 @@ pub(crate) fn admit_launch(
     let actor_did = crate::agents::agent_did_for_principal(data_dir, agent_id)?
         .filter(|did| stored.agent_did.as_deref() == Some(did.as_str()))
         .ok_or_else(|| anyhow::Error::from(Refused(NO_SIGNING_KEY.to_string())))?;
+    // One verified admission path. Signing is a separate helper and is
+    // tested on its own, so deleting this verifier fails admission.
     #[cfg(unix)]
     {
         let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
@@ -318,15 +320,10 @@ pub(crate) fn admit_launch(
             return Err(Refused(NO_SIGNING_KEY.to_string()).into());
         }
     }
-    // Also prove the sealed key can domain-sign before the guest starts.
-    // Guests never see this signature.
-    let _signature = crate::agent_signing_key::sign_agent_envelope(
-        data_dir,
-        launcher,
-        agent_id,
-        "elastos.agent.signing-key.admit/v1",
-        actor_did.as_bytes(),
-    )?;
+    #[cfg(not(unix))]
+    {
+        crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &[0u8; 32])?;
+    }
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),

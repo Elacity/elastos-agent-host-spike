@@ -2151,6 +2151,10 @@ fn sign_agent_envelope_refuses_without_the_feature() {
 fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
+    // Parent `Home::new()` leaves the temp root to the process umask. Profile
+    // authority writes need an owner-only directory, so this portable test
+    // sets that mode itself.
+    set_mode(home.path(), 0o700);
     let (_, device_did) = elastos_identity::load_or_create_did(home.path()).unwrap();
     let profile_did = crate::collaboration_profile_authority::test_plant_profile_authority(
         home.path(),
@@ -2316,6 +2320,45 @@ fn ordinary_principal_root_reader_cannot_open_an_agent_signing_key() {
         ),
     }
     set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    sign_unit(&home, &created.agent_id).unwrap();
+}
+
+/// Recovery restores the sealed bytes with the rest of the agent root. The
+/// custody opener still opens them with the agent data key; the ordinary
+/// principal-root reader still cannot.
+#[cfg(all(unix, feature = "prototype-agents"))]
+#[test]
+fn restored_signing_key_ciphertext_opens_with_the_custody_opener() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-restore-key");
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    let stored = stored_created(&home, &created.agent_id);
+    let key_path = signing_key_file(&home, &created.agent_id);
+    let sealed = std::fs::read(&key_path).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    std::fs::write(&key_path, &sealed).unwrap();
+    set_mode(&key_path, 0o600);
+    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+    let verified =
+        crate::agent_signing_key::verify_agent_signing_key(home.path(), &stored, &data_key)
+            .unwrap();
+    assert_eq!(verified, created.agent_did.clone().unwrap());
+    let root = crate::auth::principal_kind_localhost_root(&created.agent_id, PrincipalKind::Agent);
+    let key_uri = crate::agent_signing_key::agent_signing_key_uri(&root);
+    match crate::auth::read_principal_root_object(
+        home.path(),
+        &created.agent_id,
+        &root,
+        &key_uri,
+        &key_path,
+    ) {
+        Ok(_) => panic!("ordinary reader opened the restored agent signing key"),
+        Err(err) => assert!(
+            !err.to_string().contains("signing_seed_hex"),
+            "refusal leaked signing key material"
+        ),
+    }
     sign_unit(&home, &created.agent_id).unwrap();
 }
 

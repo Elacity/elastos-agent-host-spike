@@ -38,6 +38,8 @@ const MISSING_BUNDLE: &str = "agent signing key bundle is missing or unreadable"
 /// Domain that separates this file from every ordinary principal-root object.
 /// The custody key and its AAD are both derived from the agent data key under
 /// this domain, so `read_principal_root_object` cannot open the file.
+/// Recovery restores the ciphertext with the rest of the agent root. Opening
+/// it still needs that agent data key, through this custody opener.
 #[cfg(unix)]
 const SIGNING_KEY_CUSTODY_DOMAIN: &str = "elastos.agent.signing-key.custody/v1";
 #[cfg(unix)]
@@ -442,11 +444,11 @@ pub(crate) fn verify_agent_signing_key(
 
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
-/// `admit_launch` is the production caller: every admitted launch proves the
-/// sealed key can domain-sign before the guest starts. `stored_agent` refuses
-/// a Home with agents off, an inactive agent, a retired agent, and an owner
-/// who is not an admin, before the key is opened. Guests never receive the
-/// key.
+/// Admission verifies the sealed bundle through `verify_agent_signing_key`.
+/// The agent launch route then calls this signer to prove the verified key
+/// can domain-sign. `stored_agent` refuses a Home with agents off, an
+/// inactive agent, a retired agent, and an owner who is not an admin, before
+/// the key is opened. Guests never receive the key.
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,
     owner_id: &str,

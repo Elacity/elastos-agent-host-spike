@@ -721,7 +721,7 @@ fn viewer_storage_target_for_context(
     if crate::provider_resource::in_agent_signing_custody(&root_uri)
         || crate::provider_resource::in_agent_signing_custody(&object_uri)
     {
-        anyhow::bail!("viewer storage does not support .AppData/ElastOS/Agent/");
+        anyhow::bail!("Viewer storage cannot open an agent's signing key");
     }
     let principal_id = context.principal_id().to_string();
     Ok(ViewerStorageTarget {
@@ -1175,6 +1175,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
     } else if text.contains("does not support")
         || text.contains("not viewable")
         || text.contains("metadata only")
+        || text.contains("cannot open an agent's signing key")
     {
         StatusCode::FORBIDDEN
     } else if text.contains("invalid")
@@ -1451,7 +1452,7 @@ mod r4_root_tests {
             .expect("viewer storage must refuse agent signing custody");
             assert_eq!(
                 err.to_string(),
-                "viewer storage does not support .AppData/ElastOS/Agent/",
+                "Viewer storage cannot open an agent's signing key",
                 "{storage} / {file_name}"
             );
             assert_eq!(viewer_error_response(err).status(), StatusCode::FORBIDDEN);

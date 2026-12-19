@@ -668,7 +668,7 @@ mod tests {
                     let text = String::from_utf8_lossy(&body);
                     assert!(
                         text.starts_with("operation_not_allowed:")
-                            && text.contains(".AppData/ElastOS/Agent/"),
+                            && text.contains("Runtime protects this agent's signing key"),
                         "{kind:?} {op} {path}: {text}"
                     );
                 }
@@ -702,8 +702,7 @@ mod tests {
                     .await
                     .unwrap();
                 let text = String::from_utf8_lossy(&body);
-                let expected =
-                    "delete cannot remove a UsersAI path that holds .AppData/ElastOS/Agent/";
+                let expected = "This folder holds an agent's signing key and cannot be deleted";
                 assert!(
                     text.starts_with("operation_not_allowed:") && text.contains(expected),
                     "{kind:?} delete {ancestor}: {text}"

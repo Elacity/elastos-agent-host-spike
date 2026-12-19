@@ -7961,6 +7961,10 @@ pub(crate) mod tests {
                         response["code"], "operation_not_allowed",
                         "{operation} {path} {response}"
                     );
+                    assert_eq!(
+                        response["message"], "Runtime protects this agent's signing key",
+                        "{operation} {path} {response}"
+                    );
                     assert!(
                         !response.to_string().contains("signing_seed"),
                         "{operation} {path} {response}"
@@ -7978,6 +7982,10 @@ pub(crate) mod tests {
                     .unwrap_or_else(|| panic!("dispatch did not refuse {operation} {path}"));
                 assert_eq!(
                     refusal["code"], "operation_not_allowed",
+                    "{operation} {path} {refusal}"
+                );
+                assert_eq!(
+                    refusal["message"], "Runtime protects this agent's signing key",
                     "{operation} {path} {refusal}"
                 );
                 let capability =
@@ -8041,6 +8049,11 @@ pub(crate) mod tests {
             let refusal = agents_area_dispatch_refusal(&dispatch)
                 .unwrap_or_else(|| panic!("dispatch did not refuse delete {path}"));
             assert_eq!(refusal["code"], "operation_not_allowed", "delete {path}");
+            assert_eq!(
+                refusal["message"],
+                "This folder holds an agent's signing key and cannot be deleted",
+                "delete {path} {refusal}"
+            );
             let capability = agents_area_capability_refusal(path, "delete")
                 .unwrap_or_else(|| panic!("capability request did not refuse delete {path}"));
             assert_eq!(capability["code"], "operation_not_allowed", "{capability}");

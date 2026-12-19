@@ -798,13 +798,51 @@ fn admit_agent_launch(
         StatusCode::BAD_REQUEST,
         "an agent launch needs this Home's data directory".to_string(),
     ))?;
+    #[cfg(test)]
+    LAST_ADMIT_LAUNCH_SIGNATURE.with(|slot| slot.borrow_mut().clear());
     let sign_in_store = super::gateway::home_launch_auth_data_dir(data_dir);
-    crate::agent_admission::admit_launch(data_dir, &sign_in_store, launcher, Some(agent_id), walked)
-        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
-        .ok_or((
-            StatusCode::BAD_REQUEST,
-            "an agent launch needs a stored agent".to_string(),
-        ))
+    let admission = crate::agent_admission::admit_launch(
+        data_dir,
+        &sign_in_store,
+        launcher,
+        Some(agent_id),
+        walked,
+    )
+    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
+    .ok_or((
+        StatusCode::BAD_REQUEST,
+        "an agent launch needs a stored agent".to_string(),
+    ))?;
+    // Admission verified the sealed key. The launch route then proves that
+    // key can domain-sign. Guests never see this signature.
+    // Test `admit_agent_launch_domain_signs_the_verified_key` fails if this
+    // call is removed.
+    if let Some(launcher) = launcher {
+        let signature = crate::agent_signing_key::sign_agent_envelope(
+            data_dir,
+            launcher,
+            agent_id,
+            "elastos.agent.signing-key.admit/v1",
+            admission.actor_did().as_bytes(),
+        )
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+        #[cfg(test)]
+        LAST_ADMIT_LAUNCH_SIGNATURE.with(|slot| *slot.borrow_mut() = signature);
+        #[cfg(not(test))]
+        let _ = signature;
+    }
+    Ok(admission)
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_ADMIT_LAUNCH_SIGNATURE: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn last_admit_launch_signature() -> Vec<u8> {
+    LAST_ADMIT_LAUNCH_SIGNATURE.with(|slot| slot.borrow().clone())
 }
 
 fn reject_raw_launch_principal_id(principal_id: Option<&str>) -> Result<(), (StatusCode, String)> {
@@ -3712,12 +3750,12 @@ pub(crate) mod tests {
 
     /// A5 row 2, on disk. The same launch as row 1, then the Home's whole
     /// `UsersAI` area is walked: each of two stored agents' format-2 journal
-    /// entry and `memory/notes.md` sits under the writing agent's own root,
-    /// and the area holds nothing else. No copy sits under the other agent's
-    /// root, and no stray file sits at the area root. Each file is the sealed
-    /// object its own agent wrote: its envelope names that agent, that root
-    /// and that URI, so the bytes under one root cannot be the other agent's
-    /// object.
+    /// entry, `memory/notes.md`, and sealed `signing-key.json` sits under the
+    /// writing agent's own root, and the area holds nothing else. No copy
+    /// sits under the other agent's root, and no stray file sits at the area
+    /// root. Each file is the sealed object its own agent wrote: its envelope
+    /// names that agent, that root and that URI, so the bytes under one root
+    /// cannot be the other agent's object.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_agents_journal_and_memory_sit_only_under_its_own_root_on_disk() {
@@ -3744,6 +3782,7 @@ pub(crate) mod tests {
         let suffixes = [
             "/.AppData/Agents/agent-host/tasks/t1/journal",
             "/memory/notes.md",
+            "/.AppData/ElastOS/Agent/signing-key.json",
         ];
         let mut expected: Vec<(String, String, String, String)> = Vec::new();
         for agent in &agents {
@@ -3771,6 +3810,12 @@ pub(crate) mod tests {
                 .unwrap_or_else(|err| panic!("{name} is not on disk under its own root: {err}"));
             let envelope: serde_json::Value = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|err| panic!("{name} is not a sealed object: {err}"));
+            assert!(
+                !bytes
+                    .windows(b"signing_seed_hex".len())
+                    .any(|window| window == b"signing_seed_hex"),
+                "{name} holds a plaintext signing seed"
+            );
             for (field, want) in [
                 ("principal_id", agent.as_str()),
                 ("localhost_root", root.as_str()),
@@ -3792,7 +3837,7 @@ pub(crate) mod tests {
         wanted.sort();
         assert_eq!(
             names, wanted,
-            "the UsersAI area holds each agent's own journal and notes, and nothing else"
+            "the UsersAI area holds each agent's own journal, notes, and signing key, and nothing else"
         );
     }
 
@@ -8705,6 +8750,71 @@ pub(crate) mod tests {
         assert_eq!(error.1, "an agent launch needs this Home's data directory");
     }
 
+    /// After admission verifies the sealed key, the launch route domain-signs
+    /// with it. Deleting that signer call leaves the recorded signature empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn admit_agent_launch_domain_signs_the_verified_key() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&["a"]).await;
+        let agent = home.agents.first().expect("one agent").clone();
+        let context = gateway::local_home_launch_token_context(&home.data_dir).unwrap();
+        let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+        let admission = admit_agent_launch(
+            Some(home.data_dir.as_path()),
+            walked,
+            Some(context.principal_id()),
+            &agent,
+        )
+        .expect("the stored agent is admitted");
+        let signature = super::last_admit_launch_signature();
+        assert!(
+            !signature.is_empty(),
+            "the launch route must domain-sign the verified key"
+        );
+        let policy = crate::signature_envelope::SignaturePolicy {
+            required: &["ed25519"],
+            optional: &[],
+        };
+        let (payload, signer_did) = crate::signature_envelope::verify_envelope(
+            &signature,
+            "elastos.agent.signing-key.admit/v1",
+            &policy,
+        )
+        .expect("the launch signature verifies");
+        assert_eq!(payload, admission.actor_did().as_bytes());
+        assert_eq!(signer_did, admission.actor_did());
+
+        let root =
+            crate::auth::principal_kind_localhost_root(&agent, crate::auth::PrincipalKind::Agent);
+        let key_path = elastos_common::localhost::rooted_localhost_fs_path(
+            &home.data_dir,
+            &crate::agent_signing_key::agent_signing_key_uri(&root),
+        )
+        .unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+        let error = admit_agent_launch(
+            Some(home.data_dir.as_path()),
+            walked,
+            Some(context.principal_id()),
+            &agent,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(
+            error.1.contains("signing key"),
+            "missing key must refuse launch: {}",
+            error.1
+        );
+        assert!(
+            super::last_admit_launch_signature().is_empty(),
+            "a refused launch must not keep a signature"
+        );
+    }
+
     /// Row 8: the record of a real bridge call from an admitted agent is the
     /// agent as actor (`principal_id`) and the person it acts for (the owner),
     /// named in the existing `reason` field as `owner=<id>`.
@@ -10118,6 +10228,11 @@ pub(crate) mod tests {
             agent,
         )
         .expect("the stored agent is admitted");
+        let signature = super::last_admit_launch_signature();
+        assert!(
+            !signature.is_empty(),
+            "the launch route must domain-sign the verified key"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let now = std::time::SystemTime::now()

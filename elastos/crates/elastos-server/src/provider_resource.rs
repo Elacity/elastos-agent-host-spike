@@ -644,13 +644,13 @@ pub(crate) fn agent_signing_custody_refusal(
     if in_agent_signing_custody(rooted) {
         return Some((
             "operation_not_allowed",
-            "guests cannot use localhost paths under .AppData/ElastOS/Agent/",
+            "Runtime protects this agent's signing key",
         ));
     }
     if operation.eq_ignore_ascii_case("delete") && is_agent_signing_custody_ancestor(rooted) {
         return Some((
             "operation_not_allowed",
-            "delete cannot remove a UsersAI path that holds .AppData/ElastOS/Agent/",
+            "This folder holds an agent's signing key and cannot be deleted",
         ));
     }
     None
