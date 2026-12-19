@@ -203,7 +203,9 @@ pub fn verify_signed_audit_record(
         require(r.verdict == "PASS", "Review did not pass")?;
         require(!r.model.trim().is_empty(), "Missing review model")?;
         require(r.authored_exclusion_confirmed, "Unconfirmed independence")?;
-        let valid = r.report_path.starts_with(REPORTS) && reports.insert(&r.report_path);
+        // Compare names independently of volume case sensitivity. Read the signed spelling.
+        let valid =
+            r.report_path.starts_with(REPORTS) && reports.insert(r.report_path.to_lowercase());
         require(valid, "Invalid report path")?;
         let report = digest(root, &r.report_path)?;
         require(report == r.report_sha256, "Report digest mismatch")?;
@@ -343,6 +345,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn report_path_case() {
+        let (dir, mut v) = setup();
+        let root = dir.path();
+        let path = format!("{REPORTS}GrökReviews 📋.md");
+        fs::write(root.join(&path), "deepseek").unwrap();
+        v["reviewers"][3]["report_path"] = json!(path);
+        assert_eq!(check(root, &v).unwrap().reviewers[3].report_path, path);
+
+        // Match both the bytes and the digest, even on case-sensitive volumes.
+        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
+        for (original, name) in [
+            ("grok.md", "Grok.md"),
+            ("grok.md", "GROK.MD"),
+            ("grok.md", "gRoK.Md"),
+            ("grök.md", "grÖk.md"),
+        ] {
+            let report = format!("{REPORTS}{original}");
+            let alias = format!("{REPORTS}{name}");
+            fs::write(root.join(&report), "grok").unwrap();
+            fs::write(root.join(&alias), "grok").unwrap();
+            v["reviewers"][2]["report_path"] = json!(report);
+            v["reviewers"][3]["report_path"] = json!(alias);
+            assert_eq!(
+                check(root, &v).unwrap_err().0,
+                "Invalid report path",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn live_bytes() {
         let (dir, v) = setup();
         let root = dir.path();
@@ -350,10 +383,12 @@ pub(crate) mod tests {
         let file = root.join("source 📄.rs");
         fs::write(&file, b"sourcE").unwrap();
         assert_eq!(error(), "Source digest mismatch");
-        let big = File::create(&file).unwrap();
-        big.set_len(FILE_LIMIT + 1).unwrap();
+        // Windows evidence reads require the writer to be closed.
+        File::create(&file)
+            .unwrap()
+            .set_len(FILE_LIMIT + 1)
+            .unwrap();
         assert_eq!(error(), "Evidence exceeds 4 MiB");
-        drop(big);
         fs::remove_file(&file).unwrap();
         assert_eq!(error(), "Cannot read audit evidence");
         fs::create_dir(&file).unwrap();
@@ -365,9 +400,13 @@ pub(crate) mod tests {
     #[test]
     fn paths() {
         let (dir, mut v) = setup();
+        let mut report = v.clone();
         for path in [
             "", "/a", "a//b", "./a", "a/../b", "a\\b", "C:/a", "x?", "a#", "[::1]",
         ] {
+            report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}{path}"));
+            let err = check(dir.path(), &report).unwrap_err();
+            assert_eq!(err.0, "Invalid evidence path", "{path}");
             v["surfaces"][0]["files"][0]["path"] = json!(path);
             let err = check(dir.path(), &v).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
@@ -377,6 +416,11 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).unwrap();
             v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
             let err = check(dir.path(), &v).unwrap_err();
+            assert_eq!(err.0, "Cannot read audit evidence");
+            std::os::unix::fs::symlink("grok.md", dir.path().join(REPORTS).join("link.md"))
+                .unwrap();
+            report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}link.md"));
+            let err = check(dir.path(), &report).unwrap_err();
             assert_eq!(err.0, "Cannot read audit evidence");
         }
     }

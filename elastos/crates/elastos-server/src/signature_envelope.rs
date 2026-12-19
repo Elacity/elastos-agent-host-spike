@@ -293,6 +293,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn audit_requires_closed_headings() {
     use crate::audit_record::tests::{check, setup};
