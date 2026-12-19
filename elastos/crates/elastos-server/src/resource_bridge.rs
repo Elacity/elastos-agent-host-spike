@@ -3026,8 +3026,14 @@ async fn authorize_and_dispatch_resource_invoke(
             resource_error_response("capability_denied", "Capability validation failed"),
         );
     }
-    dispatch.use_spent = dispatch.operation == "read";
-    let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
+    // Stamp every spent capability invoke, including write/execute/object, so
+    // the Bus v2 host closes one-use grants after the bridge spends them.
+    dispatch.use_spent = true;
+    // `use_grant` is the read-only present after spend. Non-read ops still run
+    // Agents refusal and the admitted effect even when the body carries it.
+    let response = if dispatch.operation == "read"
+        && dispatch.request["use_grant"].as_bool() == Some(true)
+    {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
         finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
     } else {
@@ -8144,6 +8150,145 @@ pub(crate) mod tests {
             .expect("spent check");
         assert_eq!(denied["response"]["code"], "capability_denied", "{denied}");
         assert_eq!(capability_use_successes(&ctx, &token.id().to_string()), 1);
+    }
+
+    /// A spent write grant stamps `use_spent` the same way a spent read does,
+    /// so the Bus v2 host can close the grant for every spent invoke.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_component_invoke_marks_use_spent() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-spent-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let object_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-spent.json",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![object_uri.clone()]);
+        let write_token = bridge_token(&ctx, &object_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 31,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-spent.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"spent-write".to_vec(),
+                    "append": false
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(
+            written["response"]["use_spent"], true,
+            "a granted write must stamp use_spent after spend: {written}"
+        );
+    }
+
+    /// `use_grant` is the read-only present after spend. A write or delete that
+    /// carries it must still hit the Agents refusal and the admitted effect,
+    /// not settle as a silent ok.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_use_grant_still_runs_agents_refusal_and_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-grant-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let chat_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-grant-write.json",
+            protection.localhost_root
+        );
+        let agent_uri = format!(
+            "{}/.AppData/Agents/demo-agent/tasks/task-1/journal",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![
+            format!("{}/.AppData/LocalHost/Chat/*", protection.localhost_root),
+            format!("{}/.AppData/Agents/*", protection.localhost_root),
+        ]);
+
+        let write_token = bridge_token(&ctx, &chat_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 41,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-grant-write.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"use-grant-must-write".to_vec(),
+                    "append": false,
+                    "use_grant": true
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(written["response"]["use_spent"], true, "{written}");
+        let read_token = bridge_token(&ctx, &chat_uri, Action::Read);
+        let read_line = serde_json::json!({
+            "id": 42,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-grant-write.json",
+                "operation": "read",
+                "token": read_token,
+                "body": {}
+            }
+        })
+        .to_string();
+        let read = handle_request(&read_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        let content: Vec<u8> =
+            serde_json::from_value(read["response"]["result"]["data"]["content"].clone())
+                .expect("written bytes");
+        assert_eq!(
+            content, b"use-grant-must-write",
+            "write+use_grant must still run dispatch_admitted_effect: {read}"
+        );
+
+        let delete_token = bridge_token(&ctx, &agent_uri, Action::Delete);
+        let delete_line = serde_json::json!({
+            "id": 43,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/Agents/demo-agent/tasks/task-1/journal",
+                "operation": "delete",
+                "token": delete_token,
+                "body": { "use_grant": true }
+            }
+        })
+        .to_string();
+        let deleted = handle_request(&delete_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(
+            deleted["response"]["code"], "operation_not_allowed",
+            "delete+use_grant under Agents must still run agents_area_dispatch_refusal: {deleted}"
+        );
     }
 
     /// A plan grant whose dispatch was dropped is refused for the present

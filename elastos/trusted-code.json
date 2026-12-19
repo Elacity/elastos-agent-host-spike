@@ -7,6 +7,7 @@
     "elastos/crates/elastos-server/src/library.rs",
     "elastos/crates/elastos-server/src/api/gateway_home_runtime.rs",
     "elastos/crates/elastos-server/src/runtime.rs",
+    "elastos/crates/elastos-server/src/access_gate.rs",
     "elastos/crates/elastos-server/src/supervisor.rs",
     "elastos/crates/elastos-server/src/run_cmd.rs",
     "elastos/crates/elastos-server/src/serve_cmd.rs",
