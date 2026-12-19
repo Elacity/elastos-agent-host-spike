@@ -320,7 +320,7 @@ The I/O bridge and the host-process carrier service stop a line once it
 passes 1 MiB, without buffering the rest of the stream. An incomplete
 carrier reply times out after 15 seconds, and Runtime then kills and reaps
 that child. An incomplete I/O-bridge frame times out after 15 seconds on
-both the sync and async readers.
+both the sync and async readers, and the sync reader stops at that deadline.
 
 ### Carrier and operator peer reads
 

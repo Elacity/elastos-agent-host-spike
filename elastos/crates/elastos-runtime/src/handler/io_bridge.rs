@@ -12,7 +12,7 @@
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::capsule::CapsuleId;
 
@@ -35,6 +35,66 @@ enum BoundedLine {
     Io,
 }
 
+/// Readers that can wait with a deadline expose a Unix fd; others never block.
+pub trait FrameSource: Send {
+    fn raw_fd(&self) -> Option<i32> {
+        None
+    }
+    fn buffered_len(&self) -> usize {
+        0
+    }
+}
+
+impl<T: AsRef<[u8]> + Send> FrameSource for std::io::Cursor<T> {}
+
+impl<R: std::io::Read + FrameSource> FrameSource for std::io::BufReader<R> {
+    fn raw_fd(&self) -> Option<i32> {
+        self.get_ref().raw_fd()
+    }
+    fn buffered_len(&self) -> usize {
+        self.buffer().len()
+    }
+}
+
+#[cfg(unix)]
+impl FrameSource for std::io::PipeReader {
+    fn raw_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        Some(self.as_raw_fd())
+    }
+}
+
+#[cfg(not(unix))]
+impl FrameSource for std::io::PipeReader {}
+
+#[cfg(unix)]
+fn wait_readable(fd: i32, deadline: Instant) -> Result<(), BoundedLine> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(BoundedLine::Timeout);
+        }
+        let timeout_ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(BoundedLine::Io);
+        }
+        if ready == 0 {
+            return Err(BoundedLine::Timeout);
+        }
+        return Ok(());
+    }
+}
+
 fn error_json(code: &str, message: impl Into<String>) -> String {
     serde_json::to_string(&ResponseEnvelope {
         id: 0,
@@ -55,7 +115,43 @@ enum LineStep {
     Done(usize, BoundedLine),
 }
 
-fn step_bounded_line(buf: &mut Vec<u8>, available: &[u8]) -> LineStep {
+fn reserve_line_buf(buf: &mut Vec<u8>, need: usize) {
+    if need > buf.capacity() {
+        let cap = need.next_power_of_two().min(MAX_LINE_BYTES);
+        buf.reserve_exact(cap.saturating_sub(buf.len()));
+    }
+}
+
+fn finish_line(buf: &mut Vec<u8>, consume: usize) -> LineStep {
+    let frame = match String::from_utf8(std::mem::take(buf)) {
+        Ok(line) => BoundedLine::Line(line),
+        Err(_) => BoundedLine::InvalidUtf8,
+    };
+    LineStep::Done(consume, frame)
+}
+
+fn step_bounded_line(buf: &mut Vec<u8>, pending_cr: &mut bool, available: &[u8]) -> LineStep {
+    if *pending_cr {
+        if available.is_empty() {
+            if buf.len() >= MAX_LINE_BYTES {
+                return LineStep::Done(0, BoundedLine::TooLarge);
+            }
+            reserve_line_buf(buf, buf.len() + 1);
+            buf.push(b'\r');
+            *pending_cr = false;
+            return LineStep::Done(0, BoundedLine::Incomplete);
+        }
+        if available[0] == b'\n' {
+            *pending_cr = false;
+            return finish_line(buf, 1);
+        }
+        if buf.len() >= MAX_LINE_BYTES {
+            return LineStep::Done(0, BoundedLine::TooLarge);
+        }
+        reserve_line_buf(buf, buf.len() + 1);
+        buf.push(b'\r');
+        *pending_cr = false;
+    }
     if available.is_empty() {
         let frame = if buf.is_empty() {
             BoundedLine::Eof
@@ -65,58 +161,62 @@ fn step_bounded_line(buf: &mut Vec<u8>, available: &[u8]) -> LineStep {
         return LineStep::Done(0, frame);
     }
     let newline = available.iter().position(|&b| b == b'\n');
-    let mut payload_end = newline.unwrap_or(available.len());
-    let consume = payload_end + usize::from(newline.is_some());
-    let mut strip_buf_cr = false;
-    if newline.is_some() {
+    if let Some(nl) = newline {
+        let mut payload_end = nl;
         if payload_end > 0 && available[payload_end - 1] == b'\r' {
             payload_end -= 1;
-        } else if payload_end == 0 && buf.last() == Some(&b'\r') {
-            strip_buf_cr = true;
         }
-    }
-    let buf_payload = buf.len().saturating_sub(usize::from(strip_buf_cr));
-    let pending = buf_payload.saturating_add(payload_end);
-    if pending > MAX_LINE_BYTES {
-        let last_is_cr = if payload_end > 0 {
-            available[payload_end - 1] == b'\r'
-        } else {
-            buf.last() == Some(&b'\r')
-        };
-        let waiting_for_lf = newline.is_none() && pending == MAX_LINE_BYTES + 1 && last_is_cr;
-        if !waiting_for_lf {
+        let pending = buf.len().saturating_add(payload_end);
+        if pending > MAX_LINE_BYTES {
             return LineStep::Done(0, BoundedLine::TooLarge);
         }
+        reserve_line_buf(buf, pending);
+        buf.extend_from_slice(&available[..payload_end]);
+        return finish_line(buf, nl + 1);
     }
-    let need = buf_payload + payload_end;
-    if need > buf.capacity() {
-        let cap = need.next_power_of_two().min(MAX_LINE_BYTES + 1);
-        buf.reserve_exact(cap.saturating_sub(buf.len()));
+    let mut payload = available;
+    let hold_cr = payload.last() == Some(&b'\r');
+    if hold_cr {
+        payload = &payload[..payload.len() - 1];
     }
-    if strip_buf_cr {
-        buf.pop();
+    let pending = buf.len().saturating_add(payload.len());
+    if pending > MAX_LINE_BYTES {
+        return LineStep::Done(0, BoundedLine::TooLarge);
     }
-    buf.extend_from_slice(&available[..payload_end]);
-    if newline.is_some() {
-        let frame = match String::from_utf8(std::mem::take(buf)) {
-            Ok(line) => BoundedLine::Line(line),
-            Err(_) => BoundedLine::InvalidUtf8,
-        };
-        LineStep::Done(consume, frame)
-    } else {
-        LineStep::More(consume)
+    if pending > buf.len() {
+        reserve_line_buf(buf, pending);
+        buf.extend_from_slice(payload);
     }
+    if hold_cr {
+        *pending_cr = true;
+    }
+    LineStep::More(available.len())
 }
 
-fn read_bounded_line(reader: &mut impl BufRead) -> BoundedLine {
+fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant) -> BoundedLine {
     let mut buf = Vec::new();
+    let mut pending_cr = false;
     loop {
+        if Instant::now() >= deadline {
+            return BoundedLine::Timeout;
+        }
+        #[cfg(unix)]
+        if reader.buffered_len() == 0 {
+            if let Some(fd) = reader.raw_fd() {
+                if let Err(frame) = wait_readable(fd, deadline) {
+                    return frame;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = reader.raw_fd();
         let available = match reader.fill_buf() {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return BoundedLine::Timeout,
             Err(_) => return BoundedLine::Io,
         };
-        let step = step_bounded_line(&mut buf, available);
+        let step = step_bounded_line(&mut buf, &mut pending_cr, available);
         match step {
             LineStep::More(consume) => reader.consume(consume),
             LineStep::Done(consume, frame) => {
@@ -134,13 +234,14 @@ async fn read_bounded_line_async(
 ) -> BoundedLine {
     use tokio::io::AsyncBufReadExt;
     let mut buf = Vec::new();
+    let mut pending_cr = false;
     loop {
         let available = match reader.fill_buf().await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return BoundedLine::Io,
         };
-        let step = step_bounded_line(&mut buf, available);
+        let step = step_bounded_line(&mut buf, &mut pending_cr, available);
         match step {
             LineStep::More(consume) => reader.consume(consume),
             LineStep::Done(consume, frame) => {
@@ -277,18 +378,28 @@ impl CapsuleIoBridge {
     /// This is useful for testing with in-memory buffers.
     pub async fn process_lines<R, W>(&self, reader: R, mut writer: W)
     where
-        R: BufRead + Send + 'static,
+        R: BufRead + FrameSource + 'static,
         W: Write,
     {
         let mut reader = Some(reader);
         loop {
-            // One FRAME_READ_TIMEOUT (15s) covers the whole sync frame, including a blocked fill_buf.
-            // BufRead cannot cancel fill_buf, so a timed-out blocking read is abandoned after the deadline.
+            // One FRAME_READ_TIMEOUT (15s) covers the whole sync frame. Unix pipes
+            // wait in poll(2) so the blocking read returns at the deadline.
+            let deadline = Instant::now() + FRAME_READ_TIMEOUT;
             let mut current = reader.take().expect("reader present");
             let read = tokio::task::spawn_blocking(move || {
-                let frame = read_bounded_line(&mut current);
+                let frame = read_bounded_line(&mut current, deadline);
                 (current, frame)
             });
+            #[cfg(unix)]
+            let frame = match read.await {
+                Ok((next, frame)) => {
+                    reader = Some(next);
+                    frame
+                }
+                Err(_) => break,
+            };
+            #[cfg(not(unix))]
             let frame = match tokio::time::timeout(FRAME_READ_TIMEOUT, read).await {
                 Ok(Ok((next, frame))) => {
                     reader = Some(next);
@@ -555,6 +666,7 @@ mod tests {
                 Ok(buf.len())
             }
         }
+        impl FrameSource for CountingBufReader {}
         impl tokio::io::AsyncRead for CountingBufReader {
             fn poll_read(
                 self: std::pin::Pin<&mut Self>,
@@ -597,20 +709,47 @@ mod tests {
     #[test]
     fn bounded_line_step_caps_capacity_on_unaligned_chunks() {
         let mut buf = Vec::new();
+        let mut pending_cr = false;
         let first = vec![b'a'; 600 * 1024];
         let second = vec![b'b'; 400 * 1024];
-        let step = step_bounded_line(&mut buf, &first);
+        let step = step_bounded_line(&mut buf, &mut pending_cr, &first);
         assert!(matches!(step, LineStep::More(614_400)));
         assert!(buf.capacity() <= MAX_LINE_BYTES);
-        let step = step_bounded_line(&mut buf, &second);
+        let step = step_bounded_line(&mut buf, &mut pending_cr, &second);
         assert!(matches!(step, LineStep::More(409_600)));
         assert!(buf.capacity() <= MAX_LINE_BYTES);
-        match step_bounded_line(&mut buf, b"\n") {
+        match step_bounded_line(&mut buf, &mut pending_cr, b"\n") {
             LineStep::Done(1, BoundedLine::Line(line)) => {
                 assert_eq!(line.len(), first.len() + second.len());
             }
             _ => panic!("expected completed line"),
         }
+    }
+
+    #[test]
+    fn bounded_line_step_caps_capacity_on_split_crlf() {
+        let mut buf = Vec::new();
+        let mut pending_cr = false;
+        let payload = vec![b'a'; MAX_LINE_BYTES];
+        let step = step_bounded_line(&mut buf, &mut pending_cr, &payload);
+        assert!(matches!(step, LineStep::More(_)));
+        assert!(buf.capacity() <= MAX_LINE_BYTES);
+        let step = step_bounded_line(&mut buf, &mut pending_cr, b"\r");
+        assert!(matches!(step, LineStep::More(1)));
+        assert!(pending_cr);
+        assert!(
+            buf.capacity() <= MAX_LINE_BYTES,
+            "split CRLF capacity {}",
+            buf.capacity()
+        );
+        match step_bounded_line(&mut buf, &mut pending_cr, b"\n") {
+            LineStep::Done(1, BoundedLine::Line(line)) => {
+                assert_eq!(line.len(), MAX_LINE_BYTES);
+            }
+            _ => panic!("expected exact CRLF line"),
+        }
+        assert!(buf.capacity() <= MAX_LINE_BYTES);
+        assert!(!pending_cr);
     }
 
     #[tokio::test]
@@ -634,6 +773,7 @@ mod tests {
                 Ok(take)
             }
         }
+        impl FrameSource for InterruptedOnce {}
         impl tokio::io::AsyncRead for InterruptedOnce {
             fn poll_read(
                 mut self: std::pin::Pin<&mut Self>,
@@ -839,6 +979,7 @@ mod tests {
                 }
             }
         }
+        impl FrameSource for OneByte {}
         let split = format!("{frame}\r\n");
         let mut split_out = Vec::new();
         bridge
@@ -870,6 +1011,77 @@ mod tests {
             .process_lines(BufReader::new(read), &mut output)
             .await;
         let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        watchdog.join().unwrap();
+        assert!(
+            elapsed >= FRAME_READ_TIMEOUT,
+            "sync read returned too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "sync read took {elapsed:?}"
+        );
+        let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+        match reply.response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frame_limit_sync_timeout_releases_reader() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct Tracked<R> {
+            inner: R,
+            dropped: Arc<AtomicBool>,
+        }
+        impl<R> Drop for Tracked<R> {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl<R: std::io::Read> std::io::Read for Tracked<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl<R: FrameSource> FrameSource for Tracked<R> {
+            fn raw_fd(&self) -> Option<i32> {
+                self.inner.raw_fd()
+            }
+        }
+
+        let (bridge, _) = create_test_bridge().await;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(b"{").unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracked = Tracked {
+            inner: read,
+            dropped: dropped.clone(),
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        // Watchdog only unblocks a missing timeout; the Drop assert runs first.
+        let watchdog = std::thread::spawn(move || {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(21));
+            drop(write);
+        });
+        let mut output = Vec::new();
+        let start = std::time::Instant::now();
+        bridge
+            .process_lines(BufReader::new(tracked), &mut output)
+            .await;
+        let elapsed = start.elapsed();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "sync reader still held after timeout"
+        );
         let _ = done_tx.send(());
         watchdog.join().unwrap();
         assert!(
