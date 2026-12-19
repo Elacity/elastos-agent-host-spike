@@ -142,6 +142,261 @@ fn adopt(get: &Value, document: Value) -> Value {
 }
 
 #[cfg(unix)]
+mod component {
+    use super::*;
+    use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
+    use elastos_common::{AskAction, AuthorityBound};
+    use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+
+    const URI: &str = "elastos://assistant/workspace-v2";
+
+    fn bridge(dir: &std::path::Path, principal: &str) -> BridgeContext {
+        let mut ctx = crate::resource_bridge::tests::plan_wait_bridge_for_test(
+            dir,
+            principal,
+            "assistant",
+            "assistant-session",
+        );
+        ctx.manifest_capabilities.push(AuthorityBound {
+            resource: URI.into(),
+            actions: Some(vec![AskAction::Read, AskAction::Write]),
+        });
+        ctx
+    }
+
+    async fn invoke(ctx: &BridgeContext, op: &str, body: Value) -> Value {
+        let action = if op == "get" {
+            Action::Read
+        } else {
+            Action::Write
+        };
+        call(ctx, URI, op, body, action).await
+    }
+
+    async fn call(ctx: &BridgeContext, uri: &str, op: &str, body: Value, action: Action) -> Value {
+        let token = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new(URI),
+            action,
+            TokenConstraints::default(),
+            None,
+        );
+        let line = json!({"id": 1, "request": {
+            "type": "resource_invoke", "uri": uri, "operation": op,
+            "token": token.to_base64().unwrap(), "body": body,
+        }});
+        handle_component_resource_request(&line.to_string(), ctx.clone())
+            .await
+            .unwrap()["response"]
+            .take()
+    }
+
+    #[tokio::test]
+    async fn component_bridge_assistant_workspace_v2_requires_exact_uri_principal_and_write_authority(
+    ) {
+        let fixture = Fixture::new();
+        let mut ctx = bridge(fixture.dir.path(), &fixture.principal);
+        for uri in [
+            "",
+            "elastos://ASSISTANT/workspace-v2",
+            "elastos://Assistant/workspace-v2",
+            "elastos://assistants/workspace-v2",
+            "elastos://[::1]/workspace-v2",
+            "elastos://assistant/workspace",
+            "elastos://assistant/workspaceV2",
+            "elastos://assistant/",
+            "elastos://assistant//workspace-v2",
+            "elastos://assistant/./workspace-v2",
+            "elastos://assistant/../workspace-v2",
+            "elastos://assistant/workspace-v2?",
+            "elastos://assistant/workspace-v2#",
+        ] {
+            let answer = call(&ctx, uri, "get", json!({}), Action::Read).await;
+            assert_eq!(answer["code"], "invalid_resource_invoke", "{uri}");
+        }
+        for op in ["delete", "GET", "Put", "puts", "getWorkspace", ""] {
+            assert_eq!(
+                invoke(&ctx, op, json!({})).await["code"],
+                "invalid_resource_invoke"
+            );
+        }
+        let denied = call(&ctx, URI, "put", json!({}), Action::Read).await;
+        assert_eq!(denied["code"], "capability_denied");
+        ctx.manifest_capabilities[0].actions = Some(vec![AskAction::Read]);
+        let denied = invoke(&ctx, "put", json!({})).await;
+        assert_eq!(denied["code"], "manifest_capability_denied");
+        ctx.data_dir = None;
+        assert_eq!(
+            invoke(&ctx, "get", json!({})).await["code"],
+            "principal_context_required"
+        );
+        ctx.data_dir = Some(fixture.dir.path().into());
+        ctx.principal_id = Some("unknown".into());
+        assert_eq!(
+            invoke(&ctx, "get", json!({})).await["code"],
+            "principal_context_required"
+        );
+        ctx.principal_id = None;
+        let denied = invoke(&ctx, "get", json!({"principal_id":fixture.principal})).await;
+        assert_eq!(denied["code"], "principal_context_required");
+        assert!(!fixture.location(NEW_OBJECT).1.exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_requires_the_local_bridge() {
+        let fixture = Fixture::new();
+        let ctx = bridge(fixture.dir.path(), &fixture.principal);
+        for op in ["get", "put"] {
+            // The session proxy stamps op before asking the generic mapper.
+            let raw = crate::provider_resource::build_capability_resource(
+                "assistant",
+                op,
+                &json!({"op":op}),
+            );
+            assert_eq!(raw.unwrap_err(), "Unsupported provider scheme: assistant");
+            let line = json!({"id":2,"request":{"type":"resource_invoke","uri":URI,
+                "operation":op,"token":"unused","body":{}}});
+            let reply = crate::resource_bridge::handle_remote_request_with_audit_dir(
+                &line.to_string(),
+                "http://127.0.0.1:1",
+                "unused",
+                "assistant",
+                &ctx.manifest_capabilities,
+                ctx.principal_id.as_deref(),
+                ctx.data_dir.as_deref(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["response"]["code"], "principal_context_required");
+        }
+        assert!(!fixture.location(NEW_OBJECT).1.exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_rejects_invalid_saves_and_uses_only_the_launch_principal() {
+        let fixture = Fixture::new();
+        let ctx = bridge(fixture.dir.path(), &fixture.principal);
+        let other = passkey_authority_with_name_role_credential(
+            fixture.dir.path(),
+            Some("other"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "other-key",
+        );
+        let other_ctx = bridge(fixture.dir.path(), &other.principal_id);
+        let read = invoke(&ctx, "get", json!({})).await;
+        let initial = &read["result"]["data"];
+        let mut spoof = adopt(initial, json!({}));
+        spoof["principal_id"] = json!(other.principal_id);
+        for invalid in [spoof, adopt(initial, json!([])), json!({})] {
+            let refusal = invoke(&ctx, "put", invalid).await;
+            assert_eq!(refusal["code"], "invalid_workspace");
+            assert_eq!(refusal["status"], 400);
+            assert!(!fixture.location(NEW_OBJECT).1.exists());
+        }
+        let doc = json!({"draft":"A: B 📎","nested":[{"..":{"workspaceV2":"?#"}}]});
+        let saved = invoke(&ctx, "put", adopt(initial, doc.clone())).await;
+        assert_eq!(saved["result"]["data"]["document"], doc);
+        let reply = invoke(&other_ctx, "get", json!({"principal_id":fixture.principal})).await;
+        assert_eq!(reply["result"]["data"]["revision"], 0);
+        assert_eq!(reply["result"]["data"]["document"], json!({}));
+        let updated =
+            json!({"schema":"elastos.assistant.workspace/v2","if_revision":1,"document":{"v":2}});
+        assert_eq!(
+            invoke(&ctx, "put", updated).await["result"]["data"]["revision"],
+            2
+        );
+        let reply = fixture
+            .app()
+            .oneshot(request(V2, &fixture.assistant, None))
+            .await
+            .unwrap();
+        assert_eq!(json_body(reply).await["document"], json!({"v":2}));
+        fixture.write(NEW_OBJECT, &json!({"broken":true}));
+        let broken = std::fs::read(fixture.location(NEW_OBJECT).1).unwrap();
+        for op in ["get", "put"] {
+            let refusal = invoke(&ctx, op, adopt(initial, json!({}))).await;
+            assert_eq!(refusal["status"], 503);
+            assert_eq!(refusal["code"], "workspace_unavailable");
+            assert_eq!(
+                std::fs::read(fixture.location(NEW_OBJECT).1).unwrap(),
+                broken
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn component_bridge_assistant_workspace_v2_preserves_revision_and_legacy_sources() {
+        let fixture = Fixture::new();
+        let sources = fixture.seed();
+        let ctx = bridge(fixture.dir.path(), &fixture.principal);
+        let originals = [
+            ".AppData/ElastOS/Assistant/workspace.json",
+            ".AppData/ElastOS/HomeAgent/workspace.json",
+            ".AppData/ElastOS/Home/browser-state.json",
+        ];
+        let snapshot = || originals.map(|name| std::fs::read(fixture.location(name).1).unwrap());
+        let before = snapshot();
+        let read = invoke(&ctx, "get", json!({})).await;
+        assert_eq!(read["type"], "resource_result", "{}", read["message"]);
+        let initial = &read["result"]["data"];
+        assert_eq!(initial["revision"], 0);
+        assert_bounded_eq!(initial["legacy"], sources);
+        let path = fixture.location(NEW_OBJECT).1;
+        let document = json!({"draft": "keep this draft"});
+        let mut changed = adopt(initial, document.clone());
+        changed["migration_revision"] = json!("stale");
+        let refused = invoke(&ctx, "put", changed).await;
+        assert_eq!(refused["code"], "assistant_workspace_migration_conflict");
+        assert_eq!(refused["status"], 409);
+        assert!(refused["audit"].is_string());
+        assert!(!path.exists());
+
+        let saved = invoke(&ctx, "put", adopt(initial, document.clone())).await;
+        assert_eq!(saved["result"]["data"]["revision"], 1);
+        let ciphertext = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&ciphertext).contains("keep this draft"));
+        let stale = invoke(&ctx, "put", adopt(initial, json!({"draft":"overwrite"}))).await;
+        assert_eq!(
+            stale["code"], "assistant_workspace_revision_conflict",
+            "{stale}"
+        );
+        assert_eq!(stale["status"], 409);
+        assert!(std::fs::read(path).unwrap() == ciphertext);
+        let latest = invoke(&ctx, "get", json!({})).await;
+        assert_eq!(latest["result"]["data"]["document"], document);
+        assert_bounded_eq!(fixture.read(NEW_OBJECT)["legacy"], sources);
+        assert!(snapshot() == before);
+        let state = crate::auth::load_auth_state(fixture.dir.path()).unwrap();
+        assert!(state
+            .audit
+            .iter()
+            .any(|row| row.event_type == "component.invoke.completed"
+                && row.challenge_id.as_deref() == stale["audit"].as_str()
+                && row.result == "conflict"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn component_bridge_assistant_workspace_v2_respects_protection_on_another_runtime() {
+        use super::super::r8d_passkey_rows::{passkey_person, KEPT_ELSEWHERE, PERSON};
+        let person = passkey_person("assistant");
+        let ctx = bridge(person.child.path(), PERSON);
+        let read = invoke(&ctx, "get", json!({})).await;
+        assert_eq!(read["result"]["data"]["revision"], 0);
+        let body = adopt(&read["result"]["data"], json!({}));
+        let refusal = invoke(&ctx, "put", body).await;
+        assert_eq!(refusal["code"], "protected_record_kept_elsewhere");
+        assert_eq!(refusal["status"], 403);
+        assert_eq!(refusal["message"], KEPT_ELSEWHERE);
+        // The child records the two invokes in its own audit log.
+        person.assert_child_holds_only(&[
+            "ElastOS/System/Auth/auth-state.json",
+            "ElastOS/System/Auth/auth-state.json.lock",
+            "ElastOS/System/Auth/audit-chain-required.json",
+        ]);
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn assistant_v2_read_is_side_effect_free_and_captures_all_three_sources_exactly() {
     let fixture = Fixture::new();
