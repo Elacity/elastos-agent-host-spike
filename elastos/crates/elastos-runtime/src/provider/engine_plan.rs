@@ -24,6 +24,8 @@ pub struct Netns {
     /// Tests only: the child takes the host's EPERM answer without asking
     /// the kernel. Production builds carry no such switch.
     pub deny_for_test: NetnsTestHook,
+    #[cfg(test)]
+    pub skip_unshare_for_test: bool,
 }
 
 #[cfg(test)]
@@ -32,13 +34,41 @@ pub type NetnsTestHook = bool;
 pub type NetnsTestHook = ();
 
 impl Netns {
+    /// Tests inject the host EPERM answer. Production carries no such switch.
     #[cfg(test)]
     pub fn denied_for_test(self) -> bool {
         self.deny_for_test
     }
+
+    /// Tests inject the host EPERM answer. Production carries no such switch.
     #[cfg(not(test))]
     pub fn denied_for_test(self) -> bool {
+        let () = self.deny_for_test;
         false
+    }
+
+    /// `Some(EPERM)` refuses before unshare. `Some(0)` skips unshare so the
+    /// parent can reject a shared namespace. `None` asks the kernel.
+    pub fn test_override(self) -> Option<i32> {
+        if self.denied_for_test() {
+            return Some(libc::EPERM);
+        }
+        self.skip_unshare_override()
+    }
+
+    #[cfg(test)]
+    fn skip_unshare_override(self) -> Option<i32> {
+        if self.skip_unshare_for_test {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(test))]
+    fn skip_unshare_override(self) -> Option<i32> {
+        let () = self.deny_for_test;
+        None
     }
 }
 
@@ -52,11 +82,16 @@ pub enum NetworkIsolation {
     Private,
 }
 
+/// The named refusal when the host forbids the engine's private namespace.
+pub const NETWORK_ISOLATION_UNAVAILABLE: &str = "engine network isolation unavailable on this host";
+
 /// Linux permission failures are classified after the namespace attempt.
+/// Each sentence keeps the private-namespace phrase and the id-map phrase, so
+/// one refusal satisfies both the namespace requirement and the host classification.
 #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
-pub const APPARMOR_USERNS_REFUSAL: &str = "engine start refused: this Linux blocks unprivileged user namespaces (Ubuntu 24.04 AppArmor restriction); see docs/MODEL_PROVIDER.md for the sysctl or Runtime AppArmor profile fix";
+pub const APPARMOR_USERNS_REFUSAL: &str = "engine start refused: this Linux blocks unprivileged user namespaces (Ubuntu 24.04 AppArmor restriction); engine network isolation unavailable on this host; namespace id maps are refused; see docs/MODEL_PROVIDER.md for the sysctl or Runtime AppArmor profile fix";
 #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
-pub const USERNS_REFUSAL: &str = "engine start refused: this Linux blocks unprivileged user namespaces; see docs/MODEL_PROVIDER.md for how to allow ElastOS";
+pub const USERNS_REFUSAL: &str = "engine start refused: this Linux blocks unprivileged user namespaces; engine network isolation unavailable on this host; namespace id maps are refused; see docs/MODEL_PROVIDER.md for how to allow ElastOS";
 
 /// Hash-verified descriptors and receipt-admitted names; aliases share one copy.
 pub(super) struct StagedLibraries {

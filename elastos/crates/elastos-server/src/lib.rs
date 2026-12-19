@@ -55,6 +55,9 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
+pub mod managed;
+#[cfg(test)]
+mod managed_tests;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
@@ -79,9 +82,17 @@ pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
 pub mod documents;
+pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
+#[cfg(unix)]
+pub(crate) mod home_key_custody;
+#[cfg(unix)]
+pub use home_key_custody::{
+    probe_platform_kek, HomeKekBackend, HomeKeyVault, HomeVaultPoisonedError,
+    PlatformKekAvailability,
+};
 pub mod host_lock;
 pub(crate) mod host_trust;
 pub mod remote_seal_source;
@@ -92,6 +103,9 @@ pub mod inspect_provider;
 mod install_transaction;
 pub(crate) mod installed_release;
 pub mod ipfs;
+#[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
+mod isolated_test_subscriber;
 pub(crate) mod jev_approval_lens;
 pub mod library;
 pub mod local_apps;
@@ -122,8 +136,12 @@ pub mod release_publication;
 pub mod release_publication;
 pub mod resource_bridge;
 pub mod room_service;
+pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[path = "server_infra/home_startup.rs"]
+mod server_infra;
 pub mod setup;
 pub mod shares;
 pub mod signature_envelope;

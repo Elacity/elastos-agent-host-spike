@@ -6,15 +6,17 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::pin::Pin;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Mutex as StdMutex;
+use std::task::{ready, Context, Poll};
 
 use elastos_common::ProviderAuthority;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBinding};
 
 #[cfg(test)]
@@ -74,9 +76,9 @@ pub(super) const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_LOCAL_MODEL_SLOTS: usize = 64;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOSTED_RUN_BINDING_TTL: std::time::Duration = std::time::Duration::from_secs(7200);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 // Bounds unobserved hosted runs as well as active runs. Terminal replies retire
 // entries immediately; an unpolled completion remains until the two-hour TTL.
 const MAX_HOSTED_RUN_BINDINGS: usize = 4096;
@@ -143,11 +145,16 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
+    /// A shutdown attempt makes worker pipe transfer terminal, even if cancelled.
+    shutdown_started: std::sync::atomic::AtomicBool,
     /// Provider transport has ended; retries only owe engine settlement.
     fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
+    /// The S1 worker settles on pipe EOF and accepts no provider requests.
+    worker: bool,
+    worker_stderr: std::sync::Mutex<Option<super::os_entry::WorkerStderr>>,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
@@ -165,7 +172,7 @@ pub struct BridgeTail {
     _local_provider_pid: Arc<AtomicU32>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_provider_birth: Arc<AtomicU64>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     hosted_run_bindings: Arc<StdMutex<BTreeMap<String, HostedRunBinding>>>,
 }
 
@@ -192,7 +199,7 @@ struct ChainHop {
     target: Option<Arc<ProviderBridge>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct HostedRunBinding {
     offer_id: String,
     request_id: String,
@@ -589,11 +596,110 @@ impl Confined {
     pub fn bridge(&self) -> &Arc<ProviderBridge> {
         &self.bridge
     }
+
+    /// Move a verified worker's pipes once into its duplex owner.
+    ///
+    /// Ready is verified by `spawn_path_allow` before it returns `Confined`.
+    /// The transfer has no suspension point. A shared bridge is refused so
+    /// the channel alone controls the lifetime of the existing child owner.
+    ///
+    /// ```compile_fail
+    /// use elastos_runtime::provider::bridge::Confined;
+    /// fn take_twice(worker: Confined) {
+    ///     let first = worker.into_worker_channel();
+    ///     let second = worker.into_worker_channel(); // worker was moved
+    /// }
+    /// ```
+    pub fn into_worker_channel(self) -> Result<WorkerChannel, BridgeError> {
+        let mut bridge = Arc::try_unwrap(self.bridge)
+            .map_err(|_| BridgeError::Refused("worker bridge is shared".into()))?;
+        if !bridge.worker
+            || *bridge.tail.shutdown_started.get_mut()
+            || *bridge.tail.shutdown_completed.get_mut()
+        {
+            return Err(BridgeError::Refused(
+                "channel requires a ready worker".into(),
+            ));
+        }
+        let io = Arc::get_mut(&mut bridge.io)
+            .ok_or_else(|| BridgeError::Refused("worker pipes are shared".into()))?
+            .get_mut();
+        let io = std::mem::replace(
+            io,
+            ProviderIo {
+                writer: Box::new(tokio::io::sink()),
+                reader: Box::new(tokio::io::empty()),
+            },
+        );
+        Ok(WorkerChannel {
+            io,
+            input_closed: false,
+            _owner: bridge,
+        })
+    }
+
+    /// Test launches build the bridge; production uses the confined entries.
+    #[cfg(test)]
+    fn from_ready_worker(bridge: ProviderBridge) -> Self {
+        Self {
+            bridge: Arc::new(bridge),
+        }
+    }
 }
 
 impl std::fmt::Debug for Confined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Confined")
+    }
+}
+
+/// One admitted worker's duplex channel. Tokio may split this value for a
+/// future pump; both halves then keep this owner alive. Dropping the channel
+/// closes both pipe ends and drops the bridge's existing child/reaper owner.
+/// Shutdown flushes and closes worker stdin while stdout remains readable.
+/// The channel has no cloning or second-take operation.
+pub struct WorkerChannel {
+    io: ProviderIo,
+    input_closed: bool,
+    _owner: ProviderBridge,
+}
+
+impl tokio::io::AsyncRead for WorkerChannel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.reader).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for WorkerChannel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.input_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker stdin is closed",
+            )));
+        }
+        Pin::new(&mut self.io.writer).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // File::poll_shutdown only flushes a pipe. Settle buffered writes,
+        // then drop the write end so the worker sees EOF with the reader alive.
+        let result = ready!(Pin::new(&mut self.io.writer).poll_flush(cx));
+        self.io.writer = Box::new(tokio::io::sink());
+        self.input_closed = true;
+        Poll::Ready(result)
     }
 }
 
@@ -1330,6 +1436,7 @@ impl ProviderBridge {
                 None
             }
         };
+        let worker_stderr = launched.stderr;
         #[cfg(all(not(elastos_unsupported_os_check), target_os = "linux"))]
         let prepared = Some(launched.prepared);
         #[cfg(not(all(not(elastos_unsupported_os_check), target_os = "linux")))]
@@ -1363,6 +1470,7 @@ impl ProviderBridge {
         if let Some(opened) = elastos_common::resolv::take_opened_resolv() {
             bridge.resolv_opened.set(opened).ok();
         }
+        *bridge.worker_stderr.lock().unwrap() = worker_stderr;
         #[cfg(target_os = "macos")]
         bridge.watch_confined_executable_copy();
         Ok(bridge)
@@ -1691,10 +1799,11 @@ impl ProviderBridge {
             })?;
         // Custody callers pass the inactive root or the provider folder.
         // An empty base path still receives the inactive state directory.
+        // The worker keeps the base path the caller already set.
         let caller_set_custody_base =
             matches!(provider, super::rights_table::RuntimeProviderId::Custody)
                 && !config.base_path.is_empty();
-        if !caller_set_custody_base {
+        if component_key != "elastos-component-worker" && !caller_set_custody_base {
             config.base_path = super::init_base_path(provider, data_dir)
                 .to_string_lossy()
                 .into_owned();
@@ -1716,7 +1825,8 @@ impl ProviderBridge {
         let launched =
             super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)
                 .map_err(BridgeError::Refused)?;
-        let bridge = Self::bridge_from_launch(launched)?;
+        let mut bridge = Self::bridge_from_launch(launched)?;
+        bridge.tail.worker = component_key == "elastos-component-worker";
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
                 component_key,
@@ -1727,10 +1837,98 @@ impl ProviderBridge {
                 bridge.resolv_opened.get().copied(),
             ));
         }
-        bridge.init_provider(config, INIT_TIMEOUT).await?;
+        if component_key == "elastos-component-worker" {
+            bridge.worker_ready(INIT_TIMEOUT).await?;
+        } else {
+            bridge.init_provider(config, INIT_TIMEOUT).await?;
+        }
         Ok(Confined {
             bridge: Arc::new(bridge),
         })
+    }
+
+    async fn worker_ready(&self, timeout: std::time::Duration) -> Result<(), BridgeError> {
+        let ready = tokio::time::timeout(timeout, async {
+            use tokio::io::AsyncReadExt;
+            let mut io = self.io.lock().await;
+            io.writer
+                .write_all(b"{\"op\":\"launch_verified\"}\n")
+                .await?;
+            io.writer.flush().await?;
+            let mut reply = [0; 16];
+            for length in 1..=reply.len() {
+                io.reader.read_exact(&mut reply[length - 1..length]).await?;
+                if reply[length - 1] == b'\n' {
+                    return Ok::<_, std::io::Error>((reply, length));
+                }
+            }
+            Ok((reply, reply.len()))
+        })
+        .await;
+        let mut detail = match ready {
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => {
+                self.worker_stderr
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take();
+                return Ok(());
+            }
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":false}\n" => {
+                "worker Ready was refused".into()
+            }
+            Ok(Ok(_)) => "worker Ready received a wrong reply".into(),
+            Err(_) => "worker Ready timed out".into(),
+            Ok(Err(error)) => {
+                let early = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                );
+                let named = Self::early_exit_detail(
+                    &if early {
+                        BridgeError::ProcessExited
+                    } else {
+                        BridgeError::Io(error)
+                    },
+                    &self
+                        .omitted_libraries
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()),
+                );
+                format!(
+                    "{}: {named}",
+                    if early {
+                        "worker exited early"
+                    } else {
+                        "worker Ready I/O failed"
+                    }
+                )
+            }
+        };
+        self.abandon_child_for_restart().await;
+        let worker_stderr = self
+            .worker_stderr
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(stderr) = worker_stderr {
+            let (bytes, read_error) = tokio::task::spawn_blocking(move || {
+                stderr.take_bounded(std::time::Duration::from_millis(250))
+            })
+            .await
+            .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
+            if !bytes.is_empty() {
+                detail.push_str("; worker stderr (up to 16 KiB): ");
+                detail.push_str(String::from_utf8_lossy(&bytes).trim());
+            }
+            if let Some(error) = read_error {
+                detail.push_str(&format!("; stderr read failed: {error}"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self.executable_copy.lock().await.take();
+        Err(BridgeError::InitFailed(format!(
+            "worker Ready failed: {detail}"
+        )))
     }
 
     fn install_chain_resolver(&self, resolver: Arc<super::chain_resolver::ChainResolver>) {
@@ -2015,7 +2213,7 @@ impl ProviderBridge {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn confined_model_identity(&self) -> Option<(u32, u64)> {
         let pid = self._local_provider_pid.load(Ordering::Acquire);
         let stored = self._local_provider_birth.load(Ordering::Acquire);
@@ -2024,7 +2222,7 @@ impl ProviderBridge {
             .then_some((pid, stored))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn record_confined_model_run(
         &self,
         request: &serde_json::Value,
@@ -2119,7 +2317,7 @@ impl ProviderBridge {
         Ok(Some(run_id))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn settle_confined_model_run(&self, run_id: &str, accepted: bool) {
         if let Ok(mut runs) = self.hosted_run_bindings.lock() {
             if let Some(run) = runs.get_mut(run_id) {
@@ -2132,7 +2330,7 @@ impl ProviderBridge {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn retire_terminal_model_run(&self, response: &serde_json::Value) {
         if response["status"] != "ok" {
             return;
@@ -2161,7 +2359,7 @@ impl ProviderBridge {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn confined_model_run_matches(
         &self,
         offer_id: &str,
@@ -2180,7 +2378,7 @@ impl ProviderBridge {
             })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn confined_model_effect_matches(
         &self,
         offer_id: &str,
@@ -2681,11 +2879,11 @@ impl ProviderBridge {
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, BridgeError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let recorded_run = self.record_confined_model_run(request)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let dispatch_run = recorded_run.clone();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let dispatch_run = None;
         // A raw chain Init (the Runtime's refresh) holds the resolver's Init
         // order from dispatch to record.
@@ -2695,7 +2893,7 @@ impl ProviderBridge {
         let hop = match self.prepare_chain_dispatch().await {
             Ok(hop) => hop,
             Err(error) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(run_id) = &recorded_run {
                     self.settle_confined_model_run(run_id, false);
                 }
@@ -2721,7 +2919,7 @@ impl ProviderBridge {
         let line = match self.finish_chain_dispatch(hop, line) {
             Ok(line) => line,
             Err(error) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(run_id) = &recorded_run {
                     self.settle_confined_model_run(run_id, false);
                 }
@@ -2731,18 +2929,18 @@ impl ProviderBridge {
         let response: serde_json::Value = match serde_json::from_str(line.trim()) {
             Ok(response) => response,
             Err(error) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(run_id) = &recorded_run {
                     self.settle_confined_model_run(run_id, false);
                 }
                 return Err(BridgeError::Serde(error));
             }
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(run_id) = recorded_run {
             self.settle_confined_model_run(&run_id, response["status"] != "error");
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.retire_terminal_model_run(&response);
         // A raw Init is the Runtime's chain refresh. The resolver records it
         // as sent (a flat Init has no `extra`), in the order the helper took
@@ -2856,7 +3054,7 @@ impl ProviderBridge {
         let action_traced = request_span
             .metadata()
             .is_some_and(|metadata| metadata.name() == "action_trace");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
             // Serialize first so the op can be named in the trace even when
@@ -2950,7 +3148,7 @@ impl ProviderBridge {
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(run_id) = &dispatch_run {
                     if let Ok(mut runs) = bindings.lock() {
                         if let Some(run) = runs.get_mut(run_id) {
@@ -2958,7 +3156,7 @@ impl ProviderBridge {
                         }
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let _ = dispatch_run;
                 // Read response line
                 let mut line = String::new();
@@ -3013,6 +3211,15 @@ impl ProviderBridge {
 
     /// Deliver the protocol shutdown on the transport alone.
     async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
+        if self.worker {
+            // Dropping the pipe writer sends EOF; File::shutdown alone keeps
+            // its descriptor open and cannot deliver EOF to a native pipe.
+            let mut io = self.io.lock().await;
+            io.writer = Box::new(tokio::io::sink());
+            return Ok(());
+        }
         tokio::time::timeout(
             self.shutdown_timeout,
             self.request_raw(ProviderRequest::Shutdown),
@@ -3040,6 +3247,8 @@ impl ProviderBridge {
 
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         let _shutdown = self.shutdown_lock.lock().await;
         if self
             .shutdown_completed
@@ -3638,7 +3847,7 @@ mod tests {
     }
 
     use super::*;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use elastos_model_contract::{model_input_hash, RUNTIME_CREATE_BINDING_SCHEMA};
     #[cfg(unix)]
     use std::fs;
@@ -3854,7 +4063,7 @@ mod tests {
             .unwrap_or(false)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn from_io_does_not_admit_this_process() {
         let (reader, _) = tokio::io::duplex(64);
@@ -3866,7 +4075,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn confined_text_v2_requires_exact_messages_and_schema() {
         let (reader, _) = tokio::io::duplex(4096);
@@ -3983,16 +4192,8 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn confined_run_record_requires_a_valid_runtime_binding() {
-        let (reader, _) = tokio::io::duplex(4096);
-        let (writer, _) = tokio::io::duplex(4096);
-        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(reader), writer);
-        let pid = std::process::id();
-        let birth = super::super::local_model_broker::process_birth(pid).unwrap();
-        bridge._local_provider_birth.store(birth, Ordering::Release);
-        bridge._local_provider_pid.store(pid, Ordering::Release);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hosted_create(request_id: &str) -> (serde_json::Value, RuntimeCreateBinding) {
         let input = serde_json::json!({"schema":"elastos.model.input.text/v1","prompt":"fixture"});
         let binding = RuntimeCreateBinding {
             schema: RUNTIME_CREATE_BINDING_SCHEMA.into(),
@@ -4000,17 +4201,284 @@ mod tests {
             session_id: "session:fixture".into(),
             capsule_id: "assistant".into(),
             grant_id: "grant:fixture".into(),
-            request_id: "request:fixture".into(),
+            request_id: request_id.into(),
             offer_id: "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             operation: "text.generate".into(),
             input_hash: model_input_hash(&input).unwrap(),
         };
-        let run_id = model_run_id(&binding);
         let request = serde_json::json!({
             "op":"runs_create", "offer_id":binding.offer_id,
             "operation":binding.operation, "input":input,
             "runtime_binding":binding,
         });
+        (request, binding)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hosted_bridge() -> (
+        ProviderBridge,
+        tokio::io::BufReader<tokio::io::DuplexStream>,
+    ) {
+        // One request fits in the writer but not in the pipe, so flush has to wait.
+        let (client, provider) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(reader),
+            tokio::io::BufWriter::new(writer),
+        );
+        let pid = std::process::id();
+        let birth = super::super::local_model_broker::process_birth(pid).unwrap();
+        bridge._local_provider_birth.store(birth, Ordering::Release);
+        bridge._local_provider_pid.store(pid, Ordering::Release);
+        (bridge, tokio::io::BufReader::new(provider))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn hosted_run_matches_only_after_send_raw_flushes() {
+        let (bridge, mut provider) = hosted_bridge();
+        let (request, binding) = hosted_create("request:flush");
+        let run_id = model_run_id(&binding);
+        let matches =
+            || bridge.confined_model_run_matches(&binding.offer_id, &run_id, &binding.request_id);
+        let io = bridge.io.lock().await;
+        let check = async {
+            // Poll send_raw first so the record exists while the write is queued.
+            assert_eq!(
+                bridge.hosted_run_bindings.lock().unwrap()[&run_id].pending,
+                1
+            );
+            assert!(!matches());
+            drop(io);
+            let prefix = provider.fill_buf().await.unwrap();
+            assert!(!prefix.is_empty() && !prefix.contains(&b'\n'));
+            assert!(!matches(), "the writer is still flushing the request");
+            let mut line = String::new();
+            provider.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                request
+            );
+            assert!(
+                matches(),
+                "the flushed run can act before the provider replies"
+            );
+            provider
+                .get_mut()
+                .write_all(b"{\"status\":\"error\"}\n")
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(INIT_TIMEOUT, async {
+            tokio::join!(biased; bridge.send_raw(&request), check)
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply.unwrap()["status"], "error");
+        assert!(!matches());
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+        bridge.settle_confined_model_run(&run_id, true);
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+        assert!(!bridge.confined_model_effect_matches(
+            &binding.offer_id,
+            &run_id,
+            &binding.request_id,
+            "job_status",
+            b""
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn hosted_run_is_removed_on_dispatch_refusal_or_broken_pipe() {
+        let (bridge, provider) = hosted_bridge();
+        let (request, _) = hosted_create("request:refused");
+        let fence = super::super::dispatch::DispatchFence::new(|| Err("refused".into()));
+        let result = tokio::time::timeout(INIT_TIMEOUT, fence.scope(bridge.send_raw(&request)))
+            .await
+            .expect("a refused write must finish without a provider reply");
+        assert!(matches!(result, Err(BridgeError::DispatchRefused(_))));
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+        drop(provider);
+        assert!(matches!(
+            bridge.send_raw(&request).await,
+            Err(BridgeError::Io(_))
+        ));
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+
+        let (bridge, mut provider) = hosted_bridge();
+        let respond = async {
+            let mut line = String::new();
+            provider.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                request
+            );
+            provider.get_mut().write_all(b"not JSON\n").await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(INIT_TIMEOUT, async {
+            tokio::join!(bridge.send_raw(&request), respond)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(BridgeError::Serde(_))));
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn hosted_exchange(
+        bridge: &ProviderBridge,
+        provider: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        request: &serde_json::Value,
+        reply: serde_json::Value,
+    ) {
+        let respond = async {
+            let mut line = String::new();
+            provider.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                *request
+            );
+            provider
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(INIT_TIMEOUT, async {
+            tokio::join!(bridge.send_raw(request), respond)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), reply);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn hosted_terminal_replies_retire_only_the_named_run_even_with_a_pending_retry() {
+        use serde_json::json;
+        let (bridge, mut provider) = hosted_bridge();
+        let (first, a) = hosted_create("request:a");
+        let (second, b) = hosted_create("request:b");
+        let id_a = model_run_id(&a);
+        let id_b = model_run_id(&b);
+        let matches = |binding: &RuntimeCreateBinding| {
+            bridge.confined_model_run_matches(
+                &binding.offer_id,
+                &model_run_id(binding),
+                &binding.request_id,
+            )
+        };
+        for (request, id) in [(&first, &id_a), (&second, &id_b)] {
+            hosted_exchange(
+                &bridge,
+                &mut provider,
+                request,
+                json!({"status":"ok","data":{"run_id":id,"status":"running"}}),
+            )
+            .await;
+        }
+        assert!(matches(&a) && matches(&b));
+        assert_eq!(bridge.hosted_run_bindings.lock().unwrap().len(), 2);
+        hosted_exchange(
+            &bridge,
+            &mut provider,
+            &json!({"op":"runs_get","run_id":id_a}),
+            json!({"status":"ok","data":{"run_id":id_a,"status":"completed"}}),
+        )
+        .await;
+        assert!(!matches(&a) && matches(&b));
+        assert!(!bridge
+            .hosted_run_bindings
+            .lock()
+            .unwrap()
+            .contains_key(&id_a));
+
+        // An identical retry is pending when the terminal event arrives.
+        assert_eq!(
+            bridge.record_confined_model_run(&second).unwrap().as_ref(),
+            Some(&id_b)
+        );
+        hosted_exchange(
+            &bridge,
+            &mut provider,
+            &json!({"op":"runs_events","run_id":id_b}),
+            json!({"status":"ok","data":{"run_id":id_b,"events":[{"terminal":true}]}}),
+        )
+        .await;
+        assert!(!matches(&b));
+        assert!(!bridge.confined_model_effect_matches(
+            &b.offer_id,
+            &id_b,
+            &b.request_id,
+            "job_status",
+            b""
+        ));
+        assert_eq!(bridge.hosted_run_bindings.lock().unwrap()[&id_b].pending, 1);
+        bridge.settle_confined_model_run(&id_b, true);
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+        bridge.settle_confined_model_run(&id_b, true);
+        assert!(!matches(&b));
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hosted_run_limit_refuses_only_new_runs() {
+        let (bridge, _provider) = hosted_bridge();
+        assert_eq!(MAX_HOSTED_RUN_BINDINGS, 4096);
+        for i in 0..MAX_HOSTED_RUN_BINDINGS {
+            let (request, binding) = hosted_create(&format!("request:{i}"));
+            assert_eq!(
+                bridge.record_confined_model_run(&request).unwrap(),
+                Some(model_run_id(&binding))
+            );
+        }
+        let (extra, extra_binding) = hosted_create("request:extra");
+        assert!(matches!(bridge.record_confined_model_run(&extra),
+            Err(BridgeError::Provider { code, .. }) if code == "context_rejected"));
+        let (retry, binding) = hosted_create("request:0");
+        let run_id = model_run_id(&binding);
+        assert_eq!(
+            bridge.record_confined_model_run(&retry).unwrap(),
+            Some(run_id.clone())
+        );
+        {
+            let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+            assert_eq!(runs.len(), MAX_HOSTED_RUN_BINDINGS);
+            runs.get_mut(&run_id).unwrap().dispatched = true;
+        }
+        let matches =
+            || bridge.confined_model_run_matches(&binding.offer_id, &run_id, &binding.request_id);
+        assert!(matches());
+        {
+            let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+            runs.get_mut(&run_id).unwrap().expires_at =
+                std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+        assert!(!matches());
+        assert!(bridge
+            .hosted_run_bindings
+            .lock()
+            .unwrap()
+            .contains_key(&run_id));
+        let extra_id = model_run_id(&extra_binding);
+        assert_eq!(
+            bridge.record_confined_model_run(&extra).unwrap(),
+            Some(extra_id.clone())
+        );
+        let runs = bridge.hosted_run_bindings.lock().unwrap();
+        assert!(!runs.contains_key(&run_id));
+        assert!(runs.contains_key(&extra_id));
+        assert_eq!(runs.len(), MAX_HOSTED_RUN_BINDINGS);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn confined_run_record_requires_a_valid_runtime_binding() {
+        let (bridge, _provider) = hosted_bridge();
+        let (request, binding) = hosted_create("request:fixture");
+        let run_id = model_run_id(&binding);
         let hosted = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
         let mut wrong = request.clone();
@@ -4090,11 +4558,35 @@ mod tests {
             "decisions",
             &serde_json::to_vec(&chat).unwrap()
         ));
+        let job_matches = |effect, body: &[u8]| {
+            bridge.confined_model_effect_matches(hosted, &run_id, &binding.request_id, effect, body)
+        };
+        assert!(job_matches("job_status", b""));
+        assert!(!job_matches("job_status", b"{}"));
+        let mut job = serde_json::json!({
+            "offer_id": hosted, "request_id": binding.request_id,
+            "operation": binding.operation, "input": request["input"]
+        });
+        assert!(job_matches(
+            "job_create",
+            &serde_json::to_vec(&job).unwrap()
+        ));
+        job["input"]["prompt"] = serde_json::json!("changed");
+        assert!(!job_matches(
+            "job_create",
+            &serde_json::to_vec(&job).unwrap()
+        ));
+        assert!(job_matches("job_cancel", br#"{"job_id":"fixture"}"#));
+        assert!(!job_matches(
+            "job_cancel",
+            br#"{"job_id":"fixture","extra":true}"#
+        ));
         let mut collision = request.clone();
         collision["input"] = serde_json::json!({"prompt":"different"});
         collision["runtime_binding"]["input_hash"] =
             serde_json::json!(model_input_hash(&collision["input"]).unwrap());
-        assert!(bridge.record_confined_model_run(&collision).is_err());
+        assert!(matches!(bridge.record_confined_model_run(&collision),
+            Err(BridgeError::Provider { code, .. }) if code == "context_rejected"));
         assert_eq!(
             bridge.record_confined_model_run(&request).unwrap(),
             Some(run_id.clone())
@@ -4156,8 +4648,25 @@ mod tests {
             "status":"ok", "data":{"run_id":run_id,"status":"completed"}
         }));
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
+        let live_run_matches = || {
+            bridge.confined_model_run_matches(
+                hosted,
+                &decision_run_id,
+                &decision_binding.request_id,
+            )
+        };
+        assert!(live_run_matches());
+        let (_, birth) = bridge.confined_model_identity().unwrap();
+        bridge
+            ._local_provider_birth
+            .store(birth + 1, Ordering::Release);
+        assert_eq!(bridge.confined_model_identity(), None);
+        assert!(!live_run_matches());
+        bridge._local_provider_birth.store(birth, Ordering::Release);
+        assert!(live_run_matches());
         bridge._local_provider_pid.store(0, Ordering::Release);
-        assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
+        assert_eq!(bridge.confined_model_identity(), None);
+        assert!(!live_run_matches());
     }
 
     #[cfg(unix)]
@@ -4356,7 +4865,10 @@ mod tests {
         use tracing::{instrument::WithSubscriber, Instrument};
         use tracing_subscriber::prelude::*;
         let capture = BridgeTraceCapture::default();
-        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+            tracing_subscriber::registry().with(capture.clone()),
+        );
+        let dispatch = isolated.dispatch();
         let (span, sibling) = tracing::dispatcher::with_default(&dispatch, || {
             let root = tracing::info_span!(
                 "action_trace",
@@ -4510,7 +5022,10 @@ mod tests {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::prelude::*;
         let capture = BridgeTraceCapture::default();
-        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+            tracing_subscriber::registry().with(capture.clone()),
+        );
+        let dispatch = isolated.dispatch();
         let (read, mut provider_write) = tokio::io::duplex(4096);
         let (provider_read, write) = tokio::io::duplex(4096);
         let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(read), write);
@@ -4530,11 +5045,17 @@ mod tests {
             .await
             .unwrap();
         provider.await.unwrap();
+        let events = capture.0.lock().unwrap().clone();
         assert!(
-            !capture
-                .0
-                .lock()
-                .unwrap()
+            events.iter().any(|event| {
+                event.get("message").is_some_and(|message| {
+                    message == "provider request sent" || message == "provider request settled"
+                })
+            }),
+            "an untraced call must still record its trace line: {events:?}"
+        );
+        assert!(
+            !events
                 .iter()
                 .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
             "background and playback calls must not gain per-call INFO noise"
@@ -6037,12 +6558,7 @@ int main(void) {
         )
         .unwrap();
         let base = temp.path().canonicalize().unwrap();
-        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../capsules/model-provider/capsule.json"
-        )))
-        .unwrap()["authority"]
-            .clone();
+        let authority = serde_json::to_value(committed_authority("model")).unwrap();
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
             extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":authority}),
@@ -6590,12 +7106,7 @@ int main(void) {
         let mut config = fixture.config.clone();
         let base = PathBuf::from(&config.base_path);
         let observed = base.join("providers/model-provider/journal/observed");
-        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../capsules/model-provider/capsule.json"
-        )))
-        .unwrap()["authority"]
-            .clone();
+        let authority = serde_json::to_value(committed_authority("model")).unwrap();
         config.extra["offers"][0]["id"] = serde_json::json!("fixture-local");
         config.extra["runtime_engine_receipts"]["fixture-local"] =
             config.extra["runtime_engine_receipts"]["a"].take();
@@ -6966,7 +7477,29 @@ int main(void) {
             .await
             .unwrap();
         bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+        let (pid, birth) = bridge
+            .confined_model_identity()
+            .expect("live Linux provider");
+        assert_eq!(pid, fork_pid(&bridge) as u32);
+        assert_eq!(
+            super::super::local_model_broker::process_birth(pid),
+            Some(birth)
+        );
+        // The probe speaks Init and Shutdown only. Check admission on its live bridge.
+        let (mut request, binding) = hosted_create("request:linux");
+        let run_id = model_run_id(&binding);
+        assert_eq!(
+            bridge.record_confined_model_run(&request).unwrap(),
+            Some(run_id.clone())
+        );
+        request.as_object_mut().unwrap().remove("runtime_binding");
+        assert!(matches!(bridge.record_confined_model_run(&request),
+            Err(BridgeError::Provider { code, .. }) if code == "context_rejected"));
+        bridge.settle_confined_model_run(&run_id, false);
         bridge.shutdown().await.unwrap();
+        assert_eq!(bridge.confined_model_identity(), None);
+        assert_eq!(bridge._local_provider_pid.load(Ordering::Acquire), 0);
+        assert_eq!(bridge._local_provider_birth.load(Ordering::Acquire), 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -8343,3 +8876,7 @@ int main(void) {
         assert!(!is_bridge_transport_failure(&carried), "{carried}");
     }
 }
+
+#[cfg(test)]
+#[path = "worker_ready_tests.rs"]
+mod worker_ready_tests;

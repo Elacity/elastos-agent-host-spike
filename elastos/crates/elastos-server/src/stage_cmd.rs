@@ -46,10 +46,12 @@ pub struct Staged {
 /// The name a publisher signs: the CID of the bundle in `folder`, from the
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
+pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
+}
+
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
-        .map(|bundle| bundle.cid().to_string())
-        .map_err(walk_refusal)
+    staged_bundle(folder).map(|bundle| bundle.cid().to_string())
 }
 
 /// A legacy Component folder selects a staged bundle by its walked CID.
@@ -61,8 +63,122 @@ pub async fn run_staged_folder(
     folder: &Path,
     args: Vec<String>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
-    let cid = bundle_cid(folder)?;
+    run_staged_folder_expected(runtime, data_dir, folder, args, None).await
+}
+
+pub async fn run_staged_folder_expected(
+    runtime: &Runtime,
+    data_dir: &Path,
+    folder: &Path,
+    args: Vec<String>,
+    expected_cid: Option<&LabCid>,
+) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+    let cid = match expected_cid {
+        Some(asked) => bundle_named_by_asked(folder, asked)?.to_string(),
+        None => bundle_cid(folder)?,
+    };
     runtime.run_by_bundle(data_dir, &cid, args, None).await
+}
+
+/// A CID lookup has room for one extra `_elastos_object.json`. The signed payload
+/// is still judged against `budget`.
+pub(crate) const fn folder_walk_budget(budget: Budget, by_cid: bool) -> Budget {
+    if !by_cid {
+        return budget;
+    }
+    Budget {
+        max_entries: budget.max_entries.saturating_add(1),
+        max_total_bytes: budget
+            .max_total_bytes
+            .saturating_add(crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES),
+        max_depth: budget.max_depth,
+        max_path_bytes: budget.max_path_bytes,
+    }
+}
+
+const NAMING_BUNDLE_WALK_BUDGET: Budget = folder_walk_budget(STAGING_BUNDLE_WALK_BUDGET, true);
+
+/// The CID a start may use for `folder` when the caller asked for `asked`.
+///
+/// Publication prints the directory CID of the signed files plus a generated
+/// `_elastos_object.json`. The signature and the staged slot name the signed
+/// files alone. The folder is read once and not changed.
+pub(crate) fn bundle_named_by_asked(
+    folder: &Path,
+    asked: &LabCid,
+) -> Result<LabCid, BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle = checked_bundle_within_reported(folder, NAMING_BUNDLE_WALK_BUDGET, &mut report)
+        .map_err(walk_refusal)?;
+    identity_for_asked(&bundle, &mut report, asked, STAGING_BUNDLE_WALK_BUDGET)
+}
+
+/// Charge the closure for exactly the files named by the returned CID.
+pub(crate) fn identity_for_asked(
+    bundle: &CheckedBundle,
+    report: &mut WalkReport,
+    asked: &LabCid,
+    limit: Budget,
+) -> Result<LabCid, BundleRefusal> {
+    let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+    let transport_bytes = bundle.entry(transport);
+    let small = transport_bytes
+        .is_none_or(|bytes| bytes.len() as u64 <= crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES);
+    let omit = transport_bytes.is_some() && small;
+    let payload_entries = report.entries.saturating_sub(usize::from(omit));
+    let payload_bytes = report.bytes.saturating_sub(match transport_bytes {
+        Some(bytes) if omit => bytes.len() as u64,
+        _ => 0,
+    });
+    let full_fits = report.entries <= limit.max_entries && report.bytes <= limit.max_total_bytes;
+    let payload_fits =
+        payload_entries <= limit.max_entries && payload_bytes <= limit.max_total_bytes;
+    if !full_fits && !payload_fits {
+        return Err(walk_over(report.entries, limit));
+    }
+    let full = bundle.cid();
+    let payload = if omit {
+        bundle
+            .cid_replacing(transport, None)
+            .map_err(walk_refusal)?
+    } else {
+        full
+    };
+    // A real publication also matches the full folder CID. Prefer the
+    // signed payload, and reuse its counts for the remaining closure.
+    let staging = STAGING_BUNDLE_WALK_BUDGET;
+    if payload_fits
+        && (payload == *asked
+            || (small
+                && payload_entries <= staging.max_entries
+                && payload_bytes <= staging.max_total_bytes
+                && crate::content::publication_cid(bundle).ok() == Some(*asked)))
+    {
+        report.entries = payload_entries;
+        report.bytes = payload_bytes;
+        return Ok(payload);
+    }
+    if full_fits && full == *asked {
+        return Ok(full);
+    }
+    if !full_fits {
+        return Err(walk_over(report.entries, limit));
+    }
+    Err(BundleRefusal::CidMismatch {
+        asked: asked.to_string(),
+        computed: full.to_string(),
+    })
+}
+
+fn walk_over(entries: usize, limit: Budget) -> BundleRefusal {
+    walk_refusal(elastos_bundle_identity::Refusal::OverBudget {
+        limit: if entries > limit.max_entries {
+            "entries"
+        } else {
+            "total bytes"
+        },
+        path: ".".into(),
+    })
 }
 
 /// Stage the bundle in `folder`, signed by the file at `signature`, into the
@@ -95,15 +211,12 @@ async fn stage_bundle_observed(
     after_walk();
     let cid = bundle.cid();
 
-    // The check reads the signature file itself, at its place in the order,
-    // and hands back the bytes it checked.
-    let accepted = runtime.check_bundle_signature(signature, &cid).await?;
+    // Admit the signed root and its pins before the lifecycle lock can create
+    // the store. Persist only the root bytes and signature we checked.
+    let (accepted, provider) = runtime
+        .admit_staged_bundle(signature, &bundle, &report, STAGING_BUNDLE_WALK_BUDGET, data_dir)
+        .await?;
 
-    let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
-        let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
-        if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
-        Some((admitted.manifest.name, admitted.surface))
-    } else { None };
     let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
@@ -139,8 +252,8 @@ async fn stage_bundle_observed(
 
     Ok(files_written)
     };
-    let files_written = if let Some((name, surface)) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, Some(&name), persist)
+    let files_written = if let Some(provider) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &provider.surface, Some(&provider.manifest.name), persist)
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;
@@ -292,6 +405,122 @@ mod tests {
         }
     }
 
+    fn closure_root(home: &Home, requirement: serde_json::Value) -> PathBuf {
+        let source = home.dir.path().join("root");
+        copy_of(&fixture("web-app"), &source);
+        let manifest = source.join("capsule.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        value["name"] = "root".into();
+        value["requires"] = serde_json::json!([requirement]);
+        fs::write(manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        source
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_unpinned_requirements_without_creating_the_store() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule"}),
+        );
+        let signature = home.write(
+            "root.sig.json",
+            &signed(&bundle_cid(&root).unwrap(), &publisher),
+        );
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_requirement_unpinned");
+        assert!(!home.data().exists());
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_missing_pinned_slots_without_creating_the_store() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule", "cid": CID_A}),
+        );
+        let signature = home.write(
+            "root.sig.json",
+            &signed(&bundle_cid(&root).unwrap(), &publisher),
+        );
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_missing");
+        assert!(!home.data().exists());
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_one_changed_byte_in_the_root_or_its_pinned_slot() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule", "cid": CID_A}),
+        );
+        let root_cid = bundle_cid(&root).unwrap();
+        let signature = home.write("root.sig.json", &signed(&root_cid, &publisher));
+        let root_file = root.join("browser/index.html");
+        let original = fs::read(&root_file).unwrap();
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        fs::write(&root_file, &changed).unwrap();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_signature_names_another_cid");
+        assert!(!home.data().exists());
+        fs::write(root_file, original).unwrap();
+
+        let dep_signature = home.write("dep.sig.json", &signed(CID_A, &publisher));
+        home.stage(&fixture("web-app"), &dep_signature)
+            .await
+            .unwrap();
+        let dep_file = home.store().join(CID_A).join("browser/index.html");
+        let mut changed = fs::read(&dep_file).unwrap();
+        changed[0] ^= 1;
+        fs::remove_file(&dep_file).unwrap();
+        fs::write(&dep_file, changed).unwrap();
+        let before = home.store_names();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_cid_mismatch");
+        assert_eq!(home.store_names(), before);
+    }
+
+    #[tokio::test]
+    async fn stage_distinguishes_bad_pinned_slot_paths_from_missing_slots() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let root = closure_root(
+            &home,
+            serde_json::json!({"name": "example-web-app", "kind": "capsule", "cid": CID_A}),
+        );
+        let signature = home.write(
+            "root.sig.json",
+            &signed(&bundle_cid(&root).unwrap(), &publisher),
+        );
+        let store = home.store();
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, b"not a directory").unwrap();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert!(matches!(refusal, BundleRefusal::Requirement { refusal, .. }
+            if matches!(*refusal, BundleRefusal::Store(_))));
+        assert!(!home.data().join(".provider-bundle.lock").exists());
+
+        fs::remove_file(&store).unwrap();
+        fs::create_dir(&store).unwrap();
+        std::os::unix::fs::symlink(home.dir.path().join("absent"), store.join(CID_A)).unwrap();
+
+        let refusal = home.stage(&root, &signature).await.unwrap_err();
+        assert_ne!(refusal.code(), "bundle_missing");
+        assert_eq!(home.store_names(), [CID_A]);
+        assert!(!home.data().join(".provider-bundle.lock").exists());
+    }
+
     #[tokio::test]
     async fn staging_leaves_lifecycle_free_during_walk_and_verification() {
         use std::future::Future;
@@ -415,6 +644,34 @@ mod tests {
         assert_eq!(
             fs::read(home.store().join(format!("{CID_A}.sig.json"))).unwrap(),
             offered
+        );
+    }
+
+    #[test]
+    fn an_unpublishable_bundle_still_matches_only_its_full_or_payload_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        copy_of(&fixture("web-app"), folder);
+        // A backslash is valid in a Unix filename but not in a publication path.
+        fs::write(folder.join(r"a\b"), b"data").unwrap();
+        let payload = staged_bundle(folder).unwrap().cid();
+        let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+        fs::write(folder.join(transport), b"{}").unwrap();
+        let bundle = staged_bundle(folder).unwrap();
+        let full = bundle.cid();
+        assert_ne!(full, payload);
+        assert!(matches!(
+            crate::content::publication_cid(&bundle),
+            Err(BundleRefusal::ManifestInvalid(_))
+        ));
+        assert_eq!(bundle_named_by_asked(folder, &full), Ok(full));
+        assert_eq!(bundle_named_by_asked(folder, &payload), Ok(payload));
+        assert_eq!(
+            bundle_named_by_asked(folder, &CID_A.parse().unwrap()),
+            Err(BundleRefusal::CidMismatch {
+                asked: CID_A.into(),
+                computed: full.to_string(),
+            })
         );
     }
 
@@ -855,13 +1112,16 @@ mod tests {
         // the server budget. Agent admission makes one (the launch folder).
         // An install makes one, of the folder it wrote, for its record. The
         // folder gate reuses the closure walk for the loaded folder and
-        // walks the by-CID slot it accepts. And the approved provider start
-        // walks the signed bundle once before it confines the executable.
+        // walks the by-CID slot it accepts. The approved provider start
+        // uses the closure walk for its signed root below.
         // Update comparison makes one counted walk site for the stored old
         // and new authority surfaces.
-        assert_eq!(walks, 10, "the walks the server makes");
+        // The CLI share regression fixture also computes the CID to sign.
+        // That bounded walk is test setup, not a second walk at launch.
+        // Publication naming walks once, with room for the transport file.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all eighteen calls: the bundle verifiers,
+        // The same budget binds all twenty-one calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -870,7 +1130,9 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 18, "the closure walks the server makes");
+        // Trusted standalone admission adds its root walk. The preview snapshot
+        // checks its copied bytes with the same bounded walk.
+        assert_eq!(closure_walks, 21, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,
@@ -890,21 +1152,17 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with("_tests.rs") || name == "tests.rs");
-        let tests_at = if test_file {
-            0
+        // Some files have production functions after their test modules.
+        let test_items = if test_file {
+            Vec::new()
         } else {
-            lines
-                .iter()
-                .position(|line| {
-                    let trimmed = line.trim();
-                    trimmed == "mod tests {"
-                        || trimmed == "pub(crate) mod tests {"
-                        || trimmed == "pub mod tests {"
-                })
-                .unwrap_or(lines.len())
+            crate::start_census_tests::test_item_ranges(text)
         };
         let mut production = 0;
-        for (index, line) in lines.iter().enumerate() {
+        let mut offset = 0;
+        for (index, (line, raw)) in lines.iter().zip(text.split_inclusive('\n')).enumerate() {
+            let line_start = offset;
+            offset += raw.len();
             for needle in &needles {
                 let mut from = 0;
                 while let Some(rel) = line[from..].find(needle.as_str()) {
@@ -914,7 +1172,10 @@ mod tests {
                         continue;
                     }
                     let span = call_span(&lines, index, at + needle.len() - 1);
-                    let in_test = test_file || index >= tests_at;
+                    let in_test = test_file
+                        || test_items
+                            .iter()
+                            .any(|range| range.contains(&(line_start + at)));
                     let signature = enclosing_signature(&lines, index);
                     assert!(
                         closure_budget_is_named(&span, &signature, in_test),

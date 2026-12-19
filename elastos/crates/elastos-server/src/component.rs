@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use elastos_common::{
-    CapsuleManifest, ElastosError, Result, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
+    enforce_bus_v1_sunset_for_today, CapsuleManifest, ElastosError, Result,
+    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
 };
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
 
@@ -144,14 +145,11 @@ thread_local! {
 /// An image block still carries its grant id. The frame route's JSON leaves that out.
 #[cfg(test)]
 pub(crate) async fn read_v2_frame_for_home(
-    provider: &elastos_compute::providers::ComponentProvider,
+    provider: &elastos_compute::providers::HostState,
     caller: Option<&str>,
     id: &str,
 ) -> Option<Vec<elastos_compute::providers::bus2_ui::Block>> {
-    provider
-        .read_v2_frame(caller, id)
-        .await
-        .map(|frame| frame.nodes)
+    provider.read_v2_frame(caller, id).map(|frame| frame.nodes)
 }
 
 /// A legal stored frame fits under this. A larger answer is refused.
@@ -159,17 +157,16 @@ pub const V2_FRAME_ANSWER_MAX: usize = elastos_compute::providers::bus2_ui::MAX_
 
 /// JSON nodes for one principal's resident. No grant id and no image bytes.
 pub async fn v2_frame_answer(
-    provider: &elastos_compute::providers::ComponentProvider,
+    provider: &elastos_compute::providers::HostState,
     principal: &str,
     app: &str,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let frame = provider
-        .read_v2_frame(Some(principal), app)
-        .await
-        .unwrap_or(elastos_compute::providers::bus2_ui::Frame {
+    let frame = provider.read_v2_frame(Some(principal), app).unwrap_or(
+        elastos_compute::providers::bus2_ui::Frame {
             revision: 0,
             nodes: Vec::new(),
-        });
+        },
+    );
     let bytes = elastos_compute::providers::bus2_ui::encode_frame(&frame);
     if bytes.len() > V2_FRAME_ANSWER_MAX {
         return Err("frame answer is over the bound");
@@ -191,6 +188,9 @@ pub(crate) fn validate_component_imports_for_manifest(
         .bus_contract
         .as_deref()
         .unwrap_or(ELASTOS_BUS_V1_CONTRACT);
+    if contract == ELASTOS_BUS_V1_CONTRACT {
+        enforce_bus_v1_sunset_for_today()?;
+    }
     validate_component_imports_for_contract(bytes, contract)
 }
 
@@ -399,9 +399,55 @@ mod tests {
         let nodes = replaced.nodes;
         assert_eq!(nodes, vec![Block::text("two"), Block::image("g1", photo)]);
         let provider = ComponentProvider::new();
-        assert!(super::read_v2_frame_for_home(&provider, None, "other")
+        assert!(
+            super::read_v2_frame_for_home(provider.host_state().as_ref(), None, "other")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_frame_answer_disables_a_revoked_button_grant() {
+        use elastos_compute::providers::bus2_ui::{Block, Span};
+        use elastos_compute::providers::ComponentProvider;
+
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/components/bus-v1/capsule.json");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+        provider
+            .testing_hold_grant(&handle.id, "write", "localhost://note", "write")
+            .await;
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            Some("owner"),
+            vec![Block::Button {
+                action: "save".into(),
+                spans: vec![Span::Plain("Save".into())],
+                grant: Some("write".into()),
+                disabled: false,
+            }],
+        );
+        let host_state = provider.host_state();
+        let answer = v2_frame_answer(host_state.as_ref(), "owner", handle.id.as_str())
             .await
-            .is_none());
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["nodes"][0]["disabled"], false);
+        host_state.revoke_grant(&handle.id, "write");
+        let answer = v2_frame_answer(host_state.as_ref(), "owner", handle.id.as_str())
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["nodes"][0]["disabled"], true);
     }
 
     /// A guest reads an object it holds and calls ui.present. Home's frame
@@ -503,7 +549,10 @@ mod tests {
             async move {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
-                        if let Some(nodes) = read_v2_frame_for_home(provider, caller, &id).await {
+                        if let Some(nodes) =
+                            read_v2_frame_for_home(provider.host_state().as_ref(), caller, &id)
+                                .await
+                        {
                             return nodes;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -518,21 +567,32 @@ mod tests {
         assert_eq!(nodes_a, vec![Block::text("A")]);
         assert_eq!(nodes_b, vec![Block::text("B")]);
         assert_eq!(
-            read_v2_frame_for_home(&provider, Some("person:local:a"), first.id.as_str()).await,
+            read_v2_frame_for_home(
+                provider.host_state().as_ref(),
+                Some("person:local:a"),
+                first.id.as_str()
+            )
+            .await,
             Some(vec![Block::text("A")]),
             "the second guest does not replace the first frame"
         );
-        assert!(read_v2_frame_for_home(&provider, None, first.id.as_str())
-            .await
-            .is_none());
         assert!(
-            read_v2_frame_for_home(&provider, Some("person:local:a"), second.id.as_str())
+            read_v2_frame_for_home(provider.host_state().as_ref(), None, first.id.as_str())
                 .await
                 .is_none()
         );
-        assert!(read_v2_frame_for_home(&provider, None, "other-guest")
-            .await
-            .is_none());
+        assert!(read_v2_frame_for_home(
+            provider.host_state().as_ref(),
+            Some("person:local:a"),
+            second.id.as_str()
+        )
+        .await
+        .is_none());
+        assert!(
+            read_v2_frame_for_home(provider.host_state().as_ref(), None, "other-guest")
+                .await
+                .is_none()
+        );
 
         let seen = lines.lock().expect("lines").clone();
         assert_eq!(seen.len(), 2, "each guest reads its object once: {seen:?}");
@@ -556,14 +616,18 @@ mod tests {
 
         provider.stop(&first).await.unwrap();
         provider.stop(&second).await.unwrap();
+        assert!(read_v2_frame_for_home(
+            provider.host_state().as_ref(),
+            Some("person:local:a"),
+            first.id.as_str()
+        )
+        .await
+        .is_none());
         assert!(
-            read_v2_frame_for_home(&provider, Some("person:local:a"), first.id.as_str())
+            read_v2_frame_for_home(provider.host_state().as_ref(), None, second.id.as_str())
                 .await
                 .is_none()
         );
-        assert!(read_v2_frame_for_home(&provider, None, second.id.as_str())
-            .await
-            .is_none());
     }
 
     /// A v2 guest asks on the real bridge. The owner grants that pending
@@ -671,7 +735,7 @@ mod tests {
                     model_token_ceiling: None,
                     model_budget: None,
                     stop: None,
-                    v2_guests: None,
+                    host_state: None,
                     plan_book: None,
                 };
                 let line = line.to_string();
@@ -791,7 +855,7 @@ mod tests {
                 model_token_ceiling: None,
                 model_budget: None,
                 stop: None,
-                v2_guests: None,
+                host_state: None,
                 plan_book: None,
             },
         )
@@ -829,7 +893,7 @@ mod tests {
             model_token_ceiling: None,
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         let deny_pending = pending.clone();
@@ -971,7 +1035,7 @@ mod tests {
                     model_token_ceiling: None,
                     model_budget: None,
                     stop: None,
-                    v2_guests: None,
+                    host_state: None,
                     plan_book: None,
                 };
                 let line = line.to_string();
@@ -1040,7 +1104,8 @@ mod tests {
         let started = Instant::now();
         let nodes = loop {
             if let Some(nodes) =
-                read_v2_frame_for_home(provider.as_ref(), None, handle.id.as_str()).await
+                read_v2_frame_for_home(provider.host_state().as_ref(), None, handle.id.as_str())
+                    .await
             {
                 break nodes;
             }
@@ -1092,6 +1157,7 @@ mod tests {
                 Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
                 Arc::new(AuditLog::new()),
             )),
+            host_state: Some(provider.host_state()),
             v2_guests: Some(provider.clone()),
         };
         let app = crate::api::server::shell_capability_routes(
@@ -1118,9 +1184,10 @@ mod tests {
             resident.outcome().is_none(),
             "the denied present leaves the guest up"
         );
-        let after = read_v2_frame_for_home(provider.as_ref(), None, handle.id.as_str())
-            .await
-            .expect("the frame stays as a named empty place");
+        let after =
+            read_v2_frame_for_home(provider.host_state().as_ref(), None, handle.id.as_str())
+                .await
+                .expect("the frame stays as a named empty place");
         assert!(
             matches!(
                 after.as_slice(),
@@ -1472,6 +1539,84 @@ mod tests {
         ]);
 
         validate_component_imports(&bytes).unwrap();
+    }
+
+    fn bus_manifest(contract: Option<&str>) -> CapsuleManifest {
+        let mut value = serde_json::json!({
+            "schema": elastos_common::SCHEMA_V1,
+            "version": "0.1.0",
+            "name": "sunset-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "execution": "component",
+            "entrypoint": "main.component.wasm",
+        });
+        if let Some(contract) = contract {
+            value["bus_contract"] = contract.into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn validate_component_imports_for_manifest_admits_bus_v1_before_removal_and_refuses_on_or_after(
+    ) {
+        let v1_bytes = component_with_imports(&[
+            (
+                "elastos:bus/runtime@1.0.0",
+                EncodedComponentTypeRef::Instance(0),
+            ),
+            (
+                "elastos:bus/providers@1.0.0",
+                EncodedComponentTypeRef::Instance(0),
+            ),
+        ]);
+        let v2_bytes = component_with_imports(&[(
+            "elastos:bus/runtime@2.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        let explicit = bus_manifest(Some(ELASTOS_BUS_V1_CONTRACT));
+        let defaulted = bus_manifest(None);
+        for manifest in [&explicit, &defaulted] {
+            elastos_common::with_utc_ymd_override("2027-03-30", || {
+                validate_component_imports_for_manifest(&v1_bytes, manifest).unwrap();
+            });
+            for date in [elastos_common::BUS_V1_REMOVAL_DATE, "2027-04-01"] {
+                let err = elastos_common::with_utc_ymd_override(date, || {
+                    validate_component_imports_for_manifest(&v1_bytes, manifest).unwrap_err()
+                });
+                assert!(err.contains("was removed"), "{date}: {err}");
+                assert!(err.contains(elastos_common::BUS_V1_REMOVAL_DATE), "{err}");
+                assert!(err.contains(ELASTOS_BUS_V1_CONTRACT), "{err}");
+                assert!(err.contains(ELASTOS_BUS_V2_CONTRACT), "{err}");
+            }
+        }
+        let v2 = bus_manifest(Some(ELASTOS_BUS_V2_CONTRACT));
+        elastos_common::with_utc_ymd_override(elastos_common::BUS_V1_REMOVAL_DATE, || {
+            validate_component_imports_for_manifest(&v2_bytes, &v2).unwrap();
+        });
+    }
+
+    #[test]
+    fn validate_component_imports_for_manifest_refuses_bus_v1_when_the_clock_is_before_unix_epoch()
+    {
+        let bytes = component_with_imports(&[(
+            "elastos:bus/runtime@1.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        let before = std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before 1970-01-01");
+        for manifest in [
+            bus_manifest(Some(ELASTOS_BUS_V1_CONTRACT)),
+            bus_manifest(None),
+        ] {
+            let err = elastos_common::with_system_time_override(before, || {
+                validate_component_imports_for_manifest(&bytes, &manifest).unwrap_err()
+            });
+            assert!(err.contains("1970-01-01"), "{err}");
+            assert!(err.contains("refused"), "{err}");
+        }
     }
 
     #[test]

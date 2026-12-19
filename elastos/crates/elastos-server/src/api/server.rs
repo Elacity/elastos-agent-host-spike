@@ -169,6 +169,33 @@ pub(crate) fn shell_capability_routes(
         .with_state(capability_state)
 }
 
+pub(crate) fn resident_frame_routes(
+    runtime: Arc<Runtime>,
+    sessions: Arc<elastos_runtime::session::SessionRegistry>,
+    shells: crate::api::handlers::attach::AttachShells,
+) -> Router {
+    Router::new()
+        .route("/api/residents/frame", get(routes::resident_frame))
+        .route("/api/residents/press", post(routes::resident_press))
+        .route(
+            "/api/residents/frame/change",
+            post(routes::resident_frame_change).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/residents/frame/submit",
+            post(routes::resident_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
+                routes::FRAME_SUBMIT_BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/api/residents/frame/press",
+            post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .layer(Extension(runtime))
+        .layer(Extension(sessions))
+        .layer(Extension(shells))
+}
+
 /// Build the full API router with session and capability support
 ///
 /// This is the Phase 5+ server configuration that includes:
@@ -180,7 +207,7 @@ pub(crate) fn shell_capability_routes(
 ///
 /// `start_server_with_sessions` serves this router, and the test server
 /// builds it too, so tests reach the routes `elastos serve` serves.
-pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
+pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     if config.agents_only {
         return crate::api::agent_plane::router(config);
     }
@@ -269,6 +296,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         capability_manager: capability_manager.clone(),
         capability_store,
         policy_evaluator,
+        host_state: Some(runtime.host_state()),
         v2_guests: runtime.component_guests(),
     };
     let capsule_audit_log = audit_log
@@ -301,6 +329,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let attach_shells = handlers::attach::AttachShells::default();
     let attach_routes = if let Some(secret) = attach_secret {
         let attach_state = handlers::attach::AttachState {
+            data_dir: data_dir.clone(),
             session_registry: session_registry.clone(),
             secret,
             shells: attach_shells.clone(),
@@ -525,6 +554,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let capsule_mgmt_routes = capsule_mgmt_routes
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))
+        .route("/api/launch/resident", post(routes::resident_launch))
         .route(
             "/api/launch/:id/output/:name",
             get(routes::kept_launch_output),
@@ -548,11 +578,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(routes::AgentsOnly(false)));
 
     // One read of a resident's stored frame. The shell is the attach shell.
-    let frame_routes = Router::new()
-        .route("/api/residents/frame", get(routes::resident_frame))
-        .layer(Extension(runtime))
-        .layer(Extension(session_registry.clone()))
-        .layer(Extension(attach_shells));
+    let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
     // Combine all routes
     let mut app = Router::new()
@@ -742,11 +768,7 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The socket passed in is the socket that answers. `addr` is a port this
-    /// test does not bind, so a drop-and-bind would miss the request.
-    #[tokio::test]
-    async fn a_bound_listener_is_the_socket_that_serves() {
-        let dir = tempfile::tempdir().unwrap();
+    pub(crate) async fn server_config(dir: &tempfile::TempDir) -> ServerConfig {
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
                 .await
@@ -766,10 +788,7 @@ pub(crate) mod tests {
             Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
         ));
         let pending = Arc::new(PendingRequestStore::new(audit));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(start_server_with_sessions(ServerConfig {
+        ServerConfig {
             runtime,
             session_registry: sessions,
             capability_manager: manager,
@@ -786,12 +805,26 @@ pub(crate) mod tests {
             local_apps_dir: None,
             tls_config: None,
             supervisor: None,
-            ready_tx: Some(ready_tx),
+            ready_tx: None,
             attach_secret: None,
             host_helpers: Vec::new(),
             agents_only: false,
-            listener: Some(listener),
-        }));
+            listener: None,
+        }
+    }
+
+    /// The socket passed in is the socket that answers. `addr` is a port this
+    /// test does not bind, so a drop-and-bind would miss the request.
+    #[tokio::test]
+    async fn a_bound_listener_is_the_socket_that_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let mut config = server_config(&dir).await;
+        config.ready_tx = Some(ready_tx);
+        config.listener = Some(listener);
+        let task = tokio::spawn(start_server_with_sessions(config));
         let _stop = AbortOnDrop(task.abort_handle());
         let ready = tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await;
         assert!(
@@ -944,6 +977,24 @@ pub(crate) mod tests {
                 "shell",
                 StatusCode::FORBIDDEN,
             ),
+            (
+                "POST",
+                "/api/residents/press",
+                "nobody",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "client",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "shell",
+                StatusCode::FORBIDDEN,
+            ),
             ("GET", pending_route, "nobody", StatusCode::UNAUTHORIZED),
             ("GET", pending_route, "client", StatusCode::FORBIDDEN),
             ("GET", pending_route, "shell", StatusCode::OK),
@@ -957,7 +1008,8 @@ pub(crate) mod tests {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
             let request = request.header("content-type", "application/json");
-            let response = app.clone().oneshot(request.body(Body::from("{}")).unwrap());
+            let body = "{}";
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
             let got = response.await.unwrap().status();
             if got != want {
                 wrong.push(format!("{method} {uri} as {who}: {got}, expected {want}"));

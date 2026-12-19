@@ -71,6 +71,9 @@ test:
     failed=0
     just test-elastos || failed=1
     just test-capsules || failed=1
+    if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
+        bash scripts/browser-vm-image-launch-gate.sh || failed=1
+    fi
     exit "$failed"
 
 # Capsule units and script behavior fixtures, as CI and the pre-push gate run
@@ -213,7 +216,6 @@ product-ui-source:
     node scripts/inbox-product-behavior-smoke.mjs
     node scripts/archive-product-behavior-smoke.mjs
     node scripts/marketplace-product-behavior-smoke.mjs
-    node scripts/run-node-tests.mjs scripts/documents-markdown.test.mjs
     node scripts/library-product-behavior-smoke.mjs
     node scripts/chat-room-product-behavior-smoke.mjs
     node scripts/run-node-tests.mjs scripts/chat-room-reconnect.test.mjs
@@ -226,7 +228,6 @@ product-ui-browser:
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/marketplace-card-states-dom-smoke.mjs
     node scripts/isolation-ui-truth-browser-smoke.mjs
-    node scripts/documents-product-layout-smoke.mjs
     node scripts/library-product-layout-smoke.mjs
     node scripts/library-menu-smoke.mjs
     node scripts/library-shared-cid-smoke.mjs

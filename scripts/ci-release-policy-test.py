@@ -14,6 +14,7 @@ import re
 import runpy
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -50,22 +51,22 @@ HOSTED_REDTEAM_STEP = (
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
-SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
+SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
-JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that carry only the journey release profile (the per-arch musl release checks).
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
-    "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux",
+    "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64",
 }
 # Jobs that build and drive the whole installed app. A pull request that changes only
 # notes and lab files skips them: installed-app-paths decides, and answers run otherwise.
-INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                       "musl-check-linux", "musl-check-linux-arm64"}
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
@@ -78,7 +79,7 @@ REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", 
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux", "musl-check-linux", "musl-check-linux-arm64")
+                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -96,6 +97,8 @@ STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
                              "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
                              "refs/heads/spike/agent-host")
 TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
+LAB_MACOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","macOS","ARM64","studio-macos"]\') || \'macos-15\''
+LAB_MACOS_JOBS = ("lab-gates", "lab-operator-effects-macos", "lab-wasm-capsule")
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -273,7 +276,7 @@ NON_WRITER_CASES = [
 ]
 # Linux journey jobs build the PR profile on the nightly too, so its caches match PR runs;
 # macOS, which no PR runs, keeps the shipped profile on every push and nightly.
-NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                            "musl-check-linux", "musl-check-linux-arm64"}
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
 # The shared-key input both x64 journey Swatinem caches set, replacing the action's
@@ -765,8 +768,72 @@ def validate_rust_cache_keys(source):
                 raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
 
 
+def run_script(step):
+    """The shell text of a step's run key, inline or as a block scalar."""
+    match = re.search(r"(?m)^        run:([^\n]*)$", step)
+    if not match or not match.group(1).strip():
+        raise AssertionError("verify step has no run script")
+    value = match.group(1).strip()
+    if value != "|":
+        return value
+    lines = []
+    for line in step[match.end() + 1:].splitlines():
+        if re.match(r"^        \S", line):
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+def shell_commands(script):
+    """Logical commands, with backslash continuations joined and comments omitted."""
+    commands = []
+    pending = ""
+    for raw in script.splitlines():
+        stripped = raw.strip()
+        if pending and (not stripped or stripped.startswith("#")):
+            raise AssertionError("a continued command is split by a comment")
+        if not pending and (not stripped or stripped.startswith("#")):
+            continue
+        continued = stripped.endswith("\\")
+        piece = stripped[:-1].rstrip() if continued else stripped
+        pending = f"{pending} {piece}".strip() if pending else piece
+        if continued:
+            continue
+        commands.append(pending)
+        pending = ""
+    if pending:
+        commands.append(pending)
+    return commands
+
+
+def assert_verifier_is_first_command(step, verifier):
+    """The pinned-hash command is the first command in the verify step.
+
+    The published-release fetch already starts with exactly ``set -euo pipefail``.
+    That line sets shell options and reads no restored input. No other command
+    may precede the verifier. The verifier command may begin with ``bash`` and
+    directory fragments of its own path.
+    """
+    commands = shell_commands(run_script(step))
+    if commands and commands[0] == "set -euo pipefail":
+        commands.pop(0)
+    if not commands:
+        raise AssertionError("verify step runs no command")
+    first = commands[0]
+    at = first.find(verifier)
+    if at < 0:
+        raise AssertionError(f"command before verifier: {first}")
+    prefix = first[:at]
+    if not re.fullmatch(r"(?:bash\s+)?(?:[\w.+-]+/)*", prefix):
+        raise AssertionError(f"command before verifier: {prefix!r}")
+
+
 def validate_restores_are_verified(source):
-    """Every restored non-Rust input passes its pinned-hash check before any use."""
+    """Every restored non-Rust input passes its pinned-hash check before any use.
+
+    That check is the first command in its own step. Nothing in the step reads
+    the restored input before the verifier runs.
+    """
     workflow_jobs = jobs(source)
     for job in workflow_jobs:
         job_steps = steps(job, workflow_jobs)
@@ -781,6 +848,7 @@ def validate_restores_are_verified(source):
                 if RESTORE_VERIFIERS[name] in later:
                     if re.search(r"(?m)^        if:", later):
                         raise AssertionError(f"{job} may skip verifying {name}")
+                    assert_verifier_is_first_command(later, RESTORE_VERIFIERS[name])
                     break
                 # Only a cache-miss build or a save may run before the check.
                 miss = step_id and field(later, "if").startswith(f"steps.{step_id}.outputs.cache-hit != 'true'") \
@@ -933,7 +1001,7 @@ def validate_journey_builds(source, release_source):
         if environment and re.search(r"CARGO_(?:TARGET_DIR|BUILD_BUILD_DIR):|runner\.temp", environment[1]):
             raise AssertionError(f"runner build paths belong in the first step: {job}")
         step_source = "\n".join(job_steps)
-        directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
+        directory_job = "source-home-linux" if job in JOURNEY_CACHE_JOBS else job
         paths, = [step for step in job_steps if step.startswith("name: set job build directories\n")]
         if paths != job_steps[0] or re.search(r"(?m)^        if:", paths):
             raise AssertionError(f"build paths must be set by the first unconditional step: {job}")
@@ -1019,7 +1087,7 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
 
     def test_installed_home_hosted_dependencies(self):
-        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
+        for job in sorted(JOURNEY_CACHE_JOBS):
             with self.subTest(job=job):
                 job_steps = steps(job)
                 guard = "runner.environment == 'github-hosted'"
@@ -1029,7 +1097,9 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertEqual(field(install, 'if'), guard)
                 self.assertEqual(field(parity, 'if'), guard)
                 self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
-                if job == 'update-hop-linux':
+                if job == 'update-hop-linux-arm64':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04 }}', install)
+                elif job == 'update-hop-linux':
                     self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
                 else:
                     self.assertEqual(field(install, 'timeout-minutes'), '13')
@@ -1395,6 +1465,45 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(order[order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
                           "start musl helpers under the fence", report, remove])
+        # The arm64 runner is the same 16 GB size. Runs 50360387360 and
+        # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
+        self.assertEqual(named("musl-check-linux-arm64", cap), named("musl-check-linux", cap))
+        self.assertEqual(named("musl-check-linux-arm64", report), named("musl-check-linux", report))
+        # The jobs-level comment before `required` stays on this job's last step.
+        arm_remove = named("musl-check-linux-arm64", remove).split("\n  #", 1)[0]
+        if not arm_remove.endswith("\n"):
+            arm_remove += "\n"
+        self.assertEqual(arm_remove, named("musl-check-linux", remove))
+        self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
+                         "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
+                         + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
+        # 40 is the backstop under the old 45-minute hang ceiling. The script's
+        # own 39-minute deadline kills the stalled cargo's process group first.
+        fence_step = named("musl-check-linux-arm64", "start musl helpers under the fence")
+        self.assertIn("        timeout-minutes: 40\n", fence_step)
+        self.assertNotIn("timeout-minutes: 45\n", fence_step)
+        self.assertIn("          bash scripts/musl-helper-fence.sh "
+                      "aarch64-unknown-linux-musl\n", fence_step)
+        self.assertNotIn("MUSL_FENCE_LIMIT", fence_step)
+        arm_order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux-arm64")
+                     if step.startswith("name: ")]
+        self.assertEqual(arm_order[arm_order.index("install the musl toolchain"):],
+                         ["install the musl toolchain", cap, "check native musl release crates",
+                          "start musl helpers under the fence", report, remove])
+        script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
+        self.assertIn("cargo test --locked -p elastos-server --lib -- --exact --nocapture "
+                      "confine_helper_tests::musl_release_helpers_start_under_the_fence", script)
+        self.assertIn('run_with_budget 35m "release build of $name for $target"', script)
+        self.assertIn('run_with_budget 39m "host test compile and run for $target"', script)
+        self.assertNotIn('run_bounded "${MUSL_FENCE_LIMIT:-39m}" "musl helper fence for $target"', script)
+        self.assertNotIn("MUSL_FENCE_BOUNDED", script)
+        self.assertIn("timeout --verbose --kill-after=5s $limit", script)
+        self.assertIn("--self-test", script)
+        # Finding 2: the self-test must run, not only appear as a substring.
+        self_test = subprocess.run(
+            ["bash", str(WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh"), "--self-test"],
+            check=False, capture_output=True, text=True)
+        self.assertEqual(self_test.returncode, 0, self_test.stderr)
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -1644,7 +1753,7 @@ class ReleasePolicyTests(unittest.TestCase):
         lab = steps("lab-gates", workflow_jobs)
         redteam = [step for step in lab if step.startswith('name: hosted red-team suite\n')]
         self.assertEqual(len(redteam), 1)
-        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "${{ " + LAB_MACOS_RUNS_ON + " }}")
         checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
         self.assertEqual(field(checkout, "fetch-depth"), "0")
         step_lines = redteam[0].splitlines()
@@ -1847,28 +1956,44 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_release_engine_restore_matches_ci_recipe_and_always_verifies(self):
         release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
-        engine = steps("engine-llama-arm64", release_jobs)
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assert_release_engine_parity(arch, release_jobs)
+
+    def assert_release_engine_parity(self, arch, release_jobs):
+        job = "engine-llama-" + arch
+        engine = steps(job, release_jobs)
         recipe, = [step for step in engine if "id: engine-recipe\n" in step]
-        ci_recipe, = [step for step in steps("engine-llama-arm64") if "id: engine-recipe\n" in step]
-        self.assertEqual(recipe.split("        run: |\n", 1)[1],
-                         ci_recipe.split("        run: |\n", 1)[1])
-        for key in ("BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS"):
-            self.assertEqual(field(release_jobs["engine-llama-arm64"], key),
-                             field(JOBS["engine-llama-arm64"], key))
+        ci_recipe, = [step for step in steps(job) if "id: engine-recipe\n" in step]
+        self.assertEqual(run_script(recipe), run_script(ci_recipe))
+        for key in ("image", "BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS"):
+            self.assertEqual(field(release_jobs[job], key), field(JOBS[job], key))
+        if arch == "amd64":
+            install, = [step for step in engine if step.startswith("name: install engine build tools\n")]
+            self.assertEqual(run_script(install), RESTORE_VERIFIERS["restore engine build-tool archives"])
+            bootstrap, checkout = [i for i, step in enumerate(engine) if "actions/checkout@" in step]
+            for index in (bootstrap, checkout):
+                self.assertEqual(field(engine[index], "ref"), "${{ inputs.source_commit }}")
+                self.assertEqual(field(engine[index], "path"), field(release_jobs[job], "working-directory"))
+            self.assertLess(bootstrap, engine.index(install))
+            self.assertLess(engine.index(install), checkout)
+            self.assertLess(checkout, engine.index(recipe))
         restore, = [step for step in engine if "actions/cache/restore@" in step]
-        ci_restore, = [step for step in steps("engine-llama-arm64")
-                       if step.startswith("name: restore pinned ARM64 engine\n")]
+        ci_restore, = [step for step in steps(job)
+                       if step.startswith(f"name: restore pinned {arch.upper()} engine\n")]
         self.assertIn("actions/cache/restore@", ci_restore)
         for key in ("uses", "key", "path"):
             self.assertEqual(field(restore, key), field(ci_restore, key))
+        self.assertEqual(field(restore, "key"), "${{ steps.engine-recipe.outputs.cache-key }}")
         self.assertNotIn("restore-keys:", restore)
         build, = [step for step in engine if "id: engine-build\n" in step]
         for hit in ("true", "false"):
             self.assertEqual(evaluate(field(build, "if"), {"steps.engine-cache.outputs.cache-hit": hit}), hit != "true")
-        verify, = [step for step in engine if step.startswith("name: verify accepted ARM64 engine archive\n")]
+        verify, = [step for step in engine if step.startswith(f"name: verify accepted {arch.upper()} engine archive\n")]
         self.assertNotIn("if:", verify)
-        self.assertIn('--verify-archive "$RUNNER_TEMP/llama-arm64-bundle"', verify)
+        self.assertIn(f'--verify-archive "$RUNNER_TEMP/llama-{arch}-bundle"', verify)
         upload, = [step for step in engine if "actions/upload-artifact@" in step]
+        self.assertLess(engine.index(recipe), engine.index(restore))
         self.assertLess(engine.index(restore), engine.index(build))
         self.assertLess(engine.index(build), engine.index(verify))
         self.assertLess(engine.index(verify), engine.index(upload))
@@ -2066,7 +2191,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     subprocess.run(["bash", "-e", "-c", exports], env=env, check=True)
                     env.update(dict(line.split("=", 1) for line in (root / "env").read_text().splitlines()))
                     target, build = Path(env["CARGO_TARGET_DIR"]), Path(env["CARGO_BUILD_BUILD_DIR"])
-                    directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
+                    directory_job = "source-home-linux" if job in JOURNEY_CACHE_JOBS else job
                     self.assertEqual(target, root / (directory_job + "-target"))
                     self.assertEqual(build, root / (directory_job + "-build"))
                     self.assertFalse(target.exists())
@@ -2241,7 +2366,8 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(len(caches), 37)
+        self.assertEqual(sum(job != "update-hop-linux-arm64" for job, _ in caches), 37)
+        self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
             with self.subTest(event=event, ref=ref, override=override):
                 context = event_context(event, ref, ref_type, override)
@@ -2462,6 +2588,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-linux": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
             "source-home-linux-arm64": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
             "update-hop-linux": "${{ " + NIGHTLY_WRITER + " }}",
+            "update-hop-linux-arm64": "${{ " + NIGHTLY_WRITER + " }}",
         }
         for job in JOBS:
             for step in steps(job):
@@ -2674,6 +2801,21 @@ class ReleasePolicyTests(unittest.TestCase):
                 "      - name: verify accepted ARM64 engine archive\n",
                 "      - name: use engine\n        run: tar -tf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz\n"
                 "      - name: verify accepted ARM64 engine archive\n", 1),
+            "engine archive read before its check": SOURCE.replace(
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: |\n"
+                "          tar -xOf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz >/dev/null\n"
+                "          bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                1),
+            "engine archive read on the verifier line": SOURCE.replace(
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: tar -xOf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz >/dev/null && "
+                "bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                1),
             "unknown restore": SOURCE.replace(
                 "      - name: restore the pinned published release\n",
                 "      - name: restore browser bundle\n        if: env.CI_USE_CACHE == 'true'\n"
@@ -2721,7 +2863,26 @@ class ReleasePolicyTests(unittest.TestCase):
                 if path == WORKFLOW and job == "test-elastos":
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
+                if path == WORKFLOW and job in LAB_MACOS_JOBS:
+                    continue
                 self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_only_the_fork_merge_queue_uses_the_studio_macos_runner(self):
+        fork = "Elacity/elastos-agent-host-spike"
+        queue = STUDIO_QUEUE_PREFIX + "1-abc"
+        studio = ["self-hosted", "macOS", "ARM64", "studio-macos"]
+        for job in LAB_MACOS_JOBS:
+            runs_on = field(JOBS[job], "runs-on")
+            for repo in (fork, "elastos/elastos-runtime", "other/elastos-agent-host-spike"):
+                for event in ("merge_group", "pull_request", "pull_request_target", "push",
+                              "schedule", "workflow_dispatch", "workflow_run"):
+                    for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge",
+                                *STUDIO_REFUSED_QUEUE_REFS):
+                        with self.subTest(job=job, repo=repo, event=event, ref=ref):
+                            context = event_context(event, ref, **{"github.repository": repo})
+                            expected = studio if (repo, event, ref) == (fork, "merge_group", queue) else "macos-15"
+                            actual = evaluate(runs_on, context) if runs_on.startswith("${{") else runs_on
+                            self.assertEqual(actual, expected)
 
     def test_studio_hook_accepts_only_the_fork_merge_queue(self):
         """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
@@ -2890,15 +3051,16 @@ class ReleasePolicyTests(unittest.TestCase):
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
             # Anders decides whether this becomes a required check (#320).
             "update-hop-linux": ("update-hop-linux", "ubuntu-24.04"),
+            "update-hop-linux-arm64": ("update-hop-linux-arm64", "ubuntu-22.04-arm"),
             "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
-            "lab-gates": ("lab-gates", "macos-15"),
+            "lab-gates": ("lab-gates", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
             # Sash decides whether this becomes a required check (lab stand-in contract).
             "lab-standin": ("lab-standin", "ubuntu-24.04"),
-            "lab-operator-effects-macos": ("lab-operator-effects-macos", "macos-15"),
-            "lab-wasm-capsule": ("lab-wasm-capsule", "macos-15"),
+            "lab-operator-effects-macos": ("lab-operator-effects-macos", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
+            "lab-wasm-capsule": ("lab-wasm-capsule", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
             # Sash decides whether this becomes a required check (Runtime core size budget).
             "core-size": ("core-size", "ubuntu-24.04"),
         }
@@ -2960,12 +3122,13 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
             "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "cancel-on-failure": None,
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, musl-check-linux, musl-check-linux-arm64]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
@@ -3346,6 +3509,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
+                         "run_with_budget 39m \"host test compile and run for $target\" "
                          "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
                          "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
 
@@ -3441,11 +3605,48 @@ class ReleasePolicyTests(unittest.TestCase):
                       "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
         self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
-        # The filter names the verdict step, which only runs --check; measuring, with --base, comes first.
+        # The filter names the verdict step. On a pull request that step passes --base into --check.
         names = [step.splitlines()[0] for step in steps("core-size")]
         self.assertEqual(names[-2:], ["name: measure the core", f"name: {verdict}"])
-        self.assertEqual(field(steps("core-size")[-1], "run"), "python3 -I scripts/core-size.py --check")
+        verdict_run = (
+            'base=(); [[ "$GITHUB_EVENT_NAME" != pull_request ]] || base=(--base "origin/$BASE_REF"); '
+            'python3 -I scripts/core-size.py --check ${base[@]+"${base[@]}"}'
+        )
+        self.assertEqual(field(steps("core-size")[-1], "run"), verdict_run)
+        planted = SOURCE.replace(verdict_run, verdict_run + " || true")
+        self.assertNotEqual(field(steps("core-size", jobs(planted))[-1], "run"), verdict_run)
         self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
+
+    def test_upg1_requires_all_three_native_update_results(self):
+        arm = "update-hop-linux-arm64"
+        self.assertIn(arm, set(JOBS))
+        self.assertEqual(field(JOBS[arm], "runs-on"), "ubuntu-22.04-arm")
+        required = field(JOBS["required"], "needs").strip("[]").split(", ")
+        command = 'python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"'
+        for job in ("source-home-macos", "update-hop-linux", arm):
+            with self.subTest(job=job):
+                self.assertIn(job, required)
+                header = JOBS[job].split("    steps:", 1)[0]
+                self.assertNotIn("continue-on-error:", header)
+                self.assertEqual(field(header, "ELASTOS_UPDATE_HOP_TARGET_VERSION"), '"3.0.0"')
+                verdicts = [step for step in steps(job) if command in step]
+                self.assertEqual(len(verdicts), 1)
+                verdict = verdicts[0]
+                self.assertNotRegex(verdict, r"(?m)^        (if|continue-on-error):")
+                if job == "source-home-macos":
+                    self.assertEqual(field(verdict, "run"), command)
+                else:
+                    self.assertEqual(textwrap.dedent(verdict.partition("        run: |\n")[2]).strip(),
+                                     'set -euo pipefail\n' + command + ' | tee -a "$GITHUB_STEP_SUMMARY"')
+        pr = event_context("pull_request", "refs/pull/9/merge")
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertEqual(self.run_required(pr, {arm: result}), 1)
+
+    def test_live_update_jobs_bind_the_v3_target_across_steps(self):
+        for job in ("source-home-macos", "update-hop-linux"):
+            with self.subTest(job=job):
+                self.assertEqual(field(JOBS[job].split("    steps:", 1)[0], "ELASTOS_UPDATE_HOP_TARGET_VERSION"), '"3.0.0"')
 
     def test_disposable_refusals_run_on_mac_build_without_operator_inputs(self):
         mac_steps = steps("source-home-macos")
@@ -3509,16 +3710,28 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("shutil.rmtree(root)", cleanup)
 
     def test_linux_hop_installs_the_pinned_release_and_proves_update_refusals_and_undo(self):
-        linux_steps = steps("update-hop-linux")
+        for job, arch in (("update-hop-linux", "amd64"), ("update-hop-linux-arm64", "arm64")):
+            with self.subTest(job=job):
+                self.check_linux_hop(job, arch)
+
+    def check_linux_hop(self, job, arch):
+        linux_steps = steps(job)
+        self.assertIn(f'ci-kubo-cache.py key linux-{arch} ', JOBS[job])
+        self.assertIn(f'ci-kubo-cache.py fetch linux-{arch} ', JOBS[job])
+        self.assertIn(f'name: {job}-logs', JOBS[job])
         names = [step.splitlines()[0] for step in linux_steps]
         order = [names.index("name: " + name) for name in (
             "source-home into isolated HOME", "prepare installed Home browser", "install the pinned published release",
             "build two actual Runtime versions", "generate disposable signed install and update fixture",
             "prove installed Home account and System update with Carrier hop and refusals",
-            "require the update from the published release, no new provider warnings and Undo")]
+            "require the update from the published release, no new provider warnings, signed Undo and legacy refusal")]
         self.assertEqual(order, sorted(order))
         self.assertEqual(order[2:], list(range(order[2], order[2] + 5)))
         source_home, _, install, build, generate, prove, verdict = (linux_steps[index] for index in order)
+        for step, command in ((install, "install-previous-release"), (build, "build-ci-hop"),
+                              (generate, "generate-ci-hop"), (prove, "inspect"), (prove, "run")):
+            self.assertIn(f"\n          python3 scripts/update-hop-compare.py {command} ", step)
+            self.assertNotIn("continue-on-error:", step)
         # The seed's HTTP route does not serve the Linux Runtime; a Home installs the pin over Carrier.
         self.assertIn('install-previous-release \\\n            "$RUNNER_TEMP/previous-release-home" "$RUNNER_TEMP/previous-release"', install)
         self.assertIn('export XDG_DATA_HOME="${SOURCE_HOME}/.local/share"', source_home)
@@ -3533,7 +3746,8 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"FIXTURE_ARTIFACT_ID|GH_TOKEN|inputs\.")
         upload = linux_steps[names.index("name: retain the safe CI hop receipt")]
         self.assertIn("if: always()", upload)
-        self.assertIn("name: linux-cli-update-hop-receipt", upload)
+        platform = "linux" if arch == "amd64" else "linux-arm64"
+        self.assertIn(f"name: {platform}-cli-update-hop-receipt", upload)
 
     def test_engine_cache_has_exact_recipe_key_and_trusted_writers_only(self):
         restore, = [step for step in steps("engine-llama-arm64")
@@ -3605,8 +3819,13 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertIn("steps.apt-prerequisites.outputs.changed == 'true'", field(save, "if"))
 
     def test_engine_recipe_key_changes_with_source_container_or_tools(self):
-        recipe, = [step for step in steps("engine-llama-arm64") if "id: engine-recipe" in step]
-        script = textwrap.dedent(recipe.split("        run: |\n", 1)[1])
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assert_engine_recipe_inputs(arch)
+
+    def assert_engine_recipe_inputs(self, arch):
+        recipe, = [step for step in steps("engine-llama-" + arch) if "id: engine-recipe" in step]
+        script = run_script(recipe).replace("/var/cache/apt/ci-packages", "ci-packages")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "scripts/build/build-llama-server-bundle.sh"
@@ -3617,16 +3836,30 @@ class ReleasePolicyTests(unittest.TestCase):
             output = root / "output"
             env = {**os.environ, "GITHUB_OUTPUT": str(output),
                    "BUILD_CONTAINER_IMAGE": "pinned-image", "ENGINE_BUILD_TOOLS": "pinned-tools"}
+            if arch == "amd64":
+                manifest = root / "ci-packages"
+                manifest.write_text("gcc:amd64=11.1\n")
+
             def key():
                 output.write_text("")
                 subprocess.run(["bash", "-euo", "pipefail", "-c", script],
-                               cwd=root, env=env, check=True)
+                               cwd=root, env=env, check=True, capture_output=True, text=True)
                 return output.read_text()
+
             original = key()
+            if arch == "amd64":
+                manifest.write_text("gcc:amd64=11.2\n")
+                self.assertNotEqual(original, key())
+                manifest.unlink()
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    key()
+                self.assertIn("ci-packages", failed.exception.stderr)
+                self.assertEqual(output.read_text(), "")
+                manifest.write_text("gcc:amd64=11.1\n")
             helper.write_text("changed verifier")
             self.assertNotEqual(original, key())
             helper.write_text("original verifier")
-            self.assertRegex(original, r"^cache-key=develop-llama-arm64-[0-9a-f]{64}\n$")
+            self.assertRegex(original, rf"^cache-key=develop-llama-{arch}-[0-9a-f]{{64}}\n$")
             source.write_text("changed flags")
             self.assertNotEqual(original, key())
             source.write_text("original flags")
@@ -3637,6 +3870,56 @@ class ReleasePolicyTests(unittest.TestCase):
                 env[name] = previous
             env["RECIPE_COMMIT"] = "changed checkout"
             self.assertEqual(original, key())
+
+    def test_amd64_engine_diagnostics_use_the_verified_archive(self):
+        verify, = [step for step in steps("engine-llama-amd64") if "--verify-archive" in step]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "llama-amd64-bundle"
+            bundle.mkdir()
+            # Stand in for the pinned verifier and Ubuntu tools. Use real tar and sha256sum.
+            verifier = root / "scripts/build/build-llama-server-bundle.sh"
+            verifier.parent.mkdir(parents=True)
+            verifier.write_text('exit "$VERIFY_STATUS"\n')
+            for tool in ("gcc", "g++", "ld", "cmake", "dpkg-query"):
+                shim = root / tool
+                shim.write_text("#!/bin/sh\necho fixture-version\n")
+                shim.chmod(0o700)
+
+            def diagnose(status=0):
+                env = {**os.environ, "RUNNER_TEMP": directory, "VERIFY_STATUS": str(status),
+                       "PATH": directory + os.pathsep + os.environ["PATH"]}
+                return subprocess.run(["bash", "-eo", "pipefail", "-c", run_script(verify)],
+                                      cwd=root, env=env, capture_output=True, text=True)
+
+            payload = b"fixture llama-server"
+            archive = bundle / "llama-b12345-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                # Hashing the entire archive stream must differ from hashing the server.
+                for name, data in (("libllama.so", b"fixture library"), ("llama-server", payload)):
+                    member = tarfile.TarInfo("llama-b12345/" + name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            result = diagnose()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("llama-server sha256: " + hashlib.sha256(payload).hexdigest(), result.stdout.splitlines())
+            self.assertIn("Toolchain (this job):", result.stdout.splitlines())
+            rejected = diagnose(status=7)
+            self.assertEqual(rejected.returncode, 7)
+            self.assertNotIn("llama-server sha256:", rejected.stdout)
+
+            other = bundle / "llama-b67890-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            shutil.copyfile(archive, other)
+            for count in (2, 0):
+                with self.subTest(count=count):
+                    if count == 0:
+                        archive.unlink()
+                        other.unlink()
+                    # The production verifier also fails when its pinned archive is absent.
+                    result = diagnose(status=1 if count == 0 else 0)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"expected one AMD64 engine archive, found {count}", result.stderr.splitlines())
+                    self.assertNotIn("llama-server sha256:", result.stdout)
 
     def test_engine_build_receipt_uses_the_checked_out_recipe_commit(self):
         build, = [step for step in steps("engine-llama-arm64") if "id: engine-build" in step]
@@ -3871,6 +4154,93 @@ class CustodyKuboDownloadTests(unittest.TestCase):
 
 
 class InstalledJourneyTests(unittest.TestCase):
+    def test_source_template_signing_preserves_receipt_and_documents_copy_is_signed(self):
+        scripts = WORKFLOW.parents[2] / "scripts"
+        signing = runpy.run_path(str(scripts / "holder-canary-fixture.py"))
+        journey = runpy.run_path(str(scripts / "ci-installed-journeys.py"))
+        platform = signing["component_platform"]()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            home = root / "template"
+            data = home / "share/elastos"
+            folder = data / "capsules/documents"
+            folder.mkdir(parents=True)
+            (folder / "capsule.json").write_text('{"name":"documents"}')
+            runtime = data / "bin/elastos"
+            runtime.parent.mkdir()
+            # Stub the Runtime commands only. Exercise the real signing CLI and copy.
+            runtime.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+                import hashlib, json, sys
+                from pathlib import Path
+                command, *args = sys.argv[1:]
+                if command == "--version":
+                    print("elastos 1.2.3")
+                elif command == "sign":
+                    path = Path(args[0]) / "capsule.json"
+                    value = json.loads(path.read_text())
+                    value["signature"] = "fixture-signature"
+                    path.write_text(json.dumps(value))
+                elif command in ("sign-payload", "stage-bundle"):
+                    if command == "sign-payload":
+                        key = Path(args[args.index("--key") + 1]).read_bytes()
+                        tag = hashlib.sha256(key).hexdigest()[:44].replace("0", "Z")
+                        signer = "did:key:z6Mk" + tag
+                        print(json.dumps({"signer_did": signer, "signature": "fixture-signature"}))
+                    else:
+                        value = {"cid": "fixture-bundle"}
+                        if "--signature" in args:
+                            value.update(json.loads(Path(args[-1]).read_text()))
+                            (Path(args[0]).parents[1] / "staged-fixture.json").write_text(json.dumps(value))
+                        print(json.dumps(value))
+                else:
+                    raise SystemExit(command)
+                """))
+            runtime.chmod(0o700)
+            catalogue = data / "components.json"
+            catalogue.write_text(json.dumps({"external": {
+                "documents": {"platforms": {platform: {
+                    "install_path": "capsules/documents", "strategy": "source-build", "checksum": None}}},
+                "llama-server": {"platforms": {platform: {"install_path": "libexec/engine"}}},
+            }}))
+            receipt = data / "receipts/source-home-installation.json"
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps({
+                "platform": platform, "components_sha256": "sha256:" + signing["sha"](catalogue),
+            }))
+            original_receipt = receipt.read_bytes()
+
+            subprocess.run([sys.executable, str(scripts / "holder-canary-fixture.py"),
+                            "sign-install", str(home), str(data), str(runtime)], check=True)
+            pinned = json.loads(original_receipt)["components_sha256"]
+            self.assertEqual("sha256:" + signing["sha"](catalogue), pinned)
+            self.assertEqual(receipt.read_bytes(), original_receipt)
+            self.assertNotIn("signature", json.loads((folder / "capsule.json").read_text()))
+
+            # Other journeys sign again with a fresh key after copying the source install.
+            ordinary_home = root / "ordinary"
+            ordinary = journey["fresh_fixture"](home, data, ordinary_home, include_engine=False)
+            journey["sign_fixture_install"](ordinary_home, ordinary)
+            self.assertNotIn("signature", json.loads((ordinary / "capsules/documents/capsule.json").read_text()))
+            publisher_path = "ElastOS/SystemServices/Publisher/release.json"
+            template_release = json.loads((data / publisher_path).read_text())
+            ordinary_release = json.loads((ordinary / publisher_path).read_text())
+            self.assertNotEqual(ordinary_release["signer_did"], template_release["signer_did"])
+            # The disposable copy freezes its own capsules. The source receipt stays pinned.
+            self.assertGreater(len(ordinary_release["payload"]["capsule_records"]), 0)
+            self.assertEqual(len(ordinary_release["payload"]["capsule_records_v2"]),
+                             len(ordinary_release["payload"]["capsule_records"]))
+            self.assertEqual(template_release["payload"]["capsule_records"], [])
+
+            copied = journey["prepare_documents_fixture"](home, data, root / "documents")
+            capsule = copied / "capsules/documents"
+            self.assertEqual(json.loads((capsule / "capsule.json").read_text())["signature"], "fixture-signature")
+            staged = json.loads((copied / "staged-fixture.json").read_text())
+            release = json.loads((copied / publisher_path).read_text())
+            self.assertEqual(staged["signer_did"], release["signer_did"])
+            self.assertEqual(release["payload"]["platforms"][signing["release_platform"]()]["components"],
+                             signing["descriptor"](copied / "components.json"))
+            self.assertEqual("sha256:" + signing["sha"](catalogue), pinned)
+
     def fixture(self, root, platform):
         root = root.resolve()
         home = root / "home"
@@ -4769,6 +5139,20 @@ class ModelRepairJourneyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError): owner.retry_receipt(ui, digest)
 
 
+def request_file_snapshot(path):
+    info = path.lstat()
+    # Reads can update atime without changing the file.
+    metadata = (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
+        info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+    if stat.S_ISLNK(info.st_mode):
+        content = os.readlink(os.fsencode(path))
+    else:
+        content = path.read_bytes()
+    return metadata, content
+
+
 class FiniteInstalledJourneyTests(unittest.TestCase):
     """Exercise the actual finite owner with explicit kernel/service observations."""
     def setUp(self):
@@ -4836,6 +5220,217 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             "cgroup_membership": lambda pid, *_: "/outside" if pid in owner.outside else owner.binding["ControlGroup"],
             "pidfd_exited": lambda _, timeout=0: False,
         })
+
+    def test_request_observers_consume_once_across_idle_polls(self):
+        for kind in ("FiniteRuntime", "RepairRuntime"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                finite = kind == "FiniteRuntime"
+                if not finite:
+                    owner = self.journey[kind].__new__(self.journey[kind])
+                    owner.control, owner.home, owner.data = Path(temp), Path(temp), Path(temp)
+                    owner.record, owner.stop, owner.error = {"actions": []}, mock.Mock(), None
+                path, response = owner.control / "request.json", owner.control / "response.json"
+                writer = self.journey["private_json"]
+                writer(path, {"id": 1, "action": "engine_running"})
+                held = [os.open(path, os.O_RDONLY)]
+                reads, turns, polls = [], [], []
+                fstat = os.fstat
+                request_inodes = {fstat(held[0]).st_ino}
+
+                def race_on_reread(fd):
+                    inode = fstat(fd).st_ino
+                    if inode not in request_inodes:
+                        return fstat(fd)
+                    if inode in reads:
+                        writer(path, {"id": 2, "action": "engine_stopped"})
+                    reads.append(inode)
+                    return fstat(fd)
+
+                def stage():
+                    # Save the boundary for assertion outside observe's exception handler.
+                    turns.append((path.exists(), response.exists()))
+                    return {}
+
+                if finite:
+                    owner.started = time.monotonic()
+                    owner.observe_once = mock.Mock(return_value={})
+                    owner.engines = mock.Mock(return_value=[103])
+                    owner.known = {103: {"start_ticks": 803}}
+                    owner.engine, owner.engine_members, owner.fds = 103, {103}, {103: 1103}
+                    # Keep the production action and its ID validation; supply engine observations.
+                    original = owner.action
+                    def action(request):
+                        stage()
+                        owner.observe_once = mock.Mock(return_value={103: {"group": 103}})
+                        owner.engines.return_value = [103] if request["id"] == 1 else []
+                        original(request)
+                    owner.action = action
+                    owner.stop.is_set.side_effect = lambda: len(polls) >= 6
+                else:
+                    owner.engine_running = stage
+                    owner.engine_stopped = stage
+
+                def wait(_):
+                    polls.append(1)
+                    if len(polls) == 4:
+                        self.assertEqual(writer(response)["id"], 1)
+                        response.unlink()
+                        writer(path, {"id": 2, "action": "engine_stopped"})
+                        held.append(os.open(path, os.O_RDONLY))
+                        request_inodes.add(fstat(held[-1]).st_ino)
+                    return len(polls) >= 6
+
+                owner.stop.wait.side_effect = wait
+                try:
+                    with mock.patch.object(os, "fstat", side_effect=race_on_reread), \
+                            mock.patch.dict(self.globals, {"pidfd_exited": lambda _: True}):
+                        owner.observe()
+                    self.assertIsNone(owner.error, getattr(owner, "failure", None))
+                    self.assertEqual(len(reads), 2)
+                    self.assertEqual(turns, [(False, False), (False, False)])
+                    self.assertEqual(writer(response)["id"], 2)
+                    self.assertEqual(writer(response)["status"], "passed")
+                finally:
+                    for fd in held:
+                        os.close(fd)
+
+    def test_request_observers_reject_replay_and_keep_failed_action_id(self):
+        for kind in ("FiniteRuntime", "RepairRuntime"):
+            for fault in ("replay", "failure", "bool", "null", "list", "number", "string", "true"):
+                with self.subTest(kind=kind, fault=fault), tempfile.TemporaryDirectory() as temp:
+                    finite = kind == "FiniteRuntime"
+                    owner, _ = self.finite_owner(Path(temp))
+                    if finite:
+                        owner.started = time.monotonic()
+                        rows = self.process_rows(owner)
+                        # Stub the census, not the SEC-CON-1 engine checks.
+                        owner.observe_once = mock.Mock(return_value=rows)
+                        owner.known = rows
+                    else:
+                        owner = self.journey[kind].__new__(self.journey[kind])
+                        owner.control, owner.home, owner.data = Path(temp), Path(temp), Path(temp)
+                        owner.record, owner.stop, owner.error = {"actions": []}, mock.Mock(), None
+                    path = owner.control / "request.json"
+                    response = owner.control / "response.json"
+                    writer = self.journey["private_json"]
+                    non_objects = {"null": None, "list": [], "number": 1, "string": "x", "true": True}
+                    value = (non_objects[fault] if fault in non_objects else
+                             {"id": True if fault == "bool" else 1, "action": "engine_running"})
+                    path.write_text(json.dumps(value))
+                    path.chmod(0o600)
+                    before = request_file_snapshot(path)
+                    calls = []
+
+                    def stage():
+                        calls.append((path.exists(), response.exists()))
+                        if fault == "failure":
+                            raise RuntimeError("finite journey engine stage deadline")
+                        return {}
+
+                    if finite:
+                        original = owner.action
+                        def action(request):
+                            stage()
+                            original(request)
+                        owner.action = action
+                    else:
+                        owner.engine_running = stage
+                    polls = []
+
+                    def wait(_):
+                        polls.append(1)
+                        if len(polls) == (1 if finite else 2):
+                            self.assertEqual(writer(response)["status"], "passed")
+                            writer(path, value)
+                        if len(polls) > 4:
+                            raise AssertionError("replayed request was silently skipped")
+                        return False
+
+                    owner.stop.wait.side_effect = wait
+                    owner.observe()
+                    saved = writer(response)
+                    self.assertEqual(saved, {"id": 2 if fault == "replay" else 1, "status": "failed"})
+                    self.assertIsNotNone(owner.error)
+                    self.assertEqual(owner.failure["type"], "RuntimeError")
+                    if fault in non_objects:
+                        self.assertEqual(owner.failure["message"], "finite journey control must be an object")
+                        self.assertEqual(request_file_snapshot(path), before)
+                        self.assertEqual(path.read_bytes(), json.dumps(value).encode("utf-8"))
+                        self.assertEqual(calls, [])
+                    elif fault != "failure":
+                        self.assertEqual(owner.failure["message"],
+                                         "finite journey stage binding differs" if finite
+                                         else "repair journey control binding differs")
+                    if finite:
+                        self.assertEqual(owner.last_action, 1 if fault == "replay" else 0)
+                    else:
+                        self.assertEqual(owner.record["actions"], ["engine_running"] if fault == "replay" else [])
+                    self.assertEqual(path.exists(), fault in non_objects)
+                    if fault == "failure":
+                        self.assertEqual(calls, [(False, False)])
+
+    def test_take_private_json_preserves_unsafe_files_and_unlink_failure(self):
+        take = self.journey["take_private_json"]
+        for fault in ("symlink", "mode", "hardlink", "json"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "request.json"
+                if fault == "symlink":
+                    path.symlink_to(Path(temp) / "absent")
+                else:
+                    self.journey["private_json"](path, {"id": 1})
+                    if fault == "mode":
+                        path.chmod(0o644)
+                    elif fault == "hardlink":
+                        os.link(path, Path(temp) / "other")
+                    else:
+                        path.write_text("invalid json")
+                before = request_file_snapshot(path)
+                with self.assertRaises((OSError, RuntimeError, ValueError)):
+                    take(path)
+                self.assertEqual(request_file_snapshot(path), before)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "request.json"
+            self.assertIs(take(path), self.journey["NO_PRIVATE_JSON"])
+            self.journey["private_json"](path, {"id": 1})
+            with mock.patch.object(os, "unlink", side_effect=FileNotFoundError("lost ownership")):
+                with self.assertRaises(FileNotFoundError):
+                    take(path)
+
+    def test_take_private_json_refuses_non_objects_after_private_checks(self):
+        take = self.journey["take_private_json"]
+        for value in (None, [], 1, "x", True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "request.json"
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+                before = request_file_snapshot(path)
+                with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
+                    take(path)
+                self.assertEqual(request_file_snapshot(path), before)
+                self.assertEqual(path.read_bytes(), json.dumps(value).encode("utf-8"))
+        for fault in ("mode", "hardlink", "symlink"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "request.json"
+                path.write_text("null")
+                path.chmod(0o600)
+                if fault == "mode":
+                    path.chmod(0o644)
+                elif fault == "hardlink":
+                    os.link(path, Path(temp) / "other")
+                else:
+                    target = Path(temp) / "target.json"
+                    path.rename(target)
+                    path.symlink_to(target)
+                before = request_file_snapshot(path)
+                if fault == "symlink":
+                    with self.assertRaises(OSError) as caught:
+                        take(path)
+                    self.assertEqual(caught.exception.errno, errno.ELOOP)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
+                        take(path)
+                self.assertEqual(request_file_snapshot(path), before)
 
     def test_finite_engine_ownership_and_artifact_binding(self):
         for fault, message in (
@@ -6813,6 +7408,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # with the shard of the sharded job that now runs it. The shared setup steps repeat in
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
+    "installed Documents typed frame and removed web paths": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
     "installed Marketplace Get and Assistant reply": "core",
@@ -6828,7 +7424,8 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+                     "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
 QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
@@ -6918,6 +7515,8 @@ class SourceHomeShardTests(unittest.TestCase):
                           "matrix.os == 'ubuntu-24.04' && matrix.shard == 'two-home'"),
                          ("name: local-carrier setup smoke\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
                           "name: local-carrier setup smoke\n"),
+                         ("name: installed Documents typed frame and removed web paths\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
+                          "name: installed Documents typed frame and removed web paths\n"),
                          ("&& matrix.shard == 'mixed-version' &&", "&& matrix.shard == 'released' &&"),
                          ("&& '[\"core\", \"two-home\", \"mixed-version\"]' ||", "&& '[\"core\", \"two-home\"]' ||"),
                          ("|| '[\"core\", \"two-home\"]') }}", "|| '[\"core\", \"two-home\", \"mixed-version\"]') }}")):
@@ -6978,7 +7577,8 @@ class SourceHomeShardTests(unittest.TestCase):
             status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
             # Empty evidence: every shard fails rather than passing vacuously.
             self.assertEqual(status, 1, stderr)
-            self.assertIn("installed journey acceptance is incomplete", stderr)
+            self.assertIn("journeys did not run: setup failed", stderr)
+            self.assertNotIn("acceptance is incomplete", stderr)
             shards[shard] = names
         self.assertEqual(shards["core"] | shards["two-home"], before)
         self.assertFalse(shards["core"] & shards["two-home"])

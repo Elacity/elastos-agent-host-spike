@@ -298,6 +298,7 @@ pub(super) async fn notification_with_cache(
         created_at: offer.observed_at,
         action_ref: None,
         request_binding: None,
+        secondary_action_ref: None,
         passkey_approval: false,
         step_up_request: None,
     })

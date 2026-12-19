@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::PathBuf,
@@ -550,7 +550,7 @@ fn launch(
     let (from_child, stdout) = pipe()?;
     let spec = child::ChildSpec {
         model: None,
-        engine: Some((authority, &inputs, &staged)),
+        engine: Some((authority, &inputs, &staged, weight.as_fd())),
         root: os_entry::CheckedDirectory {
             path: bind.path(),
             dev: meta.dev(),

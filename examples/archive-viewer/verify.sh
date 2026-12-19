@@ -10,10 +10,10 @@
 # --runtime     also build the component and run the host-test crate and its
 #               runtime falsifiers (this Mac; needs wasm32 and the repository
 #               component builder).
-# --parser      the guest tests and the host-test fuel gate only. A pull
-#               request runs this when this folder or its check files change.
-#               The nightly examples workflow runs this script with --runtime,
-#               which is the whole gate.
+# --parser      the guest tests, the host-test fuel gate, and the Bus v2
+#               sealed guest/host proof. A pull request runs this when this
+#               folder or its check files change. The nightly examples workflow
+#               runs this script with --runtime, which is the whole gate.
 # --guest-only  the guest checks only, for a machine without the component
 #               build.
 # no argument   guest checks only. The lane gate runs this script with no
@@ -108,8 +108,61 @@ if [[ $GATE -eq 1 && $RUNTIME -ne 1 && $HASH_ONLY -eq 0 ]]; then
     exit 1
 fi
 
-# The parser part: the guest tests, then the fuel gate on the built component.
-# It stops here. The rest of this script is the whole gate.
+# Bus v2: the sealed Archive Manager guest in the Bus v2 proof's stub host.
+# Run every command from examples/archive-viewer/bus2 so rustup selects its
+# rust-toolchain.toml (Rust 1.95.0) and Cargo loads its .cargo/config.toml
+# (build-dir = "target", isolated from <repo>/target-build). Delete the guest
+# core module first and check it after, so a stale or missing guest is never
+# tested.
+run_bus2_proof() {
+    local bus2_dir="${VIEWER_DIR}/bus2"
+    local guest_wasm="target/wasm32-unknown-unknown/release/archive_bus2_guest.wasm"
+    local guest_out host_out
+    (
+        unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+        cd "$bus2_dir"
+        rm -f "$guest_wasm"
+        cargo build --locked --release --target wasm32-unknown-unknown -p archive-bus2-guest
+        if [ ! -f "$guest_wasm" ]; then
+            echo "archive-viewer bus2: FAILED: the build did not produce ${bus2_dir}/${guest_wasm}" >&2
+            exit 1
+        fi
+        cargo fmt --all -- --check
+        cargo clippy --locked -p archive-bus2-guest --all-targets -- -D warnings
+        cargo clippy --locked -p archive-bus2-host-test --all-targets -- -D warnings
+        cargo clippy --locked --release --target wasm32-unknown-unknown -p archive-bus2-guest -- -D warnings
+    )
+    guest_out="$(
+        unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR &&
+            cd "$bus2_dir" &&
+            CARGO_TERM_COLOR=never cargo test --locked -p archive-bus2-guest --lib -- --nocapture 2>&1
+    )" || {
+        printf '%s\n' "$guest_out"
+        exit 1
+    }
+    printf '%s\n' "$guest_out"
+    if ! printf '%s\n' "$guest_out" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then
+        echo "archive-viewer bus2: guest lib tests did not report passed tests" >&2
+        exit 1
+    fi
+    host_out="$(
+        unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR &&
+            cd "$bus2_dir" &&
+            CARGO_TERM_COLOR=never cargo test --locked -p archive-bus2-host-test --test archive -- --nocapture 2>&1
+    )" || {
+        printf '%s\n' "$host_out"
+        exit 1
+    }
+    printf '%s\n' "$host_out"
+    if ! printf '%s\n' "$host_out" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then
+        echo "archive-viewer bus2: host integration tests did not report passed tests" >&2
+        exit 1
+    fi
+    echo "archive-viewer bus2: OK"
+}
+
+# The parser part: the guest tests, the fuel gate on the built component, and
+# the Bus v2 proof. It stops here. The rest of this script is the whole gate.
 if [[ $PARSER -eq 1 ]]; then
     if [[ $RUNTIME -eq 1 || $HASH_ONLY -eq 1 ]]; then
         echo "usage: $0 [--runtime | --guest-only | --recorded-hash-only | --parser]" >&2
@@ -130,6 +183,7 @@ if [[ $PARSER -eq 1 ]]; then
         echo "archive-viewer parser: the fuel gate did not report 1 passed and 0 failed" >&2
         exit 1
     fi
+    run_bus2_proof
     echo "archive-viewer parser: guest tests and fuel gate OK"
     exit 0
 fi
@@ -198,6 +252,8 @@ if node -e "const {chromium}=require(process.env.ELASTOS_PLAYWRIGHT_MODULE); pro
 else
     not_run "the browser smoke" "no Playwright Chromium at ${PLAYWRIGHT_DIR}"
 fi
+
+run_bus2_proof
 
 if [[ $RUNTIME -eq 1 ]]; then
     host_log="$(mktemp)"

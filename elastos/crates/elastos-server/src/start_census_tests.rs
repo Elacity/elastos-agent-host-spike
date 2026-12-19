@@ -121,7 +121,7 @@ fn places() -> Vec<Place> {
             "run_signer",
             label_of("provider", &load),
             1,
-            "folder start: trusted key, dev mode, or installed release",
+            "folder CID, publisher and closure; source Home exception",
         ),
         place(
             "elastos-server/src/runtime.rs",
@@ -136,6 +136,13 @@ fn places() -> Vec<Place> {
             label_of("component", &sealed),
             1,
             "start by CID: verified bundle CID; signature checked separately",
+        ),
+        place(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            label_of("component", &admitted),
+            1,
+            "resident start by CID: verified v2 bundle CID and closure",
         ),
         place(
             "elastos-server/src/runtime.rs",
@@ -163,14 +170,14 @@ fn places() -> Vec<Place> {
             "spawn",
             "spawn()".to_string(),
             1,
-            "signed installed-component start gate",
+            "signed release closure and installed executable digest",
         ),
         place(
             "elastos-server/src/carrier_service.rs",
             "send_raw_blocking",
             "spawn()".to_string(),
             1,
-            "signed installed-component start gate",
+            "signed release closure and installed executable digest",
         ),
         place(
             "elastos-runtime/src/provider/bridge.rs",
@@ -208,6 +215,20 @@ fn places() -> Vec<Place> {
             spawn.clone(),
             1,
             "chain path allow-list; same checked binary and inputs",
+        ),
+        place(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::fexecve".to_string(),
+            1,
+            "P2-8 row 3: OS-owned shell held open through exec",
+        ),
+        place(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::execve".to_string(),
+            1,
+            "P2-8 row 3: OS-owned shell held open through exec",
         ),
         place(
             "elastos-server/src/setup/verified_executable.rs",
@@ -328,14 +349,14 @@ fn places() -> Vec<Place> {
             "load_serve_microvm",
             label_of("provider", &load),
             1,
-            "entrypoint file checked before MicroVM load; P2-2 authority pending",
+            "entrypoint, folder CID, publisher and closure before MicroVM load",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             label_of("vm_provider", &start),
             1,
-            P2_2,
+            "start follows admitted MicroVM load",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
@@ -349,14 +370,14 @@ fn places() -> Vec<Place> {
             "handle_request",
             launch.clone(),
             1,
-            P2_2,
+            "signed release capsule closure",
         ),
         place(
             "elastos-server/src/supervisor.rs",
             "launch_capsule",
             label_of("vm", &start),
             1,
-            P2_2,
+            "signed release capsule closure",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -404,10 +425,10 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/provider_install.rs",
-            "start_approved_provider_bundle",
+            "start_approved_provider_bundle_within",
             [spawn.as_str(), "_confined"].concat(),
             1,
-            "P2-10: signed bundle, exact signed owner approval, confined executable",
+            "P2-10: signed bundle+closure, signed approval, confined executable",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -501,8 +522,10 @@ fn places() -> Vec<Place> {
             command.function,
             command.label.into(),
             1,
-            if command.os_path.is_empty() {
-                "P2-8 slice 4: checked digest owed"
+            if command.function == "backend_command" {
+                "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+            } else if command.os_path.is_empty() {
+                "publisher-signed release executable checksum at spawn"
             } else {
                 "fixed OS-tool: absolute path, no search"
             },
@@ -520,14 +543,14 @@ fn places() -> Vec<Place> {
         "start",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "publisher-signed release executable checksum at spawn",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         "spawn_gated",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "checked helpers or fixed OS tools; fork serialization",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
@@ -544,6 +567,19 @@ fn places() -> Vec<Place> {
         "P2-2",
     ));
     listed
+}
+
+#[test]
+fn backend_command_names_its_unchecked_payload_gate() {
+    let rows = places();
+    let row = rows
+        .iter()
+        .find(|row| row.function == "backend_command")
+        .unwrap();
+    assert_eq!(
+        row.gate,
+        "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+    );
 }
 
 /// One row: every found call is listed, and every listed place still has its
@@ -604,12 +640,16 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
 #[test]
 fn census_preload_checks_run_before_their_loads() {
     let sources = production_sources();
-    let required_orders = [(
-        "elastos-server/src/serve_cmd.rs",
-        "load_serve_microvm",
-        "check_entrypoint_file(",
-        "provider.load",
-    )];
+    // The loader uses the shared admission result to compare the CID and
+    // manifest before provider.load. admit_folder only returns manifest bytes.
+    let required_orders = ["check_entrypoint_file(", ".admit_folder_with_signer("].map(|check| {
+        (
+            "elastos-server/src/serve_cmd.rs",
+            "load_serve_microvm",
+            check,
+            "provider.load",
+        )
+    });
 
     for (file, function, check, load) in required_orders {
         let code = code_only(sources.get(file).expect("listed load source exists"));
@@ -894,6 +934,8 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
+        // Count the staged Runtime composition even before the installer can select it.
+        crates.join("elastos-server/src/server_infra/managed.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
@@ -1013,19 +1055,26 @@ fn resolve_module(from: &Path, name: &str, path_attr: Option<&str>) -> Option<Pa
 /// `text` with every item that carries `#[cfg(test)]` or
 /// `#[cfg(all(test, ...))]` removed.
 pub(super) fn without_test_items(text: &str) -> String {
-    let code = code_only(text);
-    let bytes = code.as_bytes();
     let mut out = String::new();
     let mut cursor = 0;
-    while cursor < bytes.len() {
-        let Some((start, end)) = next_test_attribute(&code, cursor) else {
-            out.push_str(&text[cursor..]);
-            break;
-        };
-        out.push_str(&text[cursor..start]);
-        cursor = item_end(bytes, end);
+    for range in test_item_ranges(text) {
+        out.push_str(&text[cursor..range.start]);
+        cursor = range.end;
     }
+    out.push_str(&text[cursor..]);
     out
+}
+
+/// Byte ranges occupied by test-only items, in source order.
+pub(super) fn test_item_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let code = code_only(text);
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, attribute_end)) = next_test_attribute(&code, cursor) {
+        cursor = item_end(code.as_bytes(), attribute_end);
+        ranges.push(start..cursor);
+    }
+    ranges
 }
 
 /// The range of the next attribute that makes its item test-only.

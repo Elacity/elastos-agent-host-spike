@@ -28,13 +28,22 @@ pub(crate) enum Reading {
     At(u64),
     /// The real wall clock when the read happens.
     Live,
+    #[cfg(unix)]
+    /// The third reading plus an offset, after the specified number of reads.
+    LiveUntil { reads: u64, offset: u64 },
 }
 
 impl Reading {
-    fn value(self) -> u64 {
+    fn value(self, _script: &Script) -> u64 {
         match self {
             Self::At(value) => value,
             Self::Live => crate::auth::now_ts(),
+            #[cfg(unix)]
+            Self::LiveUntil { reads, offset } if _script.reads >= reads => {
+                _script.observed[2].saturating_add(offset)
+            }
+            #[cfg(unix)]
+            Self::LiveUntil { .. } => crate::auth::now_ts(),
         }
     }
 }
@@ -43,6 +52,7 @@ impl Reading {
 struct Script {
     /// Readings in order. The last one repeats for every later read.
     steps: [Reading; 4],
+    observed: [u64; 4],
     len: u8,
     reads: u64,
 }
@@ -137,6 +147,7 @@ pub(crate) fn arm_steps(steps: &[Reading]) -> ClockGuard {
     let owner = Owner::current();
     let script = Script {
         steps: stored,
+        observed: [0; 4],
         len: u8::try_from(steps.len()).expect("step count fits"),
         reads: 0,
     };
@@ -156,7 +167,13 @@ fn step_index(script: &Script) -> usize {
 /// The next scripted reading, or `None` when no test armed the seam.
 pub(crate) fn next() -> Option<u64> {
     with_current_script(|script| {
-        let value = script.steps[step_index(script)].value();
+        let value = script.steps[step_index(script)].value(script);
+        if let Some(observed) = usize::try_from(script.reads)
+            .ok()
+            .and_then(|index| script.observed.get_mut(index))
+        {
+            *observed = value;
+        }
         script.reads += 1;
         value
     })
@@ -176,6 +193,17 @@ pub(crate) fn set_next(value: u64) {
 /// Number of clock reads served by the armed script.
 pub(crate) fn reads() -> u64 {
     with_current_script(|script| script.reads).unwrap_or(0)
+}
+
+/// Return one of the first four readings without consuming a clock step.
+#[cfg(unix)]
+pub(crate) fn observed(index: usize) -> Option<u64> {
+    with_current_script(|script| {
+        if u64::try_from(index).ok()? >= script.reads {
+            return None;
+        }
+        script.observed.get(index).copied()
+    })?
 }
 
 mod tests {

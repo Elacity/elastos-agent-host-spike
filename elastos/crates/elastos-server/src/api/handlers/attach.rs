@@ -71,6 +71,7 @@ impl AttachShells {
 /// Shared state for the attach endpoint.
 #[derive(Clone)]
 pub struct AttachState {
+    pub data_dir: Option<std::path::PathBuf>,
     pub session_registry: Arc<SessionRegistry>,
     /// The expected secret (from runtime-coords.json).
     pub secret: String,
@@ -84,23 +85,11 @@ pub struct AttachRequest {
     /// Requested scope: "shell" or "client" (default: "client").
     #[serde(default = "default_scope")]
     pub scope: String,
-    /// The principal a frame shell is bound to. Empty for every other attach.
-    ///
-    /// The holder of the attach secret, the reader of runtime-coords.json, can
-    /// POST any principal string. This handler stores that string on the new
-    /// shell token. AttachState carries the session registry, the secret, and
-    /// the shell notes. The session it creates is owned by the device DID
-    /// (`local_session_owner`). Home launch records and the Home person do not
-    /// reach this handler, so a principal those records would not name is
-    /// accepted. `home_attach_frame_shell` is the gateway mint: it posts only
-    /// the principal on the verified `HomeLaunchTokenContext`, and a caller of
-    /// that function cannot supply a different one. A later frame read with
-    /// the shell token returns the frame for the principal stored here. The
-    /// query principal is ignored. A second process that holds the same secret
-    /// can POST a principal these records do not name, and this handler
-    /// accepts that post.
+    /// Legacy field. Runtime only accepts an empty value.
     #[serde(default)]
     pub principal: String,
+    /// Gateway carries the signed Home credential only for a frame shell.
+    pub home_token: Option<String>,
 }
 
 fn default_scope() -> String {
@@ -120,13 +109,24 @@ pub async fn attach(
     State(state): State<AttachState>,
     Json(body): Json<AttachRequest>,
 ) -> impl IntoResponse {
-    if body.secret != state.secret {
+    if body.secret != state.secret || !body.principal.is_empty() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "invalid attach secret"})),
+            Json(serde_json::json!({"error": "invalid attach request"})),
         )
             .into_response();
     }
+
+    let principal = match (body.home_token, state.data_dir, body.scope.as_str()) {
+        (None, _, _) => None,
+        (Some(token), Some(dir), "shell") => {
+            let Ok(id) = crate::api::gateway::verify_frame_principal(&dir, &token) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            Some(id)
+        }
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    };
 
     let session_type = match body.scope.as_str() {
         "shell" => SessionType::Shell,
@@ -137,10 +137,10 @@ pub async fn attach(
         .session_registry
         .create_session(session_type, None)
         .await;
-    if session.is_shell() && !body.principal.is_empty() {
+    if let Some(principal) = principal {
         // The dropped shell is a dead session. The next poll is 401 and
         // attaches once more. An ordinary shell is not in this list.
-        if let Some(old) = state.shells.note_frame(&session.token, &body.principal) {
+        if let Some(old) = state.shells.note_frame(&session.token, &principal) {
             state.session_registry.invalidate_session(&old).await;
         }
     }
@@ -164,6 +164,7 @@ mod tests {
 
     fn test_router(secret: &str) -> Router {
         let state = AttachState {
+            data_dir: None,
             session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
             secret: secret.to_string(),
             shells: AttachShells::default(),
@@ -244,6 +245,7 @@ mod tests {
         let registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
 
         let attach_state = AttachState {
+            data_dir: None,
             session_registry: registry.clone(),
             secret: "the-secret".to_string(),
             shells: AttachShells::default(),

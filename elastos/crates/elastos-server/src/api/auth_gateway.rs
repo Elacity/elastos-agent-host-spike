@@ -44,7 +44,7 @@ use super::gateway::{
     WALLET_WALLETCONNECT_CAPSULE_ID,
 };
 
-use crate::auth::AUTH_SESSION_TTL_SECS;
+use crate::auth::{reads::PrincipalView, AUTH_SESSION_TTL_SECS};
 const RECOVERY_DESCRIPTOR_SCHEMA: &str = "elastos.principal.root-descriptor/v1";
 const FULL_RECOVERY_BUNDLE_SCHEMA: &str = "elastos.full-recovery-bundle/v1";
 const FULL_RECOVERY_PEOPLE_IDENTITY_SCHEMA: &str = "elastos.people.recovery-identity/v1";
@@ -162,6 +162,9 @@ pub struct AuthRevokeResponse {
 #[derive(Debug, Serialize)]
 pub struct PasskeyStatusResponse {
     pub registered: bool,
+    pub setup_completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_enrollment_armed: Option<bool>,
     pub owner_setup_pending: bool,
     pub guest_registration_enabled: bool,
     pub wallet_signin_available: bool,
@@ -436,6 +439,10 @@ pub async fn btc_verify(
     }
 }
 
+pub fn owner_setup_completed(data_dir: &std::path::Path) -> anyhow::Result<bool> {
+    Ok(crate::auth::reads::verify_ready(data_dir)?.owner_setup_completed())
+}
+
 pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
     let manager = match state.identity_manager() {
         Ok(manager) => manager,
@@ -447,8 +454,15 @@ pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
             &state.data_dir,
         ))
         .unwrap_or((false, false, Vec::new()));
+    let setup_completed = match owner_setup_completed(&state.data_dir) {
+        Ok(completed) => completed,
+        Err(err) => return auth_error_response(err),
+    };
     Json(PasskeyStatusResponse {
         registered: manager.status().registered,
+        setup_completed,
+        // Keep the operator's arming state private while setup is open.
+        owner_enrollment_armed: setup_completed.then_some(false),
         wallet_signin_available,
         walletconnect_signin_available,
         wallet_signin_connectors,
@@ -686,7 +700,11 @@ pub async fn passkey_register_complete(
     }
     let local_first_owner = local_first_owner_registration(&headers, peer.map(|peer| peer.0));
     match passkey_register_complete_inner(&state, &headers, input, local_first_owner).await {
-        Ok(response) => passkey_verified_response(&state.data_dir, &headers, response),
+        Ok(response) => {
+            let mut response = passkey_verified_response(&state.data_dir, &headers, response);
+            clear_owner_claim_cookie(&headers, &mut response);
+            response
+        }
         Err(err) => auth_error_response(err),
     }
 }
@@ -1051,7 +1069,11 @@ async fn owner_recovery_complete_inner(
     )?;
     // Recovery revokes every session of the records it replaces; their
     // people's cached frame shells go with them.
-    let replaced = principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?;
+    let replaced = principals_of_root(
+        PrincipalView::read(&state.data_dir)?,
+        &kit.principal_id,
+        &kit.localhost_root,
+    );
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     let grant = crate::auth::complete_owner_recovery(
@@ -1993,8 +2015,9 @@ pub fn verify_configured_principal_roots_ready(
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         return Ok(Vec::new());
     }
-    let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
-    crate::auth::verify_declared_principal_roots_ready(data_dir, &declarations)
+    crate::auth::reads::configured_principal_roots_ready(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
 }
 
 const MAX_RECOVERY_STATUS_ATTENTION_OBJECTS: usize = 20;
@@ -2057,7 +2080,15 @@ pub(crate) fn migrate_configured_principal_roots_for_update(
 fn configured_principal_root_upgrade_declarations(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
-    let mut protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    let protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    configured_principal_root_upgrade_declarations_from_view(data_dir, &protections)
+}
+
+fn configured_principal_root_upgrade_declarations_from_view(
+    data_dir: &std::path::Path,
+    protections: &[PrincipalRootProtectionV1],
+) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
+    let mut protections = protections.to_vec();
     protections.sort_by(|left, right| {
         (&left.principal_id, &left.localhost_root)
             .cmp(&(&right.principal_id, &right.localhost_root))
@@ -3815,7 +3846,11 @@ pub(crate) async fn recovery_kit_import_inner(
     // A reassignment revokes the importer's sessions and every session of the
     // records it replaces; their people's cached frame shells go with them.
     let replaced = if input.reassign_to_current_principal {
-        principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?
+        principals_of_root(
+            PrincipalView::read(&state.data_dir)?,
+            &kit.principal_id,
+            &kit.localhost_root,
+        )
     } else {
         Vec::new()
     };
@@ -4019,12 +4054,12 @@ pub(crate) async fn recovery_kit_import_inner(
 /// Every principal recorded under `principal_id` or `localhost_root`: the
 /// records a recovery of that root replaces.
 fn principals_of_root(
-    data_dir: &std::path::Path,
+    principals: PrincipalView,
     principal_id: &str,
     localhost_root: &str,
-) -> anyhow::Result<Vec<String>> {
-    let mut replaced: Vec<String> = crate::auth::load_auth_state(data_dir)?
-        .principals
+) -> Vec<String> {
+    let mut replaced: Vec<String> = principals
+        .into_principals()
         .into_iter()
         .filter(|p| p.principal_id == principal_id || p.localhost_root == localhost_root)
         .map(|p| p.principal_id)
@@ -4032,7 +4067,7 @@ fn principals_of_root(
     replaced.push(principal_id.to_string());
     replaced.sort();
     replaced.dedup();
-    Ok(replaced)
+    replaced
 }
 
 #[cfg(test)]
@@ -4641,7 +4676,15 @@ async fn passkey_register_complete_inner(
     let rp = super::handlers::identity::derive_rp(headers)?;
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
-    let claimant = owner_claim(headers)?.unwrap_or_default();
+    let guest_registration = guest_registration_client_claim(headers, &rp.origin)?;
+    let claimant = if guest_registration.is_some()
+        && headers.get(OWNER_CLAIM_HEADER).is_none()
+        && crate::auth::reads::verify_ready(&state.data_dir)?.owner_setup_completed()
+    {
+        zeroize::Zeroizing::new(String::new())
+    } else {
+        owner_claim(headers)?.unwrap_or_default()
+    };
     if let Some(name) = &input.profile_display_name {
         crate::collaboration_profile_authority::validate_profile_authority_update(
             &state.data_dir,
@@ -4670,6 +4713,7 @@ async fn passkey_register_complete_inner(
         crate::auth::now_ts(),
     )? {
         drop(manager);
+        super::gateway::remove_device_launch_grant(&state.data_dir);
         record_passkey_added_from(
             &state.data_dir,
             headers,
@@ -4683,8 +4727,7 @@ async fn passkey_register_complete_inner(
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     if let Some(intent) = &input.intent {
-        let claim = guest_registration_client_claim(headers, &rp.origin)?
-            .ok_or(crate::auth::OwnerEnrollmentDenied)?;
+        let claim = guest_registration.ok_or(crate::auth::OwnerEnrollmentDenied)?;
         let grant = crate::auth::complete_guest_registration(
             &state.data_dir,
             &mut manager,
@@ -4953,6 +4996,18 @@ pub(in crate::api) fn prepare_owner_claim(
         headers.insert(OWNER_CLAIM_HEADER, HeaderValue::from_str(&claim)?);
     }
     Ok(())
+}
+
+pub(in crate::api) fn clear_owner_claim_cookie(headers: &HeaderMap, response: &mut Response) {
+    let cookies = response.headers_mut();
+    let mut clear = |value| cookies.append(SET_COOKIE, HeaderValue::from_static(value));
+    clear("elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/api/auth");
+    clear("elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/");
+    if super::handlers::identity::derive_rp(headers)
+        .is_ok_and(|rp| rp.origin.starts_with("https://"))
+    {
+        clear("__Host-elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/; Secure");
+    }
 }
 
 pub(in crate::api) fn with_owner_claim_cookie(
@@ -6342,6 +6397,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn assert_setup_status(dir: &std::path::Path, completed: bool) {
+        let response = passkey_status(State(test_gateway_state(dir))).await;
+        use axum::body::to_bytes;
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["setup_completed"], completed);
+        let armed = status.get("owner_enrollment_armed");
+        assert_eq!(armed, completed.then_some(&Value::Bool(false)));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn owner_enrollment_initial_profile_resumes_without_export() {
         use super::super::handlers::identity::{self, IdentityState};
@@ -6371,6 +6437,19 @@ mod tests {
                 let secret = public.then(|| {
                     crate::auth::arm_owner_enrollment(root.path(), origin, rp, 300).unwrap()
                 });
+                use super::super::gateway::{
+                    issue_local_runtime_home_launch_token as mint,
+                    require_carried_home_launch_token as verify,
+                };
+                let dir = root.path();
+                let token = mint(dir, HOME_CAPSULE_ID).unwrap();
+                let path = elastos_common::localhost::rooted_localhost_fs_path(
+                    dir,
+                    "ElastOS/System/device-launch-grant.json",
+                )
+                .unwrap();
+                let stale = std::fs::read(&path).unwrap();
+                assert_setup_status(dir, false).await;
                 let registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
                 let session = registry.create_session(SessionType::Shell, None).await;
                 let bearer = session.token.clone();
@@ -6578,6 +6657,20 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(first.status(), StatusCode::OK);
+                let cookies = first.headers().get_all(SET_COOKIE);
+                let has = |value: &str| cookies.iter().any(|c| c == value);
+                let clear = "elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/";
+                assert!(has(clear) && has(&format!("{clear}api/auth")));
+                assert_eq!(has(&format!("__Host-{clear}; Secure")), public);
+                assert_setup_status(dir, true).await;
+                assert!(!path.exists());
+                for app in [HOME_CAPSULE_ID, "home-cli"] {
+                    let error = mint(dir, app).unwrap_err();
+                    assert!(error.to_string().contains("--cli-launch-token"));
+                }
+                assert!(!path.exists());
+                std::fs::write(&path, &stale).unwrap();
+                assert!(verify(dir, &token, &[HOME_CAPSULE_ID]).is_err());
                 let first: serde_json::Value =
                     serde_json::from_slice(&to_bytes(first.into_body(), 65536).await.unwrap())
                         .unwrap();
@@ -6588,15 +6681,9 @@ mod tests {
                     .oneshot(request("/complete", &cookie, &ceremony, completion))
                     .await
                     .unwrap();
-                assert_eq!(replay.status(), StatusCode::OK);
-                let replay: serde_json::Value =
-                    serde_json::from_slice(&to_bytes(replay.into_body(), 65536).await.unwrap())
-                        .unwrap();
-                assert!(replay["session_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty()));
-                assert_eq!(first["session_id"], replay["session_id"]);
+                assert_eq!(replay.status(), StatusCode::FORBIDDEN);
                 let auth = crate::auth::load_auth_state(root.path()).unwrap();
+                assert_eq!(auth.sessions.len(), 1);
                 let principal = &auth.principals[0];
                 assert_eq!(
                     principal.passkey_added_from.as_deref(),
@@ -6636,7 +6723,7 @@ mod tests {
                 }
                 assert_eq!(
                     (auth.principals.len(), auth.sessions.len(), auth.audit.len()),
-                    (1, 1, if direct { 1 } else { 2 })
+                    (1, 1, if direct { 2 } else { 3 })
                 );
                 assert_eq!(
                     auth.principals[0].role,
@@ -6811,12 +6898,14 @@ mod tests {
     #[cfg(unix)]
     fn copy_test_auth_root(source: &std::path::Path, destination: &std::path::Path) {
         let state = crate::auth::load_auth_state(source).unwrap();
-        std::fs::create_dir_all(destination.join("identity")).unwrap();
-        std::fs::copy(
-            source.join("identity/device.key"),
-            destination.join("identity/device.key"),
-        )
-        .unwrap();
+        let identity = destination.join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        let key = identity.join("device.key");
+        std::fs::copy(source.join("identity/device.key"), &key).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        elastos_identity::load_or_create_did(destination).unwrap();
         crate::auth::save_auth_state(destination, &state, None).unwrap();
     }
 
@@ -6892,6 +6981,14 @@ mod tests {
         axum::Router::new()
             .route("/begin", axum::routing::post(passkey_register_begin))
             .route("/complete", axum::routing::post(passkey_register_complete))
+            .route(
+                "/authenticate/begin",
+                axum::routing::post(passkey_authenticate_begin),
+            )
+            .route(
+                "/authenticate/complete",
+                axum::routing::post(passkey_authenticate_complete),
+            )
             .with_state(state)
     }
 
@@ -6920,7 +7017,12 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        assert!(response.headers().get_all(SET_COOKIE).iter().count() <= 1);
+        let expired = b"elastos-owner-claim=; Max-Age=0;";
+        let cookies = response.headers().get_all(SET_COOKIE);
+        let active = cookies
+            .iter()
+            .filter(|c| !c.as_bytes().starts_with(expired));
+        assert!(active.count() <= 1);
         let cookie = response
             .headers()
             .get(axum::http::header::SET_COOKIE)
@@ -7207,6 +7309,112 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn attach_secret_refuses_enrolled_owner_and_owned_person() {
+        use crate::api::server;
+        use crate::runtime_control::{write_runtime_coords, RuntimeCoords};
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let (_, owner) = local_profile_owner_grant(dir);
+        let token = issue_home_launch_token_for_auth_grant(dir, HOME_CAPSULE_ID, &owner).unwrap();
+        let path = dir.join("runtime-coords.json");
+        let coords: RuntimeCoords = serde_json::from_value(json!({
+            "pid":std::process::id(), "api_url":"http://localhost:61180",
+            "attach_secret":crate::auth::random_secret_hex()
+        }))
+        .unwrap();
+        write_runtime_coords(&path, &coords).unwrap();
+        let saved: RuntimeCoords = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let id = owner.principal_id.as_str();
+        for agents_only in [false, true] {
+            let mut config = server::tests::server_config(&root).await;
+            config.data_dir = Some(dir.into());
+            config.attach_secret = Some(coords.attach_secret.clone());
+            config.agents_only = agents_only;
+            let app = server::build_router(config).unwrap();
+            let request = |principal: &str, proof: Option<&str>| {
+                let body = json!({"secret":saved.attach_secret,"scope":"shell","principal":principal,"home_token":proof});
+                guided_owner_http(&app, "/api/auth/attach", "", body)
+            };
+            for name in [id, "person:other", "device:did:x", "agent:v2:x", "other"] {
+                assert_eq!(request(name, None).await.0, StatusCode::FORBIDDEN);
+                assert_eq!(request(name, Some(&token)).await.0, StatusCode::FORBIDDEN);
+            }
+            assert_eq!(request("", None).await.0, StatusCode::OK);
+            assert_eq!(request("", Some("invalid")).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(request("", Some(&token)).await.0, StatusCode::OK);
+            if agents_only {
+                crate::auth::revoke_session_grant(dir, &owner.session_id, crate::auth::now_ts())
+                    .unwrap();
+                assert_eq!(request("", Some(&token)).await.0, StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_owner_http_accepts_owner_claim_with_stale_guest_cookie() {
+        let root = local_profile_fixture_root();
+        let app = guided_owner_test_router(test_gateway_state(root.path()));
+        let intent = json!({"purpose": "create", "public_name": "Alice"});
+        let stale = format!("elastos-guest-registration={}", "a".repeat(64));
+        let (status, cookie, begin) =
+            guided_owner_http(&app, "/begin", &stale, json!({"intent": intent})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.starts_with("elastos-owner-claim="));
+        let response = crate::auth::owner_attestation_for_test(
+            begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            "http://localhost:61180",
+        );
+        let (status, _, done) = guided_owner_http(
+            &app,
+            "/complete",
+            &format!("{stale}; {cookie}"),
+            json!({"ceremony_id": begin["ceremony_id"], "response": response, "intent": intent}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let owner = crate::auth::load_principal_for_proof_binding(
+            root.path(),
+            done["proof_binding_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(owner.role, crate::auth::RuntimePrincipalRole::Admin);
+    }
+
+    #[cfg(unix)]
+    async fn sign_in_saved_owner(app: &axum::Router, credential: &Value) -> Value {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let (status, _, begin) = guided_owner_http(app, "/authenticate/begin", "", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let client = json!({
+            "type": "webauthn.get", "challenge": begin["options"]["publicKey"]["challenge"],
+            "origin": "http://localhost:61180", "crossOrigin": false
+        })
+        .to_string();
+        let mut auth = Sha256::digest(b"localhost").to_vec();
+        auth.push(0x05);
+        auth.extend_from_slice(&1u32.to_be_bytes());
+        let mut signed = auth.clone();
+        signed.extend_from_slice(&Sha256::digest(client.as_bytes()));
+        // The owner attestation fixture uses the P-256 generator as its public key.
+        let mut key = [0u8; 32];
+        key[31] = 1;
+        let signature: Signature = SigningKey::from_bytes((&key).into()).unwrap().sign(&signed);
+        let input = json!({"ceremony_id": begin["ceremony_id"], "response": {
+            "id": credential, "rawId": credential, "type": "public-key", "response": {
+                "clientDataJson": URL_SAFE_NO_PAD.encode(client),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(auth),
+                "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes())
+            }
+        }});
+        let (status, _, done) = guided_owner_http(app, "/authenticate/complete", "", input).await;
+        assert_eq!(status, StatusCode::OK);
+        done
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn guided_owner_http_preserves_intent_and_exact_retry_after_restart() {
         for intent in [
             json!({"purpose": "create", "public_name": "Alice"}),
@@ -7297,14 +7505,35 @@ mod tests {
             drop(state);
             let state = test_gateway_state(root.path());
             let app = guided_owner_test_router(state.clone());
-            let (status, _, completed) =
+            let auth_before = std::fs::read(&auth_path).unwrap();
+            let key_path = root.path().join("ElastOS/System/Auth/recovery-archive.key");
+            let key_before = std::fs::read(&key_path).ok();
+            let (status, _, denied) =
                 guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
-            assert_eq!(status, StatusCode::OK, "{completed}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+            assert!(!denied.to_string().contains(root.path().to_str().unwrap()));
+            assert_eq!(std::fs::read(&auth_path).unwrap(), auth_before);
+            assert_eq!(std::fs::read(&key_path).ok(), key_before);
+            let saved = crate::auth::load_auth_state(root.path()).unwrap();
             let principal = crate::auth::load_principal_for_proof_binding(
                 root.path(),
-                completed["proof_binding_id"].as_str().unwrap(),
+                &saved.sessions[0].grant.proof_binding_id,
             )
             .unwrap();
+            assert_eq!((saved.principals.len(), saved.sessions.len()), (1, 1));
+            assert!(
+                crate::collaboration_profile_authority::load_profile_authority(
+                    root.path(),
+                    &principal.principal_id,
+                    &principal.localhost_root
+                )
+                .unwrap()
+                .is_none()
+            );
+            let signed_in = sign_in_saved_owner(&app, &completion["response"]["id"]).await;
+            assert_eq!(signed_in["principal_id"], principal.principal_id);
+            assert_ne!(signed_in["session_id"], saved.sessions[0].grant.session_id);
+            let signed_in_auth = std::fs::read(&auth_path).unwrap();
             let profile = crate::collaboration_profile_authority::load_profile_authority(
                 root.path(),
                 &principal.principal_id,
@@ -7326,8 +7555,8 @@ mod tests {
             let mut retry = completion;
             retry.as_object_mut().unwrap().remove("response");
             let (status, _, replay) = guided_owner_http(&app, "/complete", &cookie, retry).await;
-            assert_eq!(status, StatusCode::OK, "{replay}");
-            assert_eq!(replay["session_id"], completed["session_id"]);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{replay}");
+            assert_eq!(std::fs::read(&auth_path).unwrap(), signed_in_auth);
             assert_eq!(
                 crate::collaboration_profile_authority::load_profile_authority(
                     root.path(),
@@ -7351,9 +7580,36 @@ mod tests {
                         .credentials()
                         .len()
                 ),
-                (1, 1, 1)
+                (1, 2, 1)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_owner_recovery_http_begin_scrubs_the_code() {
+        let root = local_profile_fixture_root();
+        local_profile_owner_grant(root.path());
+        let code = crate::auth::arm_owner_recovery(
+            root.path(),
+            "http://localhost:61180",
+            "localhost",
+            300,
+        )
+        .unwrap();
+        crate::auth::setup_lifecycle::expire_owner_recovery_for_test(root.path());
+        let path = crate::auth::auth_state_path(root.path()).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("owner_recovery"));
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:61180"));
+        headers.insert("origin", HeaderValue::from_static("http://localhost:61180"));
+        headers.insert(OWNER_RECOVERY_HEADER, HeaderValue::from_str(&code).unwrap());
+        let response = owner_recovery_begin(State(test_gateway_state(root.path())), headers).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("owner_recovery"), "{file}");
     }
 
     #[cfg(unix)]
@@ -7477,6 +7733,9 @@ mod tests {
             );
             crate::auth::set_guest_registration_enabled(root.path(), true, crate::auth::now_ts())
                 .unwrap();
+            crate::auth::mutate_auth_state_for_test(root.path(), |state| {
+                state.owner_setup_completed_at = Some(1);
+            });
             let admin = crate::auth::load_auth_state(root.path())
                 .unwrap()
                 .principals[0]
@@ -7539,9 +7798,10 @@ mod tests {
                 credentials_before
             );
             // The server accepts completion, but the client loses the response.
-            let (status, _, _) =
-                guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
-            assert_eq!(status, StatusCode::OK);
+            let with_stale = format!("{cookie}; elastos-owner-claim={}", "ab".repeat(32));
+            let (status, _, completed) =
+                guided_owner_http(&app, "/complete", &with_stale, completion.clone()).await;
+            assert_eq!(status, StatusCode::OK, "stale owner claim: {completed}");
             let settled = crate::auth::load_auth_state(root.path()).unwrap();
             assert_eq!((settled.principals.len(), settled.sessions.len()), (2, 1));
             let guest = settled
@@ -7574,7 +7834,7 @@ mod tests {
             let app = guided_owner_test_router(state.clone());
             for _ in 0..2 {
                 let (status, _, replay) =
-                    guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
+                    guided_owner_http(&app, "/complete", &with_stale, completion.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{intent} retry failed: {replay}");
                 assert_eq!(replay["principal_id"], guest.principal_id);
                 assert_eq!(replay["session_id"], settled.sessions[0].grant.session_id);

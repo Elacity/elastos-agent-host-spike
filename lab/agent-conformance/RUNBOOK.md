@@ -89,16 +89,22 @@ returns before the storage constructor; AC-006-STORAGE remains open. The
 ready-operator rows below prove the operator fixture;
 the grant and effect rows below extend it. Runtime bundle-CID launch stays separate.
 
-`tests/common::write_operator_home` owns the operator fixture for this test and
-the ready-operator tests. It uses `write_component_home`, the shared entry-copy
+`tests/common::write_operator_home` prepares each operator fixture. Cargo can
+give its Linux executable two hard links. The fixture copies the checkout
+Runtime into the fresh root, checks its SHA-256 against the build, then signs
+and starts that single-link copy. When `AGENT_CONFORMANCE_RUNTIME_BINARY`
+names a Runtime, the fixture signs and starts it at its original path.
+
+The fixture uses `write_component_home`, the shared entry-copy
 and stamping helper, which also prepares the CID refusal fixture. The helper
 checks the Home guard and installs executable bytes. For the operator fixture,
 it writes a manifest containing only the repository's `external.localhost-provider`
 entry and an empty `profiles` map; the CID fixture selects `external.ipfs-provider`.
-It stamps the current Mac platform with the
-copy's checksum, size and install path. The repository entry owns all other fields.
-The writer supports `darwin-arm64` and `darwin-amd64` and refuses other platforms
-with a reason. Exclusive creation keeps existing paths and symlinks intact.
+It stamps the host platform key (`darwin-arm64`, `darwin-amd64`, `linux-amd64`,
+or `linux-arm64`) with the copy's checksum, size and install path. The repository
+entry owns all other fields. A host with none of those labels reports
+`NOT_APPLICABLE (Darwin-only operator fixture)`, which is not a pass. On macOS
+the same tests run in full. Exclusive creation keeps existing paths and symlinks intact.
 
 The checksum test passes both `--addr 127.0.0.1:<free port>` and an in-root
 `--storage-path`. Provider verification stops startup before Carrier and HTTP

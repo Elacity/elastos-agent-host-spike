@@ -133,7 +133,7 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "" }
 }
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
-const RENEWING_TARGETS = ["chat-room", "people", "documents", "assistant", "library",
+const RENEWING_TARGETS = ["chat-room", "people", "assistant", "library",
   "creator", "custody", "marketplace", "elacity-player", "elacity-reader"];
 
 for (const target of RENEWING_TARGETS) {
@@ -201,7 +201,6 @@ for (const target of RENEWING_TARGETS) {
 }
 
 for (const [target, query] of [["chat-room", { conversation_id: "direct:fixture" }],
-  ["documents", { doc: "did:fixture" }], ["documents", { objectUri: "library://fixture/file" }],
   ["library", { uri: "library://fixture/folder" }],
   ["elacity-player", { mint_id: "a".repeat(64) }], ["elacity-reader", { mint_id: "b".repeat(64) }]]) {
   test(`${target} renewal accepts its ${Object.keys(query)[0]} selector`, async () => {
@@ -288,7 +287,19 @@ test("Home GUI renews the open window of every app Home renews, and of no other"
   globalThis.HTMLElement = globalThis.HTMLElement || class HTMLElement {};
   globalThis.MutationObserver = globalThis.MutationObserver || class { observe() {} disconnect() {} };
   globalThis.ResizeObserver = globalThis.ResizeObserver || class { observe() {} disconnect() {} };
-  const gui = await import("../capsules/home-gui/browser/home-gui.js");
+  // The gateway serves this sibling Home asset at /apps/home/. Resolve that
+  // route to its source file when Node imports the complete GUI module.
+  const guiURL = new URL("../capsules/home-gui/browser/home-gui.js", import.meta.url);
+  const guiHooks = registerHooks({
+    resolve(specifier, options, nextResolve) {
+      if (options.parentURL === guiURL.href && specifier === "../home/documents-open-refusal.js") {
+        return nextResolve(new URL("../capsules/home/browser/documents-open-refusal.js", import.meta.url).href, options);
+      }
+      return nextResolve(specifier, options);
+    },
+  });
+  let gui;
+  try { gui = await import(guiURL.href); } finally { guiHooks.deregister(); }
   const shell = await import("../capsules/home-gui/browser/shell-core.js?v=home-20261101d");
   for (const [target, renews] of [...RENEWING_TARGETS.map(target => [target, true]), ["wallet", false], ["browser", false]]) {
     const route = token => `/apps/${target}/?home_origin=${encodeURIComponent(homeOrigin)}#home_token=${token}`;
@@ -334,7 +345,8 @@ for (const invalidation of ["close", "principal", "sign-out"]) {
   });
 }
 
-async function pickerFixture(renewTarget, openerTarget = "chat-room") {
+async function pickerFixture(renewTarget) {
+  const openerTarget = "chat-room";
   const f = await fixture(renewTarget, renewTarget !== "library");
   const opener = renewTarget === "library" ? { targetId: openerTarget, source: { postMessage(data) { delivered.push(data); } }, origin: "null" } : f.old;
   const delivered = [];
@@ -357,12 +369,6 @@ async function pickerFixture(renewTarget, openerTarget = "chat-room") {
     };
     f.context.openLibraryPicker({ homeToken: openerToken, source: opener.source, targetId: openerTarget },
       { requestId: "pick-request", documentNonce: "document-nonce", query: { mode: "attach", returnTarget: openerTarget } });
-  } else {
-    // Documents has no picker UI in this tree. Exercise association ownership
-    // without adding a new Documents selection contract to a renewal fix.
-    record = { id: "picker-id", requestId: "pick-request", documentNonce: "document-nonce",
-      openerToken, opener, source: opener.source, pickerToken, phase: "ready" };
-    opener.pickerRequest = record; picker.pickerOwner = record;
   }
   return { ...f, record, delivered, opener, picker };
 }
@@ -416,17 +422,6 @@ for (const target of ["chat-room", "library"]) {
     assert.equal(f.record.phase, "delivering");
     assert.equal(f.context.acceptLibraryPicker({ homeToken: f.record.openerToken, source: f.record.source }, reply), true);
     assert.equal(await delivery, true);
-  });
-}
-
-for (const target of ["documents", "library"]) {
-  test(`A Documents-owned picker record survives ${target} renewal`, async () => {
-    const f = await pickerFixture(target, "documents");
-    await f.client.renewAuthority(); await settle();
-    assert.equal(f.context.currentLibraryPicker(f.record), true);
-    assert.equal(f.record.phase, "ready");
-    assert.equal(f.record.openerToken, target === "documents" ? "fresh-frame" : "opener");
-    assert.equal(f.record.pickerToken, target === "library" ? "fresh-frame" : "picker");
   });
 }
 

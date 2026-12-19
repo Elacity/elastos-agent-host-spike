@@ -18,42 +18,47 @@
         "operations": ["offers_list", "runs_create", "runs_get", "runs_events", "runs_cancel"]
       }
     ],
-    "audit_events": ["model.offers_list", "model.run.create", "model.run.read", "model.run.events", "model.run.cancel"],
-    "rights": [
-      {
-        "id": "storage",
-        "rules": [
-          "(allow file-read* (literal (param \"STORAGE_PARENT\")))",
-          "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))"
-        ]
-      },
-      {
-        "id": "bound-executable",
-        "rules": [
-          "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))"
-        ]
-      },
-      {
-        "id": "model-gpu",
-        "rules": [
-          "(allow file-read* (regex \"^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\\\.bundle(/.*)?$\"))",
-          "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\"))",
-          "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"
-        ]
-      }
-    ],
-    "engine_rights": [
-      {
-        "id": "engine",
-        "rules": [
-          "(allow process-exec (literal (param \"ENGINE_COPY\")))",
-          "(allow file-read* (subpath (param \"ENGINE_LIB_DIR\")))",
-          "(allow file-read* (literal (param \"ENGINE_WEIGHT\")))",
-          "(allow file-read* file-write* (literal (param \"ENGINE_SOCKET\")))",
-          "(allow network-bind (literal (param \"ENGINE_SOCKET\")))"
-        ]
-      }
-    ]
+    "audit_events": ["model.offers_list", "model.run.create", "model.run.read", "model.run.events", "model.run.cancel"]
+  },
+  "permissions": {
+    "confinement": {
+      "rights": [
+        {
+          "id": "storage",
+          "rules": [
+            "(allow file-read* (literal (param \"STORAGE_PARENT\")))",
+            "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))"
+          ]
+        },
+        {
+          "id": "bound-executable",
+          "rules": [
+            "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))"
+          ]
+        },
+        {
+          "id": "model-gpu",
+          "rules": [
+            "(allow file-read* (regex \"^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\\\.bundle(/.*)?$\"))",
+            "(allow file-read* (subpath \"/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle\"))",
+            "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\") (iokit-user-client-class \"IOGPUDeviceUserClient\"))",
+            "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"
+          ]
+        }
+      ],
+      "engine_rights": [
+        {
+          "id": "engine",
+          "rules": [
+            "(allow process-exec (literal (param \"ENGINE_COPY\")))",
+            "(allow file-read* (subpath (param \"ENGINE_LIB_DIR\")))",
+            "(allow file-read* (literal (param \"ENGINE_WEIGHT\")))",
+            "(allow file-read* file-write* (literal (param \"ENGINE_SOCKET\")))",
+            "(allow network-bind (literal (param \"ENGINE_SOCKET\")))"
+          ]
+        }
+      ]
+    }
   },
   "interfaces": [
     {
@@ -113,6 +118,5 @@
   "resources": {
     "memory_mb": 256,
     "gpu": false
-  },
-  "permissions": {}
+  }
 }

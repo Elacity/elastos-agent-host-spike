@@ -371,7 +371,10 @@ elastos update --rollback-to <previous head CID>
 ```
 
 Replace `<previous head CID>` with the saved CID. A plain update to an older
-release is refused. Undo needs the network: it fetches the changed parts of the
+release is refused. Undo can restore a verified older release that predates
+v2 capsule records. The restored Runtime applies its own capsule admission
+rules when you start it.
+Undo needs the network because it fetches the changed parts of the
 previous release again by CID from the trusted source, so the source must be
 reachable. Undo keeps your identity, accounts, and user data, including data
 written after the update. A Home that joined the release Community
@@ -388,6 +391,17 @@ stays unchanged. Ask the publisher for a previous release signed by the current
 key if you need to recover across that first update.
 
 ### Recover an interrupted update
+
+If a downgrade stops after it installs the older Runtime, that Runtime may
+be unable to finish cleanup or restore a file that changed during the update.
+An error about an unknown `pending_capsule_records` field means the newer
+Runtime needs to finish recording the installed capsule CIDs.
+If the recovery command stops again, keep Home closed. Leave the installation,
+the recovery journal and all support directories in place, including
+`.elastos.update-support` and any copy with a transaction ID in its name.
+Give the operator both release versions and the exact error. The operator
+can use the verified Runtime that started the downgrade to resume recovery
+with the same installation and data directory.
 
 On 2.0.0 and its test releases from 0.8.0-alpha.25, an update that stops partway
 keeps Home closed until it is recovered. Keep the installation files and data

@@ -2334,6 +2334,7 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
                     "base_license": {"spdx_id": "Apache-2.0", "path": "LICENSE"},
                     "quantized_repository": "example/quantized", "quantized_revision": "2" * 40, "path": "PROVENANCE.md"}}
         if executable:
+            recipe.update(extract_path="kubo")
             recipe["binary_path"] = recipe["entrypoint"]
         name = recipe["component"]
         inventory = {"schema": "elastos.release-upstream-recipes/v1", "recipes": [recipe]}
@@ -2366,6 +2367,19 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
         self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
         manifest = json.loads((root / "components.json").read_bytes())
         self.assertEqual(inputs.integrity.audit_provider_capsule_metadata(manifest, ["darwin-arm64"], selected_components={"kubo"}, source_root=self.root / "source"), [])
+
+    def test_upstream_executable_pin_matches_packaged_bytes(self):
+        root, recipe, receipt = self.upstream_fixture(executable=True)
+        path = root / "artifacts" / receipt["release_path"]
+        correct = "sha256:" + hashlib.sha256(binary("aarch64-darwin")).hexdigest()
+        self.assertEqual(receipt["executable_checksum"], correct)
+        inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
+        self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
+        for pin in (None, "sha256:" + "0" * 64):
+            with self.subTest(pin=pin):
+                receipt["executable_checksum"] = pin
+                with self.assertRaisesRegex(ValueError, "executable pin"):
+                    inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
 
     def test_upstream_missing_binary_path_is_refused(self):
         root, recipe, receipt = self.upstream_fixture(executable=True)

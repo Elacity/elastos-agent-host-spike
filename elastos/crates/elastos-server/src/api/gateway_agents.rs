@@ -202,7 +202,7 @@ pub(in crate::api) async fn confirm_stopping_rows(
                 .iter()
                 .all(|runtime| !runtime.plan_effect_inflight(session))
     })?;
-    retry_failed_stops(data_dir).await;
+    retry_failed_stops(data_dir).await?;
     Ok(())
 }
 
@@ -210,8 +210,8 @@ pub(in crate::api) async fn confirm_stopping_rows(
 /// A later `ok` or `stopping` row, or a later started run, means that agent is
 /// no longer owed a retry. An admin-lost stop runs only while the owner is
 /// still not an admin.
-async fn retry_failed_stops(data_dir: &std::path::Path) {
-    for stop in crate::agent_record_audit::latest_failed_agent_stops(data_dir) {
+async fn retry_failed_stops(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    for stop in crate::agent_record_audit::latest_failed_agent_stops(data_dir)? {
         let admin_lost = matches!(
             stop.reason["cause"].as_str(),
             Some("owner demoted" | "passkey revoked")
@@ -274,6 +274,7 @@ async fn retry_failed_stops(data_dir: &std::path::Path) {
             tracing::warn!("retry of agent '{agent_id}' did not stop: {error:#}");
         }
     }
+    Ok(())
 }
 
 fn record_caller_denial(
@@ -1013,6 +1014,15 @@ where
             return Err(error);
         }
         Err(error) => {
+            if let Some(agent_id) = request.agent_id {
+                crate::api::agent_plane::deny_agent_asks(
+                    data_dir,
+                    agent_id,
+                    request.session_id,
+                    request.cause,
+                )
+                .await;
+            }
             if request.sign_failed {
                 if let Some(agent_id) = request.agent_id {
                     match sign_one(data_dir, request, agent_id, None, "failed") {
@@ -2095,12 +2105,6 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
                         Ok(outcome) => plain_end(live_end(&agent_for_stop, outcome)),
                         Err(error) if stop_is_a_refusal(&error) => plain_end(empty_end()),
                         Err(error) => {
-                            crate::api::agent_plane::deny_agent_asks(
-                                &data,
-                                &agent_for_stop,
-                                &cause_for_stop,
-                            )
-                            .await;
                             tracing::warn!(
                                 "stop of agent '{agent_for_stop}' after {cause_for_stop} did not finish: {error:#}"
                             );

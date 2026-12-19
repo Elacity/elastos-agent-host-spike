@@ -45,6 +45,125 @@ pub struct ChildStdio {
     pub from_child: OwnedFd,
 }
 
+#[derive(Debug, Default)]
+struct WorkerStderrCapture {
+    bytes: Vec<u8>,
+    error: Option<String>,
+}
+
+/// Drains a worker's stderr pipe until EOF, retaining at most the first
+/// 16 KiB. Dropping the capture leaves the drainer running.
+#[derive(Debug)]
+pub(crate) struct WorkerStderr {
+    captured: std::sync::Arc<std::sync::Mutex<Option<WorkerStderrCapture>>>,
+    settled: std::sync::mpsc::Receiver<()>,
+}
+
+impl WorkerStderr {
+    #[cfg(any(
+        test,
+        all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )
+    ))]
+    pub(super) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+        const WORKER_STDERR_LIMIT: usize = 16 * 1024;
+        let captured =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(WorkerStderrCapture::default())));
+        let shared = std::sync::Arc::clone(&captured);
+        let (sender, settled) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("worker-stderr".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut reader = std::fs::File::from(fd);
+                let mut chunk = [0u8; 4096];
+                let mut sender = Some(sender);
+                let error = loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break None,
+                        Ok(count) => {
+                            if sender.is_some() {
+                                let mut capture = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(capture) = capture.as_mut() else {
+                                    sender.take();
+                                    continue;
+                                };
+                                let bytes = &mut capture.bytes;
+                                let room = WORKER_STDERR_LIMIT - bytes.len();
+                                bytes.extend_from_slice(&chunk[..count.min(room)]);
+                                if bytes.len() == WORKER_STDERR_LIMIT {
+                                    // One notification into a one-slot channel cannot block.
+                                    let _ = sender.take().unwrap().send(());
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Some(error.to_string()),
+                    }
+                };
+                if let Some(capture) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    capture.error = error;
+                }
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                }
+            })
+            .map_err(|error| format!("worker stderr drainer failed to start: {error}"))?;
+        Ok(Self { captured, settled })
+    }
+
+    pub(super) fn take_bounded(self, timeout: std::time::Duration) -> (Vec<u8>, Option<String>) {
+        let _ = self.settled.recv_timeout(timeout);
+        let capture = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        (capture.bytes, capture.error)
+    }
+}
+
+/// Keep diagnostics separate from the worker protocol and inherited descriptors.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+fn worker_stderr(
+    provider: RuntimeProviderId,
+) -> Result<(Option<WorkerStderr>, Option<OwnedFd>), String> {
+    use std::os::fd::IntoRawFd;
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        return Ok((None, None));
+    }
+    let (read, write) = std::io::pipe().map_err(|error| error.to_string())?;
+    let hold = |fd| {
+        super::landlock_plan::owned_fd_above_stdio(fd).map_err(|errno| {
+            format!(
+                "worker stderr pipe setup failed: {}",
+                std::io::Error::from_raw_os_error(errno)
+            )
+        })
+    };
+    let read = hold(read.into_raw_fd())?;
+    let write = hold(write.into_raw_fd())?;
+    Ok((Some(WorkerStderr::spawn(read)?), Some(write)))
+}
+
 /// A provider process the OS arm started. `pid` is the launcher's, and the two
 /// parent ends are the protocol pipes. The successful pid belongs to the
 /// caller, which owns its reap.
@@ -56,6 +175,8 @@ pub struct Launched {
     /// Optional libraries the plan left out. The bridge names them when the
     /// helper exits before it answers.
     pub omitted_libraries: Vec<String>,
+    /// Worker-only stderr drainer; keeps at most 16 KiB for Ready failures.
+    pub(crate) stderr: Option<WorkerStderr>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
     #[cfg(all(
@@ -220,8 +341,8 @@ pub(super) fn start_generic_child(
     ))]
     {
         let _ = &spec.args;
-        if let Some((_, _, staged)) = spec.engine {
-            let _ = (&staged.files, &staged.entries);
+        if let Some((_, _, staged, weight_fd)) = spec.engine {
+            let _ = (&staged.files, &staged.entries, weight_fd);
         }
         refuse_unsupported_os(
             spec.provider,
@@ -237,8 +358,8 @@ pub(super) fn start_generic_child(
     }
 }
 
-/// The signed-authority gate for localhost, object, and chain. Both OS arms
-/// start from this result. Linux does not admit a second grant.
+/// Runtime admits localhost, object, chain, and zero-rights workers here.
+/// Both OS arms start from this admitted grant.
 pub(crate) fn admit_path_allow(
     component_key: &str,
     authority: &ProviderAuthority,
@@ -253,11 +374,13 @@ pub(crate) fn admit_path_allow(
         authority,
         rights_table::RIGHTS,
     )?;
-    require_grant(&admitted)?;
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        require_grant(&admitted)?;
+    }
     Ok((provider, admitted))
 }
 
-/// Start localhost, object, or chain under that provider's path allow-list.
+/// Start a provider or worker under its Runtime-selected path allow-list.
 ///
 /// The data directory is not a storage root. `identity/device.key` stays
 /// outside the Seatbelt parameters and the Landlock rules. Admission is the
@@ -310,35 +433,63 @@ pub(crate) fn start_path_allow_args(
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
-        let pid = failure_record::with_launch_fd(verified.fd(), || {
-            failure_record::start_prepared(
-                &prepared,
-                executable,
-                args,
-                Some(stdio.stdin.as_raw_fd()),
-                Some(stdio.stdout.as_raw_fd()),
-                Some(&env),
-            )
-        })
-        .map_err(|error| match error {
-            failure_record::LaunchError::BeforeFork(reason) => StartRefusal {
-                reason,
-                exited: None,
-            },
-            failure_record::LaunchError::ChildFailed { pid, reason } => StartRefusal {
-                reason: format!("{reason} (child pid {pid})"),
-                exited: None,
-            },
-            failure_record::LaunchError::ExitedBeforeCheck { code, .. } => StartRefusal {
-                reason: failure_record::exited_before_check_reason(code),
-                exited: Some(code),
-            },
-        })?;
+        let ticket = if matches!(provider, RuntimeProviderId::Worker) {
+            Some(worker_launcher().ready()?)
+        } else {
+            None
+        };
+        let (stderr, stderr_write) = worker_stderr(provider)?;
+        let (pid, verified) = if let Some(ticket) = ticket {
+            let (pid, verified) = worker_launcher()
+                .launch_with(
+                    ticket,
+                    LinuxWorkerLaunch {
+                        prepared,
+                        executable: executable.duplicate(),
+                        verified,
+                        stdin: stdio.stdin,
+                        stdout: stdio.stdout,
+                        stderr_write,
+                    },
+                )?
+                .map_err(launch_error)?;
+            (pid.release(), verified)
+        } else {
+            let pid = failure_record::with_launch_fd(verified.fd(), || {
+                failure_record::start_prepared(
+                    &prepared,
+                    executable,
+                    args,
+                    failure_record::LaunchStdio {
+                        stdin: Some(stdio.stdin.as_raw_fd()),
+                        stdout: Some(stdio.stdout.as_raw_fd()),
+                        stderr: stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                    },
+                    Some(env.as_c_str()),
+                )
+            })
+            .map_err(|error| match error {
+                failure_record::LaunchError::BeforeFork(reason) => StartRefusal {
+                    reason,
+                    exited: None,
+                },
+                failure_record::LaunchError::ChildFailed { pid, reason } => StartRefusal {
+                    reason: format!("{reason} (child pid {pid})"),
+                    exited: None,
+                },
+                failure_record::LaunchError::ExitedBeforeCheck { code, .. } => StartRefusal {
+                    reason: failure_record::exited_before_check_reason(code),
+                    exited: Some(code),
+                },
+            })?;
+            (pid, verified)
+        };
         Ok(Launched {
             pid,
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            stderr,
             prepared: verified,
         })
     }
@@ -351,8 +502,16 @@ pub(crate) fn start_path_allow_args(
             executable.path(),
             5,
         )?;
-        launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, args)
-            .map_err(StartRefusal::from)
+        launch_macos_path_allow(
+            &confinement,
+            &plan,
+            prepared,
+            data_dir,
+            stdio,
+            args,
+            matches!(provider, RuntimeProviderId::Worker),
+        )
+        .map_err(StartRefusal::from)
     }
     #[cfg(any(
         elastos_unsupported_os_check,
@@ -412,6 +571,7 @@ fn launch_macos_path_allow(
     data_dir: &Path,
     stdio: ChildStdio,
     args: &[&std::ffi::CStr],
+    worker: bool,
 ) -> Result<Launched, String> {
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| {
         format!("provider start is refused: cannot resolve provider executable: {error}")
@@ -454,7 +614,7 @@ fn launch_macos_path_allow(
         &confinement.seatbelt,
         &binary,
         &bound,
-        Some(data_dir),
+        (!worker).then_some(data_dir),
         args,
     )?;
     // localhost stats the working directory before it reads init. That directory
@@ -463,8 +623,8 @@ fn launch_macos_path_allow(
     // Chain has no metadata literal. `current_dir` adds no Seatbelt rule, and
     // this launch does not re-stat the directory: a same-user swap of it is
     // the root gap above, not a second grant.
-    command.current_dir(data_dir);
-    macos_launch(command, stdio, prepared, omitted_libraries)
+    command.current_dir(if worker { Path::new("/") } else { data_dir });
+    macos_launch(command, stdio, prepared, omitted_libraries, worker)
 }
 
 fn require_grant(admitted: &AdmittedRights) -> Result<(), String> {
@@ -516,6 +676,7 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        stderr: None,
         prepared,
     })
 }
@@ -606,7 +767,7 @@ fn macos_start(
         None,
         &[],
     )?;
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), false)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -615,16 +776,36 @@ fn macos_launch(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
     omitted_libraries: Vec<String>,
+    worker: bool,
 ) -> Result<Launched, String> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     macos_close_descriptors(&mut command)?;
+    let (stderr, stderr_write) = worker_stderr(if worker {
+        RuntimeProviderId::Worker
+    } else {
+        RuntimeProviderId::Did
+    })?;
+    if worker {
+        unsafe {
+            command.pre_exec(|| {
+                let core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     command.process_group(0);
     let mut child = command
         .stdin(Stdio::from(stdio.stdin))
         .stdout(Stdio::from(stdio.stdout))
-        .stderr(Stdio::null())
+        .stderr(stderr_write.map(Stdio::from).unwrap_or_else(Stdio::null))
         .spawn()
         .map_err(|error| {
             format!("provider start is refused: cannot start sandbox-exec: {error}")
@@ -640,6 +821,7 @@ fn macos_launch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries,
+        stderr,
         prepared,
     })
 }
@@ -684,7 +866,7 @@ pub(super) fn launch_test_provider_group(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
 ) -> Result<Launched, String> {
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), false)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -830,6 +1012,397 @@ fn dispatch(
     refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)
 }
 
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+type LaunchMessage<Req, Resp> = (
+    Req,
+    std::time::Instant,
+    std::sync::mpsc::SyncSender<Result<Resp, String>>,
+);
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct LiveLauncher<Req, Resp> {
+    generation: u64,
+    sender: std::sync::mpsc::SyncSender<LaunchMessage<Req, Resp>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct LaunchTicket<Req, Resp> {
+    generation: u64,
+    sender: std::sync::mpsc::SyncSender<LaunchMessage<Req, Resp>>,
+    spawned: bool,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+type LauncherThreadFactory =
+    dyn FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>> + Send;
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct LauncherState<Req, Resp> {
+    live: Option<LiveLauncher<Req, Resp>>,
+    generation: u64,
+    create_thread: Box<LauncherThreadFactory>,
+    consecutive_failures: u32,
+    backoff_until: Option<std::time::Instant>,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct WorkerLauncher<Req, Resp> {
+    state: std::sync::Mutex<LauncherState<Req, Resp>>,
+    run: std::sync::Arc<dyn Fn(Req) -> Resp + Send + Sync>,
+    launch_timeout: std::time::Duration,
+    backoff_base: std::time::Duration,
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+impl<Req: Send + 'static, Resp: Send + 'static> WorkerLauncher<Req, Resp> {
+    fn start_with(
+        create_thread: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>
+            + Send
+            + 'static,
+        run: impl Fn(Req) -> Resp + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            state: std::sync::Mutex::new(LauncherState {
+                live: None,
+                generation: 0,
+                create_thread: Box::new(create_thread),
+                consecutive_failures: 0,
+                backoff_until: None,
+            }),
+            run: std::sync::Arc::new(run),
+            launch_timeout: std::time::Duration::from_secs(10),
+            backoff_base: std::time::Duration::from_millis(50),
+        }
+    }
+
+    fn ready(&self) -> Result<LaunchTicket<Req, Resp>, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = &state.live {
+            if !live.thread.is_finished() {
+                return Ok(LaunchTicket {
+                    generation: live.generation,
+                    sender: live.sender.clone(),
+                    spawned: false,
+                });
+            }
+        }
+        let dead = state.live.take();
+        if state
+            .backoff_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return Err(
+                "worker start is refused: worker launcher failed to start; retry after backoff"
+                    .into(),
+            );
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<LaunchMessage<Req, Resp>>(32);
+        let run = self.run.clone();
+        let created = (state.create_thread)(Box::new(move || {
+            while let Ok((request, deadline, reply)) = receiver.recv() {
+                if std::time::Instant::now() >= deadline {
+                    continue;
+                }
+                let response =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(request)))
+                        .map_err(|_| {
+                            "worker start is refused: worker launcher panicked".to_string()
+                        });
+                // An undelivered response drops its owned child guard here.
+                let _ = reply.send(response);
+            }
+        }));
+        let result = match created {
+            Ok(thread) => {
+                state.consecutive_failures = 0;
+                state.backoff_until = None;
+                state.generation += 1;
+                let generation = state.generation;
+                state.live = Some(LiveLauncher {
+                    generation,
+                    sender: sender.clone(),
+                    thread,
+                });
+                Ok(LaunchTicket {
+                    generation,
+                    sender,
+                    spawned: true,
+                })
+            }
+            Err(error) => {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                if state.consecutive_failures >= 2 {
+                    let delay = self
+                        .backoff_base
+                        .saturating_mul(1 << (state.consecutive_failures - 2).min(10))
+                        .min(std::time::Duration::from_secs(1));
+                    state.backoff_until = Some(std::time::Instant::now() + delay);
+                }
+                Err(format!(
+                    "worker start is refused: worker launcher thread failed to start: {error}"
+                ))
+            }
+        };
+        drop(state);
+        drop(dead);
+        result
+    }
+
+    #[cfg(test)]
+    fn launch(&self, request: Req) -> Result<Resp, String> {
+        self.launch_with(self.ready()?, request)
+    }
+
+    fn launch_with(
+        &self,
+        mut ticket: LaunchTicket<Req, Resp>,
+        request: Req,
+    ) -> Result<Resp, String> {
+        let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + self.launch_timeout;
+        let mut message = (request, deadline, reply);
+        loop {
+            match ticket.sender.try_send(message) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    return Err("worker start is refused: worker launcher queue is full".into())
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(returned)) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.generation == ticket.generation)
+                    {
+                        state.live.take();
+                    }
+                    drop(state);
+                    if ticket.spawned {
+                        return Err(
+                            "worker start is refused: worker launcher channel has closed".into(),
+                        );
+                    }
+                    ticket = self.ready()?;
+                    // This start has now used its one creation attempt, even if another caller created it.
+                    ticket.spawned = true;
+                    message = returned;
+                }
+            }
+        }
+        receiver
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|error| format!("worker start is refused: worker launcher reply {error}"))?
+    }
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg(test)]
+static PANIC_WORKER_LAUNCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct LinuxWorkerLaunch {
+    prepared: preexec_installer::Prepared,
+    executable: super::CheckedExecutable,
+    verified: super::checked_executable::PreparedExecutable,
+    stdin: OwnedFd,
+    stdout: OwnedFd,
+    stderr_write: Option<OwnedFd>,
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct OwnedLaunchPid(libc::pid_t);
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl OwnedLaunchPid {
+    fn release(mut self) -> libc::pid_t {
+        std::mem::replace(&mut self.0, 0)
+    }
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Drop for OwnedLaunchPid {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                while libc::waitpid(self.0, std::ptr::null_mut(), 0) < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn launch_error(error: failure_record::LaunchError) -> String {
+    match error {
+        failure_record::LaunchError::BeforeFork(reason) => reason,
+        failure_record::LaunchError::ChildFailed { pid, reason } => {
+            format!("{reason} (child pid {pid})")
+        }
+        failure_record::LaunchError::ExitedBeforeCheck { pid, code } => {
+            format!(
+                "{} (child pid {pid})",
+                failure_record::exited_before_check_reason(code)
+            )
+        }
+    }
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type LinuxWorkerReply = Result<
+    (
+        OwnedLaunchPid,
+        super::checked_executable::PreparedExecutable,
+    ),
+    failure_record::LaunchError,
+>;
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg(test)]
+fn check_worker_launch_test_hook() {
+    assert!(
+        !PANIC_WORKER_LAUNCH.swap(false, std::sync::atomic::Ordering::SeqCst),
+        "injected worker launcher panic"
+    );
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg(not(test))]
+fn check_worker_launch_test_hook() {}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn worker_launcher() -> &'static WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerReply> {
+    static LAUNCHER: std::sync::OnceLock<WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerReply>> =
+        std::sync::OnceLock::new();
+    LAUNCHER.get_or_init(|| {
+        WorkerLauncher::start_with(
+            |run| {
+                std::thread::Builder::new()
+                    .name("worker-launcher".into())
+                    .spawn(run)
+            },
+            |request: LinuxWorkerLaunch| {
+                let result = failure_record::with_launch_fd(request.verified.fd(), || {
+                    check_worker_launch_test_hook();
+                    failure_record::start_prepared(
+                        &request.prepared,
+                        &request.executable,
+                        &[],
+                        failure_record::LaunchStdio {
+                            stdin: Some(request.stdin.as_raw_fd()),
+                            stdout: Some(request.stdout.as_raw_fd()),
+                            stderr: request.stderr_write.as_ref().map(AsRawFd::as_raw_fd),
+                        },
+                        None,
+                    )
+                })
+                .map(OwnedLaunchPid);
+                // Close every child-side pipe before waking the caller, including on refusal.
+                drop((
+                    request.prepared,
+                    request.stdin,
+                    request.stdout,
+                    request.stderr_write,
+                ));
+                result.map(|pid| (pid, request.verified))
+            },
+        )
+    })
+}
+
 // The end is absent when `cursor` itself is kept, so the range never covers it.
 #[cfg(any(test, target_os = "linux"))]
 #[cfg(any(test, not(elastos_unsupported_os_check)))]
@@ -872,6 +1445,165 @@ mod tests {
     }
 
     use super::*;
+
+    fn create_test_launcher(
+        run: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("worker-launcher-test".into())
+            .spawn(run)
+    }
+
+    #[test]
+    fn failed_launcher_recovers_on_next_start_off_caller_thread() {
+        let mut attempts = 0;
+        let launcher = WorkerLauncher::start_with(
+            move |run| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::other("injected spawn failure"))
+                } else {
+                    create_test_launcher(run)
+                }
+            },
+            |()| std::thread::current().id(),
+        );
+        assert!(launcher.launch(()).unwrap_err().contains("failed to start"));
+        assert_ne!(launcher.launch(()).unwrap(), std::thread::current().id());
+    }
+
+    #[test]
+    fn dead_launcher_recovers_on_next_start() {
+        let mut attempts = 0;
+        let launcher = WorkerLauncher::start_with(
+            move |run| {
+                attempts += 1;
+                if attempts == 1 {
+                    create_test_launcher(Box::new(|| ()))
+                } else {
+                    create_test_launcher(run)
+                }
+            },
+            |()| std::thread::current().id(),
+        );
+        let ticket = launcher.ready().unwrap();
+        while !launcher
+            .state
+            .lock()
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap()
+            .thread
+            .is_finished()
+        {
+            std::thread::yield_now();
+        }
+        assert!(launcher.launch_with(ticket, ()).is_err());
+        assert_ne!(launcher.launch(()).unwrap(), std::thread::current().id());
+    }
+
+    #[test]
+    fn repeated_launcher_failures_back_off() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let mut launcher: WorkerLauncher<(), ()> = WorkerLauncher::start_with(
+            move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(std::io::Error::other("injected"))
+            },
+            |()| (),
+        );
+        launcher.backoff_base = std::time::Duration::from_millis(20);
+        for _ in 0..3 {
+            assert!(launcher.launch(()).is_err());
+        }
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(launcher.launch(()).is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn panicked_launcher_keeps_same_thread_for_later_starts() {
+        let (ran, observed) = std::sync::mpsc::sync_channel(2);
+        let launcher = WorkerLauncher::start_with(create_test_launcher, move |panic: bool| {
+            ran.send(std::thread::current().id()).unwrap();
+            assert!(!panic, "injected launcher panic");
+        });
+        assert!(launcher.launch(true).unwrap_err().contains("panicked"));
+        launcher.launch(false).unwrap();
+        let first = observed.recv().unwrap();
+        assert_ne!(first, std::thread::current().id());
+        assert_eq!(first, observed.recv().unwrap());
+    }
+
+    #[test]
+    fn slow_launcher_times_out_and_drops_abandoned_owner() {
+        struct Owner(std::sync::mpsc::SyncSender<()>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (settled, observed) = std::sync::mpsc::sync_channel(1);
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let wait = std::sync::Mutex::new(wait);
+        let mut launcher = WorkerLauncher::start_with(create_test_launcher, move |owner: Owner| {
+            wait.lock().unwrap().recv().unwrap();
+            owner
+        });
+        launcher.launch_timeout = std::time::Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        assert!(launcher.launch(Owner(settled)).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        release.send(()).unwrap();
+        observed
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+
+    #[test]
+    fn full_launcher_queue_refuses_and_expired_requests_do_not_run() {
+        let (entered, entering) = std::sync::mpsc::sync_channel(1);
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let wait = std::sync::Mutex::new(wait);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let launcher = WorkerLauncher::start_with(create_test_launcher, move |()| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        });
+        let ticket = launcher.ready().unwrap();
+        let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
+        ticket
+            .sender
+            .try_send((
+                (),
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                reply,
+            ))
+            .unwrap();
+        entering
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        for _ in 0..32 {
+            let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
+            ticket
+                .sender
+                .try_send(((), std::time::Instant::now(), reply))
+                .unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert!(launcher.launch(()).unwrap_err().contains("queue is full"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        release.send(()).unwrap();
+        drop(ticket);
+        let thread = launcher.state.lock().unwrap().live.take().unwrap().thread;
+        thread.join().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     fn prepare_for_test(
         executable: &super::super::CheckedExecutable,
@@ -1666,6 +2398,36 @@ mod tests {
         assert!(!marker.exists(), "the provider binary never runs");
     }
 
+    #[cfg(any(
+        elastos_unsupported_os_check,
+        not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
+    #[test]
+    fn unsupported_os_worker_start_path_allow_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, marker) = marker_program(dir.path());
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"unsupported worker refusal", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let error = start_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &super::super::CheckedExecutable::for_test(&binary),
+            dir.path(),
+            stdio(),
+        )
+        .unwrap_err();
+        assert_eq!(error, UNSUPPORTED_OS);
+        assert!(!marker.exists(), "refused worker stays unexecuted");
+    }
+
     #[test]
     fn unsupported_dispatch_only_calls_the_refusal() {
         let production = production_source();
@@ -1908,6 +2670,115 @@ mod tests {
         assert!(
             assemble_body.contains("seccomp_program::program(provider,admitted,"),
             "assemble installs the admitted filter"
+        );
+    }
+
+    /// `assemble_filter` builds every Linux plan, including the engine plan,
+    /// and it has no provider argument. The worker flag has to arrive from
+    /// the caller: `assemble` for a provider, `false` for the engine.
+    #[test]
+    fn assemble_filter_takes_the_worker_flag_from_its_callers() {
+        let installer = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/preexec_installer.rs"),
+        )
+        .unwrap();
+        let filter_at = installer
+            .find("fn assemble_filter(")
+            .expect("assemble_filter");
+        let filter_end = installer[filter_at..]
+            .find("pub(super) fn prepare(")
+            .expect("prepare follows assemble_filter")
+            + filter_at;
+        let filter = &installer[filter_at..filter_end];
+        assert!(
+            filter.contains("worker: bool"),
+            "assemble_filter receives the worker flag"
+        );
+        assert!(
+            !filter.contains("provider"),
+            "assemble_filter has no provider in scope:\n{filter}"
+        );
+        let built = filter
+            .split("Ok(Prepared {")
+            .nth(1)
+            .expect("prepared value")
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(
+            built.contains("worker,"),
+            "the prepared worker field is that parameter: {built}"
+        );
+        assert!(
+            !built.contains("matches!"),
+            "assemble_filter does not decide the worker flag: {built}"
+        );
+        let assemble_at = installer.find("fn assemble(").expect("assemble");
+        let assemble = &installer[assemble_at..filter_at];
+        assert!(
+            assemble.contains("matches!(provider, RuntimeProviderId::Worker)"),
+            "assemble marks only the worker"
+        );
+        let engine_at = installer
+            .find("pub(super) fn prepare_engine(")
+            .expect("prepare_engine");
+        let engine_end = installer[engine_at..]
+            .find("pub(super) fn prepare_model(")
+            .expect("prepare_model follows prepare_engine")
+            + engine_at;
+        let engine = &installer[engine_at..engine_end];
+        let call_at = engine
+            .find("assemble_filter(")
+            .expect("engine calls assemble_filter");
+        let call = &engine[call_at..];
+        let call = &call[..call.find(")?;").expect("call ends")];
+        assert!(
+            call.contains("false"),
+            "the engine plan is not a worker: {call}"
+        );
+        assert!(
+            !call.contains("RuntimeProviderId::Worker"),
+            "prepare_engine does not mark a worker: {call}"
+        );
+        let definitions = installer.matches("fn assemble_filter(").count();
+        let mentions = installer.matches("assemble_filter(").count();
+        assert_eq!(definitions, 1);
+        assert_eq!(
+            mentions - definitions,
+            2,
+            "only assemble and prepare_engine build a filter"
+        );
+    }
+
+    /// A credential change inside the private namespace clears
+    /// `PR_SET_PDEATHSIG`. The worker isolation block, including that signal,
+    /// follows the namespace and precedes the owner-death signal.
+    #[test]
+    fn worker_death_signal_follows_the_private_namespace() {
+        let launcher = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/failure_record.rs"),
+        )
+        .unwrap();
+        let child = launcher.split("if pid == 0 {").nth(1).unwrap();
+        let child = child.split("drop(stderr_null);").next().unwrap();
+        let entered = child
+            .find("enter_private_netns(")
+            .expect("the child enters");
+        let armed = child
+            .find("libc::PR_SET_PDEATHSIG")
+            .expect("the child arms");
+        let installed = child
+            .find("preexec_installer::install(")
+            .expect("it installs");
+        assert!(
+            entered < armed && armed < installed,
+            "PR_SET_PDEATHSIG follows the namespace and precedes install"
+        );
+        let worker = child.find("if prepared.worker").expect("worker isolation");
+        let owner = child.find("if owner_death").expect("owner death");
+        assert!(
+            entered < worker && worker < owner && owner < installed,
+            "worker isolation follows the namespace and precedes the owner death signal"
         );
     }
 
@@ -2619,6 +3490,7 @@ fn main() {
             &data,
             stdio,
             &[],
+            false,
         );
         match started {
             Err(error) => {
@@ -2889,7 +3761,7 @@ fn main() {
         );
         limit.rlim_cur = 64;
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-        let launched = macos_launch(command, pipes, prepared, Vec::new()).unwrap();
+        let launched = macos_launch(command, pipes, prepared, Vec::new(), false).unwrap();
         let status = reap_probe(launched.pid, &launched.from_child);
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1,
@@ -3358,8 +4230,15 @@ fn main() {
         owner_only(&root);
         let executable = super::super::CheckedExecutable::for_test(&binary);
         let prepared = prepare_for_test(&executable).expect("custody probe executable");
-        let started =
-            super::launch_macos_path_allow(&confinement, &plan, prepared, &data, stdio(), &[]);
+        let started = super::launch_macos_path_allow(
+            &confinement,
+            &plan,
+            prepared,
+            &data,
+            stdio(),
+            &[],
+            false,
+        );
         match started {
             Err(error) => {
                 assert!(error.contains("Custody"), "{error}");
@@ -3381,3 +4260,17 @@ fn main() {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[path = "worker_tests.rs"]
+mod worker_tests;

@@ -3230,17 +3230,18 @@ fn read_runtime_json_with_root_in_context<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Every readable `.json` entry of one Runtime Library folder.
+/// A locked record makes the whole scan incomplete. Other unreadable
+/// records retain the existing policy of excluding them from service.
 fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     dir_uri: &str,
-) -> Vec<T> {
+) -> anyhow::Result<Vec<T>> {
     let Some(dir) = rooted_localhost_fs_path(data_dir, dir_uri) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     #[cfg(test)]
     r5a_tests::record_runtime_json_dir_read(data_dir, dir_uri);
@@ -3249,8 +3250,15 @@ fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".json"))
         .filter_map(|name| {
-            read_runtime_json_with_root_in_context(data_dir, context, &format!("{dir_uri}/{name}"))
-                .ok()
+            let uri = format!("{dir_uri}/{name}");
+            match read_runtime_json_with_root_in_context(data_dir, context, &uri) {
+                Ok(record) => Some(Ok(record)),
+                #[cfg(unix)]
+                Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => {
+                    Some(Err(error))
+                }
+                Err(_) => None,
+            }
         })
         .collect()
 }
@@ -3259,7 +3267,7 @@ fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
 fn publish_records_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
-) -> Vec<LibraryPublishRecord> {
+) -> anyhow::Result<Vec<LibraryPublishRecord>> {
     let root = context.root();
     read_runtime_json_dir_in_context::<LibraryPublishRecord>(
         data_dir,
@@ -3325,11 +3333,11 @@ pub(crate) fn listing_publication_recorded(
 fn plain_publish_records_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
-) -> Vec<LibraryPublishRecord> {
-    publish_records_in_context(data_dir, context)
+) -> anyhow::Result<Vec<LibraryPublishRecord>> {
+    Ok(publish_records_in_context(data_dir, context)?
         .into_iter()
         .filter(|record| !record_is_runtime_custody(record))
-        .collect()
+        .collect())
 }
 
 /// One Chat attach request, saved before anything is published: its
@@ -3395,7 +3403,7 @@ pub(crate) async fn chat_attach_publication(
                 "This request was already used for another file.",
             ));
         }
-        let by_id = plain_publish_records_in_context(data_dir, context)
+        let by_id = plain_publish_records_in_context(data_dir, context)?
             .into_iter()
             .find(|record| record_publication_id(record) == binding.publication_id);
         // Interrupted after reusing the file's existing publication, before
@@ -3471,7 +3479,7 @@ pub(crate) async fn chat_attach_publication(
         Err(err) => {
             // A record this request wrote keeps its binding; otherwise
             // nothing was published and nothing stays bound to this id.
-            let recorded = plain_publish_records_in_context(data_dir, context)
+            let recorded = plain_publish_records_in_context(data_dir, context)?
                 .iter()
                 .any(|record| record_publication_id(record) == binding.publication_id);
             if !recorded {
@@ -4868,13 +4876,20 @@ fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPubl
         .collect()
 }
 
-/// Start-up reconciliation admits each stored principal here, one context each.
 fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
+    try_publish_records(data_dir, principal_id).unwrap_or_default()
+}
+
+/// Start-up reconciliation admits each stored principal here, one context each.
+fn try_publish_records(
+    data_dir: &Path,
+    principal_id: &str,
+) -> anyhow::Result<Vec<LibraryPublishRecord>> {
     let context = match LibraryContext::existing(data_dir, principal_id) {
         Ok(context) => context,
         Err(error) => {
             tracing::warn!(%error, "library: skipping unresolved publish-record principal");
-            return Vec::new();
+            return Ok(Vec::new());
         }
     };
     publish_records_in_context(data_dir, &context)
@@ -4983,6 +4998,7 @@ fn library_target_from_root(
 /// Refuses an object reached through a link anywhere from the data root down
 /// to the object itself, so a viewer that opens or saves by URI stays inside
 /// the principal's own folders.
+#[cfg(test)]
 pub(crate) fn refuse_linked_library_object(
     data_dir: &Path,
     principal_id: &str,
@@ -5067,8 +5083,10 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
     Ok(uri)
 }
 
-pub fn object_helper_init_extra(did: &str) -> Value {
-    json!({ "runtime_did": did })
+pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
+    #[cfg(unix)]
+    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
+    Ok(json!({ "runtime_did": did }))
 }
 
 /// The start walk's folder-depth rule for Library writes (#449). Home does
@@ -9908,14 +9926,31 @@ pub(crate) fn withdraw_as_alpha25_for_test(data_dir: &Path, principal_id: &str, 
 /// drops the publication id) therefore can't leave its old entry behind, and
 /// a record this Runtime cannot read is not served until it can.
 pub fn reconcile_published_cids(data_dir: &Path) {
-    let principals: BTreeSet<String> = crate::auth::list_passkey_principals(data_dir)
-        .unwrap_or_default()
+    #[cfg(unix)]
+    let result = crate::home_key_custody::HomeKeyVault::run_startup(
+        data_dir,
+        crate::home_key_custody::StartupTask::PublishedCids,
+        rebuild_published_cids,
+    );
+    #[cfg(not(unix))]
+    let result = rebuild_published_cids(data_dir);
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "library: published CID index not reconciled");
+    }
+}
+
+fn rebuild_published_cids(data_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if crate::auth::reads::archive_key_state(data_dir)?.locked {
+        return Err(crate::home_key_custody::HomeLockedError.into());
+    }
+    let principals: BTreeSet<String> = crate::auth::list_passkey_principals(data_dir)?
         .into_iter()
         .map(|principal| principal.principal_id)
         .collect();
     let mut publications = std::collections::BTreeMap::new();
     for principal in &principals {
-        for record in publish_records(data_dir, principal) {
+        for record in try_publish_records(data_dir, principal)? {
             if record_is_published(&record) {
                 publications.insert(
                     published_index_key(principal, &record),
@@ -9924,11 +9959,9 @@ pub fn reconcile_published_cids(data_dir: &Path) {
             }
         }
     }
-    if let Err(err) = update_published_index(data_dir, |index| {
+    update_published_index(data_dir, |index| {
         index.publications = publications;
-    }) {
-        tracing::warn!(error = %err, "library: published CID index not reconciled");
-    }
+    })
 }
 
 /// Lists `cid` as published on this Home for any peer, as a test fixture's
@@ -10069,12 +10102,8 @@ fn refuse_deleting_published_in_context(
     context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<()> {
-    // A store that refuses this authority would read no records and so treat
-    // published files as unpublished: its refusal stops the delete here. The
-    // existing store refuses nothing, so a missing records folder still means
-    // nothing is published.
     context.guard_mutation()?;
-    refuse_published_records(uri, &plain_publish_records_in_context(data_dir, context))
+    refuse_published_records(uri, &plain_publish_records_in_context(data_dir, context)?)
 }
 
 fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyhow::Result<()> {
@@ -13263,7 +13292,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod publish_tests {
+pub(crate) mod publish_tests {
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
@@ -13432,6 +13461,92 @@ mod publish_tests {
     fn assert_refused(response: &Value, code: &str) {
         assert_eq!(response["status"], "error", "{response}");
         assert_eq!(response["code"], code, "{response}");
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    pub(crate) async fn publish_for_gateway(dir: &Path, principal: &str) -> (PathBuf, String) {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("content", Arc::new(RecordingContent::default()))
+            .await
+            .unwrap();
+        let uri = format!(
+            "{}/Documents/notes.txt",
+            crate::auth::principal_localhost_root(principal)
+        );
+        let request = json!({"op": "write", "principal_id": principal, "uri": uri,
+            "data": base64::engine::general_purpose::STANDARD.encode(b"published")});
+        let write = handle_object_provider_runtime_request(dir, registry.clone(), &request).await;
+        assert_eq!(write["status"], "ok", "{write}");
+        let request = json!({"op": "publish", "principal_id": principal, "uri": uri});
+        let published = handle_object_provider_runtime_request(dir, registry, &request).await;
+        assert_eq!(published["status"], "ok", "{published}");
+        (
+            published_index_path(dir),
+            published["data"]["cid"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn locked_home_refuses_deleting_published_file() -> anyhow::Result<()> {
+        let home = home("person:local:publisher").await;
+        let dir = home.dir.path();
+        let path = "Documents/notes.txt";
+        home.write(path, b"published").await;
+        assert_eq!(home.publish(path).await["status"], "ok");
+        crate::HomeKeyVault::unlock_for_test(dir)?;
+        crate::HomeKeyVault::lock(dir);
+        let context = LibraryContext::existing(dir, home.principal)?;
+        let uri = home.uri(path);
+        let error = refuse_deleting_published_in_context(dir, &context, &uri).unwrap_err();
+        assert!(
+            error.is::<crate::home_key_custody::HomeLockedError>(),
+            "{error:#}"
+        );
+        let trash = home.call("trash", json!({"uri": uri})).await;
+        assert_eq!(trash["status"], "error", "{trash}");
+        assert_eq!(trash["message"], "home_locked", "{trash}");
+        assert!(home.path(path).exists());
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn locked_startup_preserves_published_cids_until_unlock() -> anyhow::Result<()> {
+        let home = home("person:local:publisher").await;
+        let dir = home.dir.path();
+        crate::collaboration_discovery_runtime::tests::fixture_passkey_proof_binding(
+            dir,
+            home.principal,
+            "publisher",
+        );
+        home.write("Documents/notes.txt", b"published").await;
+        let published = home.publish("Documents/notes.txt").await;
+        let cid = published["data"]["cid"].as_str().unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir)?;
+        assert!(cid_is_published_here(dir, cid));
+        publish_cid_for_test(dir, "stale");
+        let path = published_index_path(dir);
+        let before = fs::read(&path)?;
+        crate::HomeKeyVault::lock(dir);
+        crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+        reconcile_published_cids(dir);
+        assert!(
+            fs::read(&path)? == before,
+            "locked startup changed published-cids.json"
+        );
+        assert!(
+            read_publish_record(dir, home.principal, &home.uri("Documents/notes.txt"))
+                .is_err_and(|error| error.is::<crate::home_key_custody::HomeLockedError>())
+        );
+        assert!(try_publish_records(dir, home.principal)
+            .is_err_and(|error| error.is::<crate::home_key_custody::HomeLockedError>()));
+        crate::HomeKeyVault::unlock_for_test(dir)?;
+        crate::HomeKeyVault::lock(dir);
+        assert!(cid_is_published_here(dir, cid));
+        assert!(!cid_is_published_here(dir, "stale"));
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -14696,9 +14811,9 @@ mod r5a_tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
-        });
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
         // An unresolved principal returns before this directory is read.
         assert!(!runtime_json_dir_reads(absent.path()).contains(&dir_uri));
         let warning = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();

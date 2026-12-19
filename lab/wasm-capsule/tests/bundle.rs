@@ -195,7 +195,7 @@ fn bundle_arguments_are_refused_with_their_reason() {
 #[test]
 fn bundle_arguments_preserve_non_utf8_paths() {
     let out = OsString::from_vec(b"out-\xff\xfe".to_vec());
-    match parse_args(&[out.clone()]) {
+    match parse_args(std::slice::from_ref(&out)) {
         Ok(Mode::Build { out_dir }) => assert_eq!(out_dir.as_os_str().as_bytes(), out.as_bytes()),
         other => panic!("a non-UTF-8 OUT_DIR gave {other:?}"),
     }

@@ -415,6 +415,22 @@ pub fn is_plain_localhost_file(path: &Path) -> io::Result<bool> {
     Ok(plain)
 }
 
+/// Probe the open file without treating a scan cut short by the cap as plain.
+/// An exhausted probe leaves the file's format undetermined.
+pub fn is_plain_localhost_file_bounded(
+    file: &mut std::fs::File,
+    len: u64,
+    max_scan: u64,
+) -> io::Result<Option<bool>> {
+    let mut header = [0u8; ENVELOPE_HEADER];
+    let n = file.read(&mut header)?;
+    note_sealed_bytes(n as u64);
+    let mut rest = file.take(max_scan);
+    let (plain, extra) = reads_as_plain_bytes(&header[..n], len, &mut rest)?;
+    note_sealed_bytes(extra);
+    Ok((rest.limit() != 0).then_some(plain))
+}
+
 pub fn read_plain_localhost_range(
     path: &Path,
     name: &str,

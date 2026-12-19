@@ -934,6 +934,7 @@ async fn dispatch_inbox_action(
             },
         )
         .await?;
+        clear_tx_consent(data_dir, authority, request_id);
         let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
         append_wallet_approval_audit(
             data_dir,
@@ -1662,10 +1663,10 @@ async fn grant_was_minted(data_dir: &std::path::Path, request_id: &str) -> bool 
 /// otherwise that the mint was not recorded. The close copies the approved
 /// row's principal, session, agent, capsule, and resource.
 pub(crate) async fn settle_unminted_agent_grants(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let state = crate::auth::load_auth_state(data_dir)?;
+    let chain = crate::auth::reads::AuditChainView::read(data_dir)?;
     let mut open = Vec::new();
     let mut sent = std::collections::HashSet::new();
-    for event in &state.audit {
+    for event in chain.rows() {
         let Some(id) = event.challenge_id.clone() else {
             continue;
         };
@@ -1994,6 +1995,26 @@ mod tests {
             capability_decision("capability-approve-request:agent:req-1").map(|(id, _)| id),
             Some("agent:req-1")
         );
+    }
+
+    #[tokio::test]
+    async fn unminted_grants_settle_once_according_to_the_signed_send_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let request = ask("localhost://UsersAI/notes/journal", "write");
+        for (id, kind) in [("a", "approved"), ("b", "approved"), ("b", "sent")] {
+            sign_agent_grant(dir, "person:owner", &request, id, kind, kind).unwrap();
+        }
+        for _ in 0..2 {
+            settle_unminted_agent_grants(dir).await.unwrap();
+            let chain = crate::auth::reads::AuditChainView::read(dir).unwrap();
+            let rows = chain.rows();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[3].challenge_id.as_deref(), Some("a"));
+            assert_eq!(rows[3].event_type, "agent.grant.not_sent");
+            assert_eq!(rows[4].challenge_id.as_deref(), Some("b"));
+            assert_eq!(rows[4].event_type, "agent.grant.unresolved");
+        }
     }
 
     #[test]

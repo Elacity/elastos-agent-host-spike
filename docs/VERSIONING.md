@@ -322,17 +322,21 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    operator's `gh auth token` through a file descriptor, which avoids anonymous
    rate limits and keeps the token out of every argv.
 4. **Import.** `scripts/release-publish.sh seed VERSION SIGNED_DIR` prints the
-   seed sequence for the seed's installed Runtime: copy the signed installer
-   and manifests, rebuild the rest from the selected CI artifacts, verify every
-   hash, stop the service, run the preflight, import, and start the service.
-   The import sends no gossip. Older seed Runtimes still print `No running
-   runtime found` after the commit; that is expected, and the sequence accepts
-   only that error. The seed's Runtime admits only release files it knows: the
-   first release that carries `collaboration-network-release-v1.json` needs a
-   seed Runtime with Community network admission, so run `seed-upgrade` from a
-   package that has it before this import; an older seed Runtime's preflight
-   refuses the file before it imports anything. A release lists paired capsule
-   records as described below.
+   seed sequence for the seed's publication tool (`/opt/elastos/release-tools/elastos`
+   by default, or `RELEASE_SEED_PUBLISH_RUNTIME` when overridden): copy the
+   signed installer and manifests, rebuild the rest from the selected CI
+   artifacts, verify every hash, stop the service, run the preflight, import,
+   and start the service. The import sends no gossip. Older publication tools
+   still print `No running runtime found` after the commit; that is expected,
+   and the sequence accepts only that error. The publication tool admits only
+   release files it knows: the first release that carries
+   `collaboration-network-release-v1.json` needs a publication tool with
+   Community network admission. Run `seed-upgrade` from a package that has it to
+   install `/opt/elastos/release-tools/elastos` and `/opt/elastos/release-source`
+   before this import. The tool uses the seed's existing signed provider; its
+   preflight admits the new release files. An older publication tool's preflight
+   refuses an unknown release file before it imports anything. A release lists
+   paired capsule records as described below.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull
@@ -386,24 +390,45 @@ copy installed from this source.
 The seed only answers requests. It serves three Carrier ops: `release_head`
 (the signed head), `content_fetch` (any object by CID, from its Kubo pins) and
 `file` (a file by name, for older Homes and for parts without a CID). It keeps
-every published release pinned, so Undo and older Homes keep working. It does
-not push or notify anything. How Homes check and install is in
+every published release pinned, so supported Undo targets and upgrades from
+older Homes stay available. For the update procedure, see
 [INSTALL.md](INSTALL.md#how-updates-reach-your-home).
 
-Upgrading the seed Runtime itself is rare. Use the same independent approval and run the workflow with
+The seed first needs a publisher-signed installed release, including its matching
+IPFS provider. Use the signed installer to establish this complete installation.
+Every signed-installer seed also runs `seed-upgrade` to install the publication
+tool at `/opt/elastos/release-tools/elastos` and its matching source at
+`/opt/elastos/release-source`, because the signed service binary omits that
+publication helper checkout. Run `seed-upgrade` again when a release needs newer
+admission code. Use the same independent approval and run the workflow with
 `seed_package` set, then `scripts/release-publish.sh seed-upgrade RUN_ID` prints
-the steps only after the operator Mac verifies the approved producer, attested seed
-payloads and successful exact-source CI. Those steps create `/opt/elastos` for the service user, check and install the
-exact source at `/opt/elastos/release-source` (the seed Runtime runs its
-release helpers from the path it was built in), install the Runtime and IPFS
-provider, update the provider's pin in the installed `components.json`, verify
-the provider and start the service. The seed needs glibc 2.39 or newer.
+the steps after the operator Mac verifies the approved producer, attested
+payloads and successful exact-source CI. The steps install the exact source at
+`/opt/elastos/release-source` and the CI Runtime at
+`/opt/elastos/release-tools/elastos`, which `seed VERSION SIGNED_DIR` uses by
+default (set `RELEASE_SEED_PUBLISH_RUNTIME` on the operator Mac only to select
+another publication tool path).
 
-Both seed sequences check sudo and every path they write before stopping the
-service, and once it is stopped an `EXIT` trap starts it again if any later
-step fails, so the seed is never left down. `seed-upgrade` checks the producer and
-exact-source CI through the same acceptance boundary as `prepare`. The printed
-commands retain the approved payload hashes and source tree before installation.
+The seed's signed installation owns its service Runtime, IPFS provider,
+`components.json` and installed release record. The tool installation and
+upgrades preserve this set. Signed publication uses that installed provider,
+and the tool checks its bytes against the seed's signed release at every start.
+A service Runtime upgrade uses the signed release installation flow, which
+updates the complete set together. The seed needs glibc 2.39 or newer.
+
+Both seed sequences check sudo and their output paths before stopping the
+service. An `EXIT` trap starts the service again after a failed step.
+`seed-upgrade` checks the producer and exact-source CI through the same
+acceptance boundary as `prepare`. Its printed commands retain the approved
+payload hashes and source tree before installation.
+
+Unsigned preparation has a separate, named **key-free preparation exception**.
+The isolated coordinator imports public native artifacts by CID before the
+custodian signs a release, so it can run before it has an installed signed
+release. Its shell helper starts the admitted input's IPFS provider directly.
+The helper receives no signing keys and publishes no release head; the
+custodian signs the frozen output and Runtime owns signed publication through
+`PublicationProvider::start`. This exception covers unsigned preparation only.
 
 Historical artifacts that lack fresh-job receipt attestations need a new run from
 an approved builder containing this workflow and its complete helper closure.
@@ -416,8 +441,9 @@ under their existing access controls. Changing the workflow ref, source, ticket 
 tools is an explicit new approval, rather than preparation-time discovery.
 
 Seed details come from `RELEASE_SEED`, `RELEASE_SEED_DATA`,
-`RELEASE_SEED_UNIT`, `RELEASE_SEED_STAGE`, `RELEASE_SEED_RUNTIME` and
-`RELEASE_SEED_USER`, not from this repository. `RELEASE_SEED_DATA` is the
+`RELEASE_SEED_UNIT`, `RELEASE_SEED_STAGE`, `RELEASE_SEED_RUNTIME`,
+`RELEASE_SEED_USER` and optional `RELEASE_SEED_PUBLISH_RUNTIME` (default
+`/opt/elastos/release-tools/elastos`), not from this repository. `RELEASE_SEED_DATA` is the
 service's `$XDG_DATA_HOME/elastos` (absolute, ending in `/elastos`); the seed
 scripts export its parent as `XDG_DATA_HOME`. Publish N first; after N is
 accepted on a real install, prepare N+1 from the same run before its artifacts
@@ -450,6 +476,19 @@ with the URL built from the gateway the Home was installed from and quoted as
 one shell word. Older updaters (alpha.15 and earlier) say the publisher's signed
 release is not valid for this Home.
 
+## Verified executable starts
+
+Before a verified start, Runtime checks the executable bytes against the
+expected digest. Linux executes the open file. macOS checks a private copy
+before executing it. For recovery of an older macOS release, Runtime checks
+and uses the installed executable so the older release sees its installed
+path and mode.
+
+The digest check confirms the bytes that Runtime read. It does not make
+those bytes immutable. On Linux and macOS, another process with the same UID
+can change the bytes that exec reads after the check. Verified starts do not
+provide isolation from other processes that run under the same UID.
+
 ## Withdraw a bad release
 
 A published release cannot be taken back: Homes refuse a lower version unless
@@ -473,7 +512,12 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Explicit rollback accepts an older signed release that predates capsule records and verifies each capsule record list the release carries.
+   Undo can restore a release that predates v2 capsule records. The current
+   Runtime verifies the signed head and release, the target platform and
+   version, and the artifact digests before it commits the rollback. When you
+   start the restored Runtime, it applies its own capsule admission rules.
+   The current Runtime still requires v2 pins for a capsule launch or a
+   restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.

@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { closeSmokeServer, waitForVisible } from "./lib/browser-smoke-ready.mjs";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const schema = "elastos.assistant.workspace/v2";
@@ -210,9 +211,8 @@ try {
   const resetClipboard = text => page.evaluate(value => navigator.clipboard.writeText(value), text);
   const promptRoot = () => page.locator("#home-clipboard-prompt");
   const status = button => button.locator("xpath=following-sibling::*[contains(@class,'agent-copy-status')]");
-  // The status waits below and the line that reports them share this number.
-  const copyStatusTimeout = 3000;
   const factTimeout = 1000;
+  const copyStatusTimeout = 3000;
 
   // A copy status wait that, on timeout, adds what the page held at that
   // moment so the next failure says why. The wait keeps its own condition and
@@ -266,7 +266,7 @@ try {
         }),
         `${since.label}: ${Date.now() - since.at} ms`,
       ]);
-      const line = `copy status at "${label}" waited ${copyStatusTimeout} ms for "${expected}": ${facts.join("; ")}`;
+      const line = `copy status at "${label}" did not show "${expected}": ${facts.join("; ")}`;
       if (error && typeof error === "object") error.message = `${error.message}\n${line}`;
       // Node prints an uncaught error from its stack, so the line needs to be
       // printed here as well as appended to the message.
@@ -313,16 +313,17 @@ try {
       } };
     });
     try {
-      await button.click();
-      await promptRoot().waitFor({ state: "visible", timeout: 3000 }).catch(async () => {
+      await waitForVisible(page.locator(":root"), "#home-clipboard-prompt", `Home clipboard prompt for ${label}`,
+        () => button.click(), { timeout: copyStatusTimeout }).catch(async error => {
+        if (!error.message.startsWith("Timed out waiting for Home clipboard prompt")) throw error;
         const said = await status(button).textContent({ timeout: 500 }).catch(() => "");
-        throw new Error(`${label}: Copy did not ask Home to write the clipboard${said ? ` (it said "${said}")` : ""}`);
+        throw new Error(`${label}: Copy did not ask Home to write the clipboard${said ? ` (it said "${said}")` : ""}`, { cause: error });
       });
       // Home's prompt is drawn over the Assistant frame: see the helper for why
       // the pointer is put on Allow before the press.
-      await pressTopPageControl(page.locator("#home-clipboard-allow"), { label });
       const feedback = status(button).filter({ hasText: /^Copied$/ });
-      await feedback.waitFor({ state: "visible", timeout: 10000 });
+      await waitForVisible(button, "+ .agent-copy-status", `Copied feedback for ${label}`,
+        () => pressTopPageControl(page.locator("#home-clipboard-allow"), { label }), { text: "Copied", timeout: 10000 });
       // The clicked button must keep visible feedback for a person to read,
       // measured after the confirmation click returns.
       await feedback.evaluate(node => new Promise((resolve, reject) => {
@@ -406,13 +407,13 @@ try {
   stage = "cancelled copy";
   await resetClipboard("clipboard before cancel");
   await sent.hover();
-  await sent.locator("[data-copy-message]").click();
-  await promptRoot().waitFor({ state: "visible", timeout: 3000 });
-  await pressTopPageControl(page.locator("#home-clipboard-cancel"), { label: "cancelled copy" });
-  const cancelledAt = Date.now();
   const sentCopy = sent.locator("[data-copy-message]");
+  await waitForVisible(page.locator(":root"), "#home-clipboard-prompt", "Home clipboard prompt for cancelled copy",
+    () => sentCopy.click(), { timeout: copyStatusTimeout });
+  const cancelledAt = Date.now();
   await waitForCopyStatus("cancelled copy", "Copy cancelled.", "clipboard before cancel", sentCopy, sent,
-    () => status(sentCopy).filter({ hasText: "Copy cancelled." }).waitFor({ timeout: copyStatusTimeout }),
+    () => waitForVisible(sentCopy, "+ .agent-copy-status", "Copy cancelled feedback",
+      () => pressTopPageControl(page.locator("#home-clipboard-cancel"), { label: "cancelled copy" }), { text: "Copy cancelled.", timeout: copyStatusTimeout }),
     { label: "click on Cancel to timeout", at: cancelledAt });
   assert.equal(await clipboard(), "clipboard before cancel", "a cancelled copy leaves the clipboard alone");
 
@@ -420,10 +421,10 @@ try {
   const long = rows.nth(3);
   await long.hover();
   const longCopy = long.locator("[data-copy-message]");
-  await longCopy.click();
   const oversizedAt = Date.now();
   await waitForCopyStatus("oversized copy", "Too long to copy.", "clipboard before cancel", longCopy, long,
-    () => status(longCopy).filter({ hasText: "Too long to copy." }).waitFor({ timeout: copyStatusTimeout }),
+    () => waitForVisible(longCopy, "+ .agent-copy-status", "oversized copy feedback",
+      () => longCopy.click(), { text: "Too long to copy.", timeout: copyStatusTimeout }),
     { label: "copy click to timeout", at: oversizedAt });
   assert.equal(await promptRoot().isVisible(), false, "an oversized copy is refused before Home is asked");
 
@@ -465,14 +466,13 @@ try {
   const stale = rows.nth(1);
   await stale.hover();
   const staleCopy = stale.locator("[data-copy-message]");
-  await staleCopy.click();
   const staleAt = Date.now();
-  const staleStatus = status(staleCopy);
-  // This wait has no text filter: it waits for any status to be visible, and
-  // the old Home page leaves the clipboard holding the last text written.
-  await waitForCopyStatus("Home page from before the update", "any status to be visible", streamed.join(""),
+  const staleStatus = status(staleCopy).filter({ hasText: /^Reload Home to copy\.$/ });
+  // The old Home page leaves the clipboard holding the last text written.
+  await waitForCopyStatus("Home page from before the update", "Reload Home to copy.", streamed.join(""),
     staleCopy, stale,
-    () => staleStatus.waitFor({ timeout: copyStatusTimeout }),
+    () => waitForVisible(staleCopy, "+ .agent-copy-status", "reload Home copy feedback",
+      () => staleCopy.click(), { text: "Reload Home to copy.", timeout: copyStatusTimeout }),
     { label: "copy click to timeout", at: staleAt });
   assert.equal(await staleStatus.textContent(), "Reload Home to copy.", "Copy under the old Home page says to reload Home");
   assert.equal(await promptRoot().isVisible(), false, "the old Home page asks nothing");
@@ -485,6 +485,9 @@ try {
   console.error(JSON.stringify({ errors, pageErrors }, null, 1));
   throw error;
 } finally {
-  await browser?.close();
-  server.close();
+  try {
+    await browser?.close();
+  } finally {
+    await closeSmokeServer(server);
+  }
 }

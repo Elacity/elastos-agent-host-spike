@@ -15,12 +15,16 @@
 
 use capsule_kit_guest::{read_counted, Bus, Refusal};
 
+#[cfg(feature = "preview")]
+use crate::listing::shown_status;
+#[cfg(feature = "preview")]
+use crate::MAX_LOCAL_HEADER_BYTES;
 use crate::{
     listing::{
-        archive_name, block_duplicates, entry_status, name_text, shown_status, Entry, Kind,
-        Listing, Reason, Refused, Status,
+        archive_name, block_duplicates, entry_status, name_text, Entry, Kind, Listing, Reason,
+        Refused, Status,
     },
-    MAX_ARCHIVE_BYTES, MAX_COMMENT_BYTES, MAX_DIRECTORY_BYTES, MAX_ENTRIES, MAX_LOCAL_HEADER_BYTES,
+    MAX_ARCHIVE_BYTES, MAX_COMMENT_BYTES, MAX_DIRECTORY_BYTES, MAX_ENTRIES,
 };
 
 const END_RECORD_BYTES: u64 = 22;
@@ -530,6 +534,7 @@ fn check_local_headers(
 /// L5: before an entry is shown, its local header must agree with the record
 /// and with the lengths B4a used. A mismatch skips that entry, never the
 /// archive.
+#[cfg(feature = "preview")]
 pub fn check_shown(reader: &mut Reader<'_>, entry: &Entry) -> Result<Result<(), Reason>, Refusal> {
     // An entry that is not listed keeps its own status as the skip reason, so
     // the page never has to guess why the request named an entry it cannot

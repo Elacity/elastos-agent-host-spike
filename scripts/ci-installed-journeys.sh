@@ -9,6 +9,10 @@ DATA="${CI_HOME}/.local/share/elastos"
 [[ "$(uname -s)" != Darwin ]] || DATA="${CI_HOME}/Library/Application Support/elastos"
 export CI_MODEL_INPUTS="${CI_HOME}/model-inputs/inputs"
 mkdir -p "$EVIDENCE"
+# A journey can fail before it writes its first receipt.
+case "${1:-}" in
+    documents|home|home-repeat|model-repair|two-home-messages) touch "$EVIDENCE/.started" ;;
+esac
 
 case "${1:-}" in
     prepare)
@@ -35,6 +39,38 @@ PY
         if [[ "${CI_MODEL_REPAIR_JOURNEY:-false}" == true ]]; then
             timeout --kill-after=30 1200 node scripts/ci-model-package.mjs repair-inputs "${CI_HOME}/model-inputs/qwen-inputs"
         fi
+        ;;
+    documents)
+        python3 -I - "$CI_HOME" "$DATA" "$EVIDENCE/documents" <<'PYDOCS'
+import json, os, subprocess, sys
+from pathlib import Path
+from runpy import run_path
+journey = run_path("scripts/ci-installed-journeys.py")
+home, data, evidence = map(Path, sys.argv[1:])
+evidence.mkdir(parents=True, exist_ok=True)
+journey["require_disk_space"](data)
+receipt = json.loads((data / "receipts/source-home-installation.json").read_text())
+assert receipt["source"]["clean"] is True
+assert receipt["source"]["commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+assert receipt["source"]["tree"] == subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+assert receipt["runtime"]["installed_sha256"] == "sha256:" + journey["digest"](data / "bin/elastos")
+destination = evidence.parent.parent / "source-home-documents-fixture"
+data = journey["prepare_documents_fixture"](home, data, destination)
+home = destination
+# Bind the numeric loopback, but browse by name: WebAuthn refuses an IP address as the passkey site (main's home journey does the same).
+number = journey['free_port']()
+address = f"localhost:{number}"
+environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
+with (home / "documents-runtime.private.log").open("wb") as log:
+    child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", f"127.0.0.1:{number}"], env=environment, stdout=log, stderr=log, start_new_session=True)
+    try:
+        journey["wait_healthy"](child, address, "Documents")
+        subprocess.run(["node", "scripts/documents-typed-frame-installed-smoke.mjs", f"http://{address}", str(data), str(evidence)], env=environment, check=True, timeout=240)
+    finally:
+        cleanup = journey["cleanup_runtime"](child, data)
+        (evidence / "cleanup.json").write_text(json.dumps(cleanup) + "\n")
+        assert cleanup["status"] == "passed", "Documents test process cleanup"
+PYDOCS
         ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
@@ -85,6 +121,8 @@ from runpy import run_path
 journey = run_path("scripts/ci-installed-journeys.py")
 digest = journey["digest"]
 root, data = map(Path, sys.argv[1:])
+# The summary runs even when setup failed. Ignore its own output on a rerun.
+journeys_started = any(path.name != "core-summary.json" for path in root.iterdir())
 commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
 runtime = data / "bin/elastos"
@@ -204,6 +242,10 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
     summary.write("| Journey | Result |\n| --- | --- |\n")
     for name, result in results.items():
         summary.write(f"| {name} | {result} |\n")
+    if not journeys_started:
+        reason = "Installed journeys did not run: setup failed before they started. See the earlier setup error."
+        summary.write(f"\n{reason}\n")
+        raise SystemExit(reason)
     summary.write("\nEach run uses fresh Home state and a new engine process on the same host. OS file cache can warm between runs.\n")
     if carrier:
         summary.write("\nThe reply package lives only in a separate holder Home's Kubo. The consumer Home knows that holder as one Carrier peer and holds no package, so Get reads every piece over Carrier.\n")
@@ -230,5 +272,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|model-repair|two-home-messages|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|documents|model-repair|two-home-messages|summary" >&2; exit 2 ;;
 esac

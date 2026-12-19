@@ -49,13 +49,11 @@ const homeGuiToken = "fixture-home-gui-launch-token";
 const principalId = "did:elastos:fixture-phone-layout";
 
 // Apps the default `elastos setup` home profile installs and a person can
-// open from the launcher. The fixture serves each capsule's browser
-// directory so windows load real capsule chrome; their APIs answer 404 so
-// capsules render their own empty or error states, which is enough to
-// measure the shell around them.
+// open from Home. The fixture serves real capsule chrome for iframe apps.
+// Documents uses Home's typed frame and opens a selected file from Library.
 const FIRST_PARTY_APPS = [
   ["library", "Library", "Browse files and folders"],
-  ["documents", "Documents", "Write Markdown and text documents."],
+  ["documents", "Documents", "Read Markdown and text documents."],
   ["marketplace", "Marketplace", "Find and install apps"],
   ["system", "System", "Runtime, updates and devices"],
   ["people", "People", "Contacts and trusted peers"],
@@ -147,6 +145,32 @@ const LIBRARY_FIXTURE_ROOTS = Object.freeze([
   { id: "documents", uri: "localhost://Users/fixture/Documents", name: "Documents", label: "Documents" },
   { id: "downloads", uri: "localhost://Users/fixture/Downloads", name: "Downloads", label: "Downloads" },
 ]);
+const PHONE_DOCUMENT = Object.freeze({
+  schema: "elastos.library.object/v1",
+  uri: `${LIBRARY_FIXTURE_ROOTS[0].uri}/phone-notes.md`,
+  name: "phone-notes.md",
+  kind: "file",
+  mime: "text/markdown",
+  size: 21,
+  revision: "phone-notes",
+  viewers: [{ id: "documents", label: "Documents" }],
+  capabilities: [],
+});
+
+// Fixture payload for Home's typed-frame renderer. The smoke exercises the
+// product launch UI, but does not run the Documents component.
+function documentsFrame(revision) {
+  const plain = (text) => [{ style: "plain", text }];
+  return {
+    revision,
+    nodes: [
+      { kind: "heading", level: 1, spans: plain(revision === 1 ? "Phone notes" : "Document outline") },
+      { kind: "paragraph", spans: plain(revision === 1 ? "Read this on a phone." : "Phone notes") },
+      { kind: "button", action: "view.outline", spans: plain("Outline") },
+      { kind: "button", action: "view.document", spans: plain("Document") },
+    ],
+  };
+}
 
 function releaseHeldSummaries() {
   fixture.holdSummaries = false;
@@ -203,7 +227,7 @@ function contentType(path) {
 const STATIC_ROOTS = [
   ["/apps/home/", join(repoRoot, "capsules/home/browser")],
   ["/apps/home-gui/", join(repoRoot, "capsules/home-gui/browser")],
-  ...FIRST_PARTY_APPS.map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
+  ...FIRST_PARTY_APPS.filter(([id]) => id !== "documents").map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
 ];
 
 function staticPath(pathname) {
@@ -248,8 +272,8 @@ function appTarget([id, title, description]) {
     target: id,
     title,
     description,
-    route: `/apps/${id}/`,
-    attach_kind: "iframe",
+    route: id === "documents" ? "" : `/apps/${id}/`,
+    attach_kind: id === "documents" ? "component" : "iframe",
     role: "app",
     target_kind: "app",
     icon: iconVariants(id),
@@ -510,6 +534,13 @@ async function handleApi(req, res, url) {
       json(res, 404, { error: "fixture target not found", target });
       return true;
     }
+    if (target === "documents") {
+      if (!fixture.documents || input.query?.uri !== PHONE_DOCUMENT.uri) {
+        json(res, 400, { error: "Open a file from Library." });
+        return true;
+      }
+      fixture.documents.revision = 1;
+    }
     const origin = String(input?.query?.home_origin || "");
     const title = target === "home-gui"
       ? "Desktop"
@@ -517,10 +548,28 @@ async function handleApi(req, res, url) {
     json(res, 200, {
       target,
       title,
-      attach_kind: "iframe",
+      attach_kind: target === "documents" ? "component" : "iframe",
+      capsule_id: target,
       launch_status: "launched",
-      route: launchRoute(origin, target, input?.query || {}),
+      route: target === "documents" ? "" : launchRoute(origin, target, input?.query || {}),
     });
+    return true;
+  }
+  if (url.pathname === "/api/apps/home/frame" && req.method === "GET" &&
+      url.searchParams.get("app") === "documents") {
+    if (!requireToken(req, homeAuthorityToken, res)) return true;
+    const revision = fixture.documents?.revision;
+    json(res, 200, revision ? documentsFrame(revision) : { revision: 0, nodes: [] });
+    return true;
+  }
+  if (url.pathname === "/api/apps/home/press" && req.method === "POST" && fixture.documents) {
+    if (!requireToken(req, homeAuthorityToken, res)) return true;
+    const press = await readBody(req);
+    assert(fixture.documents.revision === 1 && press?.app === "documents" &&
+      press.revision === 1 && press.action === "view.outline", "unexpected Documents frame press", press);
+    fixture.documents.revision = 2;
+    res.writeHead(204);
+    res.end();
     return true;
   }
   if (url.pathname === "/api/apps/home/state" && req.method === "POST") {
@@ -529,12 +578,22 @@ async function handleApi(req, res, url) {
     json(res, 200, { saved: true });
     return true;
   }
-  // Only for the Back probes: with roots, Library reaches the point where it
-  // would add history entries of its own; a second root is a second folder
-  // to move to.
-  if (fixture.libraryRoots && url.pathname === "/api/provider/object/roots" && req.method === "POST") {
+  // Keep the regular Library layout fixture unchanged. The Back and Documents
+  // journeys need roots, and only the Documents journey needs a file.
+  if ((fixture.libraryRoots || fixture.documents) &&
+      url.pathname === "/api/provider/object/roots" && req.method === "POST") {
     await readBody(req);
     json(res, 200, { status: "ok", data: { roots: LIBRARY_FIXTURE_ROOTS } });
+    return true;
+  }
+  if (fixture.documents && url.pathname === "/api/provider/object/list" && req.method === "POST") {
+    const { uri } = await readBody(req);
+    const root = LIBRARY_FIXTURE_ROOTS.find((item) => item.uri === uri);
+    json(res, 200, { status: "ok", data: {
+      uri,
+      objects: uri === LIBRARY_FIXTURE_ROOTS[0].uri ? [PHONE_DOCUMENT] : [],
+      object: root ? { ...root, kind: "directory" } : null,
+    } });
     return true;
   }
   // Stand-in for the Runtime link check (gateway_home_external_link.rs): the
@@ -631,9 +690,11 @@ function homeGuiFrame(page) {
 // Runs inside the GUI frame. Counts visible interactive targets whose smaller
 // side is under the minimum and visible text nodes rendered under the
 // minimum font size, both clipped to the frame viewport.
-function measureSurface({ minTarget, minText }) {
+function measureSurface({ minTarget, minText, rootSelector }) {
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
+  const root = rootSelector ? document.querySelector(rootSelector) : document.body;
+  if (!root) throw new Error(`Missing measurement root: ${rootSelector}`);
 
   function isVisible(element) {
     if (!(element instanceof Element)) return false;
@@ -652,8 +713,8 @@ function measureSurface({ minTarget, minText }) {
 
   const targetSelector = "button, a[href], [role='button'], [role='tab'], [role='option'], [role='menuitem'], input:not([type='hidden']), select, textarea, [tabindex]:not([tabindex='-1'])";
   const smallTargets = [];
-  for (const element of document.querySelectorAll(targetSelector)) {
-    if (!isVisible(element)) continue;
+  const targets = Array.from(root.querySelectorAll(targetSelector)).filter(isVisible);
+  for (const element of targets) {
     const rect = element.getBoundingClientRect();
     const side = Math.min(rect.width, rect.height);
     if (side < minTarget) {
@@ -666,7 +727,7 @@ function measureSurface({ minTarget, minText }) {
   }
 
   const smallText = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const seen = new Set();
   let node = walker.nextNode();
   while (node) {
@@ -688,14 +749,16 @@ function measureSurface({ minTarget, minText }) {
 
   return {
     viewport: { width: viewportWidth, height: viewportHeight },
-    overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-    targetCount: document.querySelectorAll(targetSelector).length,
+    overflow: rootSelector
+      ? root.scrollWidth > root.clientWidth
+      : document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    targetCount: rootSelector ? targets.length : document.querySelectorAll(targetSelector).length,
     smallTargets,
     smallText,
   };
 }
 
-function geometry() {
+function geometry(rootSelector) {
   const rect = (selector) => {
     const element = document.querySelector(selector);
     if (!element) return null;
@@ -705,7 +768,7 @@ function geometry() {
   return {
     toolbar: rect(".toolbar"),
     dock: rect(".taskbar"),
-    window: rect(".window:not([aria-hidden='true'])"),
+    window: rect(rootSelector || ".window:not([aria-hidden='true'])"),
     launcher: rect(".launcher-popover:not([hidden])"),
     bodyClasses: Array.from(document.body.classList),
     formFactor: document.body.dataset.formFactor || null,
@@ -746,10 +809,10 @@ async function waitForDocumentFonts(target) {
   }
 }
 
-async function measure(frame, label) {
+async function measure(frame, label, rootSelector) {
   await waitForDocumentFonts(frame);
-  const metrics = await frame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX });
-  const shape = await frame.evaluate(geometry);
+  const metrics = await frame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX, rootSelector });
+  const shape = await frame.evaluate(geometry, rootSelector);
   return { surface: label, ...metrics, geometry: shape };
 }
 
@@ -924,6 +987,53 @@ async function openWindow(frame, target) {
     `${target} window`,
   );
   await sleep(SHEET_SETTLE_MS);
+}
+
+async function probeDocumentsFrame(page, frame, dir, surfaces) {
+  fixture.documents = { revision: 0 };
+  try {
+    await openWindow(frame, "library");
+    const library = frame.frameLocator('.window[data-target="library"] iframe');
+    const file = library.locator("#content .item").filter({ hasText: PHONE_DOCUMENT.name });
+    const [launchResponse] = await Promise.all([
+      page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/apps/home/launch" &&
+        response.request().method() === "POST" &&
+        response.request().postDataJSON()?.target === "documents", { timeout: BOOT_TIMEOUT_MS }),
+      file.dblclick({ timeout: BOOT_TIMEOUT_MS }),
+    ]);
+    const launch = await launchResponse.json();
+    assert(launchResponse.ok() && launch.capsule_id === "documents" && launch.attach_kind === "component" &&
+      launchResponse.request().postDataJSON()?.query?.uri === PHONE_DOCUMENT.uri,
+      "Library launches the Documents component for the selected file");
+
+    const panelSelector = '#home-v2-frame[role="region"][data-app="documents"]';
+    const panel = page.locator(panelSelector);
+    await panel.getByRole("heading", { name: "Phone notes", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    await panel.getByText("Read this on a phone.", { exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    assert(await frame.locator('.window[data-target="documents"]').count() === 0,
+      "Documents opens in Home's typed frame");
+    const bounds = await panel.evaluate((node) => {
+      const { left, top, right, bottom } = node.getBoundingClientRect();
+      return { left, top, right, bottom, width: innerWidth, height: innerHeight };
+    });
+    assert(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= bounds.width && bounds.bottom <= bounds.height,
+      "Documents frame fits the Home viewport", bounds);
+    const surface = await measure(page, "window", panelSelector);
+    assert(surface.targetCount >= 3, "Documents layout measures Close, Outline and Document", surface);
+    surfaces.push({ ...surface, target: "documents" });
+    await screenshot(page, dir, "window-documents");
+
+    await pressTopPageControl(panel.getByRole("button", { name: "Outline", exact: true }));
+    await panel.getByRole("heading", { name: "Document outline", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+
+    await pressTopPageControl(panel.getByRole("button", { name: "Close", exact: true }));
+    await panel.waitFor({ state: "hidden", timeout: BOOT_TIMEOUT_MS });
+    await closeWindow(frame, "library");
+    return { bounds, outlineOpened: true, closed: true };
+  } finally {
+    delete fixture.documents;
+  }
 }
 
 // A real tap on an app, then a real tap on Close while the open ghost-close
@@ -2292,6 +2402,7 @@ async function runProfile(browser, engineId, profile, origin) {
   let backRacesProbe = null;
   let welcomeReachProbe = null;
   let viewportMeta = null;
+  let documentsProbe = null;
   try {
     const { page, frame } = await bootHome(context, origin);
     viewportMeta = await settledHostViewportMeta(page, profile.id.startsWith("phone"));
@@ -2345,6 +2456,10 @@ async function runProfile(browser, engineId, profile, origin) {
         // The Assistant opens as the face, measured above, never as a window.
         continue;
       }
+      if (target === "documents") {
+        documentsProbe = await probeDocumentsFrame(page, frame, dir, surfaces);
+        continue;
+      }
       await openWindow(frame, target);
       if (profile.id.startsWith("phone") && !dockProbe) {
         dockProbe = await probePhoneDock(frame, page, dir);
@@ -2365,7 +2480,7 @@ async function runProfile(browser, engineId, profile, origin) {
   } finally {
     await context.close();
   }
-  return { engine: engineId, profile: profile.id, viewport: profile.viewport, viewportMeta, surfaces, dock: dockProbe, stage: stageProbe, keyboard: keyboardProbe, spotlight: spotlightProbe, sheetHandles: sheetHandleProbe, link: linkProbe, touchMenu: touchMenuProbe, inboxOpen: inboxOpenProbe, home: homeProbe, homeEdit: homeEditProbe, back: backProbe, promptClose: promptCloseProbe, backRaces: backRacesProbe, welcomeReach: welcomeReachProbe, externalLink: await runExternalLinkProbe(browser, profile, origin, dir), browserLink: await runBrowserLinkProbe(browser, profile, origin) };
+  return { engine: engineId, profile: profile.id, viewport: profile.viewport, viewportMeta, surfaces, documents: documentsProbe, dock: dockProbe, stage: stageProbe, keyboard: keyboardProbe, spotlight: spotlightProbe, sheetHandles: sheetHandleProbe, link: linkProbe, touchMenu: touchMenuProbe, inboxOpen: inboxOpenProbe, home: homeProbe, homeEdit: homeEditProbe, back: backProbe, promptClose: promptCloseProbe, backRaces: backRacesProbe, welcomeReach: welcomeReachProbe, externalLink: await runExternalLinkProbe(browser, profile, origin, dir), browserLink: await runBrowserLinkProbe(browser, profile, origin) };
 }
 
 // The link probe opens a real new tab, so it runs on its own Home: the layout
@@ -3363,7 +3478,8 @@ async function probePhoneBack(frame) {
   }
 
   await openTarget(frame, "library");
-  await openTarget(frame, "documents");
+  // Window Back behavior uses System; Documents renders in the Home typed frame.
+  await openTarget(frame, "system");
   const spaceSetup = await frame.evaluate(() => {
     const active = document.querySelector(".window.window-active");
     const other = Array.from(document.querySelectorAll(".window")).find((node) => node !== active);
@@ -3384,7 +3500,7 @@ async function probePhoneBack(frame) {
       node.dataset.spaceVisible = "true";
     }
   });
-  for (const target of ["documents", "library"]) {
+  for (const target of ["system", "library"]) {
     if (await frame.locator(`.window[data-target="${target}"]`).count()) {
       await closeWindow(frame, target);
     }
@@ -3812,7 +3928,9 @@ function shellFailures(run) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
     }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
-    const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
+    // The Documents window is the capsule's typed frame, not an iframe.
+    const capsule = surface.target === "documents" ? surface : surface.capsule;
+    const capsuleSmall = capsule?.smallTargets.length ?? 0;
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
     }

@@ -16,6 +16,7 @@ pub struct ChildSpec<'a> {
         &'a elastos_common::ProviderAuthority,
         &'a super::engine_plan::EngineInputs,
         &'a super::engine_plan::StagedLibraries,
+        std::os::fd::BorrowedFd<'a>,
     )>,
     pub(super) root: CheckedDirectory<'a>,
     pub(super) provider: RuntimeProviderId,
@@ -39,6 +40,7 @@ pub struct Child {
     pub process: ForkChild,
     pub payload_generation: (u32, u64),
     /// Linux engines start only with a confirmed private network namespace.
+    /// Runtime confirms private Linux network isolation before accepting an engine.
     pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
@@ -88,7 +90,7 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     if let Some(inputs) = spec.model {
         inputs.check()?;
     }
-    if let Some((_, inputs, _)) = spec.engine {
+    if let Some((_, inputs, _, _)) = spec.engine {
         super::engine_plan::socket_path(&inputs.bind_dir)?;
     }
     note_checked_start();

@@ -1,4 +1,6 @@
-use capsule_kit_guest::v2::{read_bounded, BusError, ByteStream, StreamEnd};
+use capsule_kit_guest::v2::{
+    read_bounded, read_bounded_with_failure, BusError, ByteStream, ReadFailure, StreamEnd,
+};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
@@ -110,4 +112,68 @@ fn a_source_that_ignores_the_limit_is_still_refused_at_the_cap() {
         ready(read_bounded(Flood, async { Ok(()) }, CAP, CHUNK)),
         Err(BusError::Invalid(_))
     ));
+}
+
+#[test]
+fn byte_adapter_keeps_limits_bytes_and_all_stream_endings() {
+    enum Result {
+        Complete(usize),
+        Dropped,
+        Cancelled,
+    }
+    struct Reader(Result);
+    impl Reader {
+        async fn read(&mut self, buffer: Vec<u8>) -> (Result, Vec<u8>) {
+            assert_eq!(buffer.capacity(), 7);
+            (std::mem::replace(&mut self.0, Result::Dropped), vec![42])
+        }
+    }
+    capsule_kit_guest::v2_byte_stream!(Stream, Reader, Result);
+    for (wire, expected) in [
+        (Result::Complete(1), StreamEnd::More),
+        (Result::Dropped, StreamEnd::Closed),
+        (Result::Cancelled, StreamEnd::Cancelled),
+    ] {
+        if let Result::Complete(count) = wire {
+            assert_eq!(count, 1);
+        }
+        assert_eq!(ready(Stream(Reader(wire)).read(7)), (expected, vec![42]));
+    }
+}
+
+#[test]
+fn typed_read_failure_keeps_local_failures_distinct_from_trailer_errors() {
+    let mut over = Fake::new(CAP + 1, StreamEnd::Closed);
+    assert_eq!(
+        ready(read_bounded_with_failure(
+            &mut over,
+            async { panic!("overflow must not await the trailer") },
+            CAP,
+            CHUNK
+        )),
+        Err(ReadFailure::OverLimit)
+    );
+
+    let mut cancelled = Fake::new(CAP, StreamEnd::Cancelled);
+    assert_eq!(
+        ready(read_bounded_with_failure(
+            &mut cancelled,
+            async { panic!("cancellation must not await the trailer") },
+            CAP,
+            CHUNK
+        )),
+        Err(ReadFailure::Cancelled)
+    );
+
+    let mut exact = Fake::new(CAP, StreamEnd::Closed);
+    let trailer_error = BusError::Unavailable("the read was cancelled".into());
+    assert_eq!(
+        ready(read_bounded_with_failure(
+            &mut exact,
+            async { Err(trailer_error.clone()) },
+            CAP,
+            CHUNK
+        )),
+        Err(ReadFailure::Trailer(trailer_error))
+    );
 }

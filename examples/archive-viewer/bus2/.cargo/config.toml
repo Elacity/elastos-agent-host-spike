@@ -1,0 +1,6 @@
+[build]
+# Keep this Bus v2 workspace's intermediate artifacts out of the repo's shared
+# `target-build` directory so `archive-bus2-guest` (which builds `archive-viewer`
+# with `default-features = false`) can never link a hashless Bus v1
+# `libarchive_viewer.rlib` left in `<repo>/target-build` by `examples/archive-viewer`.
+build-dir = "target"

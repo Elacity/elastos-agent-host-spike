@@ -1858,27 +1858,17 @@ async fn a_refused_request_is_logged_at_warn_with_its_op_and_code() {
         .without_time()
         .with_writer(move || writer.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
     let h = harness(true).await;
     let item = published(PoolSessionContentKindV1::Object);
     h.source.publish(&item);
-    // A test on another thread may register this callsite while this one
-    // sets its subscriber, caching it as disabled; a rebuild after that
-    // registration settles it, so the request is asked again at most twice.
-    let mut logged = String::new();
-    for _ in 0..3 {
-        tracing::callsite::rebuild_interest_cache();
-        assert_eq!(
-            h.code(OP_CUSTODY_POOL_SESSION_PREPARE, item.prepare_fields())
-                .await,
-            "server_not_ready"
-        );
-        logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        if !logged.is_empty() {
-            break;
-        }
-    }
+    assert_eq!(
+        h.code(OP_CUSTODY_POOL_SESSION_PREPARE, item.prepare_fields())
+            .await,
+        "server_not_ready"
+    );
+    let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     let line = logged
         .lines()
         .find(|line| line.contains("custody-pool request refused"))

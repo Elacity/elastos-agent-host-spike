@@ -65,6 +65,16 @@ impl FileLock {
         self
     }
 
+    /// Record the listening address after admission, while retaining host custody.
+    pub fn set_host_process_addr(&self, addr: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.host_dir.is_some(), "This lock does not own a Home");
+        let mut file: &fs::File = self;
+        file.seek(SeekFrom::Start(0))?;
+        let mut meta: HostProcessMeta = serde_json::from_reader(file)?;
+        meta.addr = addr.to_owned();
+        write_host_process_meta(self, &meta)
+    }
+
     fn forget_host_dir(&mut self) {
         if let Some(dir) = self.host_dir.take() {
             forget_host_lock(&dir);
@@ -245,18 +255,21 @@ fn acquire_host_process_lock_inner(
         addr: addr.to_string(),
         generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
     };
-    let mut file: &fs::File = &lock;
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    serde_json::to_writer_pretty(&mut file, &meta)?;
-    writeln!(file)?;
-    file.sync_data()?;
-
+    write_host_process_meta(&lock, &meta)?;
     Ok(lock.record_host(data_dir))
 }
 
+fn write_host_process_meta(mut file: &fs::File, meta: &HostProcessMeta) -> anyhow::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    serde_json::to_writer_pretty(&mut file, meta)?;
+    writeln!(file)?;
+    file.sync_data()?;
+    Ok(())
+}
+
 pub fn authorize_host_process_start(data_dir: &Path) -> anyhow::Result<()> {
-    crate::install_transaction::authorize_host_start(data_dir, &std::env::current_exe()?)
+    crate::install_transaction::authorize_running_host_start(data_dir)
 }
 
 pub fn active_host_process(data_dir: &Path) -> anyhow::Result<Option<HostProcessInfo>> {
@@ -307,7 +320,7 @@ struct BinarySupersessionWatch {
     watch_stamp: BinaryFileStamp,
     watch_sha256: String,
     /// The watched path is the canonical signed install, which is not the
-    /// macOS private copy this process may have been exec'd from.
+    /// checked copy this process may have been exec'd from.
     follows_install: bool,
 }
 
@@ -323,6 +336,8 @@ struct BinaryFileStamp {
 
 trait BinarySnapshotReader {
     fn current_exe_path_raw(&self) -> anyhow::Result<PathBuf>;
+    #[cfg(unix)]
+    fn running_sha256(&self) -> anyhow::Result<String>;
     fn metadata_stamp(&self, path: &Path) -> anyhow::Result<BinaryFileStamp>;
     fn digest_snapshot(&self, path: &Path) -> anyhow::Result<BinarySnapshot>;
 }
@@ -359,12 +374,12 @@ pub fn spawn_installed_binary_supersession_watch(data_dir: &Path, role: &str) {
     let mut watch = match BinarySupersessionWatch::from_data_dir(data_dir) {
         Ok(watch) => watch,
         Err(err) => {
-            // A private copy must not keep running when its install cannot be
-            // watched. Every other process keeps the previous behaviour.
-            #[cfg(target_os = "macos")]
-            if std::env::current_exe().is_ok_and(|exe| {
-                crate::setup::verified_executable::private_exec_dir(&exe).is_some()
-            }) {
+            // A signed host or checked copy needs an install it can watch.
+            #[cfg(unix)]
+            if crate::setup::installed_release_source(data_dir).is_ok_and(|source| source.is_some())
+                || crate::running_executable::RunningExecutable::current()
+                    .is_ok_and(|image| image.is_held_copy())
+            {
                 eprintln!("[{role}] {err:#}. Exiting stale host.");
                 std::process::exit(75);
             }
@@ -394,21 +409,14 @@ impl BinarySupersessionWatch {
     }
 
     fn from_reader(data_dir: &Path, reader: &impl BinarySnapshotReader) -> anyhow::Result<Self> {
+        #[cfg(not(unix))]
         let _ = data_dir;
-        let executing = normalize_deleted_exe_path(&reader.current_exe_path_raw()?);
-        // Only macOS execs a private copy. Linux fexecve and Windows keep the
-        // install path as current_exe, and that watch stays as it is.
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         if let Some((install, sha256)) = crate::binaries::signed_runtime_install(data_dir)? {
-            let running = std::fs::canonicalize(&executing)
-                .map_err(|error| anyhow!("running binary: {error}"))?;
-            if running != install {
-                let (actual, _) = crate::installed_release::file_digest(&running)?;
-                anyhow::ensure!(
-                    actual == sha256,
-                    "running binary is not the installed release"
-                );
-            }
+            anyhow::ensure!(
+                reader.running_sha256()? == sha256,
+                "running binary is not the installed release"
+            );
             let snapshot = reader.digest_snapshot(&install)?;
             anyhow::ensure!(
                 snapshot.sha256 == sha256,
@@ -422,6 +430,7 @@ impl BinarySupersessionWatch {
             });
         }
         // A dev Home has no signed release. macOS execs that source path, so replacing it still exits 75.
+        let executing = normalize_deleted_exe_path(&reader.current_exe_path_raw()?);
         let snapshot = reader.digest_snapshot(&executing)?;
         Ok(Self {
             watch_path: executing,
@@ -436,33 +445,30 @@ impl BinarySupersessionWatch {
     }
 
     fn superseded_reason_with(&mut self, reader: &impl BinarySnapshotReader) -> Option<String> {
-        let current_exe_raw = match reader.current_exe_path_raw() {
-            Ok(path) => path,
-            Err(err) => {
+        if !self.follows_install {
+            let raw = match reader.current_exe_path_raw() {
+                Ok(path) => path,
+                Err(err) => {
+                    return Some(format!(
+                        "host executable path could not be read for {}: {err:#}. Exiting stale host.",
+                        self.watch_path.display()
+                    ));
+                }
+            };
+            if raw.to_string_lossy().ends_with(" (deleted)") {
                 return Some(format!(
-                    "host executable path could not be read for {}: {err:#}. Exiting stale host.",
+                    "host executable {} was replaced on disk. Exiting stale host.",
                     self.watch_path.display()
                 ));
             }
-        };
-        let raw_text = current_exe_raw.to_string_lossy();
-        let current_exe = normalize_deleted_exe_path(&current_exe_raw);
-
-        if raw_text.ends_with(" (deleted)") {
-            return Some(format!(
-                "host executable {} was replaced on disk. Exiting stale host.",
-                self.watch_path.display()
-            ));
-        }
-
-        // A private copy's path is not the install. It may differ, or disappear
-        // after the parent returns, without the installed binary changing.
-        if !self.follows_install && current_exe != self.watch_path {
-            return Some(format!(
-                "host executable moved from {} to {}. Exiting stale host.",
-                self.watch_path.display(),
-                current_exe.display()
-            ));
+            let current_exe = normalize_deleted_exe_path(&raw);
+            if current_exe != self.watch_path {
+                return Some(format!(
+                    "host executable moved from {} to {}. Exiting stale host.",
+                    self.watch_path.display(),
+                    current_exe.display()
+                ));
+            }
         }
 
         let current_stamp = match reader.metadata_stamp(&self.watch_path) {
@@ -572,6 +578,11 @@ fn binary_file_stamp_from_metadata(metadata: &fs::Metadata) -> anyhow::Result<Bi
 impl BinarySnapshotReader for RealBinarySnapshotReader {
     fn current_exe_path_raw(&self) -> anyhow::Result<PathBuf> {
         current_exe_path_raw()
+    }
+
+    #[cfg(unix)]
+    fn running_sha256(&self) -> anyhow::Result<String> {
+        Ok(crate::running_executable::RunningExecutable::current()?.sha256)
     }
 
     fn metadata_stamp(&self, path: &Path) -> anyhow::Result<BinaryFileStamp> {
@@ -685,6 +696,11 @@ mod tests {
     impl BinarySnapshotReader for TestBinarySnapshotReader {
         fn current_exe_path_raw(&self) -> anyhow::Result<PathBuf> {
             Ok(self.state.current_exe_raw.borrow().clone())
+        }
+
+        #[cfg(unix)]
+        fn running_sha256(&self) -> anyhow::Result<String> {
+            Ok(sha256_file_streaming(&self.current_exe_path_raw()?)?.sha256)
         }
 
         fn metadata_stamp(&self, path: &Path) -> anyhow::Result<BinaryFileStamp> {
@@ -880,13 +896,19 @@ mod tests {
     #[test]
     fn active_host_process_reports_live_owner() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let _first = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:8090")
+        let first = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:8090")
             .expect("first lock");
         let owner = active_host_process(temp.path())
             .expect("inspect owner")
             .expect("owner present");
         assert_eq!(owner.role, "gateway");
         assert_eq!(owner.addr, "127.0.0.1:8090");
+
+        first.set_host_process_addr("127.0.0.1:8091").unwrap();
+        let updated = active_host_process(temp.path()).unwrap().unwrap();
+        assert_eq!(updated.pid, owner.pid);
+        assert_eq!(updated.role, owner.role);
+        assert_eq!(updated.addr, "127.0.0.1:8091");
     }
 
     #[test]
@@ -1040,19 +1062,26 @@ mod tests {
         assert!(reason.contains("could not be verified on disk"), "{reason}");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn supersession_watch_follows_the_signed_install_not_the_private_copy() {
-        use std::os::unix::fs::PermissionsExt;
         let fixture = crate::installed_release::tests::Fixture::new();
         let install = fixture.data.join("runtime");
         let copy_dir = tempfile::tempdir().expect("copy dir");
         let copy = copy_dir.path().join("executable");
         fs::copy(&install, &copy).expect("copy install");
-        fs::set_permissions(&copy, fs::Permissions::from_mode(0o500)).expect("copy mode");
         let reader = TestBinarySnapshotReader::new(copy.clone());
+        fs::write(&copy, b"wrong Runtime bytes").unwrap();
+        let error = BinarySupersessionWatch::from_reader(&fixture.data, &reader)
+            .expect_err("wrong copy must be refused");
+        assert!(error
+            .to_string()
+            .contains("running binary is not the installed release"));
+        fs::copy(&install, &copy).expect("restore matching copy");
         let mut watch = BinarySupersessionWatch::from_reader(&fixture.data, &reader)
             .expect("watch the signed install");
+        assert_eq!(watch.watch_path, fs::canonicalize(&install).unwrap());
+        reader.set_current_exe_raw(PathBuf::from("/memfd:runtime (deleted)"));
         fs::remove_file(&copy).expect("delete private copy");
         assert!(
             watch.superseded_reason_with(&reader).is_none(),
@@ -1063,6 +1092,62 @@ mod tests {
             .superseded_reason_with(&reader)
             .expect("replaced install");
         assert!(reason.contains("changed on disk"), "{reason}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_running_image_admits_against_the_signed_install() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::process::Command;
+
+        const TEST: &str =
+            "host_lock::tests::sealed_running_image_admits_against_the_signed_install";
+        const DATA: &str = "ELASTOS_TEST_SEALED_RUNTIME_DATA";
+        if let Some(data) = std::env::var_os(DATA) {
+            let data = PathBuf::from(data);
+            let image = crate::running_executable::RunningExecutable::current().unwrap();
+            assert!(image.sealed);
+            assert_eq!(
+                crate::binaries::checked_running_runtime(&data)
+                    .unwrap()
+                    .signed_checksum()
+                    .unwrap(),
+                format!("sha256:{}", image.sha256)
+            );
+            let mut watch = BinarySupersessionWatch::from_data_dir(&data).unwrap();
+            assert!(watch.superseded_reason().is_none());
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let install = crate::binaries::InstallableRuntime::of(&exe);
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
+        // Test-only copy. Production preparation does not create memfds in this slice.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"elastos-test-image".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        std::io::copy(&mut fs::File::open(&exe).unwrap(), &mut file).unwrap();
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) },
+            0
+        );
+        let output = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .args(["--exact", TEST, "--nocapture"])
+            .env(DATA, &fixture.data)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]

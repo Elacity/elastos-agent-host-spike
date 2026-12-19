@@ -1423,7 +1423,7 @@ async fn open_signs_through_the_typed_port_and_stores_no_signer() {
 /// The INFO log this thread writes while the guard lives.
 fn capture_info_logs() -> (
     std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
+    crate::isolated_test_subscriber::IsolatedTestSubscriber,
 ) {
     #[derive(Clone)]
     struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -1444,7 +1444,10 @@ fn capture_info_logs() -> (
         .without_time()
         .with_writer(move || writer.clone())
         .finish();
-    (output, tracing::subscriber::set_default(subscriber))
+    (
+        output,
+        crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber),
+    )
 }
 
 fn logged_text(output: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {

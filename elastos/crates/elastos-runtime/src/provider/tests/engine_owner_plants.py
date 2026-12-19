@@ -156,10 +156,16 @@ plant('engine-filter-install', R+'s3_f_engine_weight_bind_and_separate_authority
     'seccomp_program::engine_program(&admitted, host_audit_arch())',
     'seccomp_program::program(RuntimeProviderId::Model, &admitted, host_audit_arch())')], hosts=('linux',))
 
-# Without its private network namespace the engine's abstract listener is the
-# host's: the test connects to it and reads the recorded isolation.
+# The private namespace separates host and engine abstract listeners.
 plant('engine-netns', R+'s3_f_engine_weight_bind_and_separate_authority_probes', [edit(P+'preexec_installer.rs',
     '    prepared.isolate_netns = Some(inputs.netns);', '    let _ = inputs.netns;')], hosts=('linux',))
+plant('engine-netns-refusal', R+'s4_refused_namespace_runs_no_engine_payload', [edit(P+'failure_record.rs',
+    '                Ok(Some(errno)) => write_record_and_exit(pipe[1], &error_record(NETNS_TAG, errno)),',
+    '                Ok(Some(_)) => {}')], hosts=('linux',))
+
+plant('engine-netns-confirm', R+'s4_unconfirmed_namespace_refuses_and_reaps_engine', [edit(P+'failure_record.rs',
+    '        Some(_) => match engine_network(pid) {\n            Some(network) => network,\n            None => {\n                // Runtime confirms a private namespace before accepting the engine.\n                reap_unconfined(pid);\n                return Err(LaunchError::ChildFailed {\n                    pid,\n                    reason: "engine start refused: the private network namespace is unconfirmed"\n                        .into(),\n                });\n            }\n        },',
+    '        Some(_) => engine_network(pid).unwrap_or(super::super::engine_plan::NetworkIsolation::Private),')], hosts=('linux',))
 
 # Round 3 process-creation and shared socket preparation rows.
 CREATION = 'provider::seccomp_program::tests::s3_c_engine_and_provider_allow_threads_and_refuse_process_creation'

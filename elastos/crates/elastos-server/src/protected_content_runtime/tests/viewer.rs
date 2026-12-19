@@ -4658,6 +4658,17 @@ async fn runtime_custody_viewer_open_rejects_a_record_that_expires_while_waiting
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_custody_open_uses_the_stored_release_root() {
+    check_runtime_custody_open_with_stored_release_root(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn viewer_release_window_clamps_a_backward_step_at_the_open_reading() {
+    check_runtime_custody_open_with_stored_release_root(true).await;
+}
+
+#[cfg(unix)]
+async fn check_runtime_custody_open_with_stored_release_root(step_back_at_release: bool) {
     use crate::auth::{r4_fixture, PrincipalKind};
     let policy = policy_body_for(
         media_identity(0x41).encrypted_content().clone(),
@@ -4762,6 +4773,11 @@ async fn runtime_custody_open_uses_the_stored_release_root() {
             session_id: Some("runtime-session:alpha".to_string()),
             grant_id: Some("grant:alpha".to_string()),
         };
+        let open_now = crate::auth::now_ts();
+        let clock = step_back_at_release.then(|| {
+            use crate::test_clock::Reading::At;
+            crate::test_clock::arm_steps(&[At(open_now), At(open_now), At(open_now - 70)])
+        });
         let result = super::super::open_runtime_custody_viewer(
             data_dir,
             harness.registry.clone(),
@@ -4777,6 +4793,20 @@ async fn runtime_custody_open_uses_the_stored_release_root() {
             !requests.is_empty(),
             "{root}: release assembly did not reach custody: {result:?}"
         );
+        if step_back_at_release {
+            assert_eq!(crate::test_clock::observed(2), Some(open_now - 70));
+            let signed_operation = requests
+                .iter()
+                .find_map(|request| request.get("signed_runtime_release_operation"))
+                .expect("custody received a signed release operation");
+            let bytes: Vec<u8> = serde_json::from_value(signed_operation.clone())
+                .expect("signed release operation bytes");
+            let operation = SignedRuntimeReleaseOperationV1::from_canonical_bytes(&bytes)
+                .expect("canonical signed release operation");
+            assert_eq!(operation.statement().issued_at(), open_now - 3);
+            assert_eq!(operation.statement().expires_at(), open_now + 50);
+        }
+        drop(clock);
         let stored_key = *ProfileIdentityV1::from_did_key(&profile.document().profile_did)
             .unwrap()
             .public_key_bytes();

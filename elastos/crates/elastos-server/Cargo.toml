@@ -9,11 +9,17 @@ description = "ElastOS Server - HTTP API, CLI, and orchestration"
 name = "elastos"
 path = "src/main.rs"
 
+[[example]]
+name = "joined_browser_vm_launch"
+path = "examples/joined_browser_vm_launch.rs"
+required-features = ["browser-vm-joined-launch"]
+
 [dependencies]
 exit-provider = { path = "../../../capsules/exit-provider", default-features = false }
 elastos-runtime = { path = "../elastos-runtime" }
 elastos-bundle-identity = { path = "../elastos-bundle-identity" }
 elastos-common = { path = "../elastos-common" }
+elastos-namespace = { path = "../elastos-namespace" }
 elastos-storage = { path = "../elastos-storage" }
 elastos-compute = { path = "../elastos-compute" }
 elastos-tls = { path = "../elastos-tls" }
@@ -147,6 +153,9 @@ custody-provider = { path = "../../../capsules/custody-provider", optional = tru
 url = "2.5"
 
 [dev-dependencies]
+# Match elastos-module-record's serde_json features so workspace tests reuse
+# the server lib-test that CI builds separately to limit peak memory.
+serde_json = { version = "1.0", features = ["alloc"] }
 # Match workspace test features when Cargo builds the linked startup example.
 regex-automata = "0.4.18"
 elastos-compute = { path = "../elastos-compute", features = ["test-fixtures", "test-hooks"] }
@@ -166,7 +175,7 @@ wasm-encoder = "=0.254.2"
 # Test fixtures only: turns component text into bytes.
 wat = "=1.254.2"
 elastos-auth = { path = "../elastos-auth" }
-elastos-common = { path = "../elastos-common", features = ["test-fixtures"] }
+elastos-common = { path = "../elastos-common", features = ["test-fixtures", "test-hooks"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
 x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
@@ -196,11 +205,14 @@ localhost-provider = { path = "../../capsules/localhost-provider" }
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
 
 [features]
-default = ["product-bundle"]
+default = ["product-bundle", "passphrase-unlock"]
+# Passphrase unlock requires Argon2 to clear its internal digest.
+passphrase-unlock = ["argon2/zeroize"]
 product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.
 prototype-agents = []
+browser-vm-joined-launch = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [

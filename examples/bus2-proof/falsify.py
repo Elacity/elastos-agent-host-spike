@@ -132,7 +132,9 @@ CASES = [
     (
         "the guest stops on stop-requested",
         "guests/resident/src/lib.rs",
-        [("            Event::Pressed(_)\n            | Event::StopRequested\n            | Event::GrantRevoked(_)\n            | Event::Opened\n            | Event::Closed => {}", "            Event::StopRequested => return Ok(Flow::Return),\n            Event::Pressed(_) | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
+        [("            | Event::StopRequested\n", ""),
+         ("            Event::Pressed(_)\n",
+          "            Event::StopRequested => return Ok(Flow::Return),\n            Event::Pressed(_)\n")],
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
     ),
     (
@@ -314,7 +316,7 @@ CASES = [
     (
         "a frame is drawn before the credential check",
         "guests/photo/src/lib.rs",
-        [("                check_credential(&read.bytes)?;\n                draw(&read).await?;", "                draw(&read).await?;\n                check_credential(&read.bytes)?;")],
+        [("            check_credential(&read.bytes)?;\n            draw(&read).await?;", "            draw(&read).await?;\n            check_credential(&read.bytes)?;")],
         [("credentials", "another_signer_or_another_key_is_refused")],
     ),
     (

@@ -1,3 +1,4 @@
+import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
 import {openWalletSigninEntry} from './wallet-signin-window.mjs?v=wallet-signin-2';
 import {selectConnectedWalletConnect} from './wallet-signin-connector.mjs?v=wallet-signin-2';
@@ -18,6 +19,7 @@ import {
   HOME_SHELL_HOST_ID,
   SYSTEM_APP_ID,
   homeActiveShellName,
+  homeAuthorityToken,
   hasHomeAuthorityToken,
   getHomeAuthorityToken,
   clearHomeAuthorityToken,
@@ -27,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-20261202a";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -127,7 +129,6 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
 });
 const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
-  documents: new Set(["chat-room"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
 const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
@@ -153,8 +154,11 @@ const stalledActiveShellReady = {
   target: "",
   route: "",
 };
-// Home's two sheets (Clipboard and web link) never stack: each refuses to show
-// while the other is on screen.
+const sheet = document.querySelector("#home-transaction");
+function retireReview(token = sheet?.owner?.homeToken) {
+  if (!token || sheet?.owner?.homeToken !== token) return;
+  sheet.owner = null; sheet.close(); document.querySelector("#transaction-fields").textContent = "";
+}
 const homeClipboardPromptRoot = document.querySelector("#home-clipboard-prompt");
 const homeLinkPromptRoot = document.querySelector("#home-link-prompt");
 const homeClipboardPrompt = createHomeClipboardPrompt({
@@ -163,7 +167,7 @@ const homeClipboardPrompt = createHomeClipboardPrompt({
   copy: document.querySelector("#home-clipboard-copy"),
   allowButton: document.querySelector("#home-clipboard-allow"),
   cancelButton: document.querySelector("#home-clipboard-cancel"),
-  otherSheetShown: () => !homeLinkPromptRoot.hidden,
+  otherSheetShown: () => sheet?.open || !homeLinkPromptRoot.hidden,
 });
 const homeClipboardHost = createHomeClipboardHost({
   prompt: homeClipboardPrompt,
@@ -191,7 +195,7 @@ const homeExternalLinkPrompt = createHomeExternalLinkPrompt({
     });
   },
   isLive: externalLinkSenderIsLive,
-  otherSheetShown: () => !homeClipboardPromptRoot.hidden,
+  otherSheetShown: () => sheet?.open || !homeClipboardPromptRoot.hidden,
 });
 const homeUpdateBar = document.querySelector("#home-update-bar");
 
@@ -284,13 +288,77 @@ function currentSigninConnector(context) {
 }
 
 let shownV2App = "";
+let refreshV2Frame = null;
+const homeV2Frame = document.getElementById("home-v2-frame");
+const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
 function showV2App(id) {
-  shownV2App = typeof id === "string" ? id : "";
+  const next = typeof id === "string" ? id : "";
+  const changed = next !== shownV2App;
+  shownV2App = next;
   if (!homeV2Frame) return;
-  if (shownV2App) homeV2Frame.dataset.app = shownV2App;
-  else delete homeV2Frame.dataset.app;
+  if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  if (shownV2App) {
+    homeV2Frame.dataset.app = shownV2App;
+    homeV2Frame.hidden = false;
+    if (typeof refreshV2Frame === "function") refreshV2Frame();
+    const close = homeV2CloseButton(homeV2Frame);
+    if (changed && close && typeof close.focus === "function") close.focus();
+  } else {
+    delete homeV2Frame.dataset.app;
+    homeV2Frame.hidden = true;
+    if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  }
 }
+
+function homeV2CloseButton(frame) {
+  if (!frame || !frame.children) return null;
+  for (const child of frame.children) {
+    if (child && child.dataset && child.dataset.framePart === "close") return child;
+  }
+  return null;
+}
+
+function dismissHomeV2Frame() {
+  showV2App("");
+}
+
+function acceptDesktopEscape(context, data) {
+  if (!data || data.type !== "home:dismiss-v2-frame") return false;
+  if (!context || context.kind !== "shell-frame" || context.targetId !== "home-gui") {
+    return false;
+  }
+  const keys = Object.keys(data).sort().join(",");
+  if (keys !== "homeToken,type") return false;
+  dismissHomeV2Frame();
+  return true;
+}
+
+function onHomeV2FrameEscape(event) {
+  if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
+  if (!event || event.key !== "Escape") return;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  dismissHomeV2Frame();
+}
+
+function bindHomeV2FrameDismiss() {
+  if (!homeV2Frame || homeV2Frame.dataset.v2Dismiss === "bound") return;
+  homeV2Frame.dataset.v2Dismiss = "bound";
+  const close = homeV2CloseButton(homeV2Frame);
+  if (close && typeof close.addEventListener === "function") {
+    close.addEventListener("click", () => {
+      dismissHomeV2Frame();
+    });
+  }
+  if (typeof homeV2Frame.addEventListener === "function") {
+    homeV2Frame.addEventListener("keydown", onHomeV2FrameEscape);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("keydown", onHomeV2FrameEscape);
+  }
+}
+
+bindHomeV2FrameDismiss();
 
 function retireLaunchedAppContext(homeToken) {
   const context = launchedAppContexts.get(homeToken);
@@ -303,6 +371,7 @@ function retireLaunchedAppContext(homeToken) {
   cancelLibraryPicker(context);
   homeClipboardHost.retireFrame(context.clipboardState);
   homeExternalLinkPrompt.retire(homeToken);
+  retireReview(homeToken);
   launchedAppContexts.delete(homeToken);
   return true;
 }
@@ -316,6 +385,7 @@ function clearLaunchedAppContexts() {
   }
   launchedAppContexts.clear();
   homeExternalLinkPrompt.clear();
+  retireReview();
   showV2App("");
 }
 
@@ -659,10 +729,16 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
       launchedAppContexts.get(token).pickerOwner = pickerOwner;
     }
   }
-  // A component app draws in the v2 frame. An iframe launch, a renewal, and
-  // a launch with no capsule id leave the frame that is already showing.
-  // Closing that app clears it.
-  if (launched?.attach_kind === "component" && capsuleId) showV2App(capsuleId);
+  // A typed-frame app draws in the v2 frame without an iframe window. An
+  // iframe launch, a renewal, and a launch with no capsule id leave the frame
+  // that is already showing.
+  if (
+    launched?.attach_kind === "component" &&
+    capsuleId &&
+    (!launched.launch_status || launched.launch_status === "launched")
+  ) {
+    showV2App(capsuleId);
+  }
   return launched;
 }
 
@@ -997,6 +1073,9 @@ async function deliverMessageToHomeGuiTargetFrame(target, payload, sender = null
 }
 
 async function openHomeGuiTargetWithPayload(target, payload) {
+  if (target === "documents") {
+    return refuseDocumentsAttachment();
+  }
   requireHomeGuiActive("open target with payload");
   if (await deliverMessageToHomeGuiTargetFrame(target, payload)) {
     return true;
@@ -1875,7 +1954,7 @@ window.addEventListener("message", (event) => {
   }
   if (data.type === "home:app-ready") {
     retireWalletAppUse(context);
-    if (context.kind === "app-frame" && ["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
+    if (context.kind === "app-frame" && ["library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
         hasExactMessageKeys(data, ["type", "homeToken"])) {
       postToActiveShell({ type: "home:gui-command", command: "navigation-hint",
         homeToken: context.homeToken, navigation: null });
@@ -1883,6 +1962,7 @@ window.addEventListener("message", (event) => {
     if (context.kind === "app-frame") {
       // A reloaded app document cannot inherit its earlier link request.
       homeExternalLinkPrompt.retire(context.homeToken);
+      retireReview(context.homeToken);
       const app = launchedAppContexts.get(context.homeToken);
       if (app?.pickerRequest) cancelLibraryPicker(app);
       if (app?.pickerOwner?.phase === "delivering") settleLibraryPicker(app.pickerOwner, false);
@@ -1927,6 +2007,44 @@ window.addEventListener("message", (event) => {
     changed: () => {void refreshSignedHomeSession();},
     focus: () => postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:context.homeToken}),
   })) return;
+  if (data.type === "home:review-transaction") {
+    const {homeToken, requestId, payloadHash} = data;
+    if (context.kind !== "app-frame" || context.targetId !== "wallet" || !hasExactMessageKeys(data, ["type","homeToken","requestId","payloadHash"])) return;
+    if (!sheet || sheet.open || !homeLinkPromptRoot.hidden || !homeClipboardPromptRoot.hidden) return;
+    sheet.owner = context;
+    const current = () => sheet.owner === context && context.authorityCurrent?.() && launchedAppContexts.get(homeToken)?.expiresAt > Date.now() && homeMessageContext(event,data)?.homeToken === homeToken;
+    const post = (step,review_id) => fetchJson(`/api/apps/home/wallet-connector/approvals/${encodeURIComponent(requestId)}/${step}`,
+      {method:"POST", body:JSON.stringify({wallet_token:homeToken,payload_hash:payloadHash,review_id})});
+    const fields = document.querySelector("#transaction-fields"), confirm = document.querySelector("#transaction-confirm");
+    const cancel = () => sheet.owner === context && retireReview(homeToken);
+    const failed = () => { if (current()) { fields.textContent = "Request unavailable. Cancel and refresh Wallet."; confirm.disabled = true; } };
+    if (!current()) return cancel();
+    fields.textContent = "Checking transaction…"; confirm.disabled = true;
+    const dismiss = document.querySelector("#transaction-cancel");
+    dismiss.textContent = "Cancel";
+    sheet.oncancel = dismiss.onclick = cancel;
+    sheet.showModal();
+    return post("review").then(({review:{request_id, payload_hash, requesting_app, transaction:t},review_id}) => {
+      if (!current() || request_id !== requestId || payload_hash !== payloadHash || !review_id) return failed();
+      fields.textContent = `App ${requesting_app} · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payload_hash}`;
+      confirm.disabled = false;
+      confirm.onclick = e => {
+        if (!e.isTrusted || !current() || confirm.disabled) return;
+        confirm.disabled = true;
+        post("confirm",review_id).then(async () => {
+          if (!current()) return;
+          const frame = await signinConnectorWindow("metamask");
+          if (!current()) return;
+          frame.source.postMessage({type:"home:wallet-connector-event",connectorId:"wallet-metamask",event:"select-request",value:requestId},OPAQUE_FRAME_TARGET);
+          cancel();
+        }, failed).catch(() => {
+          if (!current()) return;
+          dismiss.textContent = "Close";
+          fields.textContent = "Home confirmed your request but could not open MetaMask. Open MetaMask to continue.";
+        });
+      };
+    }).catch(failed);
+  }
   if (handleHomeWalletConnectorEffect(event, context, data)) {
     return;
   }
@@ -1966,13 +2084,13 @@ window.addEventListener("message", (event) => {
   if (data.type === "home:launch-target") {
     const requestId = typeof data.requestId === "string" ? data.requestId.trim() : "";
     const target = typeof data.target === "string" ? data.target.trim() : "";
-    if (context.kind === "app-frame" && ["chat-room", "people", "documents", "assistant", "library",
+    if (context.kind === "app-frame" && ["chat-room", "people", "assistant", "library",
       "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(context.targetId)) {
       const query = data.query;
       const keys = query && typeof query === "object" && !Array.isArray(query) ? Object.keys(query) : null;
       const allowedKeys = {
         "chat-room": ["conversation_id"], people: [], assistant: [],
-        documents: ["doc", "objectUri"], library: ["uri", "pickerRequestId"],
+        library: ["uri", "pickerRequestId"],
         creator: [], custody: [], marketplace: [],
         "elacity-player": ["mint_id"], "elacity-reader": ["mint_id"],
       }[context.targetId];
@@ -2063,6 +2181,9 @@ window.addEventListener("message", (event) => {
     launchHomeTarget(target, query, { renewHomeToken })
       .then((launched) => replyToShellRequest(event, requestId, launched))
       .catch((error) => replyToShellRequest(event, requestId, null, error));
+    return;
+  }
+  if (acceptDesktopEscape(context, data)) {
     return;
   }
   if (data.type === "home:request-unlock") {
@@ -2453,7 +2574,7 @@ window.addEventListener("message", (event) => {
 });
 
 function relayHomeNavigation(context, data) {
-  if (context.kind !== "app-frame" || !["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) ||
+  if (context.kind !== "app-frame" || !["library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) ||
       !hasExactMessageKeys(data, ["type", "homeToken", "requestId", "documentNonce", "sequence", "phase", "query"]) ||
       ![data.requestId, data.documentNonce].every((value) => typeof value === "string" && /^[A-Za-z0-9-]{1,64}$/.test(value)) ||
       !Number.isSafeInteger(data.sequence) || data.sequence < 0 ||
@@ -3187,13 +3308,38 @@ function scheduleHomeEventPoll(delayMs) {
   );
 }
 
-const homeV2Frame = document.getElementById("home-v2-frame");
+async function pressHomeV2Frame({ app, revision, action }) {
+  const headers = { "content-type": "application/json" };
+  if (homeAuthorityToken) headers["x-elastos-home-token"] = homeAuthorityToken;
+  const response = await fetch("/api/apps/home/press", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ app, revision, action }),
+  });
+  const text = response.status === 204 ? "" : await response.text().catch(() => "");
+  return { ok: response.ok, status: response.status, text };
+}
+
 if (homeV2Frame) {
+  const sendFrameInput = (kind, body) => fetchJson("/api/apps/home/frame/" + kind, {
+    method: "POST",
+    headers: { "x-elastos-home-token": getHomeAuthorityToken() },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3000),
+  });
   startHomeFrame(homeV2Frame, (signal) => {
     const app = homeV2Frame.dataset.app || "";
-    if (!app) return Promise.resolve({ nodes: [] });
+    if (!app) return Promise.resolve({ revision: 0, nodes: [] });
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
+    checkAuthority: createHomeAuthorityCheck,
+    press: pressHomeV2Frame,
+    submit: (body) => sendFrameInput("submit", body),
+    change: (body) => sendFrameInput("change", body),
+    status: homeV2FrameStatus,
+    onRefresh: (repoll) => {
+      refreshV2Frame = repoll;
+    },
     setInterval: (callback, delay) => window.setInterval(callback, delay),
     setTimeout: (callback, delay) => window.setTimeout(callback, delay),
     clearTimeout: (timer) => window.clearTimeout(timer),

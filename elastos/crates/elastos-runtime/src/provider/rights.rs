@@ -67,6 +67,7 @@ fn provider_label(provider: RuntimeProviderId) -> &'static str {
         RuntimeProviderId::Object => "object-provider",
         RuntimeProviderId::Chain => "chain-provider",
         RuntimeProviderId::Custody => "custody-provider",
+        RuntimeProviderId::Worker => "elastos-component-worker",
     }
 }
 
@@ -143,11 +144,15 @@ pub(super) fn admit_committed(provider: RuntimeProviderId) -> Result<AdmittedRig
                     .to_string(),
             );
         }
+        RuntimeProviderId::Worker => return Ok(admit_runtime_grant(provider)),
     };
-    let path = format!(
-        "{}/../../../capsules/{name}/capsule.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    // localhost-provider lives in elastos/capsules
+    let root = if name == "localhost-provider" {
+        "../../capsules"
+    } else {
+        "../../../capsules"
+    };
+    let path = format!("{}/{root}/{name}/capsule.json", env!("CARGO_MANIFEST_DIR"));
     let json = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
     let manifest: elastos_common::CapsuleManifest =
         serde_json::from_str(&json).unwrap_or_else(|err| panic!("{path}: {err}"));

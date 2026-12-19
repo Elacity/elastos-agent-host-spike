@@ -235,7 +235,7 @@ window.showFixtureApps=()=>{
  const frames=[];
  for(const target of ['system','wallet']) {
    const frame=document.createElement('iframe');frame.title=target;frame.dataset.target=target;frame.style.cssText='width:100%;height:100vh;border:0';frame.setAttribute('sandbox','allow-scripts allow-forms');frame.src='/apps/'+target+'/?home_origin='+encodeURIComponent(location.origin)${walletPreload ? "+(target==='wallet'?'&preload=1':'')" : ''}+'#home_token=fixture-'+target;frame.hidden=target!=='system';area.append(frame);frames.push(frame);
-   tabs.querySelector('#show-'+target).onclick=()=>{area.querySelectorAll('iframe[data-target^=wallet-]').forEach(f=>f.hidden=true);frames.forEach(f=>f.hidden=f!==frame);frame.contentWindow.postMessage({type:'home:wallet-signin-changed'},'*');};
+   tabs.querySelector('#show-'+target).onclick=()=>{area.querySelectorAll('iframe[data-target^=wallet-]').forEach(f=>f.hidden=true);frames.forEach(f=>f.hidden=f!==frame);const requestId=tabs.querySelector('#show-'+target).dataset.refreshRequest;frame.contentWindow.postMessage(requestId?{type:'home:wallet-signin-changed',requestId}:{type:'home:wallet-signin-changed'},'*');};
  }
  area.prepend(tabs);
 };

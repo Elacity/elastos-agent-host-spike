@@ -43,6 +43,8 @@ pub struct EnsureCapsuleInput {
 #[serde(deny_unknown_fields)]
 pub struct LaunchCapsuleInput {
     pub name: String,
+    #[serde(default)]
+    pub admitted_cid: Option<String>,
     /// The guest payload, moved whole to the guest. The host does not read it;
     /// the wire name stays `config`.
     #[serde(default, rename = "config")]
@@ -208,6 +210,7 @@ fn supervisor_launch_request(
 ) -> SupervisorRequest {
     SupervisorRequest::LaunchCapsule {
         name: input.name,
+        admitted_cid: input.admitted_cid,
         guest_payload: input.guest_payload,
         interactive: input.interactive,
         capsule_args: input.capsule_args,
@@ -511,61 +514,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn r6_launch_capsule_reaches_the_microvm_gate_with_the_typed_person() {
-        use crate::setup::{CapsuleEntry, ComponentsManifest};
-
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_manifest,
+        };
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
-        for (name, cid, role) in [
-            ("plain-vm-test", "bafy-plain-vm-test", "app"),
-            ("provider-test", "bafy-provider-test", "provider"),
-        ] {
-            let capsule_dir = data_dir.join("capsules").join(name);
-            std::fs::create_dir_all(&capsule_dir).unwrap();
-            std::fs::write(capsule_dir.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-            std::fs::write(
-                capsule_dir.join("capsule.json"),
-                serde_json::json!({
-                    "schema": "elastos.capsule/v1",
-                    "name": name,
-                    "version": "0.1.0",
-                    "role": role,
-                    "type": "microvm",
-                    "entrypoint": "rootfs.ext4"
-                })
-                .to_string(),
-            )
-            .unwrap();
-        }
-
-        let mut capsules = std::collections::HashMap::new();
-        for (name, cid) in [
-            ("plain-vm-test", "bafy-plain-vm-test"),
-            ("provider-test", "bafy-provider-test"),
-        ] {
-            capsules.insert(
-                name.to_string(),
-                CapsuleEntry {
-                    extra: Default::default(),
-                    cid: cid.to_string(),
-                    sha256: String::new(),
-                    size: 0,
-                    repository: None,
-                    platforms: vec![],
-                },
-            );
-        }
-
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
+        let registry = install_supervisor_capsules(
+            data_dir,
+            &[
+                supervisor_manifest("plain-vm-test", "app"),
+                supervisor_manifest("provider-test", "provider"),
+            ],
+            None,
         );
+        let supervisor = Supervisor::new(data_dir.to_path_buf(), registry);
         let state = SupervisorState {
             supervisor: Arc::new(supervisor),
             data_dir: Some(data_dir.to_path_buf()),
@@ -726,6 +688,167 @@ mod tests {
             .with_state(state)
     }
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn microvm_launch_requires_the_admitted_cid_even_for_the_same_name() {
+        use crate::bundle_admission::{
+            bundle_signature_path,
+            tests::{key, signed},
+        };
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_manifest,
+        };
+        let (runtime, home) = crate::runtime::tests::test_runtime().await;
+        let data = home.path();
+        let _guard = crate::api::gateway::set_test_home_launch_auth_data_dir(data);
+        let name = "same-vm";
+        let manifest = supervisor_manifest(name, "app");
+        let registry = install_supervisor_capsules(data, &[manifest], None);
+        let installed = data.join("capsules").join(name);
+        let chosen = data.join("chosen").join(name);
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::copy(installed.join("capsule.json"), chosen.join("capsule.json")).unwrap();
+        std::fs::write(chosen.join("rootfs.ext4"), b"selected-rootfs").unwrap();
+        let chosen_cid = crate::stage_cmd::bundle_cid(&chosen).unwrap();
+        let signer = key(29);
+        let signature = bundle_signature_path(data, &chosen_cid.parse().unwrap());
+        std::fs::create_dir_all(signature.parent().unwrap()).unwrap();
+        std::fs::write(signature, signed(&chosen_cid, &signer)).unwrap();
+        runtime
+            .configure_capsule_admission(
+                data,
+                &[hex::encode(signer.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let selected = runtime
+            .admit_folder_with_signer(&chosen, None)
+            .await
+            .unwrap();
+        let release = runtime
+            .admit_folder_with_signer(&installed, None)
+            .await
+            .unwrap();
+        assert_eq!(selected.manifest(), release.manifest());
+        assert_ne!(selected.cid(), release.cid());
+
+        let app = launch_router(SupervisorState {
+            supervisor: Arc::new(Supervisor::new(data.to_owned(), registry)),
+            data_dir: Some(data.to_owned()),
+        });
+        let launch = |cid: &str| serde_json::json!({"name": name, "admitted_cid": cid});
+        let (_, error) = post_launch(app.clone(), launch(selected.cid())).await;
+        assert!(error.contains("bundle_cid_mismatch"), "{error}");
+        assert!(error.contains(selected.cid()), "{error}");
+        assert!(error.contains(release.cid()), "{error}");
+
+        let (_, error) = post_launch(app.clone(), launch("")).await;
+        assert!(error.contains("bundle_cid_form_invalid"), "{error}");
+
+        // This release has no VM tools. Only matching bytes reach that gate.
+        let (_, error) = post_launch(app.clone(), launch(release.cid())).await;
+        assert!(
+            error.contains("microVM capsules are not available"),
+            "{error}"
+        );
+
+        // A matching record alone cannot authorize a changed installation.
+        std::fs::write(installed.join("rootfs.ext4"), b"changed since admission").unwrap();
+        let (_, error) = post_launch(app, launch(release.cid())).await;
+        assert!(error.contains("bundle_cid_mismatch"), "{error}");
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_microvm_accepts_the_signed_archive_cid_for_an_oversized_rootfs() {
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_manifest,
+        };
+        let (runtime, home) = crate::runtime::tests::test_runtime().await;
+        let data = home.path();
+        let _guard = crate::api::gateway::set_test_home_launch_auth_data_dir(data);
+        let name = "large-vm";
+        let installed = data.join("capsules").join(name);
+        std::fs::create_dir_all(&installed).unwrap();
+        // Exceed the folder walk's per-file leaf limit before signing.
+        std::fs::File::create(installed.join("rootfs.ext4"))
+            .unwrap()
+            .set_len(45 * 1024 * 1024)
+            .unwrap();
+        let registry = install_supervisor_capsules(data, &[supervisor_manifest(name, "app")], None);
+        runtime
+            .configure_capsule_admission(data, &[], false)
+            .await
+            .unwrap();
+        let admitted = runtime
+            .admit_folder_with_signer(&installed, None)
+            .await
+            .unwrap();
+        assert!(admitted.cid().starts_with("bafkrei"), "{}", admitted.cid());
+
+        let app = launch_router(SupervisorState {
+            supervisor: Arc::new(Supervisor::new(data.to_owned(), registry)),
+            data_dir: Some(data.to_owned()),
+        });
+        let launch = |cid: &str| serde_json::json!({"name": name, "admitted_cid": cid});
+        // A CIDv0 archive name is valid, but still has to match this release.
+        let other = crate::content::file_cid(b"other archive", cid::Version::V0, false);
+        let (_, error) = post_launch(app.clone(), launch(&other.to_string())).await;
+        assert!(error.contains("bundle_cid_mismatch"), "{error}");
+
+        let (_, error) = post_launch(app, launch(admitted.cid())).await;
+        assert!(
+            error.contains("microVM capsules are not available"),
+            "{error}"
+        );
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    async fn post_admitted_provider(name: &str) -> (StatusCode, String) {
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_carrier_manifest,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let registry = install_supervisor_capsules(
+            data,
+            &[supervisor_carrier_manifest(name)],
+            Some(b"fixture service"),
+        );
+        let cid = crate::stage_cmd::bundle_cid(&data.join("capsules").join(name)).unwrap();
+        let mut supervisor = Supervisor::new(data.to_owned(), registry);
+        supervisor
+            .set_provider_registry(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
+        let app = launch_router(SupervisorState {
+            supervisor: Arc::new(supervisor),
+            data_dir: Some(data.to_owned()),
+        });
+        post_launch(app, serde_json::json!({"name": name, "admitted_cid": cid})).await
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_microvm_refuses_builtin_carrier() {
+        let (status, error) = post_admitted_provider("peer-provider").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_eq!(
+            error,
+            "launch_capsule failed: built-in Carrier cannot launch an admitted MicroVM folder"
+        );
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_microvm_refuses_host_process_even_with_matching_cid() {
+        let (status, error) = post_admitted_provider("carrier-service").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_eq!(
+            error,
+            "launch_capsule failed: the admitted folder must launch as a MicroVM"
+        );
+    }
+
     /// a1 (R6-2a): the HTTP handler hands the supervisor `interactive` and
     /// `capsule_args` from the typed fields. This captures the built
     /// `SupervisorRequest` through the handler's own constructor
@@ -743,12 +866,14 @@ mod tests {
         match supervisor_launch_request(input, None) {
             SupervisorRequest::LaunchCapsule {
                 name,
+                admitted_cid,
                 guest_payload,
                 interactive,
                 capsule_args,
                 principal_id,
             } => {
                 assert_eq!(name, "chat");
+                assert!(admitted_cid.is_none());
                 assert_eq!(guest_payload, serde_json::json!({"nick": "alice"}));
                 assert!(
                     interactive,
@@ -856,47 +981,15 @@ mod tests {
         let agent = agents.into_iter().next().unwrap();
         let data_dir = home.path();
 
-        use crate::setup::{CapsuleEntry, ComponentsManifest};
-        let capsule_dir = data_dir.join("capsules/plain-vm-test");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join(".elastos-cid"), "bafy-plain-vm-test\n").unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": "plain-vm-test",
-                "version": "0.1.0",
-                "role": "app",
-                "type": "microvm",
-                "entrypoint": "rootfs.ext4"
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut capsules = std::collections::HashMap::new();
-        capsules.insert(
-            "plain-vm-test".to_string(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "bafy-plain-vm-test".to_string(),
-                sha256: String::new(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_manifest,
+        };
+        let registry = install_supervisor_capsules(
+            data_dir,
+            &[supervisor_manifest("plain-vm-test", "app")],
+            None,
         );
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
+        let supervisor = Supervisor::new(data_dir.to_path_buf(), registry);
         let state = SupervisorState {
             supervisor: Arc::new(supervisor),
             data_dir: Some(data_dir.to_path_buf()),
@@ -1159,38 +1252,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn f35_write_components_manifest(
-        data_dir: &Path,
-        crosvm: serde_json::Value,
-        vmlinux: serde_json::Value,
-    ) {
-        let platform = crate::setup::detect_platform();
-        let mut external = serde_json::Map::new();
-        for (name, entry) in [("crosvm", crosvm), ("vmlinux", vmlinux)] {
-            let mut platforms = serde_json::Map::new();
-            platforms.insert(platform.clone(), entry);
-            external.insert(
-                name.to_string(),
-                serde_json::json!({ "platforms": platforms }),
-            );
-        }
-        std::fs::write(
-            data_dir.join("components.json"),
-            serde_json::json!({"external": external, "profiles": {}}).to_string(),
-        )
-        .unwrap();
-    }
-
-    /// The in-memory manifest entry the release's microVM gate resolves for
-    /// this platform. The artifacts themselves are pinned on disk above.
-    #[cfg(unix)]
-    fn f35_in_memory_component(platform: &str) -> crate::setup::Component {
-        let mut platforms = serde_json::Map::new();
-        platforms.insert(platform.to_string(), serde_json::json!({}));
-        serde_json::from_value(serde_json::json!({"platforms": platforms})).unwrap()
-    }
-
-    #[cfg(unix)]
     fn f35_person_grant(data_dir: &Path, person: &str, capsule: &str) -> String {
         use elastos_runtime::auth::AuthSessionGrantV1;
         let now = crate::auth::now_ts();
@@ -1256,66 +1317,34 @@ mod tests {
 
     #[cfg(unix)]
     fn f35_fixture() -> F35Fixture {
-        use crate::setup::{CapsuleEntry, ComponentsManifest};
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules_with_externals, supervisor_manifest,
+        };
         let crosvm = f35_host_file("ELASTOS_F35_CROSVM");
         let vmlinux = f35_host_file("ELASTOS_F35_VMLINUX");
         let rootfs = f35_host_file("ELASTOS_F35_ROOTFS");
-
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
-        f35_write_components_manifest(
-            data_dir,
-            f35_stage_component(data_dir, "crosvm", &crosvm),
-            f35_stage_component(data_dir, "vmlinux", &vmlinux),
-        );
-
         let platform = crate::setup::detect_platform();
-        let mut capsules = std::collections::HashMap::new();
-        for name in ["f35-alice-vm", "f35-bob-vm"] {
+        let external = [("crosvm", crosvm), ("vmlinux", vmlinux)]
+            .into_iter()
+            .map(|(name, source)| {
+                let entry = f35_stage_component(data_dir, name, &source);
+                (
+                    name.to_owned(),
+                    serde_json::json!({"platforms": {(platform.clone()): entry}}),
+                )
+            })
+            .collect();
+        let manifests = ["f35-alice-vm", "f35-bob-vm"].map(|name| {
             let capsule_dir = data_dir.join("capsules").join(name);
             std::fs::create_dir_all(&capsule_dir).unwrap();
-            std::fs::write(capsule_dir.join(".elastos-cid"), format!("bafy-{name}\n")).unwrap();
-            std::fs::write(
-                capsule_dir.join("capsule.json"),
-                serde_json::json!({
-                    "schema": "elastos.capsule/v1",
-                    "name": name,
-                    "version": "0.1.0",
-                    "role": "app",
-                    "type": "microvm",
-                    "entrypoint": "rootfs.ext4"
-                })
-                .to_string(),
-            )
-            .unwrap();
             std::fs::copy(&rootfs, capsule_dir.join("rootfs.ext4")).unwrap();
-            capsules.insert(
-                name.to_string(),
-                CapsuleEntry {
-                    extra: Default::default(),
-                    cid: format!("bafy-{name}"),
-                    sha256: String::new(),
-                    size: 0,
-                    repository: None,
-                    platforms: vec![],
-                },
-            );
-        }
-
-        let mut supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::from([
-                    ("crosvm".to_string(), f35_in_memory_component(&platform)),
-                    ("vmlinux".to_string(), f35_in_memory_component(&platform)),
-                ]),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
+            supervisor_manifest(name, "app")
+        });
+        let registry =
+            install_supervisor_capsules_with_externals(data_dir, &manifests, None, external);
+        let mut supervisor = Supervisor::new(data_dir.to_path_buf(), registry);
         supervisor
             .set_provider_registry(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
         let audit_log = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());

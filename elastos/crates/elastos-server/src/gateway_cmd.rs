@@ -39,7 +39,14 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
         return Ok(());
     }
     crate::auth::verify_auth_audit_chain_ready(data_dir)?;
-    verify_principal_roots_ready_and_report(data_dir)
+    verify_principal_roots_ready_and_report(data_dir)?;
+    #[cfg(unix)]
+    if cfg!(feature = "passphrase-unlock")
+        && crate::auth::reads::archive_key_state(data_dir)?.locked
+    {
+        eprintln!("[gateway] Home is locked. Unlock Home to open protected files.");
+    }
+    Ok(())
 }
 
 pub fn verify_auth_audit_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -62,6 +69,8 @@ where
     Fut: Future<Output = anyhow::Result<GatewayControlPlane>> + Send,
     P: FnOnce(&Path) -> anyhow::Result<()>,
 {
+    #[cfg(unix)]
+    crate::update_controller::refuse_standalone_on_managed_install(&default_data_dir())?;
     run_gateway_direct_with_ready(
         addr,
         public,
@@ -106,6 +115,14 @@ where
     })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
     verify_ready_after_prepare(&data_dir)?;
+    // The host lock has admitted this process and its restart generation.
+    #[cfg(unix)]
+    let restart_archives =
+        if on_ready.is_some() && crate::update_controller::needs_restart_archives(&data_dir)? {
+            Some(crate::release_closure::RestartArchives::prepare(&data_dir).await?)
+        } else {
+            None
+        };
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {
@@ -125,15 +142,21 @@ where
         data_dir.clone(),
     );
     let shutdown_registry = provider_registry.clone();
-    let server_result = api::gateway::start_gateway_server_with_ready(
+    let server = api::gateway::start_gateway_server_with_ready(
         &addr,
         Some(provider_registry.clone()),
         collaboration_context,
         cache_path,
         data_dir.clone(),
         on_ready,
-    )
-    .await;
+    );
+    #[cfg(unix)]
+    let server_result = match restart_archives {
+        Some(archives) => archives.serve(server).await,
+        None => server.await,
+    };
+    #[cfg(not(unix))]
+    let server_result = server.await;
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -292,6 +315,7 @@ where
                 &sup,
                 supervisor::SupervisorRequest::LaunchCapsule {
                     name: cap.clone(),
+                    admitted_cid: None,
                     guest_payload: serde_json::json!({}),
                     interactive: false,
                     capsule_args: Vec::new(),
@@ -653,6 +677,83 @@ mod tests {
     use tokio::sync::Mutex;
 
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_entry_refuses_managed_root_before_bootstrap() {
+        // run_gateway_direct reads this process's data directory. The child
+        // half proves the refusal; a suite run must not mark the real home.
+        if std::env::var_os("GATEWAY_MANAGED_ROOT_FIXTURE").is_some() {
+            gateway_entry_managed_root().await;
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gateway_cmd::tests::gateway_entry_refuses_managed_root_before_bootstrap",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("GATEWAY_MANAGED_ROOT_FIXTURE", "1")
+            .output()
+            .unwrap();
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && reported.contains("1 passed"),
+            "{reported}"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn gateway_entry_managed_root() {
+        let data = default_data_dir();
+        assert!(data.starts_with(PathBuf::from(std::env::var_os("HOME").unwrap())));
+        std::fs::create_dir_all(data.join("managed-install")).unwrap();
+        let mut refusals = Vec::new();
+        for with_key in [false, true] {
+            let key_path = data.join("identity/device.key");
+            let before = with_key.then(|| {
+                let key = elastos_identity::load_or_create_device_key(&data).unwrap();
+                (
+                    std::fs::read(&key_path).unwrap(),
+                    elastos_identity::derive_did(&key).1,
+                )
+            });
+            for public in [false, true] {
+                let error = run_gateway_direct(
+                    "127.0.0.1:0".into(),
+                    public,
+                    None,
+                    None,
+                    || async { anyhow::bail!("unexpected control plane setup") },
+                    |_| anyhow::bail!("unexpected file preparation"),
+                )
+                .await
+                .unwrap_err();
+                refusals.push(error);
+                match &before {
+                    None => assert!(!key_path.exists()),
+                    Some((bytes, did)) => {
+                        assert_eq!(&std::fs::read(&key_path).unwrap(), bytes);
+                        let key = elastos_identity::load_or_create_device_key(&data).unwrap();
+                        assert_eq!(&elastos_identity::derive_did(&key).1, did);
+                    }
+                }
+            }
+        }
+        for error in refusals {
+            assert!(
+                error.to_string().contains("separate data root"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn browser_home_public_mode_refuses_before_provider_setup() {

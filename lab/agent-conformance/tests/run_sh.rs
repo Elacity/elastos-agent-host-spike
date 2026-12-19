@@ -28,6 +28,7 @@ struct Lane {
     tmp: PathBuf,
     linger: bool,
     rewrite_reporter: bool,
+    results_file: Option<PathBuf>,
 }
 
 impl Lane {
@@ -82,6 +83,7 @@ impl Lane {
             tmp,
             linger: false,
             rewrite_reporter: false,
+            results_file: None,
         }
     }
 
@@ -136,6 +138,9 @@ impl Lane {
         }
         if self.rewrite_reporter {
             command.env("TEST_REWRITE_REPORTER", "1");
+        }
+        if let Some(results) = &self.results_file {
+            command.env("TEST_RESULTS_FILE", results);
         }
         command.output().unwrap()
     }
@@ -246,6 +251,13 @@ WRAPPER
     test)
         env > "$TEST_SUITE_ENV"
         : > "$TEST_SUITE_MARKER"
+        last=
+        for arg in "$@"; do
+            last=$arg
+        done
+        if [ "$last" != "--list" ] && [ -n "${TEST_RESULTS_FILE:-}" ]; then
+            cat "$TEST_RESULTS_FILE"
+        fi
         if [ -n "${TEST_REWRITE_REPORTER:-}" ]; then
             cat >"$target/debug/report" <<'REPLACEMENT'
 #!/bin/sh
@@ -633,4 +645,80 @@ fn a_clean_run_executes_the_verified_report_copy_from_a_private_folder() {
         receipt.display()
     );
     assert!(stdout.contains("A14 rows result: PASS\n"), "{stdout:?}");
+}
+
+#[test]
+fn run_sh_prints_failed_probe_child_stderr() {
+    let mut lane = Lane::new();
+    lane.install(ANSWERING.as_bytes());
+    let body = "\
+hidden-child-output: do not print this
+SKIPPED sample_probe: probe build failed before launch: exit status: 101
+NOT_APPLICABLE sample: Darwin-only operator fixture
+error: missing wasm32-unknown-unknown
+probe build stderr: error: missing wasm32-unknown-unknown
+probe build stderr: note: second line
+probe clean stderr: cargo clean: package missing
+probe build stdout: compiling
+probe clean stdout: removed
+";
+    let path = lane.tmp.join("probe-results");
+    fs::write(&path, body).unwrap();
+    lane.results_file = Some(path);
+    let output = lane.run();
+    let stdout = lane.stdout(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for kept in [
+        "SKIPPED sample_probe: probe build failed before launch: exit status: 101",
+        "NOT_APPLICABLE sample: Darwin-only operator fixture",
+        "probe build stderr: error: missing wasm32-unknown-unknown",
+        "probe build stderr: note: second line",
+        "probe clean stderr: cargo clean: package missing",
+        "probe build stdout: compiling",
+        "probe clean stdout: removed",
+    ] {
+        assert!(
+            lines.contains(&kept),
+            "missing {kept} in {stdout:?}; stderr {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        !lines.contains(&"error: missing wasm32-unknown-unknown"),
+        "unprefixed child stderr must stay off the console: {stdout:?}"
+    );
+    assert!(
+        !lines.contains(&"hidden-child-output: do not print this"),
+        "{stdout:?}"
+    );
+}
+
+#[test]
+fn cargo_inventory_lists_each_test_name_once() {
+    // Use the same Cargo inventory as run.sh. Listing tests does not run them.
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["test", "--locked", "--offline"]);
+    if cfg!(feature = "agent-host") {
+        cargo.args(["--features", "agent-host"]);
+    }
+    let output = cargo.args(["--", "--list"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "Cargo inventory failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let list = String::from_utf8(output.stdout).unwrap();
+    let mut names = std::collections::BTreeSet::new();
+    let duplicates: Vec<_> = list
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .filter(|name| !names.insert(*name))
+        .collect();
+    assert!(names.contains("cargo_inventory_lists_each_test_name_once"));
+    assert!(
+        duplicates.is_empty(),
+        "duplicate Cargo test names: {duplicates:?}"
+    );
 }

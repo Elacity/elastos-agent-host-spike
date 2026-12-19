@@ -120,15 +120,25 @@ fn check_name_uses_the_single_naming_path() {
             "check_name names the bundle by itself ({own_naming}):\n{body}"
         );
     }
-    // The encoder's definition, the seam's call, and task 015's one call that
-    // names a variant recipe as one entry: the same encoder, not a second.
-    assert_eq!(code.matches("encode_entries(").count(), 3, "encode_entries");
+    // The encoder's definition, the seam's call, task 015's one call that
+    // names a variant recipe as one entry, and slice 2's `CheckedBundle::
+    // cid_replacing` (elastos-bundle-identity), which names the same entries
+    // with one path replaced by another using the same encoder, not a second
+    // naming path: the same encoder, not a second.
+    assert_eq!(code.matches("encode_entries(").count(), 4, "encode_entries");
     assert_eq!(
         library_item(&code, "fn recipe_cid(")
             .matches("encode_entries(")
             .count(),
         1,
         "the recipe is not named by the one encoder"
+    );
+    assert_eq!(
+        library_item(&code, "pub fn cid_replacing(")
+            .matches("encode_entries(")
+            .count(),
+        1,
+        "cid_replacing is not named by the one encoder"
     );
     assert_eq!(code.matches("Sha256::new()").count(), 2, "Sha256::new()");
     assert_eq!(

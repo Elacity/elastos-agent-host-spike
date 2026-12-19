@@ -315,7 +315,12 @@ impl StreamProducer<HostState> for ObjectStream {
         let this = &mut *self;
         let total = this.read.object.bytes.len() + this.read.object.grows_by;
         if this.sent >= total {
-            this.finish(store.data_mut(), Ok(()));
+            let state = store.data_mut();
+            let result = match state.deny_next_read_trailer.take() {
+                Some(why) => Err(BusError::Denied(why)),
+                None => Ok(()),
+            };
+            this.finish(state, result);
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let want = READ_CHUNK.min(total - this.sent).min(
