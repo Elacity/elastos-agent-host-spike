@@ -1,4 +1,12 @@
 use super::*;
+use elastos_protected_content_contracts::PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES;
+use x_wing::kem::Decapsulator as _;
+use x_wing::KeyExport as _;
+
+fn xwing(seed: u8) -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+    let secret = x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE]);
+    secret.encapsulation_key().to_bytes().into()
+}
 
 #[cfg(unix)]
 mod component_bridge {
@@ -7,49 +15,20 @@ mod component_bridge {
     use elastos_common::{AskAction, AuthorityBound};
     use elastos_protected_content_contracts::test_fixtures::{key_envelope_for, pool_bundle};
     use elastos_protected_content_contracts::{
-        CanonicalContract, Digest32, EncryptedContentIdentityV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+        CanonicalContract, Digest32, EncryptedContentIdentityV1, RightsPolicyIdentityV1,
     };
+    use elastos_protected_content_provider_contracts::{
+        ChunkedPayloadObjectIdentityV1, PROTECTION,
+    };
+    use elastos_protected_content_runtime::RuntimeContentIdentityV1;
     use elastos_runtime::capability::{
         pending::PendingRequestStore, Action, CapabilityManager, CapabilityStore, ResourceId,
         TokenConstraints,
     };
     use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
     use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry, ResourceRequest};
-    use x_wing::kem::Decapsulator as _;
-    use x_wing::KeyExport as _;
-
     const CATALOG_LIST: &str = "elastos://catalog/list";
     const MARKET_BUY: &str = "elastos://marketplace/buy";
-
-    #[derive(Default)]
-    struct CapturingWallet {
-        requests: tokio::sync::Mutex<Vec<Value>>,
-    }
-
-    #[async_trait::async_trait]
-    impl Provider for CapturingWallet {
-        async fn handle(
-            &self,
-            _request: ResourceRequest,
-        ) -> Result<elastos_runtime::provider::ResourceResponse, ProviderError> {
-            Err(ProviderError::Provider(
-                "fixture does not implement ResourceRequest".into(),
-            ))
-        }
-
-        fn schemes(&self) -> Vec<&'static str> {
-            vec!["wallet"]
-        }
-
-        fn name(&self) -> &'static str {
-            "capturing-wallet"
-        }
-
-        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            self.requests.lock().await.push(request.clone());
-            Ok(json!({"status": "ok"}))
-        }
-    }
 
     fn bridge(dir: &std::path::Path, principal: &str) -> BridgeContext {
         let audit = Arc::new(AuditLog::new());
@@ -108,10 +87,10 @@ mod component_bridge {
             .take()
     }
 
-    fn xwing(seed: u8) -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
-        let secret = x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE]);
-        secret.encapsulation_key().to_bytes().into()
-    }
+    const FIXTURE_KID: &str = "0xabababababababababababababababab";
+    const FIXTURE_LEDGER: &str = "0x00000000000000000000000000000000000000cc";
+    const FIXTURE_OPERATIVE: &str = "0x00000000000000000000000000000000000000aa";
+    const FIXTURE_FOLDER: &str = "fixture-folder";
 
     fn unresolved_key_envelope_bytes() -> Vec<u8> {
         let bundle = pool_bundle(xwing, 2_000_000_000);
@@ -122,37 +101,242 @@ mod component_bridge {
         key_envelope.canonical_bytes().unwrap()
     }
 
+    fn content_identity_base64() -> String {
+        let encrypted = EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 164).unwrap();
+        let object =
+            ChunkedPayloadObjectIdentityV1::new(encrypted, "application/octet-stream", 100, 64)
+                .unwrap();
+        let identity = RuntimeContentIdentityV1::Object(object);
+        base64::engine::general_purpose::STANDARD.encode(identity.canonical_bytes().unwrap())
+    }
+
+    fn shared_metadata_bytes() -> Vec<u8> {
+        let envelope = unresolved_key_envelope_bytes();
+        let envelope_b64 = base64::engine::general_purpose::STANDARD.encode(&envelope);
+        let rights = RightsPolicyIdentityV1::new(Digest32::new([0x11; 32]), 32).unwrap();
+        let rights_b64 =
+            base64::engine::general_purpose::STANDARD.encode(rights.canonical_bytes().unwrap());
+        let content_b64 = content_identity_base64();
+        let protection = json!({
+            "protectionType": PROTECTION.writer().scheme,
+            "threshold": 1,
+            "node_count": 1,
+            "rights_policy_identity_base64": rights_b64,
+            "key_envelope_identity_base64": envelope_b64,
+            "content_key_commitment_base64": "Y29tbWl0bWVudA==",
+            "content_identity_base64": content_b64,
+        });
+        serde_json::to_vec(&json!({
+            "name": "Fixture item",
+            "kid": FIXTURE_KID,
+            "media": {
+                "uri": "ipfs://fixture-content",
+                "mimeType": "application/octet-stream",
+            },
+            "properties": {
+                "publisher": "0x00000000000000000000000000000000000000bb",
+                "chainId": 8453,
+            },
+            "asset": { "protections": [protection] },
+        }))
+        .unwrap()
+    }
+
+    struct FolderContent {
+        metadata: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for FolderContent {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<elastos_runtime::provider::ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "fixture does not implement ResourceRequest".into(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["content"]
+        }
+
+        fn name(&self) -> &'static str {
+            "folder-content"
+        }
+
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            let path = request.get("path").and_then(Value::as_str).unwrap_or("");
+            if request.get("op").and_then(Value::as_str) == Some("fetch") && path == "metadata.json"
+            {
+                return Ok(json!({
+                    "status": "ok",
+                    "data": {
+                        "data": base64::engine::general_purpose::STANDARD.encode(&self.metadata),
+                    },
+                }));
+            }
+            Ok(json!({
+                "status": "error",
+                "code": "not_found",
+                "message": "not_found",
+            }))
+        }
+    }
+
+    struct KidBinding;
+
+    #[async_trait::async_trait]
+    impl Provider for KidBinding {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<elastos_runtime::provider::ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "fixture does not implement ResourceRequest".into(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["chain"]
+        }
+
+        fn name(&self) -> &'static str {
+            "kid-binding"
+        }
+
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            if request.get("op").and_then(Value::as_str)
+                != Some("resolve_protected_content_kid_binding")
+            {
+                return Ok(json!({
+                    "status": "error",
+                    "code": "unsupported",
+                    "message": "unsupported",
+                }));
+            }
+            Ok(json!({
+                "status": "ok",
+                "data": {
+                    "schema": "elastos.chain.protected-content-kid-binding/v1",
+                    "network": "base",
+                    "chain_id": 8453,
+                    "content_access_id": FIXTURE_KID,
+                    "ledger": FIXTURE_LEDGER,
+                    "token_id": "0x1",
+                    "finalized_block_number": 1,
+                },
+            }))
+        }
+    }
+
+    fn buy_item() -> Value {
+        json!({
+            "chain_namespace": "eip155:8453",
+            "network": "base",
+            "ledger": FIXTURE_LEDGER,
+            "token_id": "0x1",
+            "operative": FIXTURE_OPERATIVE,
+        })
+    }
+
     #[tokio::test]
     async fn component_bridge_serves_catalog_and_refuses_unresolved_buy_custody() {
         let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
         let data_dir = dir.path().join("home");
         crate::protected_content_config::tests::owner_only_dir(&data_dir);
         let mut ctx = bridge(&data_dir, "person:marketplace-buyer");
-        let wallet = Arc::new(CapturingWallet::default());
-        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", wallet.clone())
+        ctx.provider_registry
+            .register_sub_provider(
+                "content",
+                Arc::new(FolderContent {
+                    metadata: shared_metadata_bytes(),
+                }),
+            )
             .await
-            .expect("wallet fixture");
+            .expect("content fixture");
+        ctx.provider_registry
+            .register_sub_provider("chain", Arc::new(KidBinding))
+            .await
+            .expect("chain fixture");
 
         let catalog = invoke(&ctx, CATALOG_LIST, "list", json!({}), Action::Read).await;
         assert_eq!(catalog["type"], "resource_result", "{catalog}");
+        let expected_catalog = component_bridge_capsule_catalog(
+            &data_dir,
+            Some(ctx.provider_registry.as_ref()),
+            "person:marketplace-buyer",
+        )
+        .await;
+        assert_eq!(catalog["result"]["data"], expected_catalog);
+
+        let interfaces = invoke(
+            &ctx,
+            "elastos://catalog/interfaces",
+            "interfaces",
+            json!({}),
+            Action::Read,
+        )
+        .await;
+        let expected_interfaces =
+            component_bridge_interface_registry(&data_dir, Some(ctx.provider_registry.as_ref()))
+                .await;
+        assert_eq!(interfaces["result"]["data"], expected_interfaces);
+
+        let audit = invoke(
+            &ctx,
+            "elastos://catalog/contract_audit",
+            "contract_audit",
+            json!({}),
+            Action::Read,
+        )
+        .await;
+        assert_eq!(audit["code"], "invalid_resource_invoke", "{audit}");
+        let content_use = invoke(
+            &ctx,
+            "elastos://marketplace/content_use",
+            "content_use",
+            json!({}),
+            Action::Write,
+        )
+        .await;
         assert_eq!(
-            catalog["result"]["data"]["schema"],
-            "elastos.capsules.catalog/v1"
+            content_use["code"], "invalid_resource_invoke",
+            "{content_use}"
         );
 
-        let envelope = unresolved_key_envelope_bytes();
         let buy = invoke(
             &ctx,
             MARKET_BUY,
             "buy",
-            json!({"key_envelope": envelope}),
+            json!({
+                "asset_uri": format!("elastos://{FIXTURE_FOLDER}"),
+                "item": buy_item(),
+                "key_envelope": [1, 2, 3],
+            }),
             Action::Write,
         )
         .await;
         assert_eq!(buy["code"], "custody_elsewhere", "{buy}");
         assert!(
-            wallet.requests.lock().await.is_empty(),
-            "unresolved custody must refuse before any Wallet provider call"
+            buy["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Add the pool in Custody."),
+            "{buy}"
+        );
+
+        let guest_only = invoke(
+            &ctx,
+            MARKET_BUY,
+            "buy",
+            json!({"key_envelope": unresolved_key_envelope_bytes()}),
+            Action::Write,
+        )
+        .await;
+        assert_ne!(
+            guest_only["code"], "custody_elsewhere",
+            "guest key_envelope bytes are not custody: {guest_only}"
         );
 
         // Manifest ceiling still binds catalog reads.
@@ -285,10 +469,7 @@ mod plan_b_custody_route {
     use elastos_protected_content_contracts::{
         Digest32, EncryptedContentIdentityV1, KeyEnvelopeIdentityV1, PoolAddressV2,
         PoolMemberRouteV2, ServePolicyV1, SignedPoolDescriptorAnyV1,
-        PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
     };
-    use x_wing::kem::Decapsulator as _;
-    use x_wing::KeyExport as _;
 
     const NOW: u64 = 2_000_000_000;
 
@@ -302,11 +483,6 @@ mod plan_b_custody_route {
         include_str!("../../protected_content_runtime/listing.rs"),
         include_str!("../../protected_content_runtime/viewer.rs"),
     );
-
-    fn xwing(seed: u8) -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
-        let secret = x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE]);
-        secret.encapsulation_key().to_bytes().into()
-    }
 
     /// A fixture pool's descriptor (v3, WCI-operated: #388 A2), and the key
     /// envelope of an item its epoch keeps.

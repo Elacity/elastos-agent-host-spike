@@ -80,10 +80,36 @@ async fn caller_capsule_catalog_summary(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> CapsuleCatalogResponse {
-    let mut catalog = caller_capsule_catalog_rows(state, context).await;
+    let mut catalog = caller_capsule_catalog_rows(
+        &state.data_dir,
+        state.provider_registry.as_deref(),
+        Some(context),
+        context.principal_id(),
+    )
+    .await;
+    attach_installed_release_publishers(&state.data_dir, &mut catalog).await;
+    catalog
+}
+
+/// Catalog for a component-bridge caller: the Home projection, without a
+/// launch token. An unknown principal still receives the installed rows.
+pub(super) async fn projected_capsule_catalog(
+    data_dir: &std::path::Path,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+    principal_id: &str,
+) -> CapsuleCatalogResponse {
+    let mut catalog = caller_capsule_catalog_rows(data_dir, registry, None, principal_id).await;
+    attach_installed_release_publishers(data_dir, &mut catalog).await;
+    catalog
+}
+
+async fn attach_installed_release_publishers(
+    data_dir: &std::path::Path,
+    catalog: &mut CapsuleCatalogResponse,
+) {
     // A publisher is named only for an installed package whose row matches a
     // record of the installed signed release; any failure names none.
-    let data_dir = state.data_dir.clone();
+    let data_dir = data_dir.to_path_buf();
     let signers =
         tokio::task::spawn_blocking(move || crate::setup::installed_release_signers(&data_dir))
             .await
@@ -93,17 +119,18 @@ async fn caller_capsule_catalog_summary(
                 tracing::debug!("installed release publishers unavailable: {error:#}");
                 Default::default()
             });
-    read_model::project_release_publishers(&mut catalog, &signers);
-    catalog
+    read_model::project_release_publishers(catalog, &signers);
 }
 
 async fn caller_capsule_catalog_rows(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
+    data_dir: &std::path::Path,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+    context: Option<&HomeLaunchTokenContext>,
+    principal_id: &str,
 ) -> CapsuleCatalogResponse {
     // Home may have started offline without its pinned catalogue; Local AI's
     // read retries it, and otherwise reports it unavailable.
-    if let Err(error) = crate::setup::retry_model_catalog(&state.data_dir).await {
+    if let Err(error) = crate::setup::retry_model_catalog(data_dir).await {
         tracing::debug!("model catalogue unavailable: {error:#}");
     }
     #[cfg(unix)]
@@ -111,26 +138,38 @@ async fn caller_capsule_catalog_rows(
         // Catalog trust may be revoked while the provider is answering. Rebuild
         // its signed rows while retaining ordinary installed app inventory.
         // Each signed model CID keeps its own admission and offer projection.
-        let initial = capsule_catalog_summary_async(&state.data_dir).await;
+        let initial = capsule_catalog_summary_async(data_dir).await;
         let mut projections = Vec::new();
         for row in &initial.capsules {
             if row.model_content.is_some() {
                 if let Some(cid) = row.cid.clone() {
-                    projections.push((
-                        cid.clone(),
-                        crate::api::capsule_inventory::preparation::model_runtime_projection(
-                            &state.data_dir,
-                            state.provider_registry.as_deref(),
-                            context,
-                            &cid,
-                            None,
-                        )
-                        .await,
-                    ));
+                    let projection = match context {
+                        Some(context) => {
+                            crate::api::capsule_inventory::preparation::model_runtime_projection(
+                                data_dir,
+                                registry,
+                                context,
+                                &cid,
+                                None,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::api::capsule_inventory::preparation::model_runtime_projection_for_principal(
+                                data_dir,
+                                registry,
+                                principal_id,
+                                &cid,
+                                None,
+                            )
+                            .await
+                        }
+                    };
+                    projections.push((cid, projection));
                 }
             }
         }
-        let mut catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let mut catalog = capsule_catalog_summary_async(data_dir).await;
         project_model_memory_fit(
             &mut catalog,
             elastos_common::host_memory::observe_host_memory(std::env::consts::OS).ok(),
@@ -168,8 +207,8 @@ async fn caller_capsule_catalog_rows(
     }
     #[cfg(not(unix))]
     {
-        let _ = context;
-        capsule_catalog_summary_async(&state.data_dir).await
+        let _ = (registry, context, principal_id);
+        capsule_catalog_summary_async(data_dir).await
     }
 }
 

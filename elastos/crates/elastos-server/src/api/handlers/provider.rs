@@ -72,6 +72,15 @@ pub async fn provider_proxy(
             format!("{OBJECT_SESSION_PROXY_DENIED}: Runtime owns object storage access"),
         ));
     }
+    // Catalog and marketplace are answered by the component bridge, which
+    // has the caller's principal. This route has no principal to bind.
+    if scheme.eq_ignore_ascii_case("catalog") || scheme.eq_ignore_ascii_case("marketplace") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "principal_context_required: Open this app from your Home to use catalog and marketplace."
+                .to_string(),
+        ));
+    }
     // The owner's shell hears the file sentence before the body is parsed.
     // Every other caller meets the grant check first.
     if scheme.eq_ignore_ascii_case("localhost") && owner_shell {
@@ -1102,6 +1111,50 @@ mod tests {
             requests[0]["path"],
             "localhost://MyWebSite/Documents/old.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_proxy_refuses_catalog_and_marketplace_before_a_provider() {
+        for (scheme, op) in [
+            ("catalog", "list"),
+            ("marketplace", "buy"),
+            ("Catalog", "list"),
+            ("MARKETPLACE", "buy"),
+        ] {
+            let registered = if scheme.eq_ignore_ascii_case("catalog") {
+                "catalog"
+            } else {
+                "marketplace"
+            };
+            let registry = Arc::new(ProviderRegistry::new());
+            let provider = Arc::new(CapturingSchemeProvider::new(registered));
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("builtin fixture");
+            let state = ProviderProxyState {
+                data_dir: std::path::PathBuf::new(),
+                registry,
+                capability_manager: None,
+            };
+            let result = provider_proxy(
+                State(state),
+                Extension(Session::new(SessionType::Shell, None)),
+                Path((scheme.to_string(), op.to_string())),
+                HeaderMap::new(),
+                "{}".to_string(),
+            )
+            .await;
+            let (status, message) = result.expect_err(scheme);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{scheme}/{op} {message}");
+            assert!(
+                message.starts_with("principal_context_required"),
+                "{scheme}/{op}: {message}"
+            );
+            assert!(
+                provider.requests.lock().await.is_empty(),
+                "{scheme}/{op} reached a provider"
+            );
+        }
     }
 
     #[tokio::test]

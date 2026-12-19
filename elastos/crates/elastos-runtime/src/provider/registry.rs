@@ -850,6 +850,9 @@ pub const RESERVED_SCHEMES: &[&str] = &[
     "rights",
     "key",
     "decrypt",
+    // Answered by the component bridge. A capsule claim cannot take them.
+    "catalog",
+    "marketplace",
 ];
 
 /// A reserved scheme, sub-provider name, or Runtime-only target.

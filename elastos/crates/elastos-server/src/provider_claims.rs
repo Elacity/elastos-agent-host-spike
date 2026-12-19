@@ -355,6 +355,18 @@ mod tests {
         .await
         .is_err());
     }
+
+    #[tokio::test]
+    async fn capsule_cannot_claim_catalog_or_marketplace() {
+        for scheme in ["catalog", "marketplace", "Catalog", "MARKETPLACE"] {
+            let registry = ProviderRegistry::new();
+            let error = register_capsule(&registry, &capsule("app", None), provider(vec![scheme]))
+                .await
+                .expect_err(scheme);
+            assert!(error.to_string().contains(scheme), "{scheme}: {error}");
+            assert!(registry.get(&scheme.to_ascii_lowercase()).await.is_none());
+        }
+    }
     #[tokio::test]
     async fn capsule_cannot_claim_builtin_targets_by_name() {
         for scheme in [

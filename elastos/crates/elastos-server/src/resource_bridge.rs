@@ -3081,7 +3081,8 @@ async fn dispatch_admitted_effect(
             &dispatch.scheme,
             &dispatch.operation,
             &dispatch.request,
-        );
+        )
+        .await;
         let outcome = match response.get("type").and_then(|value| value.as_str()) {
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
@@ -3295,9 +3296,9 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
     Ok(owner_id)
 }
 
-/// Catalog and marketplace Bus invokes. Every operation requires a launch
-/// principal; buy runs the custody gate before any Wallet provider call.
-fn catalog_or_marketplace_response(
+/// Catalog and marketplace invokes. Every operation requires a launch
+/// principal. Buy reads custody from the item's folder before any payment.
+async fn catalog_or_marketplace_response(
     bridge_ctx: &BridgeContext,
     scheme: &str,
     operation: &str,
@@ -3309,82 +3310,67 @@ fn catalog_or_marketplace_response(
             "Open this app from your Home to use catalog and marketplace.",
         );
     };
-    if bridge_ctx
+    let Some(principal_id) = bridge_ctx
         .principal_id
         .as_deref()
-        .is_none_or(|id| id.trim().is_empty())
-    {
+        .filter(|id| !id.trim().is_empty())
+    else {
         return resource_error_response(
             "principal_context_required",
             "Open this app from your Home to use catalog and marketplace.",
         );
-    }
+    };
+    let registry = Some(bridge_ctx.provider_registry.as_ref());
     match (scheme, operation) {
-        ("catalog", "list") => serde_json::json!({
-            "type": "resource_result",
-            "result": {
-                "status": "ok",
-                "data": crate::api::gateway::capsule_catalog_snapshot(data_dir),
-            },
-        }),
-        ("catalog", "interfaces") => serde_json::json!({
-            "type": "resource_result",
-            "result": {
-                "status": "ok",
-                "data": crate::api::gateway::capsule_interface_registry_snapshot(data_dir),
-            },
-        }),
-        ("marketplace", "buy") => marketplace_buy_bridge_response(bridge_ctx, data_dir, body),
-        ("catalog", _) | ("marketplace", _) => resource_error_response(
-            "unavailable",
-            "This catalog or marketplace operation is not available on the Bus yet.",
-        ),
-        _ => resource_error_response(
-            "unavailable",
-            "This catalog or marketplace operation is not available on the Bus yet.",
-        ),
+        ("catalog", "list") => {
+            let data = crate::api::gateway::component_bridge_capsule_catalog(
+                data_dir,
+                registry,
+                principal_id,
+            )
+            .await;
+            serde_json::json!({
+                "type": "resource_result",
+                "result": { "status": "ok", "data": data },
+            })
+        }
+        ("catalog", "interfaces") => {
+            let data =
+                crate::api::gateway::component_bridge_interface_registry(data_dir, registry).await;
+            serde_json::json!({
+                "type": "resource_result",
+                "result": { "status": "ok", "data": data },
+            })
+        }
+        ("marketplace", "buy") => marketplace_buy_bridge_response(bridge_ctx, data_dir, body).await,
+        _ => resource_error_response("unavailable", "This operation is not available yet."),
     }
 }
 
-/// Buy refuses unresolved custody before any Wallet provider is asked.
-fn marketplace_buy_bridge_response(
+/// Buy refuses unresolved custody. Payment stays on the Home buy path.
+async fn marketplace_buy_bridge_response(
     bridge_ctx: &BridgeContext,
     data_dir: &Path,
     body: &serde_json::Value,
 ) -> serde_json::Value {
-    let custody = marketplace_buy_custody_from_body(data_dir, &bridge_ctx.provider_registry, body);
-    if let Err(error) = crate::api::gateway::runtime_market_buy_custody_verdict(custody) {
-        if let Some(refusal) = error.downcast_ref::<crate::api::gateway::RuntimeMarketBuyRefusal>()
-        {
-            return resource_error_response(refusal.code(), &refusal.to_string());
-        }
-        return resource_error_response("unavailable", &error.to_string());
-    }
-    // Past the custody gate: payment still needs the full buy path.
-    resource_error_response(
-        "unavailable",
-        "Marketplace buy is not available on the Bus yet.",
+    let custody = crate::api::gateway::component_bridge_market_buy_custody(
+        data_dir,
+        bridge_ctx.provider_registry.clone(),
+        body,
     )
-}
-
-fn marketplace_buy_custody_from_body(
-    data_dir: &Path,
-    registry: &Arc<ProviderRegistry>,
-    body: &serde_json::Value,
-) -> crate::api::gateway::MarketItemCustody {
-    let Some(bytes) = body
-        .get("key_envelope")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|values| {
-            values
-                .iter()
-                .map(|value| value.as_u64().and_then(|byte| u8::try_from(byte).ok()))
-                .collect::<Option<Vec<u8>>>()
-        })
-    else {
-        return crate::api::gateway::MarketItemCustody::Unknown;
-    };
-    crate::api::gateway::market_buy_custody_from_key_envelope_bytes(data_dir, registry, &bytes)
+    .await;
+    match crate::api::gateway::runtime_market_buy_custody_verdict(custody) {
+        Ok(()) => resource_error_response("unavailable", "Marketplace buy is not available yet."),
+        Err(error) => {
+            if let Some(refusal) =
+                error.downcast_ref::<crate::api::gateway::RuntimeMarketBuyRefusal>()
+            {
+                resource_error_response(refusal.code(), &refusal.to_string())
+            } else {
+                resource_error_response("unavailable", "Marketplace buy cannot check custody yet.")
+            }
+        }
+    }
 }
 
 /// The Runtime's answer to an agent plan submission: one pending record built
