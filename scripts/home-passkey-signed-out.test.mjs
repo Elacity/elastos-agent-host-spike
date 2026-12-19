@@ -26,12 +26,20 @@ const hooks = registerHooks({
       + "\nexport { homeState, assertSignedOutShell };\n" };
   },
 });
-const { homeState, assertSignedOutShell } = await import(smokeURL);
+const { homeState, assertSignedOutShell: checkShell } = await import(smokeURL);
+
+// The supervisor sees stdout immediately. Report each completed 30 s check
+// during the 240 s test so a slow series stays within its 120 s idle limit.
+async function assertSignedOutShell(page, state) {
+  await checkShell(page, state);
+  console.log(`Signed-out Home cleared the frame (${state.activeShellFrameSrc || "empty source"})`);
+}
 hooks.deregister();
 if (previousProfile === undefined) delete process.env.HOME_VIRTUAL_AUTH_PROFILE;
 else process.env.HOME_VIRTUAL_AUTH_PROFILE = previousProfile;
 
-test("a hidden signed-out frame can clear after five seconds without a paint", async () => {
+test("a hidden signed-out frame can clear after five seconds without a paint", async t => {
+  const progress = t.mock.method(console, "log", () => {});
   const document = { URL: "about:blank", head: { childNodes: [] }, body: { childNodes: ["mounted"] } };
   const frame = {
     waitForFunction(predicate, _, { timeout, polling }) {
@@ -52,6 +60,7 @@ test("a hidden signed-out frame can clear after five seconds without a paint", a
   };
   await assertSignedOutShell(page, state);
   assert.deepEqual(document.body.childNodes, []);
+  assert.deepEqual(progress.mock.calls.map(c => c.arguments), [["Signed-out Home cleared the frame (about:blank)"]]);
   frame.waitForFunction = () => { throw Object.assign(new Error("still mounted"), { name: "TimeoutError" }); };
   await assert.rejects(assertSignedOutShell(page, state), {
     code: "ERR_ASSERTION", message: "Timeout waiting for an empty #active-shell-frame after 30000 ms: still mounted",
@@ -63,6 +72,7 @@ test("a hidden signed-out frame can clear after five seconds without a paint", a
 test("passkey smoke accepts empty signed-out documents and rejects a mounted shell in Chromium", { timeout: 240_000 }, async () => {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   try {
+    console.log("Signed-out Home browser started");
     const page = await browser.newPage();
     const errors = [], launches = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -88,6 +98,7 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
     });
     await page.goto("https://signed-out.test/apps/home/index.html");
     await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeGui === "dormant");
+    console.log("Signed-out Home is ready");
     const iframe = page.locator("#active-shell-frame");
     assert.equal(await iframe.getAttribute("src"), null, "cold signed-out host keeps src absent");
     for (const source of [null, "", "about:blank"]) {
@@ -108,6 +119,7 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
     await assert.rejects(() => assertSignedOutShell(page, state), /remained mounted/);
     const frame = await (await iframe.elementHandle()).contentFrame();
     await frame.waitForURL("about:srcdoc", { waitUntil: "commit" });
+    console.log("Signed-out Home committed the mounted document");
     await iframe.evaluate(element => element.removeAttribute("srcdoc"));
     state = await homeState(page);
     await assertSignedOutShell(page, state);

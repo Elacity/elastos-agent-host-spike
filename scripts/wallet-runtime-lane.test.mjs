@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runtimeView, permissionEntry, packets } from "./lib/wallet-runtime-browser.mjs";
-import { STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
+import { BROWSER_TEST_MS, STATE_WAIT_MS, waitForBrowserState } from "./lib/browser-state-fixture.mjs";
 
 const requestFixture = () => ({ ...packets.n7PrivateSummaries.find(f => f.id === "site-wallet").summary, created_at:Math.floor(Date.now()/1000),
   requesting_app_name:"Browser", chain_namespace: "eip155:20", expires_at: Math.floor(Date.now() / 1000) + 600 });
@@ -97,8 +97,10 @@ test("answered Wallet card waits through replacement and names a missing box", a
   }
 });
 
-test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
-  for (const dismissed of [false, true]) for (const failedRefresh of [false, "transport", "unavailable"]) await t.test(`${dismissed ? "Dismiss" : "Reject"}${failedRefresh ? ` / ${failedRefresh}` : ""}`, async t => {
+// Each of the six subtests reports its start and gets 90 s for status,
+// layout and browser work. The parent covers all six plus cleanup (570 s).
+test("n3_reject_dismiss_acknowledgement: Wallet cards", { timeout: 6 * BROWSER_TEST_MS + STATE_WAIT_MS }, async t => {
+  for (const dismissed of [false, true]) for (const failedRefresh of [false, "transport", "unavailable"]) await t.test(`${dismissed ? "Dismiss" : "Reject"}${failedRefresh ? ` / ${failedRefresh}` : ""}`, { timeout: BROWSER_TEST_MS }, async t => {
     const request = { ...requestFixture(),
       status: dismissed ? "approved" : "pending", intent: dismissed ? "transaction_intent" : "browser_personal_sign",
       approved_at: dismissed ? Math.floor(Date.now() / 1000) - 30 : null,

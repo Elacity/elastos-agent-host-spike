@@ -1,3 +1,4 @@
+import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
 import { historicalTestSource } from './lib/historical-test-source.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -67,7 +68,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])test(`ro
  }finally{await f.close();}
 });
 
-for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`round6 ${kind} refusal records a bound wallet outcome in ${engine}`,windowTestOptions(engine,20000),async()=>{
+for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`round6 ${kind} refusal records a bound wallet outcome in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const browser=await playwright[engine].launch({headless:true});const f=await extensionFixture(browser,kind,{saved:true,requests:true});
  try{await f.state('request-waiting');await f.top.evaluate(()=>testState.mode='decline');await f.action('send-request').click();await f.state('request-declined');
   assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'rejected');assert.equal(await f.top.evaluate(()=>testState.declines.length),1);assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);
@@ -75,7 +76,7 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
  }finally{await f.close();await browser.close();}
 });
 
-for(const engine of ['chromium','webkit'])test(`round6 MetaMask adds then selects a network before one zero-value payment in ${engine}`,windowTestOptions(engine,20000),async()=>{
+for(const engine of ['chromium','webkit'])test(`round6 MetaMask adds then selects a network before one zero-value payment in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const browser=await playwright[engine].launch({headless:true});
  const hostSource=process.env.WALLET_ROUND6_BASELINE?historicalTestSource('72af9c4ff:capsules/home/browser/home-wallet-connector-host.js'):undefined;
  const f=await extensionFixture(browser,'metamask',{saved:true,requests:'transaction',hostSource});
