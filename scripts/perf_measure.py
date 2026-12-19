@@ -371,7 +371,10 @@ SAFE_BINARY_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 def _release_binary_name(name):
     """elastos, shell, and the native provider binaries the release gate checks."""
-    return name in ("elastos", "shell") or name.endswith(("-provider", "-adapter", "-exit"))
+    return (
+        name in ("elastos", "shell", "browser-vz-engine-supervisor")
+        or name.endswith(("-provider", "-adapter", "-exit"))
+    )
 
 
 def _public_binary_name(name):

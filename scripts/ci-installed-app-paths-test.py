@@ -380,6 +380,12 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertIn("require_idle_installation", source)
         self.assertIn("require_idle_providers", source)
         self.assertLess(source.index("require_idle_providers"), source.index("collect_sample"))
+        for word in ("browser-vz-engine-supervisor", "IDLE_BROWSER_PLATFORMS"):
+            self.assertIn(word, source)
+            missing = source.replace(word, "")
+            self.assertNotIn(word, missing)
+            with self.assertRaises(AssertionError):
+                self.assertIn(word, missing)
         commit, tree = "a" * 40, "b" * 40
         digest = "sha256:" + "c" * 64
         components = "sha256:" + "d" * 64
@@ -928,7 +934,6 @@ class IdleRamJourneyTest(unittest.TestCase):
 
         # Under-budget sampling followed by a cleanup failure must publish pass=False after cleanup.
         commit, tree = "a" * 40, "b" * 40
-        host = self.journey.host_install_platform()
         for cleanup_mode in ("failed_status", "raised"):
             with self.subTest(cleanup_mode=cleanup_mode):
                 run_root = self.root / f"case-{cleanup_mode}"
@@ -955,7 +960,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                         "source": {"commit": commit, "tree": tree, "clean": True},
                         "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
                         "components_sha256": comp_sha,
-                        "platform": host,
+                        "platform": self.journey.host_install_platform(),
                     }) + "\n", encoding="utf-8")
                     return copied
 
@@ -978,6 +983,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                         self.pid = fake_pid
                         self.error = None
                         self.group = run_root / "cgroup"
+                        self.home_group = self.group / "home"
                         self.binding = {"MainPID": str(fake_pid + 1)}
 
                     def start(self):
@@ -1003,6 +1009,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                     mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
                     mock.patch.object(self.journey, "cleanup_runtime", side_effect=failing_cleanup),
                     mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+                    mock.patch.object(self.journey.sys, "platform", "linux"),
                 )
                 with ExitStack() as stack:
                     for patch in patches:
@@ -1102,7 +1109,6 @@ class IdleRamJourneyTest(unittest.TestCase):
     def test_idle_ram_writes_a_failure_receipt_when_a_sample_is_unreadable(self):
         measure = self.journey.perf_module()
         commit, tree = "a" * 40, "b" * 40
-        host = self.journey.host_install_platform()
         run_home = self.root / "home"
         run_ev = self.root / "evidence"
         run_home.mkdir()
@@ -1125,7 +1131,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 "source": {"commit": commit, "tree": tree, "clean": True},
                 "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
                 "components_sha256": comp_sha,
-                "platform": host,
+                "platform": self.journey.host_install_platform(),
             }) + "\n", encoding="utf-8")
             return copied
 
@@ -1136,6 +1142,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.pid = fake_pid
                 self.error = None
                 self.group = self.root / "cgroup"
+                self.home_group = self.group / "home"
                 self.binding = {"MainPID": str(fake_pid + 1)}
 
             def start(self):
@@ -1166,6 +1173,7 @@ class IdleRamJourneyTest(unittest.TestCase):
             mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
             mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
             mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+            mock.patch.object(self.journey.sys, "platform", "linux"),
         )
         with ExitStack() as stack:
             for patch in patches:
@@ -1234,6 +1242,86 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.journey.stop_process_group(live, wait_s=0)
         self.assertTrue(killpg.called)
         self.assertEqual(killpg.call_args_list[0][0][0], 424243)
+
+    def test_idle_ram_starts_home_inside_the_measured_cgroup(self):
+        helper = inspect.getsource(self.journey.runtime_unit_helper)
+        start = inspect.getsource(self.journey.FiniteRuntime.start)
+        prepare = inspect.getsource(self.journey.FiniteRuntime._prepare_home_cgroup)
+        for source, word in (
+            (helper, "helper-ready.json"),
+            (helper, "isolate.json"),
+            (helper, "HOME_CGROUP_WRAPPER"),
+            (start, "_prepare_home_cgroup"),
+            (start, "helper-ready.json"),
+            (start, "runtime.json"),
+            (prepare, "cgroup.subtree_control"),
+        ):
+            self.assertIn(word, source)
+            missing = source.replace(word, "")
+            self.assertNotIn(word, missing)
+            with self.assertRaises(AssertionError):
+                self.assertIn(word, missing)
+        self.assertLess(helper.index("helper-ready.json"), helper.index("subprocess.Popen"))
+        self.assertLess(helper.index("isolate.json"), helper.index("subprocess.Popen"))
+        self.assertLess(helper.index("HOME_CGROUP_WRAPPER"), helper.index('control / "runtime.json"'))
+        for word in ("subprocess.Popen",):
+            self.assertIn(word, helper)
+            missing = helper.replace(word, "")
+            self.assertNotIn(word, missing)
+            with self.assertRaises(AssertionError):
+                self.assertIn(word, missing)
+        self.assertLess(start.index("helper-ready.json"), start.index("_prepare_home_cgroup"))
+        self.assertLess(start.index("_prepare_home_cgroup"), start.index('self.control / "runtime.json"'))
+        self.assertNotIn("_isolate_home_cgroup", start)
+        self.assertIn("stop.json", helper)
+        procs = self.root / "home" / "cgroup.procs"
+        procs.parent.mkdir()
+        procs.write_text("", encoding="utf-8")
+        self.journey.place_pid_in_home_cgroup(str(procs), 4242)
+        self.assertEqual(procs.read_text(encoding="utf-8").strip(), "4242")
+        for bad_pid in (0, -1, True, "7"):
+            with self.subTest(pid=bad_pid):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.place_pid_in_home_cgroup(str(procs), bad_pid)
+                self.assertEqual(str(caught.exception), "idle memory cgroup isolation failed")
+        marker = self.root / "wrapper-pid"
+        wrapped = subprocess.run(
+            [sys.executable, "-c", self.journey.HOME_CGROUP_WRAPPER, str(procs),
+             sys.executable, "-c",
+             "import os,sys; open(sys.argv[1],'w',encoding='utf-8').write(str(os.getpid()))",
+             str(marker)],
+            check=False, timeout=5, capture_output=True, text=True)
+        self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
+        placed = procs.read_text(encoding="utf-8").strip()
+        self.assertEqual(placed, marker.read_text(encoding="utf-8").strip())
+        self.assertTrue(placed.isdecimal())
+        missing = subprocess.run(
+            [sys.executable, "-c", self.journey.HOME_CGROUP_WRAPPER,
+             str(self.root / "missing" / "home" / "cgroup.procs"),
+             sys.executable, "-c", "raise SystemExit(0)"],
+            check=False, timeout=5, capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        link_home = self.root / "linkparent" / "home"
+        link_home.parent.mkdir()
+        link_home.mkdir()
+        (link_home / "cgroup.procs").symlink_to(procs)
+        for bad in (
+            "",
+            "home/cgroup.procs",
+            str(self.root / "helper" / "cgroup.procs"),
+            str(self.root / "Home" / "cgroup.procs"),
+            str(procs.parent / "CGROUP.PROCS"),
+            str(procs.parent / "cgroupProcs"),
+            str(procs.parent) + "/../home/cgroup.procs",
+            str(procs.parent) + "/./cgroup.procs",
+            str(procs) + "?",
+            str(procs) + "#",
+            str(link_home / "cgroup.procs"),
+        ):
+            with self.subTest(path=bad):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.place_pid_in_home_cgroup(bad, 7)
+                self.assertEqual(str(caught.exception), "idle memory cgroup isolation failed")
 
     def test_idle_ram_cgroup_excludes_the_measurement_helper(self):
         measure = self.journey.perf_module()
@@ -1333,11 +1421,11 @@ class IdleRamJourneyTest(unittest.TestCase):
     def test_idle_ram_cgroup_isolation_moves_helper_and_home_to_leaves(self):
         group = self.root / "cgroup"
         group.mkdir()
-        (group / "cgroup.procs").write_text("99\n100\n101\n", encoding="utf-8")
+        (group / "cgroup.procs").write_text("99\n", encoding="utf-8")
         writes = []
         owner = self.journey.FiniteRuntime.__new__(self.journey.FiniteRuntime)
         owner.group = group
-        owner.pid = 100
+        owner.pid = None
         owner.binding = {"ControlGroup": "/system.slice/elastos-ci-model-fixture.service", "MainPID": "99"}
         owner.home_group = None
         owner.helper_group = None
@@ -1359,7 +1447,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 leftover = (group / "cgroup.procs").read_text(encoding="utf-8").split()
                 self.assertEqual(leftover, [], "controllers enabled while the unit still held processes")
                 for leaf in ("home", "helper"):
-                    (group / leaf / "memory.current").write_text("80\n", encoding="utf-8")
+                    (group / leaf / "memory.current").write_text("0\n", encoding="utf-8")
                 path.write_text(str(text).strip() + "\n", encoding="utf-8")
                 return
             pid = str(text).strip()
@@ -1373,11 +1461,27 @@ class IdleRamJourneyTest(unittest.TestCase):
             current.write_text("\n".join(existing) + "\n", encoding="utf-8")
 
         owner._write_cgroup = write_cgroup
+        owner._chown_cgroup = mock.Mock()
+        real_ensure = owner._ensure_nested_cgroup
+
+        def ensure(nested):
+            real_ensure(nested)
+            procs = Path(nested) / "cgroup.procs"
+            if not procs.exists():
+                procs.write_text("", encoding="utf-8")
+            current = Path(nested) / "memory.current"
+            if not current.exists():
+                current.write_text("0\n", encoding="utf-8")
+
+        owner._ensure_nested_cgroup = ensure
         with mock.patch.object(self.journey, "cgroup_membership", side_effect=membership):
-            owner._isolate_home_cgroup()
+            owner._prepare_home_cgroup()
         self.assertEqual((group / "cgroup.procs").read_text(encoding="utf-8").split(), [])
         self.assertEqual((group / "helper" / "cgroup.procs").read_text(encoding="utf-8").split(), ["99"])
-        self.assertEqual(sorted((group / "home" / "cgroup.procs").read_text(encoding="utf-8").split()), ["100", "101"])
+        self.assertEqual((group / "home" / "cgroup.procs").read_text(encoding="utf-8").split(), [])
+        # A real cgroup.procs write migrates one PID; this fixture file is not a kernel node.
+        (group / "home" / "cgroup.procs").write_text("100\n101\n", encoding="utf-8")
+        owner.pid = 100
         self.assertEqual(owner.home_group, group / "home")
         self.assertTrue(any(name == "cgroup.subtree_control" for name, _value in writes))
         self.assertEqual(owner._census_pids(), [100, 101, 99])
@@ -1483,6 +1587,16 @@ class IdleRamJourneyTest(unittest.TestCase):
         named = self.journey._idle_failure_cause(
             RuntimeError("installed provider did not start: model-provider"))
         self.assertEqual(named, "installed provider did not start: model-provider")
+        debug = self.journey._idle_failure_cause(
+            RuntimeError("installed binary model-provider is a debug build"))
+        self.assertEqual(debug, "installed binary model-provider is a debug build")
+        supervisor = self.journey._idle_failure_cause(
+            RuntimeError("installed binary browser-vz-engine-supervisor is a debug build"))
+        self.assertEqual(
+            supervisor, "installed binary browser-vz-engine-supervisor is a debug build")
+        unnamed = self.journey._idle_failure_cause(
+            RuntimeError("installed binary is a debug build"))
+        self.assertEqual(unnamed, "installed binary is a debug build")
         private_name = self.journey._idle_failure_cause(
             RuntimeError("installed provider did not start: SuperSecretToken-provider"))
         self.assertEqual(private_name, "idle memory journey failed")

@@ -1004,6 +1004,118 @@ class MeasureTest(unittest.TestCase):
         self.assertIn("model-provider", str(caught.exception))
         self.assertTrue(public.is_file())
 
+    def test_setup_source_home_refuses_cargo_config_include(self):
+        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
+        start = setup.index("stamp_source_home_build_provenance() {")
+        end = setup.index("\ninstall_collaboration_startup_config", start)
+        function = setup[start:end]
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (self.root / "receipts").mkdir()
+        runtime = self._release_file("elastos", b"runtime-bytes")
+        self._release_file("shell", b"shell-bytes")
+        self._release_file("did-provider", b"did-bytes")
+        cargo_home = self.root / "cargo-home"
+        cargo_home.mkdir()
+        stamp_home = self.root / "stamp-home"
+        stamp_home.mkdir()
+        fake_repo = self.root / "repo"
+        fake_repo.mkdir()
+        included = cargo_home / "included.toml"
+        included.write_text("[profile.release]\nopt-level = 0\n", encoding="utf-8")
+        shadow = self.root / "no-tomllib"
+        shadow.mkdir()
+        (shadow / "tomllib.py").write_text("raise ImportError('forced fallback parser')\n", encoding="utf-8")
+
+        def run_stamp(force_fallback):
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith((
+                    "CARGO_PROFILE_RELEASE_",
+                    "CARGO_TARGET_",
+                    "CARGO_BUILD_",
+                    "CARGO_UNSTABLE_",
+                    "SETUP_SOURCE_HOME_",
+                ))
+                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
+            }
+            env["CARGO_HOME"] = str(cargo_home)
+            env["HOME"] = str(stamp_home)
+            if force_fallback:
+                env["PYTHONPATH"] = str(shadow)
+            body = "\n".join((
+                "set -euo pipefail",
+                f'ROOT="{fake_repo}"',
+                f'DATA_DIR="{self.root}"',
+                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider"]\'',
+                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
+                function,
+                "stamp_source_home_build_provenance",
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                env=env, capture_output=True, text=True, check=False, timeout=15)
+
+        cargo_cfg = cargo_home / "config.toml"
+        for force_fallback in (True, False):
+            for bad_toml in (
+                'include = ["included.toml"]\n',
+                'include = [{ path = "included.toml" }]\n',
+                '"include" = ["included.toml"]\n',
+                'Include = ["included.toml"]\n',
+                'INCLUDE = ["included.toml"]\n',
+            ):
+                with self.subTest(fallback=force_fallback, bad_toml=bad_toml):
+                    cargo_cfg.write_text(bad_toml, encoding="utf-8")
+                    stamped = run_stamp(force_fallback)
+                    self.assertEqual(stamped.returncode, 0, stamped.stderr)
+                    provenance = json.loads(
+                        (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+                    overrides = provenance["binaries"]["elastos"]["profile_overrides"]
+                    self.assertIn("cargo-config:include", overrides)
+                    self.assertEqual(provenance["binaries"]["elastos"]["release_settings"], "overridden")
+                    with self.assertRaises(measure.MeasurementError) as caught:
+                        measure.assert_release_binaries(self.root)
+                    self.assertIn("shipped release settings", str(caught.exception))
+            cargo_cfg.write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
+            self.assertEqual(run_stamp(force_fallback).returncode, 0)
+            measure.assert_release_binaries(self.root)
+        supervisor = self._release_file("browser-vz-engine-supervisor", b"supervisor-bytes")
+        self.assertEqual(run_stamp(False).returncode, 0)
+        stamped = json.loads(
+            (self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+        self.assertIn("browser-vz-engine-supervisor", stamped["binaries"])
+        self.assertEqual(
+            stamped["binaries"]["browser-vz-engine-supervisor"]["sha256"],
+            "sha256:" + hashlib.sha256(b"supervisor-bytes").hexdigest())
+        self.assertTrue(supervisor.is_file())
+
+    def test_release_gate_refuses_debug_browser_vz_engine_supervisor(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self._release_file("elastos", b"release-bytes")
+        supervisor = self._release_file("browser-vz-engine-supervisor", b"debug-supervisor")
+        self._provenance_receipt(overrides={
+            "browser-vz-engine-supervisor": {"cargo_profile": "dev"},
+        })
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("browser-vz-engine-supervisor", str(caught.exception))
+        self.assertIn("debug build", str(caught.exception))
+        self.assertTrue(supervisor.is_file())
+        self._provenance_receipt()
+        measure.assert_release_binaries(self.root)
+        self.assertTrue(measure._release_binary_name("browser-vz-engine-supervisor"))
+        self.assertFalse(measure._release_binary_name("Browser-vz-engine-supervisor"))
+        self.assertFalse(measure._release_binary_name("browser-vz-engine-supervisor?"))
+        supervisor.unlink()
+        with self.assertRaises(measure.MeasurementError) as missing:
+            measure.assert_release_binaries(
+                self.root, required_binaries=("elastos", "browser-vz-engine-supervisor"))
+        self.assertEqual(
+            str(missing.exception),
+            "installed release binary is missing: browser-vz-engine-supervisor")
+
 
 if __name__ == "__main__":
     unittest.main()

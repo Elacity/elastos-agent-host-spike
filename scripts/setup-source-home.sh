@@ -1798,6 +1798,8 @@ def scan_toml_overrides(text):
                     break
         if "unstable" in parsed:
             found.append("cargo-config:unstable")
+        if any(isinstance(key, str) and key.lower() == "include" for key in parsed):
+            found.append("cargo-config:include")
         return found
 
     found = []
@@ -1943,6 +1945,8 @@ def scan_toml_overrides(text):
             found.append("cargo-config:target.rustflags")
         elif parts[0] == "unstable":
             found.append("cargo-config:unstable")
+        elif parts[0].lower() == "include":
+            found.append("cargo-config:include")
 
     for raw_line in text.splitlines():
         chars = []
@@ -2101,6 +2105,13 @@ binaries = {
 for name in binary_names:
     override = "SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN" if name == "ipfs-provider" else None
     binaries[name] = entry(data_dir / "bin" / name, override)
+supervisor = data_dir / "bin" / "browser-vz-engine-supervisor"
+try:
+    supervisor.lstat()
+except FileNotFoundError:
+    supervisor = None
+if supervisor is not None:
+    binaries["browser-vz-engine-supervisor"] = entry(supervisor, None)
 
 receipts_dir = data_dir / "receipts"
 target = receipts_dir / "source-home-build-provenance.json"

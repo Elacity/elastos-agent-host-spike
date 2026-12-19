@@ -385,6 +385,58 @@ def finite_memory_preflight(platform, proc=Path("/proc"), root=Path("/sys/fs/cgr
     return membership
 
 
+def require_home_cgroup_procs(path):
+    """Accept only an absolute home/cgroup.procs path with no query or parent segments."""
+    if not isinstance(path, str) or not path or "?" in path or "#" in path:
+        raise RuntimeError("idle memory cgroup isolation failed")
+    if any(part in (".", "..") for part in path.split("/")):
+        raise RuntimeError("idle memory cgroup isolation failed")
+    target = Path(path)
+    if (not target.is_absolute() or target.name != "cgroup.procs" or target.parent.name != "home"
+            or "." in target.parts or ".." in target.parts):
+        raise RuntimeError("idle memory cgroup isolation failed")
+    try:
+        info = target.lstat()
+    except OSError as error:
+        raise RuntimeError("idle memory cgroup isolation failed") from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError("idle memory cgroup isolation failed")
+    return target
+
+
+def place_pid_in_home_cgroup(path, pid):
+    """Write one PID into the measured Home leaf before that process allocates."""
+    target = require_home_cgroup_procs(path)
+    if type(pid) is not int or pid <= 0:
+        raise RuntimeError("idle memory cgroup isolation failed")
+    payload = (str(pid) + "\n").encode("ascii")
+    try:
+        descriptor = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if os.write(descriptor, payload) != len(payload):
+                raise RuntimeError("idle memory cgroup isolation failed")
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise RuntimeError("idle memory cgroup isolation failed") from error
+
+
+HOME_CGROUP_WRAPPER = "\n".join((
+    "import os, sys",
+    "path = sys.argv[1]",
+    "payload = (str(os.getpid()) + '\\n').encode('ascii')",
+    "fd = os.open(path, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0))",
+    "try:",
+    "    written = os.write(fd, payload)",
+    "finally:",
+    "    os.close(fd)",
+    "if written != len(payload):",
+    "    sys.exit(125)",
+    "os.execv(sys.argv[2], sys.argv[2:])",
+    "",
+))
+
+
 def runtime_unit_helper(control):
     """The unit's helper is the sole Popen/reap owner of its Runtime child."""
     payload = private_json(control / "launch.json")
@@ -405,10 +457,79 @@ def runtime_unit_helper(control):
             releasing.set()
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGINT, terminate)
+        home_procs = None
+        if payload.get("isolate_home") is True:
+            # Helper waits 20s for isolate.json. Observer waits 30s for
+            # helper-ready.json and 30s for runtime.json.
+            try:
+                private_json(control / "helper-ready.json", {"ready": True, "pid": os.getpid()})
+                deadline = time.monotonic() + 20
+                while not (control / "isolate.json").exists() and time.monotonic() < deadline:
+                    if (stopping.is_set() or pidfd_exited(owner_fd)
+                            or (control / "stop.json").exists()):
+                        raise RuntimeError("idle memory cgroup isolation failed")
+                    time.sleep(.1)
+                if not (control / "isolate.json").exists():
+                    raise RuntimeError("idle memory cgroup isolation failed")
+                isolate = private_json(control / "isolate.json")
+                if set(isolate) != {"home_cgroup_procs"}:
+                    raise RuntimeError("idle memory cgroup isolation failed")
+                home_procs = str(require_home_cgroup_procs(isolate["home_cgroup_procs"]))
+            except BaseException:
+                if not (control / "runtime-stopped.json").exists():
+                    private_json(control / "runtime-stopped.json", {"reaped": True})
+                raise
         log_fd = os.open(payload["log"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(log_fd, "wb") as log:
-            child = subprocess.Popen([str(installed), "gateway", "--addr", payload["address"]],
-                                     env=payload["environment"], stdout=log, stderr=log, start_new_session=True)
+            command = [str(installed), "gateway", "--addr", payload["address"]]
+            if home_procs is None:
+                child = subprocess.Popen(command, env=payload["environment"], stdout=log, stderr=log,
+                                         start_new_session=True)
+            else:
+                child = subprocess.Popen(
+                    [sys.executable, "-c", HOME_CGROUP_WRAPPER, home_procs, *command],
+                    env=payload["environment"], stdout=log, stderr=log, start_new_session=True)
+                try:
+                    # Place wait 5s and exec wait 5s sit inside the observer's
+                    # 30s runtime.json wait.
+                    deadline = time.monotonic() + 5
+                    placed = False
+                    while time.monotonic() < deadline:
+                        try:
+                            members = Path(home_procs).read_text(encoding="utf-8").split()
+                        except OSError:
+                            members = []
+                        if str(child.pid) in members:
+                            placed = True
+                            break
+                        if child.poll() is not None:
+                            break
+                        time.sleep(.05)
+                    if not placed:
+                        raise RuntimeError("idle memory cgroup isolation failed")
+                    exe_deadline = time.monotonic() + 5
+                    ready = False
+                    while time.monotonic() < exe_deadline:
+                        try:
+                            if Path(os.readlink("/proc/" + str(child.pid) + "/exe")).resolve() == installed.resolve():
+                                ready = True
+                                break
+                        except OSError:
+                            pass
+                        if child.poll() is not None:
+                            break
+                        time.sleep(.05)
+                    if not ready:
+                        raise RuntimeError("idle memory cgroup isolation failed")
+                except BaseException:
+                    if child.poll() is None:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=5)
+                    raise
             try:
                 identity = linux_process_identity(child.pid)
                 private_json(control / "runtime.json", identity)
@@ -485,6 +606,7 @@ class FiniteRuntime:
             "runtime_sha256": digest(data / "bin/elastos"), "address": address,
             "environment": {key: environment[key] for key in allowed if key in environment},
             "log": str(home / "journey-runtime.private.log"),
+            "isolate_home": self.isolate_home,
         })
 
     def command(self, *args):
@@ -517,6 +639,22 @@ class FiniteRuntime:
                 or self.binding.get("ControlGroup") != "/system.slice/" + self.unit):
             raise RuntimeError("finite journey service binding differs")
         self.group = Path("/sys/fs/cgroup") / self.binding["ControlGroup"].lstrip("/")
+        if getattr(self, "isolate_home", False):
+            # Helper waits 20s for isolate.json. This observer waits 30s for
+            # helper-ready.json, then 30s for runtime.json.
+            deadline = time.monotonic() + 30
+            while not (self.control / "helper-ready.json").exists() and time.monotonic() < deadline:
+                time.sleep(.1)
+            if not (self.control / "helper-ready.json").exists():
+                raise RuntimeError("idle memory cgroup isolation failed")
+            ready = private_json(self.control / "helper-ready.json")
+            helper = int(self.binding["MainPID"])
+            if ready != {"ready": True, "pid": helper}:
+                raise RuntimeError("idle memory cgroup isolation failed")
+            self._prepare_home_cgroup()
+            private_json(self.control / "isolate.json", {
+                "home_cgroup_procs": str(self.home_group / "cgroup.procs"),
+            })
         deadline = time.monotonic() + 30
         while not (self.control / "runtime.json").exists() and time.monotonic() < deadline:
             time.sleep(.1)
@@ -526,7 +664,9 @@ class FiniteRuntime:
             raise RuntimeError("finite journey actual Runtime identity differs")
         self.pid = identity["pid"]
         if getattr(self, "isolate_home", False):
-            self._isolate_home_cgroup()
+            if (self.home_group is None or self.pid not in self._cgroup_pids(self.home_group)
+                    or cgroup_membership(self.pid) != self.home_cgroup):
+                raise RuntimeError("idle memory cgroup isolation failed")
         for name in ("memory.max", "memory.swap.max", "pids.max", "memory.current", "memory.peak", "memory.events", "cgroup.events"):
             self.metric_fds[name] = os.open(self.group / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
@@ -612,10 +752,20 @@ class FiniteRuntime:
             if nested.is_symlink() or not nested.is_dir():
                 raise RuntimeError("idle memory cgroup isolation failed")
 
-    def _isolate_home_cgroup(self):
-        """Move helper and Home into leaf cgroups, then measure Home only.
+    def _chown_cgroup(self, path):
+        path = Path(path)
+        try:
+            os.chown(path, os.getuid(), os.getgid(), follow_symlinks=False)
+            return
+        except OSError:
+            pass
+        self.command("chown", "-h", str(os.getuid()) + ":" + str(os.getgid()), str(path))
 
-        cgroup v2 refuses subtree controllers while the parent still holds
+    def _prepare_home_cgroup(self):
+        """Create leaf cgroups and move the helper before Home starts.
+
+        Home is placed in the home leaf at exec, so its allocations stay charged
+        there. cgroup v2 refuses subtree controllers while the parent still holds
         processes. Limit: two move passes, then refuse.
         """
         helper = int(self.binding["MainPID"])
@@ -623,10 +773,17 @@ class FiniteRuntime:
         helper_dir = self.group / "helper"
         self._ensure_nested_cgroup(home_dir)
         self._ensure_nested_cgroup(helper_dir)
+        for directory in (home_dir, helper_dir):
+            self._chown_cgroup(directory)
+            procs = directory / "cgroup.procs"
+            if procs.exists():
+                self._chown_cgroup(procs)
         for _attempt in range(2):
-            for pid in self._cgroup_pids(self.group):
-                target = helper_dir if pid == helper else home_dir
-                self._write_cgroup(target / "cgroup.procs", str(pid))
+            leftover = self._cgroup_pids(self.group)
+            if any(pid != helper for pid in leftover):
+                raise RuntimeError("idle memory cgroup isolation failed")
+            for pid in leftover:
+                self._write_cgroup(helper_dir / "cgroup.procs", str(pid))
             if not self._cgroup_pids(self.group):
                 break
         if self._cgroup_pids(self.group):
@@ -637,13 +794,10 @@ class FiniteRuntime:
         self.helper_group = helper_dir
         self.home_cgroup = self.binding["ControlGroup"] + "/home"
         self.helper_cgroup = self.binding["ControlGroup"] + "/helper"
-        nested_pids = self._cgroup_pids(home_dir)
         helper_pids = self._cgroup_pids(helper_dir)
-        if helper not in helper_pids or helper in nested_pids or self.pid not in nested_pids:
+        if helper_pids != [helper] or self._cgroup_pids(home_dir):
             raise RuntimeError("idle memory cgroup isolation failed")
         if cgroup_membership(helper) != self.helper_cgroup:
-            raise RuntimeError("idle memory cgroup isolation failed")
-        if cgroup_membership(self.pid) != self.home_cgroup:
             raise RuntimeError("idle memory cgroup isolation failed")
         current = bounded_text(home_dir / "memory.current", 128).strip()
         if not current.isdecimal():
@@ -3527,11 +3681,16 @@ IDLE_PUBLIC_PREFIXES = (
     "installed release binary is missing: ",
 )
 IDLE_PUBLIC_BINARIES = frozenset({
-    "elastos", "shell", *IDLE_PROVIDERS, IDLE_BROWSER_PROVIDER,
+    "elastos", "shell", *IDLE_PROVIDERS, IDLE_BROWSER_PROVIDER, "browser-vz-engine-supervisor",
 })
 IDLE_BUDGET_CAUSE = re.compile(r"^idle memory is over the [0-9]+ MiB home budget$")
 IDLE_PLATFORM_CAUSE = re.compile(
     r"^installation receipt platform [a-z0-9][a-z0-9-]{0,31} does not match host [a-z0-9][a-z0-9-]{0,31}$")
+IDLE_NAMED_BINARY_CAUSE = re.compile(
+    r"^installed binary ([a-z0-9]+(?:-[a-z0-9]+)*) ("
+    r"is a debug build|is not a release build|did not use shipped release settings|"
+    r"has no build provenance|does not match its build provenance|"
+    r"is not a regular file|is unreadable)$")
 
 
 def _validated_idle_names(text):
@@ -3548,6 +3707,9 @@ def _idle_failure_cause(error):
         if text in IDLE_PUBLIC_CAUSES:
             return text
         if IDLE_BUDGET_CAUSE.fullmatch(text) or IDLE_PLATFORM_CAUSE.fullmatch(text):
+            return text
+        named = IDLE_NAMED_BINARY_CAUSE.fullmatch(text)
+        if named and named.group(1) in IDLE_PUBLIC_BINARIES:
             return text
         for prefix in IDLE_PUBLIC_PREFIXES:
             if text.startswith(prefix) and _validated_idle_names(text[len(prefix):]):
@@ -3603,8 +3765,10 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         _budget_bytes, budget_text = require_candidate_idle_budget(candidate)
         binary = measure["runtime_sha256"](data / "bin/elastos", installation)
         if release_gate:
-            measure["assert_release_binaries"](
-                data, required_binaries=("elastos", "shell", *idle_provider_names(platform)))
+            required = ["elastos", "shell", *idle_provider_names(platform)]
+            if platform in IDLE_BROWSER_PLATFORMS:
+                required.append("browser-vz-engine-supervisor")
+            measure["assert_release_binaries"](data, required_binaries=tuple(required))
         # Native providers start only from a signed release digest, also in dev_mode.
         sign_fixture_install(home, data)
         number = free_port()
