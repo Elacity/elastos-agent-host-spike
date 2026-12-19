@@ -2276,7 +2276,7 @@ async fn recovery_kit_round_trip(heavy: &crate::test_support::HeavyTestPermit, b
     let missing_text = missing.to_string();
     assert_ne!(missing["status"], "ok", "{missing}");
     assert!(
-        missing_text.contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL),
+        missing_text.contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING),
         "{missing}"
     );
     assert!(!key.exists(), "the helper created the recovery key");

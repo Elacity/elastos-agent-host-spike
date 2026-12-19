@@ -1671,6 +1671,171 @@ fn object_line_refuses_coordinator_ops_before_loading_keys() {
 }
 
 #[test]
+fn object_line_refuses_local_sync_before_loading_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home.path().join("ElastOS/System/Auth/recovery-archive.key");
+    let before = std::fs::read(&key_path).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    let request = json!({"op":"sync","principal_id":principal,"uri":uri});
+    let err = object_line(home.path(), &request.to_string())
+        .err()
+        .expect("local Sync must be refused before key unwrap");
+    assert!(
+        err.to_string()
+            .contains("library sync is only supported for Spaces objects"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("_runtime_object_dek"), "{err}");
+    assert!(
+        !key_path.exists(),
+        "local Sync must not create recovery-archive.key"
+    );
+    std::fs::write(&key_path, &before).unwrap();
+}
+
+#[test]
+fn object_helper_refuses_local_sync_before_authority_bind() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    let reply = handle_object_provider_raw_request(
+        home.path(),
+        json!({"op":"sync","principal_id":principal,"uri":uri}),
+    );
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("library sync is only supported for Spaces objects"),
+        "{reply}"
+    );
+}
+
+struct RecordingObjectProvider {
+    requests: std::sync::Mutex<Vec<Value>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for RecordingObjectProvider {
+    async fn handle(
+        &self,
+        _request: elastos_runtime::provider::ResourceRequest,
+    ) -> Result<elastos_runtime::provider::ResourceResponse, elastos_runtime::provider::ProviderError>
+    {
+        Err(elastos_runtime::provider::ProviderError::Provider(
+            "raw requests only".into(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["object"]
+    }
+
+    fn name(&self) -> &'static str {
+        "recording-object"
+    }
+
+    async fn send_raw(
+        &self,
+        request: &Value,
+    ) -> Result<Value, elastos_runtime::provider::ProviderError> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(json!({"status":"ok","data":{}}))
+    }
+}
+
+#[tokio::test]
+async fn runtime_refuses_local_sync_before_object_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    let recorder = std::sync::Arc::new(RecordingObjectProvider {
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    registry
+        .register_sub_provider("object", recorder.clone())
+        .await
+        .unwrap();
+    let reply = handle_object_provider_runtime_request(
+        home.path(),
+        registry,
+        &json!({"op":"sync","principal_id":principal,"uri":uri}),
+    )
+    .await;
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("library sync is only supported for Spaces objects"),
+        "{reply}"
+    );
+    assert!(
+        recorder.requests.lock().unwrap().is_empty(),
+        "local Sync must not reach object-provider"
+    );
+}
+
+#[test]
+fn object_line_names_a_missing_archive_key() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home.path().join("ElastOS/System/Auth/recovery-archive.key");
+    std::fs::remove_file(&key_path).unwrap();
+    let request = json!({"op":"read","principal_id":principal,"uri":uri});
+    let err = object_line(home.path(), &request.to_string())
+        .err()
+        .expect("missing archive key must refuse");
+    assert!(
+        err.to_string()
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING),
+        "{err}"
+    );
+    assert!(
+        !err.to_string()
+            .contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL),
+        "{err}"
+    );
+}
+
+#[test]
+fn object_line_names_unsafe_archive_key_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    seed(home.path(), &uri, b"kept");
+    let key_path = home.path().join("ElastOS/System/Auth/recovery-archive.key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let request = json!({"op":"read","principal_id":principal,"uri":uri});
+    let err = object_line(home.path(), &request.to_string())
+        .err()
+        .expect("unsafe archive key permissions must refuse");
+    assert!(
+        err.to_string()
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS),
+        "{err}"
+    );
+    assert!(
+        !err.to_string()
+            .contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL),
+        "{err}"
+    );
+}
+
+#[test]
 fn object_line_does_not_create_archive_key_when_plaintext_vanishes() {
     let home = tempfile::tempdir().unwrap();
     let principal = "person:local:ada";
@@ -1686,8 +1851,7 @@ fn object_line_does_not_create_archive_key_when_plaintext_vanishes() {
         .expect("missing archive key must refuse");
     assert!(
         err.to_string()
-            .contains(crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL)
-            || err.to_string().contains("recovery"),
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING),
         "{err}"
     );
     assert!(

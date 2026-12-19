@@ -977,6 +977,9 @@ fn object_line(
     ) {
         anyhow::bail!("library content operation requires Runtime content coordinator");
     }
+    if matches!(op, Op::Sync { .. }) {
+        anyhow::bail!("library sync is only supported for Spaces objects");
+    }
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
@@ -1005,11 +1008,13 @@ fn object_line(
         } else if archive.is_some_and(|state| state.wrapped_path.is_none()) {
             use std::os::unix::fs::PermissionsExt;
             let path = data_dir.join("ElastOS/System/Auth/recovery-archive.key");
-            anyhow::ensure!(
-                std::fs::symlink_metadata(path)
-                    .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600),
-                crate::auth_state_files::OBJECT_HELPER_RECOVERY_KEY_REFUSAL
-            );
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.permissions().mode() & 0o777 == 0o600 => {}
+                Ok(_) => {
+                    anyhow::bail!(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS)
+                }
+                Err(_) => anyhow::bail!(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING),
+            }
         }
         key = Some(zeroize::Zeroizing::new(
             auth::principal_root_data_key_from_protection(data_dir, &protection)?,
@@ -1192,6 +1197,9 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Va
         | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
             "library content operation requires Runtime content coordinator"
         )),
+        ObjectProviderRequest::Sync { .. } => {
+            Err(anyhow!("library sync is only supported for Spaces objects"))
+        }
         request => context.and_then(|mut context| {
             context.authority.bind(key)?;
             handle_library_request_in_context(data_dir, &context, request)
@@ -1474,6 +1482,9 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
                 route,
             ))
             .await
+        }
+        ObjectProviderRequest::Sync { .. } => {
+            Err(anyhow!("library sync is only supported for Spaces objects"))
         }
         request => match registry.send_raw("object", raw).await {
             Ok(mut reply) => {

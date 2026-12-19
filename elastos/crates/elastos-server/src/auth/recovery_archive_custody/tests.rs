@@ -272,8 +272,13 @@ fn recovery_kit_open_refuses_without_creating_plaintext_key() -> Result<()> {
     assert!(
         error
             .to_string()
-            .contains(OBJECT_HELPER_RECOVERY_KEY_REFUSAL)
-            || error.to_string().contains("recovery"),
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING),
+        "{error}"
+    );
+    assert!(
+        !error
+            .to_string()
+            .contains(OBJECT_HELPER_RECOVERY_KEY_REFUSAL),
         "{error}"
     );
     assert!(

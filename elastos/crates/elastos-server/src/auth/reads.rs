@@ -788,6 +788,39 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
     Ok(preflight)
 }
 
+/// Open the archive key that already seals a recovery kit. Never creates one.
+pub(crate) fn load_existing_recovery_archive_key(
+    dir: &Path,
+) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
+    #[cfg(unix)]
+    {
+        super::recovery_archive_custody::load_existing_recovery_archive_key(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Err(super::unsupported_on_this_platform())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_kit_from_archive_loads_archive_key_on_every_target() {
+    let source = include_str!("../auth.rs");
+    let start = source
+        .find("pub(crate) fn recovery_kit_from_archive(")
+        .expect("recovery_kit_from_archive");
+    let body = &source[start..start + 700];
+    assert!(
+        body.contains("reads::load_existing_recovery_archive_key(data_dir)"),
+        "recovery kit open must call the platform-safe archive-key loader"
+    );
+    assert!(
+        !body.contains("recovery_archive_custody::"),
+        "recovery kit open must not name the Unix-only custody module"
+    );
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn device_object_binding_uses_one_verified_auth_snapshot() {

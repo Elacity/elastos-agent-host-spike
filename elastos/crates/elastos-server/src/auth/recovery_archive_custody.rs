@@ -90,7 +90,7 @@ pub(crate) fn load_existing_recovery_archive_key(dir: &Path) -> Result<Key> {
 fn read_existing_legacy(path: &Path) -> Result<Key> {
     ensure!(
         observe_optional_regular_file_identity(path, PURPOSE)?.is_some(),
-        OBJECT_HELPER_RECOVERY_KEY_REFUSAL
+        crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING
     );
     legacy_or_new(path, false)
 }
