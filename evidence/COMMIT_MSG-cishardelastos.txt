@@ -1,0 +1,6 @@
+ci: split test-elastos across the two Studio runners
+
+The merge-queue job kept one runner busy while the other waited. Two shards run the same workspace tests, and the test-elastos check fails unless both passed and their lists partition the full list.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>
