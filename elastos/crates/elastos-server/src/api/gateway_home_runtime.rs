@@ -3516,7 +3516,11 @@ mod tests {
         };
         let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
 
-        let post_launch = |body: serde_json::Value| {
+        // Unit-1-shaped launch helper: no selector query. Selector refusals live
+        // in `component_launch_query_accepts_only_the_app_selector` so this
+        // failing-first test compiles and runs on Unit 1 and fails only on the
+        // single-window `capsule_id` assertion below.
+        let launch_target = |target: &'static str| {
             let app = app.clone();
             let home_token = home_token.clone();
             async move {
@@ -3531,7 +3535,7 @@ mod tests {
                             .header("referer", "http://localhost:61180/home/")
                             .header("x-elastos-home-token", home_token)
                             .header(CONTENT_TYPE, "application/json")
-                            .body(Body::from(body.to_string()))
+                            .body(Body::from(json!({ "target": target }).to_string()))
                             .unwrap(),
                     )
                     .await
@@ -3544,13 +3548,6 @@ mod tests {
                 (status, body)
             }
         };
-
-        let launch_target = |target: &str| post_launch(json!({"target": target}));
-        let query = json!({"home_origin": "http://localhost:61180"});
-        let wrong = json!({"home_origin": "http://localhost:61180", "notification_id": "42"});
-        let (status, body) = post_launch(json!({"target": "typed-docs", "query": wrong})).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["error"], "invalid launch selector");
 
         // Reject an installed Preview 1 capsule before package materialization
         // or Runtime connection, even when its catalogue has no platform row.
@@ -3568,8 +3565,7 @@ mod tests {
             )
             .route(
                 "/api/capsules",
-                post(|Json(body): Json<serde_json::Value>| async move {
-                    assert!(body.get("launch_selector").is_none());
+                post(|| async {
                     Json(json!({
                         "id": "wasm-typed-docs-instance",
                         "name": "typed-docs",
@@ -3598,10 +3594,6 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let (status, body) = post_launch(json!({"target": "typed-docs", "query": query})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["launch_status"], "launched", "{body}");
-
         let (status, typed) = launch_target("typed-docs").await;
         assert_eq!(status, StatusCode::OK, "{typed}");
         assert_eq!(typed["attach_kind"], "component");
@@ -3612,6 +3604,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{web}");
         assert_eq!(web["attach_kind"], "iframe");
 
+        // Failing-first on Unit 1: documents-only normalization keeps the
+        // activation id here. After this unit, a single-window component
+        // reports the public target name.
         let manifest = typed_dir.join("capsule.json");
         let mut single: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
