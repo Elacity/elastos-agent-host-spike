@@ -580,27 +580,51 @@ pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> Mar
     }
 }
 
-/// Custody for a component-bridge buy. The folder named by `asset_uri` is the
-/// document the chain token URI names. Guest `key_envelope` bytes are not read.
+/// Why a component-bridge buy stops before a custody verdict.
+#[derive(Debug)]
+pub(crate) enum ComponentBridgeBuyRefusal {
+    Market(RuntimeMarketBuyRefusal),
+    /// Home config leaves protected content off, so buy does not read the
+    /// chain or a folder.
+    ContentOff,
+}
+
+impl ComponentBridgeBuyRefusal {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Market(refusal) => refusal.code(),
+            Self::ContentOff => "protected_content_off",
+        }
+    }
+}
+
+impl std::fmt::Display for ComponentBridgeBuyRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Market(refusal) => refusal.fmt(formatter),
+            Self::ContentOff => formatter.write_str("protected content is off"),
+        }
+    }
+}
+
+/// Custody for a component-bridge buy. The chain names the item and the
+/// folder its `tokenURI` names; `asset_uri` must be that folder. Guest
+/// `key_envelope` bytes are not read. Deleting the chain bind lets a
+/// substituted folder return a custody verdict.
 pub(crate) async fn component_bridge_market_buy_custody(
     data_dir: &std::path::Path,
     registry: Arc<ProviderRegistry>,
     body: &serde_json::Value,
-) -> MarketItemCustody {
-    let Some(folder_cid) = body
-        .get("asset_uri")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|uri| uri.strip_prefix("elastos://"))
-        .filter(|folder| !folder.is_empty())
-    else {
-        return MarketItemCustody::Unknown;
-    };
+) -> Result<MarketItemCustody, ComponentBridgeBuyRefusal> {
+    if !crate::protected_content_runtime::protected_content_enabled(data_dir) {
+        return Err(ComponentBridgeBuyRefusal::ContentOff);
+    }
     let Some(item) = body.get("item").cloned().and_then(|value| {
         serde_json::from_value::<RuntimeMarketItem>(value)
             .ok()
             .filter(|item| item.validate().is_ok())
     }) else {
-        return MarketItemCustody::Unknown;
+        return Ok(MarketItemCustody::Unknown);
     };
     let state = GatewayState {
         browser_internet: Default::default(),
@@ -614,7 +638,26 @@ pub(crate) async fn component_bridge_market_buy_custody(
         cache_dir: data_dir.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
     };
-    runtime_market_buy_item_custody(&state, &item, folder_cid).await
+    let verified = match verify_market_item_on_chain(&state, &item.ledger, &item.token_id).await {
+        Ok(verified) => verified,
+        Err(MarketListingRefusal::AssetMismatch | MarketListingRefusal::LegacyListing) => {
+            return Err(ComponentBridgeBuyRefusal::Market(
+                RuntimeMarketBuyRefusal::AssetMismatch,
+            ));
+        }
+        Err(_) => return Ok(MarketItemCustody::Unknown),
+    };
+    let asset_uri = format!("elastos://{}", verified.folder_cid);
+    let claimed = body.get("asset_uri").and_then(serde_json::Value::as_str);
+    if claimed != Some(asset_uri.as_str())
+        || item.chain_namespace != verified.item.chain_namespace
+        || item.network != verified.item.network
+    {
+        return Err(ComponentBridgeBuyRefusal::Market(
+            RuntimeMarketBuyRefusal::AssetMismatch,
+        ));
+    }
+    Ok(runtime_market_buy_item_custody(&state, &verified.item, &verified.folder_cid).await)
 }
 
 /// Where the keys of an item a buy names are held, read before anything is

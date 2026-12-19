@@ -307,6 +307,8 @@ pub(crate) use gateway_marketplace_buy::{
     RuntimeMarketBuyRefusal,
 };
 use gateway_marketplace_directory::*;
+#[cfg(test)]
+pub(crate) use gateway_marketplace_listing::ComponentBridgeBuyRefusal;
 use gateway_marketplace_listing::*;
 pub(crate) use gateway_marketplace_listing::{
     component_bridge_market_buy_custody, MarketItemCustody,

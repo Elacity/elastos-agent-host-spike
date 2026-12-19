@@ -3208,7 +3208,11 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         | "invalid_localhost_path"
         | "append_not_allowed"
         | "operation_not_allowed"
-        | "invalid_content" => elastos::bus::types::BusError::Invalid(message),
+        | "invalid_content"
+        | "asset_mismatch" => elastos::bus::types::BusError::Invalid(message),
+        "custody_elsewhere" | "manifest_capability_denied" => {
+            elastos::bus::types::BusError::Denied(message)
+        }
         _ => elastos::bus::types::BusError::Internal(message),
     }
 }
@@ -3234,6 +3238,25 @@ fn json_body(
     })
 }
 
+fn json_invoke_params(params: &[u8]) -> V2Result<serde_json::Value> {
+    if params.len() > JSON_INVOKE_MAX {
+        return Err(V2BusError::Invalid(format!(
+            "JSON invoke params are over {JSON_INVOKE_MAX} bytes"
+        )));
+    }
+    if params.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let value: serde_json::Value = serde_json::from_slice(params)
+        .map_err(|err| V2BusError::Invalid(format!("JSON invoke params must be JSON: {err}")))?;
+    if !value.is_object() {
+        return Err(V2BusError::Invalid(
+            "JSON invoke params must be an object".into(),
+        ));
+    }
+    Ok(value)
+}
+
 /// One v2 host call that has not run yet. The guest awaits it, then checks
 /// the grant again. Dropping it drops the call.
 #[derive(Clone)]
@@ -3247,11 +3270,15 @@ struct OpenBridge {
 
 struct PendingRead {
     ranged: bool,
+    json: bool,
     bridge: OpenBridge,
     cap: usize,
     grant: String,
     hold: super::bus2_stream::ReadHold,
 }
+
+/// JSON invoke params and result bytes share the bridge frame cap.
+const JSON_INVOKE_MAX: usize = 1_048_576;
 
 struct PendingGrant {
     bridge: OpenBridge,
@@ -3424,8 +3451,78 @@ impl ComponentState {
         .map_err(|err| V2BusError::Internal(err.to_string()))?;
         Ok(PendingRead {
             ranged,
+            json: false,
             bridge: self.open_bridge(line),
             cap,
+            grant,
+            hold,
+        })
+    }
+
+    /// Non-read Bus v2 invoke: params are a JSON object, the body stream is
+    /// refused, and the bridge result JSON is the stream. Deleting this
+    /// leaves catalog and marketplace on `providers are not available in
+    /// this slice`.
+    fn begin_json_invoke(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+        had_body: bool,
+    ) -> V2Result<PendingRead> {
+        if self.sealed {
+            return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
+        }
+        if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
+            return Err(V2BusError::Denied("Runtime owns this backend".into()));
+        }
+        if request
+            .resource
+            .strip_prefix("elastos://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            == Some("peer")
+        {
+            return Err(V2BusError::Unavailable(
+                "Carrier-by-DID is not yet available".into(),
+            ));
+        }
+        if had_body {
+            return Err(V2BusError::Invalid("a JSON invoke takes no body".into()));
+        }
+        let body = json_invoke_params(&request.params)?;
+        let grant = request
+            .grant
+            .clone()
+            .filter(|grant| !grant.is_empty())
+            .ok_or_else(|| {
+                V2BusError::Denied("resource invoke requires a capability grant".into())
+            })?;
+        {
+            let book = self.grants.lock().expect("grant book");
+            if book.blocks_read(&grant) {
+                let why = if book.blocks_presented_image(&grant) {
+                    "closed"
+                } else {
+                    "spent"
+                };
+                return Err(V2BusError::Denied(format!("the grant is {why}")));
+            }
+        }
+        let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, JSON_INVOKE_MAX)
+            .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::invoke_request(guest_bus::InvokeRequest {
+                resource: request.resource.clone(),
+                operation: request.operation.clone(),
+                body,
+                grant: Some(grant.clone()),
+            }),
+        )
+        .map_err(|err| V2BusError::Internal(err.to_string()))?;
+        Ok(PendingRead {
+            ranged: false,
+            json: true,
+            bridge: self.open_bridge(line),
+            cap: JSON_INVOKE_MAX,
             grant,
             hold,
         })
@@ -3437,6 +3534,9 @@ impl ComponentState {
         mut pending: PendingRead,
         raw: std::result::Result<String, String>,
     ) -> V2Result<super::bus2_stream::PreparedRead> {
+        if pending.json {
+            return self.finish_json_invoke(pending, raw);
+        }
         if self.book_closed() {
             return Err(V2BusError::Denied(BOOK_CLOSED.into()));
         }
@@ -3505,6 +3605,62 @@ impl ComponentState {
         finished
     }
 
+    fn finish_json_invoke(
+        &mut self,
+        mut pending: PendingRead,
+        raw: std::result::Result<String, String>,
+    ) -> V2Result<super::bus2_stream::PreparedRead> {
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        let book = Arc::clone(&self.grants);
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        let grant = pending.grant.clone();
+        let finished = (move || {
+            let response = decode_bridge(raw).map_err(v2_error)?;
+            let (result, audit) = match response {
+                RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                other => return Err(v2_error(response_error(&other))),
+            };
+            if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
+                let code = result
+                    .get("code")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("invalid");
+                let message = result
+                    .get("message")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("invoke failed");
+                return Err(v2_error(bus_error(code, message)));
+            }
+            if book.lock().expect("grant book").blocks_read(&pending.grant) {
+                return Err(V2BusError::Denied("the grant is closed".into()));
+            }
+            let bytes = serde_json::to_vec(&result).map_err(|err| {
+                V2BusError::Internal(format!("failed to encode provider result: {err}"))
+            })?;
+            if bytes.len() > pending.cap {
+                return Err(V2BusError::Invalid(format!(
+                    "JSON invoke result is {} bytes, over the cap of {}",
+                    bytes.len(),
+                    pending.cap
+                )));
+            }
+            pending.hold.shrink(bytes.len());
+            book.lock().expect("grant book").spend(&pending.grant);
+            Ok(super::bus2_stream::PreparedRead {
+                bytes,
+                audit,
+                revision: None,
+                hold: pending.hold,
+            })
+        })();
+        if spent && finished.is_err() {
+            self.grants.lock().expect("grant book").spend(&grant);
+        }
+        finished
+    }
+
     /// A v2 read on this thread. Tests use it. The guest awaits [`Self::begin_read`].
     #[cfg(test)]
     fn windowed_read(
@@ -3512,7 +3668,11 @@ impl ComponentState {
         request: &v2::elastos::bus::types::InvokeRequest,
         had_body: bool,
     ) -> V2Result<super::bus2_stream::PreparedRead> {
-        let pending = self.begin_read(request, had_body)?;
+        let pending = if request.operation == "read" {
+            self.begin_read(request, had_body)?
+        } else {
+            self.begin_json_invoke(request, had_body)?
+        };
         let raw = sync_bridge(&pending.bridge);
         self.finish_read(pending, raw)
     }
@@ -4160,7 +4320,11 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                 let grants = access.get().grants.clone();
                 let stop_requested = access.get().stop_requested.clone();
                 let cancel_requested = access.get().cancel_requested.clone();
-                let pending = access.get().begin_read(&request, had_body);
+                let pending = if request.operation == "read" {
+                    access.get().begin_read(&request, had_body)
+                } else {
+                    access.get().begin_json_invoke(&request, had_body)
+                };
                 (
                     opened,
                     bucket,
@@ -7646,6 +7810,242 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    /// A live Bus v2 guest invokes `elastos://catalog/list`. The host must
+    /// forward that non-read operation to the bridge. Deleting the JSON
+    /// invoke path leaves the guest on `providers are not available in this
+    /// slice` and this test fails.
+    #[tokio::test]
+    async fn v2_guest_catalog_list_reaches_providers_invoke() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            let value: serde_json::Value =
+                serde_json::from_str(line).map_err(|err| err.to_string())?;
+            let request = &value["request"];
+            match request["type"].as_str() {
+                Some("request_capability") => Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "capability_token",
+                        "token": "grant-token",
+                        "max_uses": 1
+                    }
+                })
+                .to_string()),
+                Some("resource_invoke") => {
+                    calls.lock().unwrap().push((
+                        request["uri"].as_str().unwrap_or("").to_string(),
+                        request["operation"].as_str().unwrap_or("").to_string(),
+                    ));
+                    Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "resource_result",
+                            "result": {
+                                "status": "ok",
+                                "data": { "schema": "elastos.capsules.catalog/v1", "capsules": [] }
+                            },
+                            "audit": "catalog-1"
+                        }
+                    })
+                    .to_string())
+                }
+                other => Err(format!("unexpected bridge request: {other:?}")),
+            }
+        }));
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-json-invoke.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        tokio::time::timeout(Duration::from_secs(2), provider.start(&handle))
+            .await
+            .expect("guest start completes")
+            .unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(
+            ending, "returned",
+            "a Bus v2 catalog list invoke must finish"
+        );
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![("elastos://catalog/list".to_string(), "list".to_string())],
+            "the bridge must see catalog list, not a read"
+        );
+    }
+
+    fn catalog_list_request() -> v2::elastos::bus::types::InvokeRequest {
+        v2::elastos::bus::types::InvokeRequest {
+            resource: "elastos://catalog/list".into(),
+            operation: "list".into(),
+            grant: Some("grant-token".into()),
+            params: b"{}".to_vec(),
+        }
+    }
+
+    fn catalog_list_state() -> ComponentState {
+        let state = ComponentState::new(
+            Some(Arc::new(|_, _, _| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": {
+                            "status": "ok",
+                            "data": { "schema": "elastos.capsules.catalog/v1", "capsules": [] }
+                        },
+                        "audit": "catalog-1"
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        state.grants.lock().expect("grant book").hold(
+            "grant-token",
+            "elastos://catalog/list",
+            "read",
+        );
+        state
+    }
+
+    /// Deleting the body refusal lets a JSON invoke carry a stream.
+    #[test]
+    fn v2_json_invoke_refuses_a_body() {
+        let mut state = catalog_list_state();
+        let err = state
+            .windowed_read(&catalog_list_request(), true)
+            .expect_err("a JSON invoke takes no body");
+        assert!(
+            matches!(err, V2BusError::Invalid(ref message) if message == "a JSON invoke takes no body"),
+            "{err:?}"
+        );
+    }
+
+    /// Deleting the grant check lets a JSON invoke run with no grant.
+    #[test]
+    fn v2_json_invoke_without_a_grant_is_denied() {
+        let mut state = catalog_list_state();
+        let mut request = catalog_list_request();
+        request.grant = None;
+        let err = state
+            .windowed_read(&request, false)
+            .expect_err("grant required");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == "resource invoke requires a capability grant"),
+            "{err:?}"
+        );
+    }
+
+    /// Deleting the params cap lets a guest send one byte over 1 MiB.
+    #[test]
+    fn v2_json_invoke_refuses_params_over_the_cap() {
+        let mut state = catalog_list_state();
+        let mut request = catalog_list_request();
+        request.params = vec![b'x'; JSON_INVOKE_MAX + 1];
+        let err = state
+            .windowed_read(&request, false)
+            .expect_err("params over the cap");
+        assert!(
+            matches!(err, V2BusError::Invalid(ref message) if message.contains("JSON invoke params are over")),
+            "{err:?}"
+        );
+        request.params = vec![b'{'; JSON_INVOKE_MAX];
+        let err = state
+            .windowed_read(&request, false)
+            .expect_err("cap-sized params that are not an object still refuse");
+        assert!(matches!(err, V2BusError::Invalid(_)), "{err:?}");
+    }
+
+    /// Deleting the object check lets a JSON invoke send an array or a
+    /// non-JSON blob.
+    #[test]
+    fn v2_json_invoke_refuses_params_that_are_not_an_object() {
+        let mut state = catalog_list_state();
+        let mut request = catalog_list_request();
+        request.params = b"[]".to_vec();
+        let err = state
+            .windowed_read(&request, false)
+            .expect_err("array params");
+        assert!(
+            matches!(err, V2BusError::Invalid(ref message) if message == "JSON invoke params must be an object"),
+            "{err:?}"
+        );
+        request.params = b"not-json".to_vec();
+        let err = state
+            .windowed_read(&request, false)
+            .expect_err("non-JSON params");
+        assert!(
+            matches!(err, V2BusError::Invalid(ref message) if message.starts_with("JSON invoke params must be JSON:")),
+            "{err:?}"
+        );
+    }
+
+    /// Empty params are the empty object, so a catalog list with no body
+    /// still reaches the bridge.
+    #[test]
+    fn v2_json_invoke_empty_params_are_an_empty_object() {
+        let mut state = catalog_list_state();
+        let mut request = catalog_list_request();
+        request.params = Vec::new();
+        let prepared = state
+            .windowed_read(&request, false)
+            .expect("empty params catalog list");
+        let value: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
+        assert_eq!(value["status"], "ok");
+        request.params = br#"{ "note": "a name: with spaces" }"#.to_vec();
+        let prepared = state
+            .windowed_read(&request, false)
+            .expect("object params with spaces and a colon");
+        let value: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
+        assert_eq!(value["data"]["schema"], "elastos.capsules.catalog/v1");
+    }
+
+    /// Deleting the result cap lets a bridge answer larger than 1 MiB.
+    #[test]
+    fn v2_json_invoke_refuses_a_result_over_the_cap() {
+        let mut state = ComponentState::new(
+            Some(Arc::new(|_, _, _| {
+                let blob = "x".repeat(JSON_INVOKE_MAX);
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": { "status": "ok", "data": blob }
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        state.grants.lock().expect("grant book").hold(
+            "grant-token",
+            "elastos://catalog/list",
+            "read",
+        );
+        let err = state
+            .windowed_read(&catalog_list_request(), false)
+            .expect_err("result over the cap");
+        assert!(
+            matches!(err, V2BusError::Invalid(ref message) if message.contains("JSON invoke result is")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn v2_json_invoke_returns_catalog_json_bytes() {
+        let mut state = catalog_list_state();
+        let prepared = state
+            .windowed_read(&catalog_list_request(), false)
+            .expect("catalog list JSON invoke");
+        let value: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["data"]["schema"], "elastos.capsules.catalog/v1");
+    }
+
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
         v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Users/self/Documents/note.bin".into(),
@@ -8108,7 +8508,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_read_params_are_invalid_and_other_operations_stay_unavailable() {
+    fn empty_read_params_are_invalid() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut state = state_for(vec![1], calls);
         let mut request = read_request(4);
@@ -8118,9 +8518,23 @@ mod tests {
             matches!(err, V2BusError::Invalid(ref message) if message.contains("not JSON")),
             "{err:?}"
         );
+    }
+
+    /// `begin_read` still refuses a non-read. The guest path sends that
+    /// operation through JSON invoke instead.
+    #[test]
+    fn begin_read_still_refuses_a_non_read_operation() {
+        let state = ComponentState::new(None, "capsule".into(), None);
+        let mut request = read_request(4);
         request.operation = "write".into();
-        let err = state.windowed_read(&request, false).unwrap_err();
-        assert!(matches!(err, V2BusError::Unavailable(_)), "{err:?}");
+        let err = match state.begin_read(&request, false) {
+            Ok(_) => panic!("not a read"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, V2BusError::Unavailable(ref message) if message == "providers are not available in this slice"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -10129,12 +10543,20 @@ mod tests {
             "append_not_allowed",
             "operation_not_allowed",
             "invalid_content",
+            "asset_mismatch",
         ] {
             assert!(
                 matches!(invoke_with(code), elastos::bus::types::BusError::Invalid(_)),
                 "{code}"
             );
         }
+        assert!(
+            matches!(
+                invoke_with("custody_elsewhere"),
+                elastos::bus::types::BusError::Denied(_)
+            ),
+            "custody_elsewhere"
+        );
         // A failure that may come after storage stays Internal, and a token
         // refusal stays Denied.
         for code in [

@@ -3353,12 +3353,18 @@ async fn marketplace_buy_bridge_response(
     data_dir: &Path,
     body: &serde_json::Value,
 ) -> serde_json::Value {
-    let custody = crate::api::gateway::component_bridge_market_buy_custody(
+    let custody = match crate::api::gateway::component_bridge_market_buy_custody(
         data_dir,
         bridge_ctx.provider_registry.clone(),
         body,
     )
-    .await;
+    .await
+    {
+        Ok(custody) => custody,
+        Err(refusal) => {
+            return resource_error_response(refusal.code(), &refusal.to_string());
+        }
+    };
     match crate::api::gateway::runtime_market_buy_custody_verdict(custody) {
         Ok(()) => resource_error_response("unavailable", "Marketplace buy is not available yet."),
         Err(error) => {

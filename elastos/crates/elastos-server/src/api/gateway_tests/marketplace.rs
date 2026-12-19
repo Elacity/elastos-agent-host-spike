@@ -90,7 +90,7 @@ mod component_bridge {
     const FIXTURE_KID: &str = "0xabababababababababababababababab";
     const FIXTURE_LEDGER: &str = "0x00000000000000000000000000000000000000cc";
     const FIXTURE_OPERATIVE: &str = "0x00000000000000000000000000000000000000aa";
-    const FIXTURE_FOLDER: &str = "fixture-folder";
+    const FIXTURE_FOLDER: &str = "QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2";
 
     fn unresolved_key_envelope_bytes() -> Vec<u8> {
         let bundle = pool_bundle(xwing, 2_000_000_000);
@@ -206,37 +206,87 @@ mod component_bridge {
         }
 
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            if request.get("op").and_then(Value::as_str)
-                != Some("resolve_protected_content_kid_binding")
-            {
-                return Ok(json!({
+            let network = request
+                .get("network")
+                .and_then(Value::as_str)
+                .unwrap_or("base-mainnet");
+            match request.get("op").and_then(Value::as_str) {
+                Some("describe_protected_content_creator_mint_source") => Ok(mint_source_answer()),
+                Some("resolve_protected_content_item") => Ok(json!({
+                    "status": "ok",
+                    "data": {
+                        "schema": "elastos.chain.protected-content-item/v1",
+                        "network": network,
+                        "chain_id": 8453,
+                        "ledger": request.get("ledger").cloned().unwrap_or(json!(FIXTURE_LEDGER)),
+                        "token_id": request.get("token_id").cloned().unwrap_or(json!("0x1")),
+                        "operative": FIXTURE_OPERATIVE,
+                        "token_uri": format!("ipfs://{FIXTURE_FOLDER}/metadata.json"),
+                        "finalized_block_number": 1,
+                    }
+                })),
+                Some("resolve_protected_content_kid_binding") => Ok(json!({
+                    "status": "ok",
+                    "data": {
+                        "schema": "elastos.chain.protected-content-kid-binding/v1",
+                        "network": network,
+                        "chain_id": 8453,
+                        "content_access_id": FIXTURE_KID,
+                        "ledger": FIXTURE_LEDGER,
+                        "token_id": "0x1",
+                        "finalized_block_number": 1,
+                    },
+                })),
+                _ => Ok(json!({
                     "status": "error",
                     "code": "unsupported",
                     "message": "unsupported",
-                }));
+                })),
             }
-            Ok(json!({
-                "status": "ok",
-                "data": {
-                    "schema": "elastos.chain.protected-content-kid-binding/v1",
-                    "network": "base",
-                    "chain_id": 8453,
-                    "content_access_id": FIXTURE_KID,
-                    "ledger": FIXTURE_LEDGER,
-                    "token_id": "0x1",
-                    "finalized_block_number": 1,
-                },
-            }))
         }
     }
 
     fn buy_item() -> Value {
         json!({
             "chain_namespace": "eip155:8453",
-            "network": "base",
+            "network": "base-mainnet",
             "ledger": FIXTURE_LEDGER,
             "token_id": "0x1",
             "operative": FIXTURE_OPERATIVE,
+        })
+    }
+
+    fn mint_fixture_entry(value: &Value) -> Option<&Value> {
+        if value.get("pay_token").is_some() && value.get("abi").is_some() {
+            return Some(value);
+        }
+        match value {
+            Value::Object(map) => map.values().find_map(mint_fixture_entry),
+            Value::Array(items) => items.iter().find_map(mint_fixture_entry),
+            _ => None,
+        }
+    }
+
+    fn mint_source_answer() -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/chain-base-restart.json");
+        let fixture: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("mint fixture")).unwrap();
+        let mint = mint_fixture_entry(&fixture).expect("mint fixture abi");
+        json!({
+            "status": "ok",
+            "data": {
+                "schema": "elastos.chain.protected-content-creator-mint-source/v1",
+                "network": "base-mainnet",
+                "chain_namespace": "eip155:8453",
+                "pay_tokens": [{
+                    "symbol": "native",
+                    "address": mint["pay_token"],
+                    "decimals": 18,
+                }],
+                "abi": mint["abi"],
+                "function": "mint(string,uint16,bytes,bytes)"
+            }
         })
     }
 
@@ -245,6 +295,7 @@ mod component_bridge {
         let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
         let data_dir = dir.path().join("home");
         crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
         let mut ctx = bridge(&data_dir, "person:marketplace-buyer");
         ctx.provider_registry
             .register_sub_provider(
@@ -344,6 +395,195 @@ mod component_bridge {
             .retain(|bound| bound.resource != "elastos://catalog/*");
         let denied = invoke(&ctx, CATALOG_LIST, "list", json!({}), Action::Read).await;
         assert_eq!(denied["code"], "manifest_capability_denied");
+    }
+
+    #[tokio::test]
+    async fn component_bridge_buy_refuses_a_folder_the_chain_does_not_name() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
+        let ctx = bridge(&data_dir, "person:marketplace-buyer");
+        ctx.provider_registry
+            .register_sub_provider(
+                "content",
+                Arc::new(FolderContent {
+                    metadata: shared_metadata_bytes(),
+                }),
+            )
+            .await
+            .expect("content fixture");
+        ctx.provider_registry
+            .register_sub_provider("chain", Arc::new(KidBinding))
+            .await
+            .expect("chain fixture");
+
+        let substituted = invoke(
+            &ctx,
+            MARKET_BUY,
+            "buy",
+            json!({
+                "asset_uri": "elastos://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+                "item": buy_item(),
+            }),
+            Action::Write,
+        )
+        .await;
+        assert_eq!(substituted["code"], "asset_mismatch", "{substituted}");
+        assert_ne!(
+            substituted["code"], "custody_elsewhere",
+            "a substituted folder is not a custody verdict: {substituted}"
+        );
+
+        for asset_uri in [
+            "",
+            "elastos://",
+            "ELASTOS://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2",
+            "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2?x=1",
+            "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2#meta",
+            "elastos://../QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2",
+            "elastos://.",
+            "elastos://..",
+        ] {
+            let refused = invoke(
+                &ctx,
+                MARKET_BUY,
+                "buy",
+                json!({ "asset_uri": asset_uri, "item": buy_item() }),
+                Action::Write,
+            )
+            .await;
+            assert_eq!(refused["code"], "asset_mismatch", "{asset_uri}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn component_bridge_buy_refuses_when_protected_content_is_off() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        let ctx = bridge(&data_dir, "person:marketplace-buyer");
+        ctx.provider_registry
+            .register_sub_provider(
+                "content",
+                Arc::new(FolderContent {
+                    metadata: shared_metadata_bytes(),
+                }),
+            )
+            .await
+            .expect("content fixture");
+        ctx.provider_registry
+            .register_sub_provider("chain", Arc::new(KidBinding))
+            .await
+            .expect("chain fixture");
+        let refused = invoke(
+            &ctx,
+            MARKET_BUY,
+            "buy",
+            json!({
+                "asset_uri": format!("elastos://{FIXTURE_FOLDER}"),
+                "item": buy_item(),
+            }),
+            Action::Write,
+        )
+        .await;
+        let off = crate::api::gateway::ComponentBridgeBuyRefusal::ContentOff;
+        assert_eq!(refused["code"], off.code(), "{refused}");
+        assert_eq!(refused["message"], off.to_string(), "{refused}");
+        assert_ne!(
+            refused["code"], "custody_elsewhere",
+            "content off is not a custody verdict: {refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn component_bridge_catalog_refuses_missing_principal_uri_and_remote() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        crate::api::capsule_inventory::tests::write_model_catalog_fixture(
+            &data_dir,
+            &crate::api::capsule_inventory::tests::model_catalog_fixture(),
+        );
+        let ctx = bridge(&data_dir, "person:marketplace-buyer");
+        let catalog = invoke(&ctx, CATALOG_LIST, "list", json!({}), Action::Read).await;
+        let model = catalog["result"]["data"]["capsules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "model-fixture")
+            .unwrap_or_else(|| panic!("seeded model row missing: {catalog}"));
+        assert!(
+            model.get("model_runtime").is_some(),
+            "catalog list must project model runtime: {model}"
+        );
+
+        let mut missing = bridge(&data_dir, "person:marketplace-buyer");
+        missing.principal_id = None;
+        let refused = invoke(&missing, CATALOG_LIST, "list", json!({}), Action::Read).await;
+        assert_eq!(refused["code"], "principal_context_required", "{refused}");
+
+        let mut blank = bridge(&data_dir, "person:marketplace-buyer");
+        blank.principal_id = Some("   ".into());
+        let refused = invoke(&blank, CATALOG_LIST, "list", json!({}), Action::Read).await;
+        assert_eq!(refused["code"], "principal_context_required", "{refused}");
+
+        let mut no_dir = bridge(&data_dir, "person:marketplace-buyer");
+        no_dir.data_dir = None;
+        let refused = invoke(&no_dir, CATALOG_LIST, "list", json!({}), Action::Read).await;
+        assert_eq!(refused["code"], "principal_context_required", "{refused}");
+
+        let mismatched = invoke(&ctx, CATALOG_LIST, "interfaces", json!({}), Action::Read).await;
+        assert_eq!(
+            mismatched["code"], "invalid_resource_invoke",
+            "{mismatched}"
+        );
+
+        let token = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new(CATALOG_LIST),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        let bad = json!({"id": 1, "request": {
+            "type": "resource_invoke", "uri": CATALOG_LIST, "operation": "contract_audit",
+            "token": token.to_base64().unwrap(), "body": {},
+        }});
+        let refused = handle_component_resource_request(&bad.to_string(), ctx.clone())
+            .await
+            .unwrap()["response"]
+            .take();
+        assert_eq!(refused["code"], "invalid_resource_invoke", "{refused}");
+        let kept = json!({"id": 2, "request": {
+            "type": "resource_invoke", "uri": CATALOG_LIST, "operation": "list",
+            "token": token.to_base64().unwrap(), "body": {},
+        }});
+        let listed = handle_component_resource_request(&kept.to_string(), ctx.clone())
+            .await
+            .unwrap()["response"]
+            .take();
+        assert_eq!(listed["type"], "resource_result", "{listed}");
+
+        let remote = crate::resource_bridge::handle_remote_request_with_audit_dir(
+            &json!({"id": 3, "request": {
+                "type": "resource_invoke", "uri": CATALOG_LIST, "operation": "list",
+                "token": "tok", "body": {},
+            }})
+            .to_string(),
+            "http://127.0.0.1:9",
+            "client-token",
+            "marketplace",
+            &ctx.manifest_capabilities,
+            Some("person:marketplace-buyer"),
+            Some(data_dir.as_path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remote["response"]["code"], "principal_context_required",
+            "{remote}"
+        );
     }
 }
 
