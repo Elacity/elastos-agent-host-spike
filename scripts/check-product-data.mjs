@@ -102,6 +102,26 @@ export function validateCapsule(manifest, label = manifest?.name) {
     same(manifest.entrypoint, "shell", `${label}: native host entrypoint`);
     assert(manifest.microvm === undefined && manifest.bus_contract === undefined && manifest.wit_world_sha256 === undefined && !(manifest.projections?.length), `${label}: incompatible native host execution metadata`);
   }
+  if (manifest.execution === "component"
+      || manifest.runtime_abi === "elastos.component/v1"
+      || (manifest.bus_contract !== undefined && manifest.bus_contract !== "elastos.runtime-projection/v1")
+      || manifest.wit_world_sha256 !== undefined
+      || manifest.entrypoint.endsWith(".component.wasm")) {
+    same(manifest.type, "wasm", `${label}: component type`);
+    assert(["shell", "app", "viewer", "provider"].includes(manifest.role), `${label}: component role`);
+    same(manifest.execution, "component", `${label}: component execution`);
+    same(manifest.runtime_abi, "elastos.component/v1", `${label}: component ABI`);
+    assert(
+      ["elastos:bus@v1", "elastos:bus@2.0.0"].includes(manifest.bus_contract),
+      `${label}: component bus_contract`,
+    );
+    assert(
+      typeof manifest.wit_world_sha256 === "string" && /^[0-9a-f]{64}$/.test(manifest.wit_world_sha256),
+      `${label}: component wit_world_sha256`,
+    );
+    assert(manifest.microvm === undefined, `${label}: incompatible component execution metadata`);
+    assert(manifest.entrypoint.endsWith(".component.wasm"), `${label}: component entrypoint`);
+  }
   if (manifest.interfaces !== undefined) {
     const interfaces = requireList(manifest.interfaces, `${label}: interfaces`);
     assert(interfaces.length > 0, `${label}: interfaces are empty`);
@@ -387,14 +407,119 @@ export function validateConnectionDisclosures(repoRoot = root) {
 const BYTES_PER_MIB = 1024 * 1024;
 const BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB;
 
+function parseJsonStrict(source, label) {
+  let parsed;
+  try {
+    parsed = JSON.parse(source);
+  } catch (error) {
+    assert.fail(`${label}: cannot read JSON: ${error.message}`);
+  }
+  let index = 0;
+  const len = source.length;
+  const skipWs = () => {
+    while (index < len) {
+      const code = source.charCodeAt(index);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) index += 1;
+      else break;
+    }
+  };
+  const readString = () => {
+    const start = index;
+    index += 1;
+    while (index < len) {
+      const code = source.charCodeAt(index);
+      if (code === 0x5c) index += 2;
+      else if (code === 0x22) {
+        index += 1;
+        return JSON.parse(source.slice(start, index));
+      } else {
+        index += 1;
+      }
+    }
+    assert.fail(`${label}: unterminated JSON string`);
+  };
+  const skipPrimitive = () => {
+    while (index < len) {
+      const code = source.charCodeAt(index);
+      if (
+        code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+        || code === 0x2c || code === 0x5d || code === 0x7d
+      ) break;
+      index += 1;
+    }
+  };
+  const frames = [];
+  const startValue = () => {
+    skipWs();
+    const ch = source[index];
+    if (ch === "{") {
+      index += 1;
+      skipWs();
+      if (source[index] === "}") {
+        index += 1;
+        return;
+      }
+      frames.push({ kind: "object", seen: new Set(), expectKey: true });
+    } else if (ch === "[") {
+      index += 1;
+      skipWs();
+      if (source[index] === "]") {
+        index += 1;
+        return;
+      }
+      frames.push({ kind: "array", first: true });
+    } else if (ch === '"') {
+      readString();
+    } else {
+      skipPrimitive();
+    }
+  };
+  startValue();
+  while (frames.length > 0) {
+    const top = frames[frames.length - 1];
+    skipWs();
+    if (top.kind === "object") {
+      if (top.expectKey) {
+        const key = readString();
+        assert(!top.seen.has(key), `${label}: duplicate JSON key ${JSON.stringify(key)}`);
+        top.seen.add(key);
+        skipWs();
+        assert.equal(source[index], ":", `${label}: expected ':' in JSON object`);
+        index += 1;
+        top.expectKey = false;
+        startValue();
+      } else if (source[index] === ",") {
+        index += 1;
+        top.expectKey = true;
+      } else {
+        assert.equal(source[index], "}", `${label}: expected '}' in JSON object`);
+        index += 1;
+        frames.pop();
+      }
+    } else if (top.first) {
+      top.first = false;
+      startValue();
+    } else if (source[index] === ",") {
+      index += 1;
+      startValue();
+    } else {
+      assert.equal(source[index], "]", `${label}: expected ']' in JSON array`);
+      index += 1;
+      frames.pop();
+    }
+  }
+  return parsed;
+}
+
 function loadStandardAppBundleBudget(repoRoot) {
   const path = "elastos/perf-budgets.json";
-  let budgets;
+  let source;
   try {
-    budgets = JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+    source = readFileSync(resolve(repoRoot, path), "utf8");
   } catch (error) {
     assert.fail(`${path}: cannot read perf-budgets.json: ${error.message}`);
   }
+  const budgets = parseJsonStrict(source, path);
   assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
   const mib = budgets.standard_app_bundle_mib;
   assert(
@@ -501,7 +626,7 @@ function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
 export function checkProductData(repoRoot = root, { requireBuiltComponents = false } = {}) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
-  const json = (path) => JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  const json = (path) => parseJsonStrict(readFileSync(resolve(repoRoot, path), "utf8"), path);
   const budget = loadStandardAppBundleBudget(repoRoot);
   const manifests = {};
   const manifestPaths = [];

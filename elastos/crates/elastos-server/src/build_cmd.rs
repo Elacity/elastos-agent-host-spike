@@ -34,21 +34,134 @@ fn parse_standard_app_bundle_limit(json: &str) -> anyhow::Result<(u64, u64)> {
     Ok((bytes, mib))
 }
 
+const BAD_BUDGET_MSG: &str = "perf-budgets.json must declare standard_app_bundle_mib as a u64";
+
+struct StrictJsonValue;
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a valid JSON value without duplicate keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictJsonValue>()?.is_some() {}
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if seen.contains(&key) {
+                        let msg = format!("perf-budgets.json has duplicate JSON key \"{key}\"");
+                        return Err(serde::de::Error::custom(msg));
+                    }
+                    seen.insert(key);
+                    map.next_value::<StrictJsonValue>()?;
+                }
+                Ok(StrictJsonValue)
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+struct PerfBudgets(u64);
+
+impl<'de> serde::Deserialize<'de> for PerfBudgets {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PerfBudgetsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PerfBudgetsVisitor {
+            type Value = PerfBudgets;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("perf-budgets.json must be a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut standard_app_bundle_mib = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if seen.contains(&key) {
+                        let msg = format!("perf-budgets.json has duplicate JSON key \"{key}\"");
+                        return Err(serde::de::Error::custom(msg));
+                    }
+                    let is_bundle_mib = key == "standard_app_bundle_mib";
+                    seen.insert(key);
+                    if is_bundle_mib {
+                        let value: serde_json::Value = map.next_value()?;
+                        let Some(mib) = value.as_u64() else {
+                            return Err(serde::de::Error::custom(BAD_BUDGET_MSG));
+                        };
+                        standard_app_bundle_mib = Some(mib);
+                    } else {
+                        map.next_value::<StrictJsonValue>()?;
+                    }
+                }
+                let Some(standard_app_bundle_mib) = standard_app_bundle_mib else {
+                    return Err(serde::de::Error::custom(BAD_BUDGET_MSG));
+                };
+                Ok(PerfBudgets(standard_app_bundle_mib))
+            }
+        }
+
+        deserializer.deserialize_map(PerfBudgetsVisitor)
+    }
+}
+
 fn parse_standard_app_bundle_mib(json: &str) -> anyhow::Result<u64> {
-    let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|err| anyhow::anyhow!("perf-budgets.json is not valid JSON: {err}"))?;
-    anyhow::ensure!(value.is_object(), "perf-budgets.json must be a JSON object");
-    let mib = value
-        .get("standard_app_bundle_mib")
-        .and_then(|entry| entry.as_u64())
-        .ok_or_else(|| {
-            anyhow::anyhow!("perf-budgets.json must declare standard_app_bundle_mib as a u64")
-        })?;
+    let budgets: PerfBudgets = serde_json::from_str(json).map_err(|err| {
+        if err.is_syntax() || err.is_eof() || err.is_io() {
+            anyhow::anyhow!("perf-budgets.json is not valid JSON: {err}")
+        } else {
+            anyhow::anyhow!("{err}")
+        }
+    })?;
     anyhow::ensure!(
-        mib > 0,
+        budgets.0 > 0,
         "perf-budgets.json standard_app_bundle_mib must be positive"
     );
-    Ok(mib)
+    Ok(budgets.0)
 }
 
 fn is_standard_app_bundle_role(role: &CapsuleRole) -> bool {
@@ -1833,6 +1946,24 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             super::parse_standard_app_bundle_limit(super::PERF_BUDGETS_JSON).unwrap(),
             (2 * 1024 * 1024, 2)
         );
+    }
+
+    #[test]
+    fn parse_standard_app_bundle_mib_refuses_duplicate_keys() {
+        for payload in [
+            r#"{"standard_app_bundle_mib":2,"standard_app_bundle_mib":64}"#,
+            r#"{"standard_app_bundle_mib":2,"standard_app_bundle_\u006dib":64}"#,
+            r#"{"home_idle_ram_mib":250,"home_idle_ram_mib":500,"standard_app_bundle_mib":2}"#,
+            r#"{"nested":{"a":1,"a":2},"standard_app_bundle_mib":2}"#,
+        ] {
+            let err = super::parse_standard_app_bundle_mib(payload)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("duplicate JSON key"),
+                "duplicate budget key ({payload}) must fail closed: {err}"
+            );
+        }
     }
 
     #[test]

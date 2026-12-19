@@ -25,13 +25,31 @@ import sys
 
 manifest_path = pathlib.Path(sys.argv[1])
 root = pathlib.Path(sys.argv[2])
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def reject_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise SystemExit(f"manifest has duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicates)
+if not isinstance(manifest, dict):
+    raise SystemExit("manifest must be a JSON object")
 
 wits = {
     "elastos:bus@v1": root / "elastos/wit/elastos-bus-v1.wit",
     "elastos:bus@2.0.0": root / "elastos/wit-bus-v2/elastos-bus-v2.wit",
 }
 
+role = manifest.get("role")
+if role not in ("shell", "app", "viewer", "provider"):
+    raise SystemExit(f"manifest role {role!r} must be one of: app, provider, shell, viewer")
+if manifest.get("type") != "wasm":
+    raise SystemExit("manifest type must be wasm")
 if manifest.get("runtime_abi") != "elastos.component/v1":
     raise SystemExit("manifest runtime_abi must be elastos.component/v1")
 contract = manifest.get("bus_contract")
@@ -43,14 +61,29 @@ if manifest.get("execution") != "component":
 entrypoint = manifest.get("entrypoint")
 if not isinstance(entrypoint, str) or not entrypoint.endswith(".component.wasm"):
     raise SystemExit("component manifest must name a .component.wasm entrypoint")
-entry_parts = entrypoint.split("/")
 if (
     entrypoint.startswith("/")
     or "\\" in entrypoint
     or "\0" in entrypoint
-    or any(part in ("", ".", "..") for part in entry_parts)
+    or "\t" in entrypoint
+    or "\n" in entrypoint
+    or "\r" in entrypoint
+    or (len(entrypoint) >= 2 and entrypoint[1] == ":" and entrypoint[0].isalpha())
 ):
     raise SystemExit("component entrypoint must stay within the capsule directory")
+raw_parts = entrypoint.split("/")
+is_bus_v2_standard_app = contract == "elastos:bus@2.0.0" and role in ("app", "viewer")
+if is_bus_v2_standard_app:
+    if any(part in ("", ".", "..") for part in raw_parts):
+        raise SystemExit("component entrypoint must stay within the capsule directory")
+    entry_parts = raw_parts
+else:
+    if ".." in raw_parts:
+        raise SystemExit("component entrypoint must stay within the capsule directory")
+    entry_parts = [part for part in raw_parts if part not in ("", ".")]
+    if not entry_parts:
+        raise SystemExit("component entrypoint must stay within the capsule directory")
+normalized_entrypoint = "/".join(entry_parts)
 
 wit_path = wits[contract]
 wit_hash = hashlib.sha256(wit_path.read_bytes()).hexdigest()
@@ -58,7 +91,7 @@ declared = manifest.get("wit_world_sha256")
 if declared != wit_hash:
     raise SystemExit(f"manifest wit_world_sha256 {declared!r} does not match {wit_hash} for {contract}")
 
-print(f"{entrypoint}\t{contract}")
+print(f"{normalized_entrypoint}\t{contract}")
 
 PY
 )"

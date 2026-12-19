@@ -13,16 +13,54 @@ import sys
 BYTES_PER_MIB = 1024 * 1024
 BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB
 MAX_U64 = (1 << 64) - 1
+VALID_ROLES = ("shell", "app", "viewer", "provider", "content")
+VALID_COMPONENT_ROLES = ("shell", "app", "viewer", "provider")
+VALID_BUS_CONTRACTS = ("elastos:bus@v1", "elastos:bus@2.0.0")
+PROJECTION_CONTRACT = "elastos.runtime-projection/v1"
+VALID_EXECUTIONS = (
+    "web-projection",
+    "component",
+    "native-provider",
+    "native-host",
+    "microvm",
+    "data",
+)
+VALID_RUNTIME_ABIS = (
+    PROJECTION_CONTRACT,
+    "elastos.component/v1",
+    "elastos.provider-stdio/v1",
+    "elastos.carrier-library/v1",
+    "native-host",
+    "microvm-linux",
+    "data",
+)
+
+
+def parse_json_object_strict(text: str, label: str) -> dict:
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise SystemExit(f"{label}: duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=reject_duplicates)
+    except json.JSONDecodeError as err:
+        raise SystemExit(f"{label}: cannot parse JSON: {err}") from err
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"{label}: must be a JSON object")
+    return parsed
 
 
 def load_budget(root: pathlib.Path) -> tuple[int, int]:
     path = root / "elastos" / "perf-budgets.json"
     try:
-        budgets = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
         raise SystemExit(f"{path}: cannot read perf-budgets.json: {err}") from err
-    if not isinstance(budgets, dict):
-        raise SystemExit(f"{path}: perf-budgets.json must be a JSON object")
+    budgets = parse_json_object_strict(text, str(path))
     mib = budgets.get("standard_app_bundle_mib")
     if type(mib) is not int or mib <= 0:
         raise SystemExit(f"{path}: standard_app_bundle_mib must be a positive integer")
@@ -35,6 +73,76 @@ def load_budget(root: pathlib.Path) -> tuple[int, int]:
             f"({BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)"
         )
     return mib, bytes_limit
+
+
+def validate_manifest_metadata(manifest: dict, label: str) -> None:
+    role = manifest.get("role")
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise SystemExit(f"{label}: unknown or missing capsule role {role!r}")
+
+    execution = manifest.get("execution")
+    if execution is not None and (
+        not isinstance(execution, str) or execution not in VALID_EXECUTIONS
+    ):
+        raise SystemExit(f"{label}: unknown capsule execution {execution!r}")
+
+    runtime_abi = manifest.get("runtime_abi")
+    if runtime_abi is not None and (
+        not isinstance(runtime_abi, str) or runtime_abi not in VALID_RUNTIME_ABIS
+    ):
+        raise SystemExit(f"{label}: unknown capsule runtime_abi {runtime_abi!r}")
+
+    bus_contract = manifest.get("bus_contract")
+    if bus_contract is not None and (
+        not isinstance(bus_contract, str)
+        or bus_contract not in (*VALID_BUS_CONTRACTS, PROJECTION_CONTRACT)
+    ):
+        raise SystemExit(f"{label}: unknown capsule bus_contract {bus_contract!r}")
+
+    wit_world_sha256 = manifest.get("wit_world_sha256")
+    entrypoint = manifest.get("entrypoint")
+    is_projection = (
+        manifest.get("type") == "web-projection"
+        or execution == "web-projection"
+        or runtime_abi == PROJECTION_CONTRACT
+        or bus_contract == PROJECTION_CONTRACT
+    )
+    is_component_like = (
+        execution == "component"
+        or runtime_abi == "elastos.component/v1"
+        or (bus_contract is not None and not is_projection)
+        or wit_world_sha256 is not None
+        or (isinstance(entrypoint, str) and entrypoint.endswith(".component.wasm"))
+    )
+    if is_component_like:
+        if manifest.get("type") != "wasm":
+            raise SystemExit(f"{label}: component capsule must declare type='wasm'")
+        if role not in VALID_COMPONENT_ROLES:
+            raise SystemExit(f"{label}: component capsule role {role!r} is not allowed")
+        if execution != "component":
+            raise SystemExit(f"{label}: component capsule must declare execution='component'")
+        if runtime_abi != "elastos.component/v1":
+            raise SystemExit(
+                f"{label}: component capsule must declare runtime_abi='elastos.component/v1'"
+            )
+        if bus_contract not in VALID_BUS_CONTRACTS:
+            raise SystemExit(
+                f"{label}: component capsule must declare bus_contract in {VALID_BUS_CONTRACTS!r}"
+            )
+        if (
+            not isinstance(wit_world_sha256, str)
+            or len(wit_world_sha256) != 64
+            or not all(ch in "0123456789abcdef" for ch in wit_world_sha256)
+        ):
+            raise SystemExit(
+                f"{label}: component capsule must declare a 64-character lowercase hex wit_world_sha256"
+            )
+        if manifest.get("microvm") is not None:
+            raise SystemExit(f"{label}: component capsule cannot declare microvm metadata")
+        if not isinstance(entrypoint, str) or not entrypoint.endswith(".component.wasm"):
+            raise SystemExit(
+                f"{label}: component capsule must declare a .component.wasm entrypoint"
+            )
 
 
 def is_standard_app_bundle(manifest: dict) -> bool:
@@ -177,11 +285,11 @@ def check_capsule(
     label = str(capsule_dir.resolve())
     regular_file_size_parts(capsule_dir, ["capsule.json"], label)
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
         raise SystemExit(f"{manifest_path}: cannot read capsule.json: {err}") from err
-    if not isinstance(manifest, dict):
-        raise SystemExit(f"{manifest_path}: capsule.json must be a JSON object")
+    manifest = parse_json_object_strict(manifest_text, str(manifest_path))
+    validate_manifest_metadata(manifest, str(manifest_path))
     if not is_standard_app_bundle(manifest):
         return
     mib, limit = load_budget(root)

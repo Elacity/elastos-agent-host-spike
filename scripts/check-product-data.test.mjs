@@ -768,6 +768,116 @@ test("product data inspects standard app bundle icons and enforces budget before
   }
 });
 
+test("product data refuses incomplete component metadata and preserves valid non-standard exemptions", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = (...args) => spawnSync(process.execPath, [lint, ...args], { encoding: "utf8" });
+    const docsDir = resolve(fixture, "capsules/documents");
+    const docsManifestPath = resolve(docsDir, "capsule.json");
+    const originalDocsManifest = JSON.parse(readFileSync(docsManifestPath, "utf8"));
+    const docsWasm = resolve(docsDir, originalDocsManifest.entrypoint);
+    writeFileSync(docsWasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+
+    const incompleteCases = [
+      ["missing bus_contract", (m) => { delete m.bus_contract; }, /component bus_contract/],
+      ["missing execution", (m) => { delete m.execution; }, /component execution/],
+      ["missing runtime_abi", (m) => { delete m.runtime_abi; }, /component ABI/],
+      ["missing wit_world_sha256", (m) => { delete m.wit_world_sha256; }, /component wit_world_sha256/],
+      ["unknown bus_contract", (m) => { m.bus_contract = "elastos:bus@2.0"; }, /component bus_contract/],
+      ["wrong component type", (m) => { m.type = "microvm"; }, /component type/],
+      ["content role on component", (m) => { m.role = "content"; }, /component role/],
+      ["all component fields stripped", (m) => {
+        delete m.bus_contract;
+        delete m.execution;
+        delete m.runtime_abi;
+        delete m.wit_world_sha256;
+      }, /component execution/],
+    ];
+
+    for (const [label, mutate, expected] of incompleteCases) {
+      const mutated = clone(originalDocsManifest);
+      mutate(mutated);
+      writeFileSync(docsManifestPath, JSON.stringify(mutated, null, 2));
+      for (const extraArgs of [[], ["--require-built-components"]]) {
+        const result = run(...extraArgs, fixture);
+        assert.notEqual(result.status, 0, `${label} (${extraArgs.join(" ")}) must fail`);
+        assert.match(result.stderr, expected, `${label}: ${result.stderr}`);
+      }
+    }
+
+    // Restore valid small documents bundle, then verify valid exemptions remain allowed over 2 MiB.
+    writeFileSync(docsManifestPath, JSON.stringify(originalDocsManifest, null, 2));
+    writeFileSync(docsWasm, Buffer.alloc(16));
+
+    const shellDir = resolve(fixture, "capsules/demo-shell");
+    mkdirSync(shellDir, { recursive: true });
+    const shellManifest = clone(originalDocsManifest);
+    shellManifest.name = "demo-shell";
+    shellManifest.role = "shell";
+    shellManifest.entrypoint = "demo-shell.component.wasm";
+    delete shellManifest.icon;
+    delete shellManifest.window_policy;
+    writeFileSync(resolve(shellDir, "capsule.json"), JSON.stringify(shellManifest, null, 2));
+    writeFileSync(resolve(shellDir, shellManifest.entrypoint), Buffer.alloc(2 * 1024 * 1024 + 1));
+
+    const busV1Dir = resolve(fixture, "capsules/demo-bus-v1");
+    mkdirSync(busV1Dir, { recursive: true });
+    const busV1Manifest = clone(originalDocsManifest);
+    busV1Manifest.name = "demo-bus-v1";
+    busV1Manifest.role = "app";
+    busV1Manifest.bus_contract = "elastos:bus@v1";
+    busV1Manifest.entrypoint = "demo-bus-v1.component.wasm";
+    delete busV1Manifest.icon;
+    writeFileSync(resolve(busV1Dir, "capsule.json"), JSON.stringify(busV1Manifest, null, 2));
+    writeFileSync(resolve(busV1Dir, busV1Manifest.entrypoint), Buffer.alloc(2 * 1024 * 1024 + 1));
+
+    for (const extraArgs of [[], ["--require-built-components"]]) {
+      const result = run(...extraArgs, fixture);
+      assert.equal(result.status, 0, `${extraArgs.join(" ")}: ${result.stderr}`);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses duplicate JSON keys in perf-budgets.json and capsule.json", () => {
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(process.execPath, [lint, fixture], { encoding: "utf8" });
+    const budgetPath = resolve(fixture, "elastos/perf-budgets.json");
+    const originalBudget = readFileSync(budgetPath, "utf8");
+
+    for (const [payload, expected] of [
+      ['{"standard_app_bundle_mib":2,"standard_app_bundle_mib":64}', /duplicate JSON key "standard_app_bundle_mib"/],
+      ['{"standard_app_bundle_mib":2,"standard_app_bundle_\\u006dib":64}', /duplicate JSON key "standard_app_bundle_mib"/],
+      ['{"home_idle_ram_mib":250,"home_idle_ram_mib":500,"standard_app_bundle_mib":2}', /duplicate JSON key "home_idle_ram_mib"/],
+      ['{"nested":{"a":1,"a":2},"standard_app_bundle_mib":2}', /duplicate JSON key "a"/],
+    ]) {
+      writeFileSync(budgetPath, payload);
+      const result = run();
+      assert.notEqual(result.status, 0, `expected failure for ${payload}`);
+      assert.match(result.stderr, expected);
+    }
+
+    writeFileSync(budgetPath, originalBudget);
+    const docsManifestPath = resolve(fixture, "capsules/documents/capsule.json");
+    const originalManifest = readFileSync(docsManifestPath, "utf8");
+    const duplicatedManifest = originalManifest.replace(
+      '"bus_contract": "elastos:bus@2.0.0",',
+      '"bus_contract": "elastos:bus@2.0.0",\n  "bus_contract": "elastos:bus@v1",',
+    );
+    assert.notEqual(duplicatedManifest, originalManifest);
+    writeFileSync(docsManifestPath, duplicatedManifest);
+    const result = run();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /duplicate JSON key "bus_contract"/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("CLI exits unsuccessfully on a broken manifest and missing declared icon fixture", () => {
   const fixture = dataFixture();
   try {
