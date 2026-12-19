@@ -51,22 +51,22 @@ HOSTED_REDTEAM_STEP = (
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
-SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
+SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
-JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that carry only the journey release profile (the per-arch musl release checks).
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
-    "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux",
+    "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64",
 }
 # Jobs that build and drive the whole installed app. A pull request that changes only
 # notes and lab files skips them: installed-app-paths decides, and answers run otherwise.
-INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                       "musl-check-linux", "musl-check-linux-arm64"}
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
@@ -79,7 +79,7 @@ REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", 
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux", "musl-check-linux", "musl-check-linux-arm64")
+                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -276,7 +276,7 @@ NON_WRITER_CASES = [
 ]
 # Linux journey jobs build the PR profile on the nightly too, so its caches match PR runs;
 # macOS, which no PR runs, keeps the shipped profile on every push and nightly.
-NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                            "musl-check-linux", "musl-check-linux-arm64"}
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
 # The shared-key input both x64 journey Swatinem caches set, replacing the action's
@@ -768,8 +768,72 @@ def validate_rust_cache_keys(source):
                 raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
 
 
+def run_script(step):
+    """The shell text of a step's run key, inline or as a block scalar."""
+    match = re.search(r"(?m)^        run:([^\n]*)$", step)
+    if not match or not match.group(1).strip():
+        raise AssertionError("verify step has no run script")
+    value = match.group(1).strip()
+    if value != "|":
+        return value
+    lines = []
+    for line in step[match.end() + 1:].splitlines():
+        if re.match(r"^        \S", line):
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+def shell_commands(script):
+    """Logical commands, with backslash continuations joined and comments omitted."""
+    commands = []
+    pending = ""
+    for raw in script.splitlines():
+        stripped = raw.strip()
+        if pending and (not stripped or stripped.startswith("#")):
+            raise AssertionError("a continued command is split by a comment")
+        if not pending and (not stripped or stripped.startswith("#")):
+            continue
+        continued = stripped.endswith("\\")
+        piece = stripped[:-1].rstrip() if continued else stripped
+        pending = f"{pending} {piece}".strip() if pending else piece
+        if continued:
+            continue
+        commands.append(pending)
+        pending = ""
+    if pending:
+        commands.append(pending)
+    return commands
+
+
+def assert_verifier_is_first_command(step, verifier):
+    """The pinned-hash command is the first command in the verify step.
+
+    The published-release fetch already starts with exactly ``set -euo pipefail``.
+    That line sets shell options and reads no restored input. No other command
+    may precede the verifier. The verifier command may begin with ``bash`` and
+    directory fragments of its own path.
+    """
+    commands = shell_commands(run_script(step))
+    if commands and commands[0] == "set -euo pipefail":
+        commands.pop(0)
+    if not commands:
+        raise AssertionError("verify step runs no command")
+    first = commands[0]
+    at = first.find(verifier)
+    if at < 0:
+        raise AssertionError(f"command before verifier: {first}")
+    prefix = first[:at]
+    if not re.fullmatch(r"(?:bash\s+)?(?:[\w.+-]+/)*", prefix):
+        raise AssertionError(f"command before verifier: {prefix!r}")
+
+
 def validate_restores_are_verified(source):
-    """Every restored non-Rust input passes its pinned-hash check before any use."""
+    """Every restored non-Rust input passes its pinned-hash check before any use.
+
+    That check is the first command in its own step. Nothing in the step reads
+    the restored input before the verifier runs.
+    """
     workflow_jobs = jobs(source)
     for job in workflow_jobs:
         job_steps = steps(job, workflow_jobs)
@@ -784,6 +848,7 @@ def validate_restores_are_verified(source):
                 if RESTORE_VERIFIERS[name] in later:
                     if re.search(r"(?m)^        if:", later):
                         raise AssertionError(f"{job} may skip verifying {name}")
+                    assert_verifier_is_first_command(later, RESTORE_VERIFIERS[name])
                     break
                 # Only a cache-miss build or a save may run before the check.
                 miss = step_id and field(later, "if").startswith(f"steps.{step_id}.outputs.cache-hit != 'true'") \
@@ -936,7 +1001,7 @@ def validate_journey_builds(source, release_source):
         if environment and re.search(r"CARGO_(?:TARGET_DIR|BUILD_BUILD_DIR):|runner\.temp", environment[1]):
             raise AssertionError(f"runner build paths belong in the first step: {job}")
         step_source = "\n".join(job_steps)
-        directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
+        directory_job = "source-home-linux" if job in JOURNEY_CACHE_JOBS else job
         paths, = [step for step in job_steps if step.startswith("name: set job build directories\n")]
         if paths != job_steps[0] or re.search(r"(?m)^        if:", paths):
             raise AssertionError(f"build paths must be set by the first unconditional step: {job}")
@@ -1022,7 +1087,7 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
 
     def test_installed_home_hosted_dependencies(self):
-        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
+        for job in sorted(JOURNEY_CACHE_JOBS):
             with self.subTest(job=job):
                 job_steps = steps(job)
                 guard = "runner.environment == 'github-hosted'"
@@ -1032,7 +1097,9 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertEqual(field(install, 'if'), guard)
                 self.assertEqual(field(parity, 'if'), guard)
                 self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
-                if job == 'update-hop-linux':
+                if job == 'update-hop-linux-arm64':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04 }}', install)
+                elif job == 'update-hop-linux':
                     self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
                 else:
                     self.assertEqual(field(install, 'timeout-minutes'), '13')
@@ -1398,6 +1465,45 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(order[order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
                           "start musl helpers under the fence", report, remove])
+        # The arm64 runner is the same 16 GB size. Runs 50360387360 and
+        # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
+        self.assertEqual(named("musl-check-linux-arm64", cap), named("musl-check-linux", cap))
+        self.assertEqual(named("musl-check-linux-arm64", report), named("musl-check-linux", report))
+        # The jobs-level comment before `required` stays on this job's last step.
+        arm_remove = named("musl-check-linux-arm64", remove).split("\n  #", 1)[0]
+        if not arm_remove.endswith("\n"):
+            arm_remove += "\n"
+        self.assertEqual(arm_remove, named("musl-check-linux", remove))
+        self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
+                         "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
+                         + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
+        # 40 is the backstop under the old 45-minute hang ceiling. The script's
+        # own 39-minute deadline kills the stalled cargo's process group first.
+        fence_step = named("musl-check-linux-arm64", "start musl helpers under the fence")
+        self.assertIn("        timeout-minutes: 40\n", fence_step)
+        self.assertNotIn("timeout-minutes: 45\n", fence_step)
+        self.assertIn("          bash scripts/musl-helper-fence.sh "
+                      "aarch64-unknown-linux-musl\n", fence_step)
+        self.assertNotIn("MUSL_FENCE_LIMIT", fence_step)
+        arm_order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux-arm64")
+                     if step.startswith("name: ")]
+        self.assertEqual(arm_order[arm_order.index("install the musl toolchain"):],
+                         ["install the musl toolchain", cap, "check native musl release crates",
+                          "start musl helpers under the fence", report, remove])
+        script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
+        self.assertIn("cargo test --locked -p elastos-server --lib -- --exact --nocapture "
+                      "confine_helper_tests::musl_release_helpers_start_under_the_fence", script)
+        self.assertIn('run_with_budget 35m "release build of $name for $target"', script)
+        self.assertIn('run_with_budget 39m "host test compile and run for $target"', script)
+        self.assertNotIn('run_bounded "${MUSL_FENCE_LIMIT:-39m}" "musl helper fence for $target"', script)
+        self.assertNotIn("MUSL_FENCE_BOUNDED", script)
+        self.assertIn("timeout --verbose --kill-after=5s $limit", script)
+        self.assertIn("--self-test", script)
+        # Finding 2: the self-test must run, not only appear as a substring.
+        self_test = subprocess.run(
+            ["bash", str(WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh"), "--self-test"],
+            check=False, capture_output=True, text=True)
+        self.assertEqual(self_test.returncode, 0, self_test.stderr)
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -1850,28 +1956,44 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_release_engine_restore_matches_ci_recipe_and_always_verifies(self):
         release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
-        engine = steps("engine-llama-arm64", release_jobs)
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assert_release_engine_parity(arch, release_jobs)
+
+    def assert_release_engine_parity(self, arch, release_jobs):
+        job = "engine-llama-" + arch
+        engine = steps(job, release_jobs)
         recipe, = [step for step in engine if "id: engine-recipe\n" in step]
-        ci_recipe, = [step for step in steps("engine-llama-arm64") if "id: engine-recipe\n" in step]
-        self.assertEqual(recipe.split("        run: |\n", 1)[1],
-                         ci_recipe.split("        run: |\n", 1)[1])
-        for key in ("BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS"):
-            self.assertEqual(field(release_jobs["engine-llama-arm64"], key),
-                             field(JOBS["engine-llama-arm64"], key))
+        ci_recipe, = [step for step in steps(job) if "id: engine-recipe\n" in step]
+        self.assertEqual(run_script(recipe), run_script(ci_recipe))
+        for key in ("image", "BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS"):
+            self.assertEqual(field(release_jobs[job], key), field(JOBS[job], key))
+        if arch == "amd64":
+            install, = [step for step in engine if step.startswith("name: install engine build tools\n")]
+            self.assertEqual(run_script(install), RESTORE_VERIFIERS["restore engine build-tool archives"])
+            bootstrap, checkout = [i for i, step in enumerate(engine) if "actions/checkout@" in step]
+            for index in (bootstrap, checkout):
+                self.assertEqual(field(engine[index], "ref"), "${{ inputs.source_commit }}")
+                self.assertEqual(field(engine[index], "path"), field(release_jobs[job], "working-directory"))
+            self.assertLess(bootstrap, engine.index(install))
+            self.assertLess(engine.index(install), checkout)
+            self.assertLess(checkout, engine.index(recipe))
         restore, = [step for step in engine if "actions/cache/restore@" in step]
-        ci_restore, = [step for step in steps("engine-llama-arm64")
-                       if step.startswith("name: restore pinned ARM64 engine\n")]
+        ci_restore, = [step for step in steps(job)
+                       if step.startswith(f"name: restore pinned {arch.upper()} engine\n")]
         self.assertIn("actions/cache/restore@", ci_restore)
         for key in ("uses", "key", "path"):
             self.assertEqual(field(restore, key), field(ci_restore, key))
+        self.assertEqual(field(restore, "key"), "${{ steps.engine-recipe.outputs.cache-key }}")
         self.assertNotIn("restore-keys:", restore)
         build, = [step for step in engine if "id: engine-build\n" in step]
         for hit in ("true", "false"):
             self.assertEqual(evaluate(field(build, "if"), {"steps.engine-cache.outputs.cache-hit": hit}), hit != "true")
-        verify, = [step for step in engine if step.startswith("name: verify accepted ARM64 engine archive\n")]
+        verify, = [step for step in engine if step.startswith(f"name: verify accepted {arch.upper()} engine archive\n")]
         self.assertNotIn("if:", verify)
-        self.assertIn('--verify-archive "$RUNNER_TEMP/llama-arm64-bundle"', verify)
+        self.assertIn(f'--verify-archive "$RUNNER_TEMP/llama-{arch}-bundle"', verify)
         upload, = [step for step in engine if "actions/upload-artifact@" in step]
+        self.assertLess(engine.index(recipe), engine.index(restore))
         self.assertLess(engine.index(restore), engine.index(build))
         self.assertLess(engine.index(build), engine.index(verify))
         self.assertLess(engine.index(verify), engine.index(upload))
@@ -2069,7 +2191,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     subprocess.run(["bash", "-e", "-c", exports], env=env, check=True)
                     env.update(dict(line.split("=", 1) for line in (root / "env").read_text().splitlines()))
                     target, build = Path(env["CARGO_TARGET_DIR"]), Path(env["CARGO_BUILD_BUILD_DIR"])
-                    directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
+                    directory_job = "source-home-linux" if job in JOURNEY_CACHE_JOBS else job
                     self.assertEqual(target, root / (directory_job + "-target"))
                     self.assertEqual(build, root / (directory_job + "-build"))
                     self.assertFalse(target.exists())
@@ -2244,7 +2366,8 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(len(caches), 37)
+        self.assertEqual(sum(job != "update-hop-linux-arm64" for job, _ in caches), 37)
+        self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
             with self.subTest(event=event, ref=ref, override=override):
                 context = event_context(event, ref, ref_type, override)
@@ -2465,6 +2588,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-linux": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
             "source-home-linux-arm64": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
             "update-hop-linux": "${{ " + NIGHTLY_WRITER + " }}",
+            "update-hop-linux-arm64": "${{ " + NIGHTLY_WRITER + " }}",
         }
         for job in JOBS:
             for step in steps(job):
@@ -2677,6 +2801,21 @@ class ReleasePolicyTests(unittest.TestCase):
                 "      - name: verify accepted ARM64 engine archive\n",
                 "      - name: use engine\n        run: tar -tf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz\n"
                 "      - name: verify accepted ARM64 engine archive\n", 1),
+            "engine archive read before its check": SOURCE.replace(
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: |\n"
+                "          tar -xOf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz >/dev/null\n"
+                "          bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                1),
+            "engine archive read on the verifier line": SOURCE.replace(
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                "      - name: verify accepted ARM64 engine archive\n"
+                "        run: tar -xOf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz >/dev/null && "
+                "bash scripts/build/build-llama-server-bundle.sh --verify-archive \"$RUNNER_TEMP/llama-arm64-bundle\"\n",
+                1),
             "unknown restore": SOURCE.replace(
                 "      - name: restore the pinned published release\n",
                 "      - name: restore browser bundle\n        if: env.CI_USE_CACHE == 'true'\n"
@@ -2912,6 +3051,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
             # Anders decides whether this becomes a required check (#320).
             "update-hop-linux": ("update-hop-linux", "ubuntu-24.04"),
+            "update-hop-linux-arm64": ("update-hop-linux-arm64", "ubuntu-22.04-arm"),
             "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
             # Anders decides whether this becomes a required check (#311 D2).
@@ -2982,12 +3122,13 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
             "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "cancel-on-failure": None,
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, musl-check-linux, musl-check-linux-arm64]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
@@ -3368,6 +3509,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
+                         "run_with_budget 39m \"host test compile and run for $target\" "
                          "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
                          "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
 
@@ -3463,11 +3605,43 @@ class ReleasePolicyTests(unittest.TestCase):
                       "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
         self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
-        # The filter names the verdict step, which only runs --check; measuring, with --base, comes first.
+        # The filter names the verdict step. On a pull request that step passes --base into --check.
         names = [step.splitlines()[0] for step in steps("core-size")]
         self.assertEqual(names[-2:], ["name: measure the core", f"name: {verdict}"])
-        self.assertEqual(field(steps("core-size")[-1], "run"), "python3 -I scripts/core-size.py --check")
+        verdict_run = (
+            'base=(); [[ "$GITHUB_EVENT_NAME" != pull_request ]] || base=(--base "origin/$BASE_REF"); '
+            'python3 -I scripts/core-size.py --check ${base[@]+"${base[@]}"}'
+        )
+        self.assertEqual(field(steps("core-size")[-1], "run"), verdict_run)
+        planted = SOURCE.replace(verdict_run, verdict_run + " || true")
+        self.assertNotEqual(field(steps("core-size", jobs(planted))[-1], "run"), verdict_run)
         self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
+
+    def test_upg1_requires_all_three_native_update_results(self):
+        arm = "update-hop-linux-arm64"
+        self.assertIn(arm, set(JOBS))
+        self.assertEqual(field(JOBS[arm], "runs-on"), "ubuntu-22.04-arm")
+        required = field(JOBS["required"], "needs").strip("[]").split(", ")
+        command = 'python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"'
+        for job in ("source-home-macos", "update-hop-linux", arm):
+            with self.subTest(job=job):
+                self.assertIn(job, required)
+                header = JOBS[job].split("    steps:", 1)[0]
+                self.assertNotIn("continue-on-error:", header)
+                self.assertEqual(field(header, "ELASTOS_UPDATE_HOP_TARGET_VERSION"), '"3.0.0"')
+                verdicts = [step for step in steps(job) if command in step]
+                self.assertEqual(len(verdicts), 1)
+                verdict = verdicts[0]
+                self.assertNotRegex(verdict, r"(?m)^        (if|continue-on-error):")
+                if job == "source-home-macos":
+                    self.assertEqual(field(verdict, "run"), command)
+                else:
+                    self.assertEqual(textwrap.dedent(verdict.partition("        run: |\n")[2]).strip(),
+                                     'set -euo pipefail\n' + command + ' | tee -a "$GITHUB_STEP_SUMMARY"')
+        pr = event_context("pull_request", "refs/pull/9/merge")
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertEqual(self.run_required(pr, {arm: result}), 1)
 
     def test_live_update_jobs_bind_the_v3_target_across_steps(self):
         for job in ("source-home-macos", "update-hop-linux"):
@@ -3536,7 +3710,15 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("shutil.rmtree(root)", cleanup)
 
     def test_linux_hop_installs_the_pinned_release_and_proves_update_refusals_and_undo(self):
-        linux_steps = steps("update-hop-linux")
+        for job, arch in (("update-hop-linux", "amd64"), ("update-hop-linux-arm64", "arm64")):
+            with self.subTest(job=job):
+                self.check_linux_hop(job, arch)
+
+    def check_linux_hop(self, job, arch):
+        linux_steps = steps(job)
+        self.assertIn(f'ci-kubo-cache.py key linux-{arch} ', JOBS[job])
+        self.assertIn(f'ci-kubo-cache.py fetch linux-{arch} ', JOBS[job])
+        self.assertIn(f'name: {job}-logs', JOBS[job])
         names = [step.splitlines()[0] for step in linux_steps]
         order = [names.index("name: " + name) for name in (
             "source-home into isolated HOME", "prepare installed Home browser", "install the pinned published release",
@@ -3546,6 +3728,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertEqual(order[2:], list(range(order[2], order[2] + 5)))
         source_home, _, install, build, generate, prove, verdict = (linux_steps[index] for index in order)
+        for step, command in ((install, "install-previous-release"), (build, "build-ci-hop"),
+                              (generate, "generate-ci-hop"), (prove, "inspect"), (prove, "run")):
+            self.assertIn(f"\n          python3 scripts/update-hop-compare.py {command} ", step)
+            self.assertNotIn("continue-on-error:", step)
         # The seed's HTTP route does not serve the Linux Runtime; a Home installs the pin over Carrier.
         self.assertIn('install-previous-release \\\n            "$RUNNER_TEMP/previous-release-home" "$RUNNER_TEMP/previous-release"', install)
         self.assertIn('export XDG_DATA_HOME="${SOURCE_HOME}/.local/share"', source_home)
@@ -3560,7 +3746,8 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"FIXTURE_ARTIFACT_ID|GH_TOKEN|inputs\.")
         upload = linux_steps[names.index("name: retain the safe CI hop receipt")]
         self.assertIn("if: always()", upload)
-        self.assertIn("name: linux-cli-update-hop-receipt", upload)
+        platform = "linux" if arch == "amd64" else "linux-arm64"
+        self.assertIn(f"name: {platform}-cli-update-hop-receipt", upload)
 
     def test_engine_cache_has_exact_recipe_key_and_trusted_writers_only(self):
         restore, = [step for step in steps("engine-llama-arm64")
@@ -3632,8 +3819,13 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertIn("steps.apt-prerequisites.outputs.changed == 'true'", field(save, "if"))
 
     def test_engine_recipe_key_changes_with_source_container_or_tools(self):
-        recipe, = [step for step in steps("engine-llama-arm64") if "id: engine-recipe" in step]
-        script = textwrap.dedent(recipe.split("        run: |\n", 1)[1])
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assert_engine_recipe_inputs(arch)
+
+    def assert_engine_recipe_inputs(self, arch):
+        recipe, = [step for step in steps("engine-llama-" + arch) if "id: engine-recipe" in step]
+        script = run_script(recipe).replace("/var/cache/apt/ci-packages", "ci-packages")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "scripts/build/build-llama-server-bundle.sh"
@@ -3644,16 +3836,30 @@ class ReleasePolicyTests(unittest.TestCase):
             output = root / "output"
             env = {**os.environ, "GITHUB_OUTPUT": str(output),
                    "BUILD_CONTAINER_IMAGE": "pinned-image", "ENGINE_BUILD_TOOLS": "pinned-tools"}
+            if arch == "amd64":
+                manifest = root / "ci-packages"
+                manifest.write_text("gcc:amd64=11.1\n")
+
             def key():
                 output.write_text("")
                 subprocess.run(["bash", "-euo", "pipefail", "-c", script],
-                               cwd=root, env=env, check=True)
+                               cwd=root, env=env, check=True, capture_output=True, text=True)
                 return output.read_text()
+
             original = key()
+            if arch == "amd64":
+                manifest.write_text("gcc:amd64=11.2\n")
+                self.assertNotEqual(original, key())
+                manifest.unlink()
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    key()
+                self.assertIn("ci-packages", failed.exception.stderr)
+                self.assertEqual(output.read_text(), "")
+                manifest.write_text("gcc:amd64=11.1\n")
             helper.write_text("changed verifier")
             self.assertNotEqual(original, key())
             helper.write_text("original verifier")
-            self.assertRegex(original, r"^cache-key=develop-llama-arm64-[0-9a-f]{64}\n$")
+            self.assertRegex(original, rf"^cache-key=develop-llama-{arch}-[0-9a-f]{{64}}\n$")
             source.write_text("changed flags")
             self.assertNotEqual(original, key())
             source.write_text("original flags")
@@ -3664,6 +3870,56 @@ class ReleasePolicyTests(unittest.TestCase):
                 env[name] = previous
             env["RECIPE_COMMIT"] = "changed checkout"
             self.assertEqual(original, key())
+
+    def test_amd64_engine_diagnostics_use_the_verified_archive(self):
+        verify, = [step for step in steps("engine-llama-amd64") if "--verify-archive" in step]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "llama-amd64-bundle"
+            bundle.mkdir()
+            # Stand in for the pinned verifier and Ubuntu tools. Use real tar and sha256sum.
+            verifier = root / "scripts/build/build-llama-server-bundle.sh"
+            verifier.parent.mkdir(parents=True)
+            verifier.write_text('exit "$VERIFY_STATUS"\n')
+            for tool in ("gcc", "g++", "ld", "cmake", "dpkg-query"):
+                shim = root / tool
+                shim.write_text("#!/bin/sh\necho fixture-version\n")
+                shim.chmod(0o700)
+
+            def diagnose(status=0):
+                env = {**os.environ, "RUNNER_TEMP": directory, "VERIFY_STATUS": str(status),
+                       "PATH": directory + os.pathsep + os.environ["PATH"]}
+                return subprocess.run(["bash", "-eo", "pipefail", "-c", run_script(verify)],
+                                      cwd=root, env=env, capture_output=True, text=True)
+
+            payload = b"fixture llama-server"
+            archive = bundle / "llama-b12345-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                # Hashing the entire archive stream must differ from hashing the server.
+                for name, data in (("libllama.so", b"fixture library"), ("llama-server", payload)):
+                    member = tarfile.TarInfo("llama-b12345/" + name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            result = diagnose()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("llama-server sha256: " + hashlib.sha256(payload).hexdigest(), result.stdout.splitlines())
+            self.assertIn("Toolchain (this job):", result.stdout.splitlines())
+            rejected = diagnose(status=7)
+            self.assertEqual(rejected.returncode, 7)
+            self.assertNotIn("llama-server sha256:", rejected.stdout)
+
+            other = bundle / "llama-b67890-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            shutil.copyfile(archive, other)
+            for count in (2, 0):
+                with self.subTest(count=count):
+                    if count == 0:
+                        archive.unlink()
+                        other.unlink()
+                    # The production verifier also fails when its pinned archive is absent.
+                    result = diagnose(status=1 if count == 0 else 0)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"expected one AMD64 engine archive, found {count}", result.stderr.splitlines())
+                    self.assertNotIn("llama-server sha256:", result.stdout)
 
     def test_engine_build_receipt_uses_the_checked_out_recipe_commit(self):
         build, = [step for step in steps("engine-llama-arm64") if "id: engine-build" in step]
@@ -7321,7 +7577,8 @@ class SourceHomeShardTests(unittest.TestCase):
             status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
             # Empty evidence: every shard fails rather than passing vacuously.
             self.assertEqual(status, 1, stderr)
-            self.assertIn("installed journey acceptance is incomplete", stderr)
+            self.assertIn("journeys did not run: setup failed", stderr)
+            self.assertNotIn("acceptance is incomplete", stderr)
             shards[shard] = names
         self.assertEqual(shards["core"] | shards["two-home"], before)
         self.assertFalse(shards["core"] & shards["two-home"])

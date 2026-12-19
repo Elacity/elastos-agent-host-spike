@@ -774,7 +774,7 @@ async fn test_wallet_recovery_key_requires_passkey_step_up() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "step_up_token": home_app_token(dir.path()),
+                        "step_up_token": authority.home_token,
                     }))
                     .unwrap(),
                 ))
@@ -917,7 +917,7 @@ async fn test_wallet_recovery_key_import_requires_passkey_step_up() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "step_up_token": home_app_token(dir.path()),
+                        "step_up_token": authority.home_token,
                         "recovery_key": recovery_key.clone(),
                         "label": "Recovered Base",
                     }))

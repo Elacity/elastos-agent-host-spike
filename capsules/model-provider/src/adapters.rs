@@ -2113,6 +2113,21 @@ async fn run_local_text_worker_run(
             if current_line.ends_with(b"\r") {
                 current_line.pop();
             }
+            if runtime_end_line_possible && current_line == HOSTED_ACCESS_ENDED_LINE {
+                // Keep the text that already arrived, then say why the reply stopped.
+                if !stream_state.delta_buffer.is_empty() {
+                    flush_local_text_delta(
+                        &task.offer,
+                        &task.run_id,
+                        task.generation,
+                        &task.updates,
+                        &mut stream_state.delta_buffer,
+                        timing,
+                    )
+                    .await?;
+                }
+                return Err(hosted_access_ended_during_reply_fault());
+            }
             if let Some(fault) = runtime_end_fault(runtime_end_line_possible, &current_line) {
                 // Keep the text that already arrived, then say why the reply stopped.
                 if !stream_state.delta_buffer.is_empty() {
@@ -3004,7 +3019,6 @@ fn runtime_end_fault(runtime_event_stream: bool, line: &[u8]) -> Option<AdapterF
     }
     match line {
         WWW_UNAVAILABLE_LINE => Some(carrier_www_unavailable_fault()),
-        HOSTED_ACCESS_ENDED_LINE => Some(hosted_access_ended_during_reply_fault()),
         _ => None,
     }
 }
@@ -5517,8 +5531,7 @@ mod tests {
         headers.insert("x-elastos-carrier-refusal", "other".parse().unwrap());
         let fault = effect_status_fault(forbidden, &headers, runtime);
         assert_eq!(fault.error.code, "hosted_effect_refused");
-        let ended = runtime_end_fault(true, HOSTED_ACCESS_ENDED_LINE).unwrap();
-        assert_eq!(ended.error.code, "hosted_access_ended_during_reply");
+        assert!(runtime_end_fault(true, HOSTED_ACCESS_ENDED_LINE).is_none());
         assert!(runtime_end_fault(
             true,
             b": elastos-hosted-access carrier_www_unavailable_extra"
