@@ -10,11 +10,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::provider_resource::{refuse_direct_tcp_addressing, DIRECT_ADDRESSING_REFUSAL};
 use crate::resource_bridge::{
     handle_component_resource_request, handle_remote_request, BridgeContext,
 };
-use crate::start_census_tests::{code_only, without_test_items};
+use crate::start_census_tests::{code_only, enclosing_fn, without_test_items};
+
+const EXPECTED_DIRECT_ADDRESSING_REFUSAL: &str =
+    "direct TCP/IP or URL addressing is refused; address peers by DID";
 
 fn crates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -98,13 +100,16 @@ fn direct_address_uris() -> &'static [&'static str] {
         "elastos://peer/ [::1]:443",
         "elastos://peer:8080",
         "elastos://peer@127.0.0.1",
+        "elastos://peer/did:443",
+        "elastos://peer/DID:443",
+        "elastos://carrier/did:443/echo",
     ]
 }
 
 fn assert_capability_refusal(response: &serde_json::Value, resource: &str) {
     let message = response["response"]["message"].as_str().unwrap_or("");
     assert!(
-        message.contains(DIRECT_ADDRESSING_REFUSAL),
+        message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
         "resource {resource} must refuse direct addressing, got {response}"
     );
     assert_eq!(
@@ -128,7 +133,7 @@ async fn peer_uri_with_ip_literal_is_refused_before_provider() {
                 .expect("bridge returns a JSON envelope");
         let message = response["response"]["message"].as_str().unwrap_or("");
         assert!(
-            message.contains(DIRECT_ADDRESSING_REFUSAL),
+            message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
             "uri {uri} must refuse direct addressing, got {response}"
         );
         assert_eq!(
@@ -191,6 +196,9 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         "elastos://peer/user@127.0.0.1",
         "elastos://peer/127.0.0.1 ",
         "elastos://peer/ [::1]:443",
+        "elastos://peer/did:443",
+        "elastos://peer/DID:443",
+        "elastos://carrier/did:443/echo",
     ] {
         let response =
             handle_component_resource_request(&peer_invoke_line(3, uri), bridge_context())
@@ -198,7 +206,7 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
                 .expect("bridge returns a JSON envelope");
         let message = response["response"]["message"].as_str().unwrap_or("");
         assert!(
-            message.contains(DIRECT_ADDRESSING_REFUSAL),
+            message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
             "uri {uri} must refuse direct addressing, got {response}"
         );
     }
@@ -224,12 +232,55 @@ fn forbidden_source_needles() -> Vec<String> {
     ]
 }
 
-fn forbidden_manifest_needles() -> Vec<String> {
+fn forbidden_manifest_crates() -> Vec<String> {
     vec![
         needle(&["req", "west"]),
         needle(&["hyp", "er"]),
+        needle(&["hyp", "er-util"]),
+        needle(&["hyp", "er-rustls"]),
+        needle(&["hyp", "er-tls"]),
+        needle(&["ur", "eq"]),
+        needle(&["su", "rf"]),
+        needle(&["isa", "hc"]),
+        needle(&["atto", "httpc"]),
+        needle(&["ax", "um"]),
+        needle(&["ax", "um-server"]),
+        needle(&["to", "nic"]),
+        needle(&["h", "2"]),
+        needle(&["h", "3"]),
+        needle(&["wa", "rp"]),
+        needle(&["actix", "-web"]),
+        needle(&["wasmtime", "-", "wasi"]),
         needle(&["wasmtime", "-", "wasi", "-", "http"]),
         needle(&["socket", "2"]),
+        needle(&["mi", "o"]),
+        needle(&["net", "2"]),
+        needle(&["async", "-net"]),
+        needle(&["async", "-io"]),
+        needle(&["sm", "ol"]),
+        needle(&["tokio", "-tungstenite"]),
+        needle(&["tung", "stenite"]),
+        needle(&["tokio", "-rustls"]),
+        needle(&["tokio", "-native-tls"]),
+        needle(&["native", "-tls"]),
+        needle(&["qui", "nn"]),
+        needle(&["no", "q"]),
+        needle(&["ir", "oh"]),
+        needle(&["ir", "oh-relay"]),
+        needle(&["ir", "oh-gossip"]),
+        needle(&["hickory", "-resolver"]),
+        needle(&["trust", "-dns-resolver"]),
+        needle(&["dns", "-lookup"]),
+        needle(&["pn", "et"]),
+        needle(&["tu", "n"]),
+        needle(&["boring", "tun"]),
+    ]
+}
+
+fn forbidden_manifest_features() -> Vec<(String, Vec<&'static str>)> {
+    vec![
+        (needle(&["tok", "io"]), vec!["net", "full"]),
+        (needle(&["ni", "x"]), vec!["net", "socket"]),
     ]
 }
 
@@ -270,19 +321,52 @@ fn scan_sources(paths: &[PathBuf], needles: &[String]) -> BTreeMap<String, Vec<S
     hits
 }
 
+fn approved_loopback_client_statement() -> String {
+    needle(&[
+        "let client = crate::tls_provider::",
+        "req",
+        "west_client();",
+    ])
+}
+
+fn normalized_statement_at(code: &str, at: usize) -> Option<String> {
+    let start = code[..at].rfind([';', '{', '}']).map_or(0, |idx| idx + 1);
+    let end = at + code[at..].find(';')? + 1;
+    let normalized = code[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(normalized)
+}
+
+fn is_approved_loopback_reqwest_site(code: &str) -> bool {
+    let reqwest = needle(&["req", "west"]);
+    if code.matches(reqwest.as_str()).count() != 1 {
+        return false;
+    }
+    let Some(at) = code.find(reqwest.as_str()) else {
+        return false;
+    };
+    if enclosing_fn(code, at) != "handle_remote_request_with_audit_dir" {
+        return false;
+    }
+    let Some(fn_at) = code[..at].rfind("fn handle_remote_request_with_audit_dir") else {
+        return false;
+    };
+    if !code[fn_at..at].contains("LoopbackHttpBaseUrl::parse(") {
+        return false;
+    }
+    normalized_statement_at(code, at).as_deref()
+        == Some(approved_loopback_client_statement().as_str())
+}
+
 fn allow_loopback_reqwest(path: &Path, raw: &str, found: &mut Vec<String>) {
     let reqwest = needle(&["req", "west"]);
     if !path.ends_with("resource_bridge.rs") || !found.iter().any(|hit| hit == &reqwest) {
         return;
     }
     let code = code_only(&without_test_items(raw));
-    if code.matches(reqwest.as_str()).count() != 1 {
-        return;
-    }
-    let Some(at) = code.find(reqwest.as_str()) else {
-        return;
-    };
-    if enclosing_fn_name(&code, at) == "handle_remote_request_with_audit_dir" {
+    if is_approved_loopback_reqwest_site(&code) {
         found.retain(|hit| hit != &reqwest);
     }
 }
@@ -376,32 +460,85 @@ fn comments_keep_strings(text: &str) -> String {
     String::from_utf8(out).expect("comment mask keeps UTF-8")
 }
 
-fn collect_dependency_names(value: &toml::Value, names: &mut Vec<String>) {
-    let Some(table) = value.as_table() else {
+struct ManifestDep {
+    package: String,
+    features: Vec<String>,
+}
+
+fn normalize_crate_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn collect_deps_table(table: &toml::Value, out: &mut Vec<ManifestDep>) {
+    let Some(deps) = table
+        .as_table()
+        .and_then(|root| root.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    else {
         return;
     };
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(deps) = table.get(key).and_then(toml::Value::as_table) {
-            for (name, spec) in deps {
-                names.push(name.clone());
-                names.push(spec.to_string());
-            }
-        }
-    }
-    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
-        for spec in targets.values() {
-            collect_dependency_names(spec, names);
-        }
+    for (key, spec) in deps {
+        let package = spec
+            .as_table()
+            .and_then(|entry| entry.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(key.as_str());
+        let features = spec
+            .as_table()
+            .and_then(|entry| entry.get("features"))
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(|feat| feat.trim().to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(ManifestDep {
+            package: normalize_crate_name(package),
+            features,
+        });
     }
 }
 
-fn dependency_sections(manifest: &str) -> String {
+fn production_dependencies(manifest: &str) -> Vec<ManifestDep> {
     let value: toml::Value = toml::from_str(manifest).unwrap_or_else(|err| {
         panic!("Cargo.toml parse failed: {err}");
     });
-    let mut names = Vec::new();
-    collect_dependency_names(&value, &mut names);
-    names.join("\n")
+    let mut out = Vec::new();
+    collect_deps_table(&value, &mut out);
+    if let Some(targets) = value
+        .as_table()
+        .and_then(|root| root.get("target"))
+        .and_then(toml::Value::as_table)
+    {
+        for spec in targets.values() {
+            collect_deps_table(spec, &mut out);
+        }
+    }
+    out
+}
+
+fn manifest_hits(manifest: &str) -> Vec<String> {
+    let forbidden_crates = forbidden_manifest_crates();
+    let forbidden_features = forbidden_manifest_features();
+    let mut hits = Vec::new();
+    for dep in production_dependencies(manifest) {
+        if forbidden_crates.contains(&dep.package) {
+            hits.push(dep.package.clone());
+        }
+        for (crate_name, disallowed) in &forbidden_features {
+            if *crate_name == dep.package {
+                for feat in &dep.features {
+                    if disallowed.contains(&feat.as_str()) {
+                        hits.push(format!("{}:{feat}", dep.package));
+                    }
+                }
+            }
+        }
+    }
+    hits
 }
 
 #[test]
@@ -429,22 +566,16 @@ fn no_tcp_tripwire_source_census() {
         "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
     );
 
-    let manifest_needles = forbidden_manifest_needles();
     for name in [
         "elastos-compute/Cargo.toml",
         "elastos-component-worker/Cargo.toml",
     ] {
         let path = crates.join(name);
         let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {name}: {err}"));
-        let deps = dependency_sections(&text).to_ascii_lowercase();
-        let found: Vec<_> = manifest_needles
-            .iter()
-            .filter(|needle| deps.contains(needle.as_str()))
-            .cloned()
-            .collect();
+        let found = manifest_hits(&text);
         assert!(
             found.is_empty(),
-            "{name} dependency sections name forbidden crates: {found:?}"
+            "{name} production dependencies name forbidden crates or features: {found:?}"
         );
     }
 }
@@ -456,75 +587,6 @@ fn walk_rust_files_panics_on_missing_directory() {
     let missing = dir.path().join("missing-crate-src");
     let mut paths = Vec::new();
     walk_rust_files(&missing, &mut paths);
-}
-
-#[test]
-fn refuse_direct_tcp_addressing_unit_cases() {
-    for uri in [
-        "elastos://peer/list_peers",
-        "elastos://peer/gossip_join",
-        "elastos://peer/*",
-        "elastos://Peer/list_peers",
-        "elastos://CARRIER/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
-        "elastos://peer/invite?token=abc-123",
-        "elastos://peer/listPeers",
-        "elastos://peer/list peers",
-        "elastos://peer/room: general",
-        "elastos://peer/alice@example.invalid",
-        "elastos://peer/invite?token=emoji-🎉",
-        "elastos://peer/",
-        "elastos://peer/.",
-        "elastos://peer/..",
-        "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
-        "elastos://carrier/DID:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
-        "elastos://object/read",
-        "elastos://object/read?http://127.0.0.1:8080",
-        "localhost://Local/a",
-    ] {
-        assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
-    }
-    for uri in [
-        "elastos://peer/127.0.0.1:8080",
-        "elastos://Peer/127.0.0.1:8080",
-        "elastos://CARRIER/127.0.0.1:8080/echo",
-        "elastos://peer/[::1]:443",
-        "elastos://peer/::1",
-        "elastos://peer/[::1",
-        "elastos://peer/fe80::1%lo0",
-        "elastos://peer/::ffff:127.0.0.1",
-        "elastos://carrier/2001:db8::1/echo",
-        "elastos://peer?http://127.0.0.1:8080",
-        "elastos://PEER?TCP://10.0.0.1:9",
-        "elastos://peer/list_peers?url=http://127.0.0.1:8080",
-        "elastos://peer/list_peers#http://127.0.0.1:8080",
-        "elastos://peer/invite?token=http://127.0.0.1:8080",
-        "elastos://peer/invite?token=127.0.0.1",
-        "elastos://peer/list_peers?127.0.0.1=x",
-        "elastos://peer/./127.0.0.1",
-        "elastos://peer/../127.0.0.1:9",
-        "elastos://peer/http://example.invalid",
-        "elastos://carrier/10.0.0.2:9/echo",
-        "elastos://peer/user@[::1]:443",
-        "elastos://carrier/user@[::1]:443/echo",
-        "elastos://peer/user@127.0.0.1",
-        "elastos://peer/user:pass@127.0.0.1:8080",
-        "elastos://peer/127.0.0.1 ",
-        "elastos://peer/ [::1]:443",
-        "elastos://peer/\t127.0.0.1\n",
-        "elastos://peer/did:key:abc@127.0.0.1",
-        "elastos://peer/did:key:abc 127.0.0.1",
-        "elastos://peer:8080",
-        "elastos://peer@127.0.0.1",
-        "elastos://carrier:443/echo",
-        "elastos://peer/list_peers?peers=127.0.0.1,10.0.0.1",
-        "elastos://peer/list_peers;127.0.0.1",
-    ] {
-        assert_eq!(
-            refuse_direct_tcp_addressing(uri),
-            Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
-            "{uri}"
-        );
-    }
 }
 
 /// WIT import names live in string literals, so the scanner must keep those
@@ -578,61 +640,85 @@ fn census_needles_each_fire() {
     }
 }
 
-/// Dotted TOML tables such as `[dependencies.reqwest]` must be visible.
+/// Production dependency tables (including dotted, target, renamed, and
+/// networking feature forms) are scanned; dev and build dependencies stay out
+/// of scope.
 #[test]
 fn census_manifest_sees_dotted_dependency_tables() {
     let dotted = "[dependencies.reqwest]\nversion = \"0.12\"\n";
     let nested = "[target.'cfg(unix)'.dependencies.socket2]\nversion = \"0.5\"\n";
     let renamed = "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }\n";
-    let dev = "[dev-dependencies]\nreqwest = \"0.12\"\n";
-    let dotted_deps = dependency_sections(dotted).to_ascii_lowercase();
-    let nested_deps = dependency_sections(nested).to_ascii_lowercase();
-    let renamed_deps = dependency_sections(renamed).to_ascii_lowercase();
-    let dev_deps = dependency_sections(dev).to_ascii_lowercase();
+    let mio_net = "[dependencies]\nmio = { version = \"1\", features = [\"net\"] }\n";
+    let renamed_mio =
+        "[dependencies]\npoller = { package = \"mio\", version = \"1\", features = [\"net\"] }\n";
+    let underscore = "[dependencies]\nwasmtime_wasi_http = \"48\"\n";
+    let tokio_net = "[dependencies]\ntokio = { version = \"1\", features = [\"net\"] }\n";
+    let tokio_full = "[dependencies]\ntokio = { version = \"1\", features = [\"full\"] }\n";
+    let dev = concat!(
+        "[dev-dependencies]\n",
+        "reqwest = \"0.12\"\n",
+        "mio = { version = \"1\", features = [\"net\"] }\n",
+        "tokio = { version = \"1\", features = [\"full\"] }\n",
+    );
+    let build = "[build-dependencies]\nsocket2 = \"0.5\"\nreqwest = \"0.12\"\n";
+    let allowed = concat!(
+        "[dependencies]\n",
+        "elastos-common = { path = \"../elastos-common\" }\n",
+        "tokio = { version = \"1\", features = [\"macros\", \"sync\", \"time\"] }\n",
+    );
+
+    assert_eq!(manifest_hits(dotted), vec!["reqwest"]);
+    assert_eq!(manifest_hits(nested), vec!["socket2"]);
+    assert_eq!(manifest_hits(renamed), vec!["reqwest"]);
+    assert_eq!(manifest_hits(mio_net), vec!["mio"]);
+    assert_eq!(manifest_hits(renamed_mio), vec!["mio"]);
+    assert_eq!(manifest_hits(underscore), vec!["wasmtime-wasi-http"]);
+    assert_eq!(manifest_hits(tokio_net), vec!["tokio:net"]);
+    assert_eq!(manifest_hits(tokio_full), vec!["tokio:full"]);
     assert!(
-        dotted_deps.contains("reqwest"),
-        "dotted [dependencies.reqwest] must be scanned, got {dotted_deps:?}"
+        manifest_hits(dev).is_empty(),
+        "dev-dependencies stay outside production manifest scope"
     );
     assert!(
-        nested_deps.contains("socket2"),
-        "dotted target dependency table must be scanned, got {nested_deps:?}"
+        manifest_hits(build).is_empty(),
+        "build-dependencies stay outside production manifest scope"
     );
     assert!(
-        renamed_deps.contains("reqwest"),
-        "package rename to reqwest must be scanned, got {renamed_deps:?}"
-    );
-    assert!(
-        dev_deps.contains("reqwest"),
-        "[dev-dependencies] must be scanned, got {dev_deps:?}"
+        manifest_hits(allowed).is_empty(),
+        "ordinary non-network production dependencies must pass"
     );
 }
 
-/// Every manifest needle must fire on a planted dotted table.
+/// Every manifest crate and networking feature rule must fire on a planted
+/// production dependency.
 #[test]
 fn census_manifest_needles_each_fire() {
-    for needle in forbidden_manifest_needles() {
-        let planted = format!("[dependencies.{needle}]\nversion = \"1\"\n");
-        let deps = dependency_sections(&planted).to_ascii_lowercase();
+    for crate_name in forbidden_manifest_crates() {
+        let planted = format!("[dependencies.{crate_name}]\nversion = \"1\"\n");
+        let hits = manifest_hits(&planted);
         assert!(
-            deps.contains(needle.as_str()),
-            "manifest needle {needle} did not fire on {planted:?}, got {deps:?}"
+            hits.contains(&crate_name),
+            "manifest crate {crate_name} did not fire on {planted:?}, got {hits:?}"
         );
+    }
+    for (crate_name, features) in forbidden_manifest_features() {
+        for feat in features {
+            let planted = format!(
+                "[dependencies]\n{crate_name} = {{ version = \"1\", features = [\"{feat}\"] }}\n"
+            );
+            let expected = format!("{crate_name}:{feat}");
+            let hits = manifest_hits(&planted);
+            assert!(
+                hits.contains(&expected),
+                "manifest feature {expected} did not fire on {planted:?}, got {hits:?}"
+            );
+        }
     }
 }
 
-/// The HTTP crate alias that hid `reqwest_client` from the census is gone.
-#[test]
-fn census_forbids_https_client_alias() {
-    let path = crates_dir().join("elastos-server/src/tls_provider.rs");
-    let raw = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read tls_provider.rs: {err}"));
-    let production = without_test_items(&raw.replace("\r\n", "\n"));
-    assert!(
-        !production.contains("fn https_client"),
-        "tls_provider.rs must not alias reqwest_client as https_client"
-    );
-}
-
-/// The attached-bridge loopback client is the one allowed `reqwest` site.
+/// The attached-bridge loopback client is the one allowed `reqwest` site,
+/// pinned to its exact `crate::tls_provider::reqwest_client()` expression
+/// after `LoopbackHttpBaseUrl::parse`.
 #[test]
 fn census_pins_one_loopback_reqwest_client() {
     let path = crates_dir().join("elastos-server/src/resource_bridge.rs");
@@ -640,19 +726,68 @@ fn census_pins_one_loopback_reqwest_client() {
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("read resource_bridge.rs: {err}"));
     let production = without_test_items(&raw.replace("\r\n", "\n"));
     let code = code_only(&production);
-    let needle = needle(&["req", "west"]);
-    let count = code.matches(needle.as_str()).count();
-    assert_eq!(
-        count, 1,
-        "resource_bridge.rs must name reqwest once, in the loopback client"
+    assert!(
+        is_approved_loopback_reqwest_site(&code),
+        "resource_bridge.rs must keep the single approved loopback client expression in handle_remote_request_with_audit_dir"
     );
-    let at = code
-        .find(needle.as_str())
-        .expect("loopback reqwest_client site");
-    let function = enclosing_fn_name(&code, at);
-    assert_eq!(
-        function, "handle_remote_request_with_audit_dir",
-        "reqwest must sit only in handle_remote_request_with_audit_dir, got {function}"
+
+    let direct_client = concat!(
+        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
+        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
+        "    let client = req",
+        "west::Client::new();\n",
+        "}\n",
+    );
+    assert!(
+        !is_approved_loopback_reqwest_site(&code_only(direct_client)),
+        "raw reqwest::Client::new() inside handle_remote_request_with_audit_dir must not pass"
+    );
+
+    let direct_get = concat!(
+        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
+        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
+        "    let _ = req",
+        "west::get(\"http://example.invalid\").await;\n",
+        "}\n",
+    );
+    assert!(
+        !is_approved_loopback_reqwest_site(&code_only(direct_get)),
+        "reqwest::get inside handle_remote_request_with_audit_dir must not pass"
+    );
+
+    let without_loopback_parse = concat!(
+        "async fn handle_remote_request_with_audit_dir() {\n",
+        "    let client = crate::tls_provider::req",
+        "west_client();\n",
+        "}\n",
+    );
+    assert!(
+        !is_approved_loopback_reqwest_site(&code_only(without_loopback_parse)),
+        "client without LoopbackHttpBaseUrl::parse must not pass"
+    );
+
+    let wrong_fn = concat!(
+        "async fn other_handler(api_url: &str) {\n",
+        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
+        "    let client = crate::tls_provider::req",
+        "west_client();\n",
+        "}\n",
+    );
+    assert!(
+        !is_approved_loopback_reqwest_site(&code_only(wrong_fn)),
+        "approved expression outside handle_remote_request_with_audit_dir must not pass"
+    );
+
+    let approved = concat!(
+        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
+        "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n",
+        "    let client = crate::tls_provider::req",
+        "west_client();\n",
+        "}\n",
+    );
+    assert!(
+        is_approved_loopback_reqwest_site(&code_only(approved)),
+        "approved loopback client expression must pass"
     );
 }
 
@@ -672,16 +807,4 @@ fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
         }
     }
     found
-}
-
-fn enclosing_fn_name(code: &str, at: usize) -> String {
-    let before = &code[..at.min(code.len())];
-    let Some(fn_at) = before.rfind("fn ") else {
-        return String::new();
-    };
-    let rest = &before[fn_at + 3..];
-    rest.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .next()
-        .unwrap_or("")
-        .to_string()
 }

@@ -60,11 +60,7 @@ fn remainder_has_direct_addressing(remainder: &str) -> bool {
 }
 
 fn segment_is_direct_address(segment: &str) -> bool {
-    if segment.is_empty()
-        || segment
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("did:"))
-    {
+    if segment.is_empty() || elastos_common::parse_did_shape(segment).is_ok() {
         return false;
     }
     if looks_like_ipv6(segment) || segment.starts_with('[') {
@@ -2531,5 +2527,81 @@ mod tests {
             object_operation_action("download_owned_copy"),
             Some(Action::Write)
         );
+    }
+
+    #[test]
+    fn refuse_direct_tcp_addressing_unit_cases() {
+        for uri in [
+            "elastos://peer/list_peers",
+            "elastos://peer/gossip_join",
+            "elastos://peer/*",
+            "elastos://Peer/list_peers",
+            "elastos://CARRIER/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://peer/invite?token=abc-123",
+            "elastos://peer/listPeers",
+            "elastos://peer/list peers",
+            "elastos://peer/room: general",
+            "elastos://peer/alice@example.invalid",
+            "elastos://peer/invite?token=emoji-🎉",
+            "elastos://peer/",
+            "elastos://peer/.",
+            "elastos://peer/..",
+            "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://carrier/DID:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://peer/did:elastos:iXyzAbc123",
+            "elastos://carrier/did:web:example.com:443/echo",
+            "elastos://peer/did:example:123",
+            "elastos://object/read",
+            "elastos://object/read?http://127.0.0.1:8080",
+            "localhost://Local/a",
+        ] {
+            assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
+        }
+        for uri in [
+            "elastos://peer/127.0.0.1:8080",
+            "elastos://Peer/127.0.0.1:8080",
+            "elastos://CARRIER/127.0.0.1:8080/echo",
+            "elastos://peer/did:443",
+            "elastos://peer/DID:443",
+            "elastos://peer/Did:8080",
+            "elastos://carrier/did:443/echo",
+            "elastos://peer/[::1]:443",
+            "elastos://peer/::1",
+            "elastos://peer/[::1",
+            "elastos://peer/fe80::1%lo0",
+            "elastos://peer/::ffff:127.0.0.1",
+            "elastos://carrier/2001:db8::1/echo",
+            "elastos://peer?http://127.0.0.1:8080",
+            "elastos://PEER?TCP://10.0.0.1:9",
+            "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+            "elastos://peer/list_peers#http://127.0.0.1:8080",
+            "elastos://peer/invite?token=http://127.0.0.1:8080",
+            "elastos://peer/invite?token=127.0.0.1",
+            "elastos://peer/list_peers?127.0.0.1=x",
+            "elastos://peer/./127.0.0.1",
+            "elastos://peer/../127.0.0.1:9",
+            "elastos://peer/http://example.invalid",
+            "elastos://carrier/10.0.0.2:9/echo",
+            "elastos://peer/user@[::1]:443",
+            "elastos://carrier/user@[::1]:443/echo",
+            "elastos://peer/user@127.0.0.1",
+            "elastos://peer/user:pass@127.0.0.1:8080",
+            "elastos://peer/127.0.0.1 ",
+            "elastos://peer/ [::1]:443",
+            "elastos://peer/\t127.0.0.1\n",
+            "elastos://peer/did:key:abc@127.0.0.1",
+            "elastos://peer/did:key:abc 127.0.0.1",
+            "elastos://peer:8080",
+            "elastos://peer@127.0.0.1",
+            "elastos://carrier:443/echo",
+            "elastos://peer/list_peers?peers=127.0.0.1,10.0.0.1",
+            "elastos://peer/list_peers;127.0.0.1",
+        ] {
+            assert_eq!(
+                refuse_direct_tcp_addressing(uri),
+                Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
+                "{uri}"
+            );
+        }
     }
 }
