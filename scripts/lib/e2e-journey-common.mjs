@@ -22,14 +22,18 @@ const RAW_HEX_ACCOUNT = /\b0x[0-9a-f]{40}\b/i;
 // Long z-base58 blobs look like raw identity material outside Copy ID.
 const RAW_Z_IDENTITY = /\bz[1-9A-HJ-NP-Za-km-z]{40,}\b/;
 
-// Same secret, path, and URL-userinfo rules as scripts/ci-installed-journeys.py.
-// A secret name is a whole word, so authority, author, and tokenizer stay
-// readable. CamelCase is its own word boundary, so homeToken, accessToken,
-// and APIKey scrub, while homeAuthority stays readable. token, password,
-// session, and home_token still scrub.
+// Same path, URL-userinfo, and secret-value shape as
+// scripts/ci-installed-journeys.py. A secret name is a whole word, so
+// authority, author, and tokenizer stay readable. Plurals and authorization
+// are their own words, so cookies, credentials, passwords, and authorization
+// scrub. CamelCase is its own word boundary, so homeToken, accessToken,
+// APIKey, and APIKeys scrub, while homeAuthority stays readable. token,
+// password, session, and home_token still scrub.
 const SECRET_WORDS = new Set([
-  "token", "secret", "password", "passwd", "passphrase", "apikey",
-  "privatekey", "credential", "cookie", "session", "signature", "auth",
+  "token", "tokens", "secret", "secrets", "password", "passwords", "passwd",
+  "passphrase", "passphrases", "apikey", "apikeys", "privatekey", "privatekeys",
+  "credential", "credentials", "cookie", "cookies", "session", "sessions",
+  "signature", "signatures", "auth", "authorization",
 ]);
 // homeToken splits before Token. HTTPToken splits before Token. A lower
 // letter before an upper letter, or an upper run before an upper+lower
@@ -76,8 +80,9 @@ function isSecretName(name) {
   const parts = nameParts(name);
   for (let index = 0; index < parts.length; index += 1) {
     if (SECRET_WORDS.has(parts[index])) return true;
-    if (parts[index] === "api" && parts[index + 1] === "key") return true;
-    if (parts[index] === "private" && parts[index + 1] === "key") return true;
+    const next = parts[index + 1];
+    const stem = parts[index] === "api" || parts[index] === "private";
+    if (stem && (next === "key" || next === "keys")) return true;
   }
   return false;
 }
@@ -97,16 +102,26 @@ function caseFoldWord(word) {
 }
 
 function secretKeyPattern() {
+  // Longer words come first. password is a prefix of passwords, and auth is
+  // a prefix of authorization. The first alternative that fits is the one kept.
   const words = [
-    "passphrase", "credential", "privatekey", "signature", "password",
-    "session", "apikey", "secret", "passwd", "cookie", "token", "auth",
+    "authorization", "passphrases", "credentials", "privatekeys", "signatures",
+    "passphrase", "credential", "privatekey", "passwords", "signature",
+    "sessions", "password", "apikeys", "secrets", "cookies", "session",
+    "tokens", "apikey", "secret", "passwd", "cookie", "token", "auth",
   ].map(caseFoldWord);
   const boundary = `(?:[-_.]+|${CAMEL_BOUNDARY})`;
+  const keyWord = `(?:${caseFoldWord("keys")}|${caseFoldWord("key")})`;
   const compounds = ["api", "private"].map((stem) => (
-    `${caseFoldWord(stem)}${boundary}${caseFoldWord("key")}`
+    `${caseFoldWord(stem)}${boundary}${keyWord}`
   ));
   const core = `(?:${words.join("|")}|${compounds.join("|")})`;
-  return `${core}(?:${boundary}[A-Za-z0-9]+)*`;
+  // The camel boundary's "|" sits in its own group, so both boundaries
+  // consume the following word (sessionId). One camelCase tail. A star over
+  // a zero-width camel boundary retries every split of BaBaBa... when no
+  // separator follows, and the receipt writer stalls. Further tails are
+  // delimiter-separated only.
+  return `${core}(?:(?:${CAMEL_BOUNDARY})[A-Za-z0-9]+)?(?:[-_.]+[A-Za-z0-9]+)*`;
 }
 
 function secretValuePattern() {

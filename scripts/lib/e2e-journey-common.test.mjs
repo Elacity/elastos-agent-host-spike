@@ -798,6 +798,115 @@ test("writeRedactedE2eReceipt redacts camelCase secret fields and assignments", 
   }
 });
 
+test("writeRedactedE2eReceipt finishes a camelCase secret run without backtracking", { timeout: 30_000 }, () => {
+  // "xAuth" plus thirty "Ba" pairs is a secret word on a camelCase boundary
+  // and then only more camelCase transitions, with no "=" or ":". The key
+  // pattern must give up in well under 100 ms. The text has no value, so it stays.
+  const receipt = tempReceipt();
+  try {
+    const input = `xAuth${"Ba".repeat(30)}`;
+    const started = Date.now();
+    writeRedactedE2eReceipt(receipt.path, input);
+    const elapsed = Date.now() - started;
+    assert.equal(readFileSync(receipt.path, "utf8"), input);
+    assert.ok(elapsed < 100, `redaction took ${elapsed}ms`);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt redacts plural secret names and authorization", () => {
+  // These values are short and have no digit, so the long-token rule cannot
+  // hide them. authority, author, and tokenizer stay whole words.
+  const secretFields = [
+    "cookies", "credentials", "authorization", "tokens", "secrets", "passwords",
+    "passphrases", "apikeys", "privatekeys", "sessions", "signatures",
+    "api_keys", "private_keys", "APIKeys", "privateKeys",
+  ];
+  const leaks = [
+    "sid=abc", "maya-secret", "Custom maya-secret", "short-token", "short-secret",
+    "maya-password", "maya-passphrase", "short-apikey", "short-privatekey",
+    "abc-session", "short-signature", "snake-apikey", "snake-privatekey",
+    "camel-apikey", "camel-privatekey",
+  ];
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      cookies: "sid=abc",
+      credentials: "maya-secret",
+      authorization: "Custom maya-secret",
+      tokens: "short-token",
+      secrets: "short-secret",
+      passwords: "maya-password",
+      passphrases: "maya-passphrase",
+      apikeys: "short-apikey",
+      privatekeys: "short-privatekey",
+      sessions: "abc-session",
+      signatures: "short-signature",
+      api_keys: "snake-apikey",
+      private_keys: "snake-privatekey",
+      APIKeys: "camel-apikey",
+      privateKeys: "camel-privatekey",
+      homeAuthority: "signed",
+      home_authority: "signed",
+      author: "Maya",
+      tokenizer: "plain",
+      authority: "kept",
+      keys: "kept-keys",
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    for (const key of secretFields) {
+      assert.equal(saved[key], "<redacted>", key);
+    }
+    assert.equal(saved.homeAuthority, "signed");
+    assert.equal(saved.home_authority, "signed");
+    assert.equal(saved.author, "Maya");
+    assert.equal(saved.tokenizer, "plain");
+    assert.equal(saved.authority, "kept");
+    assert.equal(saved.keys, "kept-keys");
+    const body = readFileSync(receipt.path, "utf8");
+    for (const leak of leaks) {
+      assert.equal(body.includes(leak), false, leak);
+    }
+    const assignments = [
+      ["passwords=maya-password", "passwords=<redacted>"],
+      ["tokens=short-token", "tokens=<redacted>"],
+      ["secrets=short-secret", "secrets=<redacted>"],
+      ["passphrases=maya-passphrase", "passphrases=<redacted>"],
+      ["credentials=maya-secret", "credentials=<redacted>"],
+      ["cookies=sid=abc", "cookies=<redacted>"],
+      ["sessions=abc-session", "sessions=<redacted>"],
+      ["signatures=short-signature", "signatures=<redacted>"],
+      ["apikeys=short-apikey", "apikeys=<redacted>"],
+      ["privatekeys=short-privatekey", "privatekeys=<redacted>"],
+      ["api_keys=snake-apikey", "api_keys=<redacted>"],
+      ["private_keys=snake-privatekey", "private_keys=<redacted>"],
+      ["APIKeys=camel-apikey", "APIKeys=<redacted>"],
+      ["privateKeys=camel-privatekey", "privateKeys=<redacted>"],
+      ["accessTokens=s3cret", "accessTokens=<redacted>"],
+      ["userPasswords=pw9", "userPasswords=<redacted>"],
+      ["passwordExtraMore=maya-password", "passwordExtraMore=<redacted>"],
+      ["token_extra_more=short-token", "token_extra_more=<redacted>"],
+      ["sessionIdExtra=abc9", "sessionIdExtra=<redacted>"],
+      ["api_key_extra=snake-apikey", "api_key_extra=<redacted>"],
+      ["homeAuthorityExtra=signed", "homeAuthorityExtra=signed"],
+      ["tokenizerExtra=plain", "tokenizerExtra=plain"],
+      ["authorization=Custom-secret", "authorization=<redacted>"],
+      ['authorization: "Custom maya-secret"', 'authorization: "<redacted>"'],
+      ["home_authority=signed", "home_authority=signed"],
+      ["author=Maya", "author=Maya"],
+      ["tokenizer=plain", "tokenizer=plain"],
+      ["authority=kept", "authority=kept"],
+    ];
+    for (const [input, expected] of assignments) {
+      writeRedactedE2eReceipt(receipt.path, input);
+      assert.equal(readFileSync(receipt.path, "utf8"), expected, input);
+    }
+  } finally {
+    receipt.cleanup();
+  }
+});
+
 test("writeRedactedE2eReceipt redacts operator paths and URL userinfo", () => {
   const cases = [
     ["/Users/Jane Doe/Home", "<path>"],
