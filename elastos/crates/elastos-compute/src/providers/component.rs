@@ -565,17 +565,28 @@ impl HostState {
         caller: Option<&str>,
         id: &str,
     ) -> Option<crate::providers::bus2_ui::Frame> {
-        let book = self.book(&CapsuleId::new(id))?;
+        self.try_read_v2_frame(caller, id).ok()
+    }
+
+    /// Keep the refusal cause for input to components without a Runtime registry entry.
+    pub fn try_read_v2_frame(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+    ) -> std::result::Result<Frame, &'static str> {
+        let book = self
+            .book(&CapsuleId::new(id))
+            .ok_or("the app was not found")?;
         // Book, then frames: the same order as stop, forget, and the exit task.
         let book = book.lock().expect("grant book");
         if book.closed {
-            return None;
+            return Err("the app is not running");
         }
         let stored = {
             let frames = self.frames.lock().expect("frames");
-            let stored = frames.get(id)?;
+            let stored = frames.get(id).ok_or("the app has no frame")?;
             if stored.principal.as_deref() != caller {
-                return None;
+                return Err("the frame belongs to another principal");
             }
             stored.frame.clone()
         };
@@ -592,7 +603,7 @@ impl HostState {
                 crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
-        Some(frame)
+        Ok(frame)
     }
 
     /// The grant behind the picture of `resource` that `app` shows `caller`
@@ -3355,6 +3366,9 @@ impl ComponentState {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
+        if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
+            return Err(V2BusError::Denied("Runtime owns this backend".into()));
+        }
         if request
             .resource
             .strip_prefix("elastos://")
@@ -3860,6 +3874,11 @@ impl elastos::bus::providers::Host for ComponentState {
         request: elastos::bus::types::InvokeRequest,
     ) -> std::result::Result<elastos::bus::types::InvokeResponse, elastos::bus::types::BusError>
     {
+        if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
+            return Err(elastos::bus::types::BusError::Denied(
+                "Runtime owns this backend".into(),
+            ));
+        }
         let Some(grant) = request.grant.filter(|grant| !grant.is_empty()) else {
             return Err(elastos::bus::types::BusError::Denied(
                 "resource invoke requires a capability grant".into(),
@@ -10014,6 +10033,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json_line(&line), json_line(&expected));
+    }
+
+    #[test]
+    fn numbered_exit_stops_before_either_bus_sends() {
+        let mut state = ComponentState::new(None, String::new(), None);
+        for scheme in ["exit:01-02", "EXIT:01-02"] {
+            for op in ["read", "open_stream"] {
+                let resource = format!("elastos://{scheme}/open_stream");
+                let mut read = read_request(4);
+                read.resource = resource.clone();
+                read.operation = op.into();
+                assert!(matches!(state.begin_read(&read, false),
+                    Err(V2BusError::Denied(m)) if m == "Runtime owns this backend"));
+                let result = elastos::bus::providers::Host::invoke(
+                    &mut state,
+                    elastos::bus::types::InvokeRequest {
+                        resource,
+                        operation: op.into(),
+                        body: b"{}".to_vec(),
+                        grant: Some("grant".into()),
+                    },
+                );
+                assert!(
+                    matches!(result, Err(elastos::bus::types::BusError::Denied(m))
+                    if m == "Runtime owns this backend")
+                );
+            }
+        }
     }
 
     /// The hosted owner gate answers the bridge with this code and sentence.

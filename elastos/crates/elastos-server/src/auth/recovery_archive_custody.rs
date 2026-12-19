@@ -320,7 +320,24 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
         Err(std::fs::TryLockError::WouldBlock)
     ));
     drop(pending);
-    reader.try_lock()?;
+    // The directory stays locked until this pending vault is dropped. A sibling
+    // test can fork in that window and inherit the flock until exec, so the
+    // release is polled for at most 5s.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match reader.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                ensure!(
+                    !left.is_zero(),
+                    "directory lock stayed held for 5s after the pending vault was dropped"
+                );
+                std::thread::sleep(std::cmp::min(std::time::Duration::from_millis(20), left));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     Ok(())
 }
 

@@ -199,12 +199,9 @@ pub(crate) async fn resident_press(
     let Some(provider) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
-        return (
-            StatusCode::CONFLICT,
-            "the app has stopped or has multiple activations",
-        )
-            .into_response();
+    let app = match resolve_app(&runtime, &request.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match provider
         .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
@@ -328,10 +325,14 @@ pub(crate) async fn resident_frame_submit(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &submit.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
         .submit_v2_frame(
             Some(&principal),
-            &submit.app,
+            &app,
             submit.revision,
             &submit.action,
             &submit.text,
@@ -382,10 +383,14 @@ pub(crate) async fn resident_frame_change(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &change.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
         .change_v2_frame(
             Some(&principal),
-            &change.app,
+            &app,
             change.revision,
             &change.action,
             &change.value,
@@ -418,8 +423,12 @@ pub(crate) async fn resident_frame_press(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &press.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
-        .press_v2_frame(Some(&principal), &press.app, press.revision, &press.action)
+        .press_v2_frame(Some(&principal), &app, press.revision, &press.action)
         .await
     {
         Ok(()) => Json(serde_json::json!({ "pressed": true })).into_response(),
@@ -471,18 +480,40 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
-/// The public Documents name selects exactly one live activation owned by this principal.
 async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
-    if app != "documents" {
-        return Some(app.to_string());
+    resolve_app(runtime, app, principal).await.ok()
+}
+
+/// A public name selects one live activation. An exact id still requires ownership.
+async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<String, &'static str> {
+    let capsules = runtime.list_capsules().await;
+    let live = |c: &crate::runtime::RunningCapsuleInfo| {
+        c.ended_at.is_none()
+            && matches!(c.status.as_str(), "starting" | "running")
+            && !runtime.activation_is_stopping(&c.id)
+    };
+    let mut named = capsules
+        .iter()
+        .filter(|c| c.name == app && c.principal.as_deref() == Some(caller) && live(c));
+    if let Some(first) = named.next() {
+        if named.next().is_some() {
+            return Err("the app has multiple activations");
+        }
+        return Ok(first.id.clone());
     }
-    let mut owned = runtime.list_capsules().await.into_iter().filter(|capsule| {
-        capsule.name == "documents"
-            && capsule.principal.as_deref() == Some(principal)
-            && matches!(capsule.status.as_str(), "starting" | "running")
-    });
-    let id = owned.next()?.id;
-    owned.next().is_none().then_some(id)
+    if let Some(exact) = capsules.iter().find(|c| c.id == app) {
+        if exact.principal.as_deref() != Some(caller) {
+            return Err("the frame belongs to another principal");
+        }
+        if !live(exact) {
+            return Err("the app is not running");
+        }
+        return Ok(exact.id.clone());
+    }
+    // A component started directly by the provider has only its bound frame.
+    let host = runtime.host_state();
+    host.try_read_v2_frame(Some(caller), app)?;
+    Ok(app.to_owned())
 }
 
 async fn resident_frame_body(
@@ -704,6 +735,14 @@ pub async fn launch_capsule(
 
     match started {
         Ok((handle, signer)) => {
+            if let crate::runtime::Signer::Reused(status) = signer {
+                return Ok(Json(LaunchResponse {
+                    id: handle.id.0.clone(),
+                    name: handle.manifest.name,
+                    status,
+                    session_id: handle.id.0,
+                }));
+            }
             let status = if handle.manifest.is_component_capsule() {
                 crate::runtime::CAPSULE_STARTING
             } else {
@@ -1645,6 +1684,84 @@ pub(crate) mod tests {
     use crate::api::gateway;
     use std::future::Future;
 
+    pub(crate) const PEOPLE_INPUTS: [(&str, &str); 3] = [
+        (
+            "submit",
+            r#"{"app":"people","revision":1,"action":"submit","text":"Kim"}"#,
+        ),
+        ("press", r#"{"app":"people","revision":1,"action":"press"}"#),
+        (
+            "change",
+            r#"{"app":"people","revision":1,"action":"change","value":true}"#,
+        ),
+    ];
+
+    #[tokio::test]
+    async fn people_guest_resolves_only_owned_live_activations() {
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::ComponentProvider;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(dir.path())
+            .await
+            .unwrap();
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            Arc::new(storage),
+            Vec::new(),
+            Some(Arc::new(ComponentProvider::new())),
+        ));
+        let guest = "person:guest";
+        let resolve = |app| resident_app_id(&runtime, app, guest);
+        let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: "people".into(),
+            status: status.into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(principal.into()),
+            cause: None,
+            ended_at: None,
+        };
+        for row in [
+            entry("foreign", "owner", "running"),
+            entry("foreign-ended", "owner", "stopped"),
+            entry("ended", guest, "stopped"),
+            entry("mine", guest, "running"),
+        ] {
+            runtime.register_capsule(row).await;
+        }
+        assert_eq!(resolve("people").await.as_deref(), Some("mine"));
+        assert_eq!(resolve("mine").await.as_deref(), Some("mine"));
+        for app in ["foreign", "foreign-ended", "ended", "unknown"] {
+            assert_eq!(resolve(app).await, None);
+        }
+
+        // A press must report ownership before it reports the stopped state.
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, guest);
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let request = Request::post("/api/residents/frame/press")
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"app":"foreign-ended","revision":1,"action":"press"}"#,
+            ))
+            .unwrap();
+        let reply = app.oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(reply.into_body(), 256).await.unwrap();
+        assert_eq!(body, "the frame belongs to another principal");
+
+        let starting = entry("new", guest, "starting");
+        runtime.register_capsule(starting).await;
+        assert_eq!(resolve("people").await, None);
+    }
+
     #[tokio::test]
     async fn documents_public_name_selects_only_one_live_owner_activation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1891,6 +2008,49 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn people_launch_route_reuses_the_running_session_and_audits_once() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let audit = Arc::new(AuditLog::new());
+        let data = dir.path();
+        let context = gateway::bind_device_session_grant(data, &["people"]).unwrap();
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(data.to_owned())))
+            .layer(Extension(audit.clone()))
+            .layer(Extension(runtime.clone()));
+        let launch = async || {
+            let grant =
+                gateway::issue_home_launch_token_with_context(data, "people", &context).unwrap();
+            let body = serde_json::json!({"path": data.join("people"), "launch_grant": grant});
+            let request = Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, text) = answer_of(app.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let first = launch().await;
+        let id = first["id"].as_str().unwrap();
+        assert_eq!(first["status"], "starting");
+        assert_eq!(first["session_id"], id);
+        assert_eq!(wait_v2_status(&runtime, id, true).await.status, "running");
+        let reused = launch().await;
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        assert_eq!(reused["status"], "running");
+        assert_eq!(reused["id"], id);
+        assert_eq!(reused["session_id"], id);
+        assert!(matches!(audit.recent_events(2).as_slice(),
+            [AuditEvent::CapsuleLaunch { capsule_id, .. }] if capsule_id == id));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn launch_route_passes_the_authorized_name_to_runtime() {
         use std::future::Future;
@@ -1991,15 +2151,44 @@ pub(crate) mod tests {
         assert!(err.1.contains("not authorized"));
     }
 
-    /// `POST /api/capsules` with a launch grant, for a pinned manifest. The
-    /// walk accepts the pin, so the grant is checked against this Home's
-    /// gateway identity, and the handler's own manifest parse then refuses it.
+    #[cfg(unix)]
+    fn sign_folder_fixture(
+        store: &std::path::Path,
+        folder: &std::path::Path,
+        key: &ed25519_dalek::SigningKey,
+    ) {
+        use crate::bundle_admission::{self, BUNDLE_WALK_BUDGET};
+        let cid = bundle_admission::walk_folder(folder, BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .bundle
+            .cid();
+        let signature = bundle_admission::bundle_signature_path(store, &cid);
+        std::fs::create_dir_all(signature.parent().unwrap()).unwrap();
+        std::fs::write(
+            signature,
+            bundle_admission::tests::signed(&cid.to_string(), key),
+        )
+        .unwrap();
+    }
+
+    /// A launch grant authorizes the caller. The signed folder still needs
+    /// every pinned requirement before compute can load it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_launch_with_a_grant_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn a_launch_with_a_grant_refuses_a_signed_folder_with_a_missing_pin() {
         use crate::runtime::tests::{test_runtime, write_fixture_capsule, PINNED_MANIFEST};
         let (runtime, temp) = test_runtime().await;
         let capsule_dir = write_fixture_capsule(temp.path(), PINNED_MANIFEST);
+        let key = crate::bundle_admission::tests::key(29);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
         let context = gateway::bind_device_session_grant(temp.path(), &["pinned-fixture"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(temp.path(), "pinned-fixture", &context)
@@ -2022,8 +2211,10 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected = "Invalid manifest: Failed to parse capsule.json: unknown field `cid`";
-        assert!(message.starts_with(expected), "{message}");
+        assert!(
+            message.starts_with("Invalid manifest: bundle_missing:"),
+            "{message}"
+        );
         assert!(audit_log.recent_events(2).is_empty());
     }
 
@@ -2120,15 +2311,15 @@ pub(crate) mod tests {
     }
 
     /// S1: the audit for the real instance handle names the verified signer.
+    #[cfg(unix)]
     #[tokio::test]
     async fn launch_audit_names_the_verified_signer_on_the_instance_handle() {
         use crate::runtime::tests::test_runtime;
         use elastos_runtime::primitives::audit::AuditEvent;
-        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
 
         let (runtime, temp) = test_runtime().await;
         let runtime = std::sync::Arc::new(runtime);
-        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let key = crate::bundle_admission::tests::key(0x44);
         runtime
             .configure_capsule_admission(
                 temp.path(),
@@ -2139,18 +2330,12 @@ pub(crate) mod tests {
             .unwrap();
         let capsule_dir = temp.path().join("signed-app");
         std::fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = b"microvm image";
-        std::fs::write(capsule_dir.join("rootfs.ext4"), entrypoint).unwrap();
-        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
-            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
-        )
-        .unwrap();
-        sign_capsule(&key, &mut manifest, &hash_content(entrypoint)).unwrap();
+        std::fs::write(capsule_dir.join("rootfs.ext4"), b"microvm image").unwrap();
         std::fs::write(
             capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
+        ).unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
@@ -2196,20 +2381,21 @@ pub(crate) mod tests {
     /// before the launch entry, and nothing is minted. The control is the same
     /// body without a kind, launched for real, so the refusals cannot pass
     /// because the route refuses everything. Every violated check is reported
-    /// in one run, so a plant shows all of them.
+    /// in one run, so a plant shows all of them. Forged fields are refused on
+    /// every platform; the control launch runs on Unix.
     #[tokio::test]
     async fn a_forged_kind_is_refused_through_the_launch_route_and_mints_nothing() {
         use crate::runtime::tests::test_runtime;
         use axum::body::Body;
         use axum::http::Request;
         use axum::routing::post;
+        #[cfg(unix)]
         use elastos_runtime::primitives::audit::AuditEvent;
-        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
         use tower::ServiceExt;
 
         let (runtime, temp) = test_runtime().await;
         let runtime = Arc::new(runtime);
-        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let key = crate::bundle_admission::tests::key(0x44);
         runtime
             .configure_capsule_admission(
                 temp.path(),
@@ -2220,18 +2406,13 @@ pub(crate) mod tests {
             .unwrap();
         let capsule_dir = temp.path().join("signed-app");
         std::fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = b"microvm image";
-        std::fs::write(capsule_dir.join("rootfs.ext4"), entrypoint).unwrap();
-        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
-            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
-        )
-        .unwrap();
-        sign_capsule(&key, &mut manifest, &hash_content(entrypoint)).unwrap();
+        std::fs::write(capsule_dir.join("rootfs.ext4"), b"microvm image").unwrap();
         std::fs::write(
             capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
+        ).unwrap();
+        #[cfg(unix)]
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = Arc::new(AuditLog::new());
         // The shell-only and auth layers sit in `api/server.rs:476-496`; this
@@ -2301,24 +2482,35 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
 
         // The control: the same body without a forged field really launches.
+        // Signed folder admission, and this MicroVM launch, run on Unix.
+        #[cfg(unix)]
         let (status, text) = send(serde_json::json!({ "path": path })).await;
+        #[cfg(unix)]
         assert_eq!(status, StatusCode::OK, "the control body launches: {text}");
+        #[cfg(unix)]
         let control: serde_json::Value = serde_json::from_str(&text).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             control["status"], "launched",
             "the control names its status"
         );
+        #[cfg(unix)]
         let id = control["id"].as_str().unwrap_or_default();
+        #[cfg(unix)]
         assert!(!id.is_empty(), "the control names its instance id");
+        #[cfg(unix)]
         let events = audit_log.recent_events(4);
+        #[cfg(unix)]
         assert_eq!(
             events.len(),
             1,
             "the control emits one launch event: {events:?}"
         );
+        #[cfg(unix)]
         let AuditEvent::CapsuleLaunch { capsule_id, .. } = &events[0] else {
             unreachable!("the control launch emits a capsule_launch event")
         };
+        #[cfg(unix)]
         assert_eq!(
             capsule_id, id,
             "the one launch event names the launched instance"
