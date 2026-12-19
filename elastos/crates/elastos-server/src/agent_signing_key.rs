@@ -51,6 +51,13 @@ struct AgentSigningKeyBundleV1 {
     created_at: u64,
 }
 
+#[cfg(unix)]
+impl Drop for AgentSigningKeyBundleV1 {
+    fn drop(&mut self) {
+        self.signing_seed_hex.zeroize();
+    }
+}
+
 pub(crate) fn agent_signing_key_uri(localhost_root: &str) -> String {
     format!("{localhost_root}/.AppData/ElastOS/Agent/signing-key.json")
 }
@@ -215,7 +222,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
             schema: AGENT_SIGNING_KEY_BUNDLE_SCHEMA.to_string(),
             agent_id: agent_id.to_string(),
             agent_did: agent_did.clone(),
-            signing_seed_hex: hex::encode(*seed),
+            signing_seed_hex: hex::encode(seed.as_slice()),
             created_at,
         };
         let plaintext = Zeroizing::new(serde_json::to_vec(&bundle)?);
@@ -384,14 +391,15 @@ fn open_verified_signing_key(
             bundle.signing_seed_hex.zeroize();
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
         }
-        let mut decoded = hex::decode(&bundle.signing_seed_hex)
-            .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
+        let decoded_hex = hex::decode(&bundle.signing_seed_hex);
         bundle.signing_seed_hex.zeroize();
+        let decoded =
+            Zeroizing::new(decoded_hex.map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?);
         let seed_bytes: [u8; 32] = decoded
             .as_slice()
             .try_into()
             .map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
-        decoded.zeroize();
+        drop(decoded);
         let seed = Zeroizing::new(seed_bytes);
         let signing_key = SigningKey::from_bytes(&seed);
         let derived = crate::crypto::encode_signing_key_did(&signing_key);

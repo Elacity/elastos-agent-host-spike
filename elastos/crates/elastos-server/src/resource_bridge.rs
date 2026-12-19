@@ -3759,7 +3759,7 @@ fn protected_principal_root_resource_response(
 
 /// The signing-key directory and the Agents journal rule, in the bridge's
 /// error shape. The signing-key directory is refused first, for every
-/// operation.
+/// operation. Delete of a UsersAI ancestor of that directory is refused too.
 fn agent_path_refusal(rooted: &str, operation: &str) -> Option<serde_json::Value> {
     if let Some((code, message)) =
         crate::provider_resource::agent_signing_custody_refusal(rooted, operation)
@@ -7926,7 +7926,8 @@ pub(crate) mod tests {
     }
 
     /// Guests have no localhost operation under an agent's signing-key
-    /// directory, including a case-folded or dotted spelling. Agent journals
+    /// directory, including a case-folded or dotted spelling. Delete of a
+    /// UsersAI ancestor of that directory is refused too. Agent journals
     /// under `Users/.AppData/Agents` keep their own rule.
     #[cfg(unix)]
     #[test]
@@ -8001,6 +8002,59 @@ pub(crate) mod tests {
             crate::auth::valid_agent::USERS_ROOT
         );
         assert!(agent_path_refusal(&journal, "read").is_none(), "{journal}");
+        // A recursive delete of an ancestor would remove signing-key.json.
+        // Read, list and stat of those ancestors stay open; only delete is
+        // refused, including a case-folded or dotted spelling.
+        let ancestors = [
+            root.to_string(),
+            format!("{root}/"),
+            format!("{root}/.AppData"),
+            format!("{root}/.appdata"),
+            format!("{root}/.APPDATA"),
+            format!("{root}/.AppData/"),
+            format!("{root}/.AppData/./"),
+            format!("{root}/.AppData/ElastOS"),
+            format!("{root}/.appdata/elastos"),
+            format!("{root}/.APPDATA/ELASTOS"),
+            format!("{root}/.AppData/./ElastOS"),
+            format!("{root}/.AppData//ElastOS"),
+            "localhost://UsersAI/self".to_string(),
+            "localhost://UsersAI/self/.AppData".to_string(),
+            "localhost://UsersAI/self/.AppData/ElastOS".to_string(),
+        ];
+        for path in &ancestors {
+            for operation in ["read", "list", "stat"] {
+                assert!(
+                    agent_path_refusal(path, operation).is_none(),
+                    "{operation} {path}"
+                );
+            }
+            let request = serde_json::json!({"path": path, "recursive": true});
+            let dispatch = ResourceInvokeDispatch {
+                scheme: "localhost".to_string(),
+                operation: "delete".to_string(),
+                request,
+                resource: path.clone(),
+                required_action: Action::Delete,
+                use_spent: false,
+            };
+            let refusal = agents_area_dispatch_refusal(&dispatch)
+                .unwrap_or_else(|| panic!("dispatch did not refuse delete {path}"));
+            assert_eq!(refusal["code"], "operation_not_allowed", "delete {path}");
+            let capability = agents_area_capability_refusal(path, "delete")
+                .unwrap_or_else(|| panic!("capability request did not refuse delete {path}"));
+            assert_eq!(capability["code"], "operation_not_allowed", "{capability}");
+            let mixed = agents_area_capability_refusal(path, "Delete")
+                .unwrap_or_else(|| panic!("capability request did not refuse Delete {path}"));
+            assert_eq!(mixed["code"], "operation_not_allowed", "{mixed}");
+        }
+        let sibling = format!("{root}/.AppData/ElastOS/notes");
+        assert!(
+            agent_path_refusal(&sibling, "delete").is_none(),
+            "{sibling}"
+        );
+        let other = format!("{root}/Documents");
+        assert!(agent_path_refusal(&other, "delete").is_none(), "{other}");
     }
 
     /// A5-S3c-0a (Q3): with no principal, the protected path names the
@@ -11500,7 +11554,9 @@ pub(crate) mod tests {
                 assert_eq!(response["response"]["code"], refused, "delete {uri}");
             }
             // The signed ask lists write and read only, so delete is refused
-            // before any grant can be approved.
+            // before any grant can be approved. A delete ask on the root or
+            // `.AppData` is refused first: that delete would remove the
+            // signing key.
             let ask = serde_json::json!({
                 "id": 69,
                 "request": {
@@ -11512,10 +11568,14 @@ pub(crate) mod tests {
             })
             .to_string();
             let asked = handle_request(&ask, &Some(ctx.clone())).await.unwrap();
-            assert_eq!(
-                asked["response"]["code"], "manifest_capability_denied",
-                "{uri}"
-            );
+            let ask_refused = if uri == "localhost://UsersAI/self"
+                || uri == "localhost://UsersAI/self/.AppData"
+            {
+                "operation_not_allowed"
+            } else {
+                "manifest_capability_denied"
+            };
+            assert_eq!(asked["response"]["code"], ask_refused, "{uri}");
         }
         // Delete is outside the ask's actions, so the manifest refuses the
         // invoke. The provider sees no request.

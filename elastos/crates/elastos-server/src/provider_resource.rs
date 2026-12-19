@@ -576,6 +576,22 @@ pub(crate) fn in_agents_area(path: &str) -> bool {
     named.len() >= 3 && folds_to(named[1], ".appdata") && folds_to(named[2], "agents")
 }
 
+/// Named segments under `localhost://UsersAI/`. Empty and `.` segments are
+/// dropped, matching the Agents journal area. `None` when the path is not a
+/// UsersAI child.
+fn usersai_named_segments(rooted: &str) -> Option<Vec<&str>> {
+    let rest = rooted.strip_prefix("localhost://UsersAI/")?;
+    Some(
+        rest.split('/')
+            .filter(|segment| !matches!(*segment, "" | "."))
+            .collect(),
+    )
+}
+
+fn folds_to_agent_name(segment: &str, target: &str) -> bool {
+    segment.to_uppercase().to_lowercase() == target
+}
+
 /// An agent's signing key lives at `UsersAI/<root>/.AppData/ElastOS/Agent`.
 /// The directory is found the same way as the Agents journal area: empty and
 /// `.` segments are ignored, and each name is compared after
@@ -586,34 +602,56 @@ pub(crate) fn in_agent_signing_custody(path: &str) -> bool {
     let Some(rooted) = rooted_localhost_uri(path) else {
         return false;
     };
-    let Some(rest) = rooted.strip_prefix("localhost://UsersAI/") else {
+    let Some(named) = usersai_named_segments(&rooted) else {
         return false;
     };
-    let named: Vec<&str> = rest
-        .split('/')
-        .filter(|segment| !matches!(*segment, "" | "."))
-        .collect();
-    let folds_to = |segment: &str, target: &str| segment.to_uppercase().to_lowercase() == target;
     named.len() >= 4
-        && folds_to(named[1], ".appdata")
-        && folds_to(named[2], "elastos")
-        && folds_to(named[3], "agent")
+        && folds_to_agent_name(named[1], ".appdata")
+        && folds_to_agent_name(named[2], "elastos")
+        && folds_to_agent_name(named[3], "agent")
 }
 
-/// Every guest localhost operation under the signing-key directory is refused.
-/// `operation` is accepted so every caller of `agents_area_refusal` can pass
-/// the same pair; the directory has no allowed operation.
+/// `UsersAI/<root>`, that root's `.AppData`, and `.AppData/ElastOS` hold the
+/// signing-key directory. A recursive delete of any of those names removes
+/// the key. The same empty-segment and case fold as the directory rule apply.
+fn is_agent_signing_custody_ancestor(path: &str) -> bool {
+    let Some(rooted) = rooted_localhost_uri(path) else {
+        return false;
+    };
+    let Some(named) = usersai_named_segments(&rooted) else {
+        return false;
+    };
+    match named.as_slice() {
+        [_root] => true,
+        [_root, appdata] => folds_to_agent_name(appdata, ".appdata"),
+        [_root, appdata, elastos] => {
+            folds_to_agent_name(appdata, ".appdata") && folds_to_agent_name(elastos, "elastos")
+        }
+        _ => false,
+    }
+}
+
+/// Every localhost operation under the signing-key directory is refused.
+/// Delete of a UsersAI ancestor of that directory is refused too: a recursive
+/// delete of the root, `.AppData`, or `.AppData/ElastOS` would remove the key.
+/// Read, list and stat of those ancestors stay allowed.
 pub(crate) fn agent_signing_custody_refusal(
     rooted: &str,
-    _operation: &str,
+    operation: &str,
 ) -> Option<(&'static str, &'static str)> {
-    if !in_agent_signing_custody(rooted) {
-        return None;
+    if in_agent_signing_custody(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "guests cannot use localhost paths under .AppData/ElastOS/Agent/",
+        ));
     }
-    Some((
-        "operation_not_allowed",
-        "guests cannot use localhost paths under .AppData/ElastOS/Agent/",
-    ))
+    if operation.eq_ignore_ascii_case("delete") && is_agent_signing_custody_ancestor(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "delete cannot remove a UsersAI path that holds .AppData/ElastOS/Agent/",
+        ));
+    }
+    None
 }
 
 /// The one Agents rule, for every route a capsule can use to reach localhost
