@@ -17,8 +17,7 @@ use std::sync::{Arc, OnceLock};
 use elastos_module_record::{load_signed_wasm_dependencies, ModuleLoadError};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use wasmtime::{
-    Config, Engine, ExternType, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, ValType,
-    WasmFeatures,
+    Config, Engine, ExternType, Instance, Module, ResourceLimiter, Store, ValType, WasmFeatures,
 };
 
 use super::{COMPONENT_COMPILE_WAIT_TIMEOUT, COMPONENT_MAX_BYTES, DEADLINE_TICK};
@@ -31,7 +30,7 @@ pub const PARSER_BUFFER_MAX: usize = 512 * 1024;
 pub const PARSER_ARCHIVE_MAX: usize = 1024 * 1024;
 /// Largest output region. One byte more never creates a store.
 pub const PARSER_RESULT_MAX: usize = 256 * 1024;
-/// Guest memory cap for one parser store.
+/// Shared byte cap for all linear memories and table slots in one parser store.
 pub const PARSER_MEMORY_MAX: usize = 16 * 1024 * 1024;
 /// Instruction budget for one call. Fuel is consumed; it is not renewed.
 pub const PARSER_FUEL: u64 = 50_000_000;
@@ -184,7 +183,66 @@ struct AdmittedRun {
 }
 
 struct ParserLimits {
-    limits: StoreLimits,
+    remaining: usize,
+}
+
+impl ParserLimits {
+    fn charge(&mut self, bytes: usize, cause: &'static str) -> wasmtime::Result<bool> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| wasmtime::Error::msg(cause))?;
+        Ok(true)
+    }
+}
+
+impl ResourceLimiter for ParserLimits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.charge(
+            desired - current,
+            "parser memory growth exceeds the 16 MiB store limit",
+        )
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // Wasmtime stores one pointer per slot. Overflow exceeds any parser budget.
+        self.charge(
+            (desired - current).saturating_mul(size_of::<usize>()),
+            "parser table growth exceeds the 16 MiB store limit",
+        )
+    }
+
+    // Wasmtime checks declared maxima after the callbacks above. Propagate
+    // allocation failures as traps so the call ends and its store is dropped.
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        Err(error)
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        Err(error)
+    }
+
+    fn instances(&self) -> usize {
+        16
+    }
+
+    fn memories(&self) -> usize {
+        4
+    }
+
+    fn tables(&self) -> usize {
+        32
+    }
 }
 
 /// Synchronous parser engine. Component model, async, and concurrency stay off.
@@ -412,13 +470,7 @@ fn execute(admitted: AdmittedRun, permit: OwnedSemaphorePermit) -> Result<Vec<u8
         return Err(ParserRunError::Dropped);
     }
     note_store();
-    let mut store = Store::new(
-        &engine,
-        ParserLimits {
-            limits: parser_limits(),
-        },
-    );
-    store.limiter(|state| &mut state.limits);
+    let mut store = parser_store(&engine);
     store.set_epoch_deadline(PARSER_EPOCH_TICKS);
     store.epoch_deadline_trap();
     store
@@ -505,14 +557,15 @@ fn declared_placement(
     regions(initial, archive_len, result_cap).map(|_| ())
 }
 
-fn parser_limits() -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(PARSER_MEMORY_MAX)
-        .instances(16)
-        .tables(32)
-        .memories(4)
-        .trap_on_grow_failure(true)
-        .build()
+fn parser_store(engine: &Engine) -> Store<ParserLimits> {
+    let mut store = Store::new(
+        engine,
+        ParserLimits {
+            remaining: PARSER_MEMORY_MAX,
+        },
+    );
+    store.limiter(|limits| limits);
+    store
 }
 
 fn place_regions(
@@ -1276,6 +1329,43 @@ mod tests {
         assert_eq!(run_guest(&declarations, body).await.unwrap(), b"");
     }
 
+    #[test]
+    fn parser_store_retains_instance_limit() {
+        let engine = parser_engine().unwrap();
+        let wasm = wat::parse_str("(module)").unwrap();
+        let module = Module::from_binary(&engine, &wasm).unwrap();
+        let mut store = parser_store(&engine);
+        for _ in 0..16 {
+            Instance::new(&mut store, &module, &[]).unwrap();
+        }
+        let error = Instance::new(&mut store, &module, &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "resource limit exceeded: instance count too high at 17"
+        );
+    }
+
+    #[test]
+    fn parser_rejected_growth_preserves_the_last_byte() {
+        let mut store = parser_store(&parser_engine().unwrap());
+        let limits = store.data_mut();
+        assert!(limits
+            .memory_growing(0, PARSER_MEMORY_MAX - 1, None)
+            .unwrap());
+        let memory_error = limits.memory_growing(0, 2, None).unwrap_err();
+        assert_eq!(
+            memory_error.to_string(),
+            "parser memory growth exceeds the 16 MiB store limit"
+        );
+        let slots = usize::MAX / size_of::<usize>() + 1;
+        let table_error = limits.table_growing(0, slots, None).unwrap_err();
+        assert_eq!(
+            table_error.to_string(),
+            "parser table growth exceeds the 16 MiB store limit"
+        );
+        assert!(limits.memory_growing(0, 1, None).unwrap());
+    }
+
     #[tokio::test]
     async fn parser_declared_growth_limits_still_trap() {
         let _guard = begin().await;
@@ -1336,12 +1426,7 @@ mod tests {
         let wasm = wat::parse_str(r#"(module (func (export "probe")))"#).unwrap();
         let module = Module::from_binary(&engine, &wasm).unwrap();
         let started = std::time::Instant::now();
-        let mut store = Store::new(
-            &engine,
-            ParserLimits {
-                limits: parser_limits(),
-            },
-        );
+        let mut store = parser_store(&engine);
         store.set_epoch_deadline(PARSER_EPOCH_TICKS);
         store.epoch_deadline_trap();
         store.set_fuel(PARSER_FUEL).unwrap();
