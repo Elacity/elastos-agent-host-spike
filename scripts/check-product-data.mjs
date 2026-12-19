@@ -595,9 +595,16 @@ function relativePathParts(raw, field, label, { trim = false } = {}) {
     !isAbsolute(value) && !win32.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.includes("\0"),
     `${label}: standard app bundle ${field} must be a relative path`,
   );
-  const parts = value.split(/[\\/]/);
+  let parts = value.split(/[\\/]/);
+  // Accept the same safe relative forms the base and Rust builder already open:
+  // a trailing slash and '.' segments stay inside the capsule. Empty middle
+  // segments and '..' still refuse.
+  if (parts.length > 1 && parts[parts.length - 1] === "") {
+    parts = parts.slice(0, -1);
+  }
+  parts = parts.filter((part) => part !== ".");
   assert(
-    parts.every((part) => part !== "" && part !== "." && part !== ".."),
+    parts.length > 0 && parts.every((part) => part !== "" && part !== "." && part !== ".."),
     `${label}: standard app bundle ${field} must not contain empty, '.' or '..' segments`,
   );
   return parts;

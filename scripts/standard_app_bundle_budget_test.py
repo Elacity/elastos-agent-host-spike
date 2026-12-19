@@ -255,14 +255,39 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         budget.check_capsule(self.capsule, self.root, entry)
 
-        for bad_icon in ("", "   ", ".", "..", "icons/.", "../icons", "/abs", "icons\\..\\x"):
+        for good_icon in ("icons", "icons/", "./icons", "icons/."):
+            manifest["icon"] = good_icon
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            budget.check_capsule(self.capsule, self.root, entry)
+
+        for bad_icon in ("", "   ", ".", "..", "../icons", "/abs", "icons\\..\\x", "icons//x", "icons?"):
             manifest["icon"] = bad_icon
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaises(SystemExit):
                 budget.check_capsule(self.capsule, self.root, entry)
+        manifest["icon"] = "ICONS"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        mixed_icons = self.capsule / "ICONS"
+        try:
+            same_dir = os.path.samefile(mixed_icons, self.capsule / "icons")
+        except OSError:
+            same_dir = False
+        if same_dir:
+            budget.check_capsule(self.capsule, self.root, entry)
+        else:
+            with self.assertRaises(SystemExit):
+                budget.check_capsule(self.capsule, self.root, entry)
 
         manifest["icon"] = "icons"
-        for bad_entry in ("./documents.component.wasm", "nested/../documents.component.wasm"):
+        manifest["entrypoint"] = "./documents.component.wasm"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        budget.check_capsule(self.capsule, self.root)
+        for bad_entry in (
+            "nested/../documents.component.wasm",
+            "../documents.component.wasm",
+            "documents.component.wasm?",
+            "documents.component.wasm#",
+        ):
             manifest["entrypoint"] = bad_entry
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaises(SystemExit):
@@ -293,6 +318,29 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertNotEqual(abs_escape.returncode, 0)
         self.assertIn("must stay in its capsule", abs_escape.stderr)
 
+        # 3-arg CLI mode measures the declared entrypoint, not another in-capsule file.
+        readme = self.capsule / "README.md"
+        readme.write_text("not a component\n", encoding="utf-8")
+        wrong = subprocess.run(
+            [sys.executable, "-I", script, str(self.capsule), str(self.root), str(readme)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("declared", wrong.stderr)
+        self.assertIn("documents.component.wasm", wrong.stderr)
+
+        missing_declared = subprocess.run(
+            [sys.executable, "-I", script, str(self.capsule), str(self.root), "README.md"],
+            cwd=str(self.capsule),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(missing_declared.returncode, 0)
+        self.assertIn("declared", missing_declared.stderr)
+
         # 2-arg and 3-arg CLI modes accept an in-capsule entrypoint within budget.
         in_capsule = self.capsule / "documents.component.wasm"
         in_capsule.write_bytes(b"ok")
@@ -307,6 +355,21 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
+        dotted = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                script,
+                str(self.capsule),
+                str(self.root),
+                "./documents.component.wasm",
+            ],
+            cwd=str(self.capsule),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dotted.returncode, 0, dotted.stderr)
 
         # 4-arg CLI mode confines entrypoint to out_dir and enforces budget and symlinks.
         out_dir = self.root / "component-out"
@@ -330,6 +393,25 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         )
         self.assertNotEqual(over_out.returncode, 0)
         self.assertIn("2 MiB", over_out.stderr)
+
+        readme_out = out_dir / "README.md"
+        readme_out.write_text("not a component\n", encoding="utf-8")
+        wrong_stage = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                script,
+                str(self.capsule),
+                str(self.root),
+                str(readme_out),
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(wrong_stage.returncode, 0)
+        self.assertIn(".component.wasm", wrong_stage.stderr)
 
         real_dir = out_dir / "real_dir"
         real_dir.mkdir()
@@ -626,17 +708,27 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertNotEqual(escape_result.returncode, 0)
         self.assertIn("must stay within the capsule directory", escape_result.stderr)
 
-        # Bus v2 standard apps still refuse ./ segments and missing roles.
+        # Bus v2 standard apps accept a safe ./ entrypoint and still refuse missing roles.
         docs_manifest_path = self.capsule / "capsule.json"
         docs_manifest = json.loads(docs_manifest_path.read_text(encoding="utf-8"))
         docs_manifest["entrypoint"] = "./documents.component.wasm"
         docs_manifest_path.write_text(json.dumps(docs_manifest), encoding="utf-8")
+        v2_dot_out = self.root / "out-v2-dot"
         v2_dot_result = self._run_build_script(
             component_text=payload,
-            out_dir=self.root / "out-v2-dot",
+            out_dir=v2_dot_out,
         )
-        self.assertNotEqual(v2_dot_result.returncode, 0)
-        self.assertIn("must stay within the capsule directory", v2_dot_result.stderr)
+        self.assertEqual(v2_dot_result.returncode, 0, v2_dot_result.stderr)
+        self.assertEqual((v2_dot_out / "documents.component.wasm").read_bytes(), payload.encode("utf-8"))
+
+        docs_manifest["entrypoint"] = "../escape.component.wasm"
+        docs_manifest_path.write_text(json.dumps(docs_manifest), encoding="utf-8")
+        v2_escape_result = self._run_build_script(
+            component_text=payload,
+            out_dir=self.root / "out-v2-escape",
+        )
+        self.assertNotEqual(v2_escape_result.returncode, 0)
+        self.assertIn("must stay within the capsule directory", v2_escape_result.stderr)
 
         docs_manifest["entrypoint"] = "documents.component.wasm"
         docs_manifest.pop("role")

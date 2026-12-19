@@ -172,6 +172,7 @@ export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
 "${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/documents"
 test ! -e "${REPO_ROOT}/capsules/documents/browser/index.html"
+python3 -I "${REPO_ROOT}/scripts/standard_app_bundle_budget.py" "${REPO_ROOT}/capsules/documents" "${REPO_ROOT}"
 
 for capsule in \
     home \

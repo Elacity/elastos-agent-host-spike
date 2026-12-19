@@ -15,7 +15,21 @@ product_data() {
   python3 scripts/check-carrier-vendor-test.py
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
-  node scripts/check-product-data.mjs
+  # Clean checkouts omit gitignored *.wasm. Keep that check, then measure every
+  # standard app bundle once a build has written the component files.
+  product_json="$(node scripts/check-product-data.mjs)"
+  printf '%s\n' "$product_json"
+  unbuilt="$(printf '%s\n' "$product_json" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+apps = data.get("unbuilt_standard_apps")
+if not isinstance(apps, list):
+    raise SystemExit("product-data: unbuilt_standard_apps missing")
+print(len(apps))
+')"
+  if [[ "$unbuilt" == "0" ]]; then
+    node scripts/check-product-data.mjs --require-built-components
+  fi
   node scripts/run-node-tests.mjs scripts/check-product-data.test.mjs
   python3 -I scripts/standard_app_bundle_budget_test.py
   python3 -I scripts/check-generic-runtime-inventory.py

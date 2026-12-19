@@ -302,6 +302,12 @@ cp "$RUNTIME" "$STAGING/artifacts/elastos-$PLATFORM"
 if [[ -z "$REUSE_SUPPORT" ]]; then
 NATIVE_ASSETS=$(build_supported_direct_assets "$PLATFORM" "$SETUP_PLATFORM" "$BUILD_TARGET")
 APP_ASSETS=$(build_platform_independent_direct_assets "$PLATFORM")
+# Installed-app jobs reach this producer, so measure with the Python helper.
+# Reduced fixtures omit the helper. A real checkout always has it.
+if [[ -f "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" ]]; then
+    python3 -I "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" \
+        "$SOURCE_ROOT/capsules/documents" "$SOURCE_ROOT"
+fi
 PROVIDER_METADATA=$(build_platform_independent_provider_capsule_metadata_assets)
 UPSTREAM_ASSETS=$(build_upstream_direct_assets "$PLATFORM" "$SETUP_PLATFORM")
 # Script wrappers are staged only after every selected native producer completes.

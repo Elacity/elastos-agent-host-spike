@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -677,17 +677,93 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /must not be a symlink/);
 
-    // Restore icons and verify dot segment in entrypoint is refused.
+    // Restore icons. Safe '.' segments and a trailing slash stay inside the capsule.
     unlinkSync(resolve(capsuleDir, "icons"));
     renameSync(realIcons, resolve(capsuleDir, "icons"));
+    writeFileSync(resolve(capsuleDir, "documents.component.wasm"), Buffer.alloc(16));
+    for (const icon of ["icons", "icons/", "./icons", "icons/."]) {
+      manifest.icon = icon;
+      manifest.entrypoint = "documents.component.wasm";
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      result = runCheck();
+      assert.equal(result.status, 0, `${icon}: ${result.stderr}`);
+    }
+    manifest.icon = "icons";
     manifest.entrypoint = "./documents.component.wasm";
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
     result = runCheck();
-    assert.notEqual(result.status, 0, result.stderr);
-    assert.match(result.stderr, /must not contain empty, '\.' or '\.\.' segments/);
+    assert.equal(result.status, 0, result.stderr);
+
+    // Traversal, empty middle segments, query punctuation, and mixed-case misses stay refused.
+    for (const [field, value, pattern] of [
+      ["entrypoint", "../documents.component.wasm", /must not contain empty, '\.' or '\.\.' segments|must be a relative path|safe artifact path/],
+      ["entrypoint", "nested/../documents.component.wasm", /must not contain empty, '\.' or '\.\.' segments|safe artifact path/],
+      ["entrypoint", "documents.component.wasm?", /missing standard app bundle file|must be a regular file|component entrypoint/],
+      ["entrypoint", "documents.component.wasm#", /missing standard app bundle file|must be a regular file|component entrypoint/],
+      ["icon", "../icons", /must not contain empty, '\.' or '\.\.' segments|must be a relative path/],
+      ["icon", "icons//x", /must not contain empty, '\.' or '\.\.' segments/],
+      ["icon", "", /must not be empty|icon path/],
+    ]) {
+      manifest.icon = "icons";
+      manifest.entrypoint = "documents.component.wasm";
+      manifest[field] = value;
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      result = runCheck();
+      assert.notEqual(result.status, 0, `${field}=${value} must fail`);
+      assert.match(result.stderr, pattern, `${field}=${value}: ${result.stderr}`);
+    }
+    manifest.icon = "ICONS";
+    manifest.entrypoint = "documents.component.wasm";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    result = runCheck();
+    let mixedCaseSameDir = false;
+    try {
+      const iconsStat = statSync(resolve(capsuleDir, "icons"));
+      const mixedStat = statSync(resolve(capsuleDir, "ICONS"));
+      mixedCaseSameDir = iconsStat.dev === mixedStat.dev && iconsStat.ino === mixedStat.ino;
+    } catch {
+      mixedCaseSameDir = false;
+    }
+    if (mixedCaseSameDir) {
+      assert.equal(result.status, 0, `ICONS on a case-insensitive volume: ${result.stderr}`);
+    } else {
+      assert.notEqual(result.status, 0, "ICONS must fail on a case-sensitive volume");
+      assert.match(result.stderr, /missing standard app bundle file|missing 32px icon/);
+    }
   } finally {
     rmSync(outside, { recursive: true, force: true });
     rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data production checks require built standard app components after a build", () => {
+  const sourceGate = readFileSync(resolve(root, "scripts/test-source-gate.sh"), "utf8");
+  const setup = readFileSync(resolve(root, "scripts/setup-source-home.sh"), "utf8");
+  const prepare = readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8");
+  const frontdoor = readFileSync(resolve(root, "scripts/home-frontdoor-smoke.sh"), "utf8");
+  const carrier = readFileSync(resolve(root, "scripts/local-carrier-setup-smoke.sh"), "utf8");
+  const required = [
+    ["scripts/test-source-gate.sh", sourceGate, "check-product-data.mjs", "--require-built-components"],
+    ["scripts/home-frontdoor-smoke.sh", frontdoor, "check-product-data.mjs", "--require-built-components"],
+    ["scripts/setup-source-home.sh", setup, "standard_app_bundle_budget.py", "measure built standard app bundles"],
+    ["scripts/prepare-release-platform.sh", prepare, "standard_app_bundle_budget.py", "capsules/documents"],
+    ["scripts/local-carrier-setup-smoke.sh", carrier, "standard_app_bundle_budget.py", "capsules/documents"],
+  ];
+  for (const [label, source, script, needle] of required) {
+    assert.equal(source.includes(script), true, `${label} must invoke ${script}`);
+    assert.equal(source.includes(needle), true, `${label} must invoke ${needle}`);
+  }
+  // Self-test: every search word fires when the production invocation is absent.
+  const stripped = sourceGate.replaceAll("--require-built-components", "--without-built-components");
+  assert.equal(stripped.includes("--require-built-components"), false);
+  assert.equal("node scripts/check-product-data.mjs\n".includes("--require-built-components"), false);
+  const frontdoorWithout = frontdoor.replaceAll("--require-built-components", "--without-built-components");
+  assert.equal(frontdoorWithout.includes("--require-built-components"), false);
+  assert.equal(frontdoor.includes("check-product-data.mjs"), true);
+  for (const source of [setup, prepare, carrier]) {
+    const without = source.replaceAll("standard_app_bundle_budget.py", "standard_app_bundle_budget.missing");
+    assert.equal(without.includes("standard_app_bundle_budget.py"), false);
+    assert.equal(source.includes("check-product-data.mjs"), false);
   }
 });
 

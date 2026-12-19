@@ -172,6 +172,7 @@ export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
 "${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/documents"
 test ! -e "${ROOT}/capsules/documents/browser/index.html"
+node "${ROOT}/scripts/check-product-data.mjs" --require-built-components
 
 echo "[home-frontdoor] verify first-party runtime projection entrypoints"
 for capsule in \

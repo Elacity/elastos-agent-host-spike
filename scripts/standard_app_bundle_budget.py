@@ -224,7 +224,13 @@ def safe_relative_parts(
     ):
         raise SystemExit(f"{label}: standard app bundle {field_name} must be a relative path")
     parts = value.replace("\\", "/").split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    # Accept the same safe relative forms the base and Rust builder already open:
+    # a trailing slash and '.' segments stay inside the capsule. Empty middle
+    # segments and '..' still refuse.
+    if len(parts) > 1 and parts[-1] == "":
+        parts = parts[:-1]
+    parts = [part for part in parts if part != "."]
+    if not parts or any(part in ("", ".", "..") for part in parts):
         raise SystemExit(
             f"{label}: standard app bundle {field_name} must not contain empty, '.' or '..' segments"
         )
@@ -313,11 +319,30 @@ def bundle_total(
 ) -> int:
     label = str(capsule_dir.resolve())
     total = regular_file_size_parts(capsule_dir, ["capsule.json"], label)
-    entry_root = out_dir if out_dir is not None else capsule_dir
-    if entrypoint is not None:
-        entry_parts = relative_parts_under(entrypoint, entry_root, label)
+    declared_parts = safe_relative_parts(manifest.get("entrypoint"), "entrypoint", label)
+    declared_display = "/".join(declared_parts)
+    if entrypoint is None:
+        entry_root = capsule_dir
+        entry_parts = declared_parts
+    elif out_dir is None:
+        # Three-argument mode measures the declared entrypoint. A different
+        # in-capsule file such as README.md must not stand in for it.
+        entry_root = capsule_dir
+        given_parts = relative_parts_under(entrypoint, capsule_dir, label)
+        if given_parts != declared_parts:
+            raise SystemExit(
+                f"{label}: standard app bundle 3-argument entrypoint must be the declared "
+                f"{declared_display}"
+            )
+        entry_parts = declared_parts
     else:
-        entry_parts = safe_relative_parts(manifest.get("entrypoint"), "entrypoint", label)
+        # Four-argument mode is the build command's staging override.
+        if not entrypoint.name.endswith(".component.wasm"):
+            raise SystemExit(
+                f"{label}: standard app bundle staging entrypoint must be a .component.wasm file"
+            )
+        entry_root = out_dir
+        entry_parts = relative_parts_under(entrypoint, entry_root, label)
     total += regular_file_size_parts(entry_root, entry_parts, label)
     icon = manifest.get("icon")
     if icon is not None:

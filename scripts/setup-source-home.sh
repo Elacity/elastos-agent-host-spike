@@ -1670,6 +1670,17 @@ for capsule in "${APP_CAPSULES[@]}"; do
     fi
 done
 
+# Installed-app jobs reach this installer, so the post-build measurement uses the
+# Python bundle helper. The Node product-data gate walks docs and stays on
+# source-gate. Reduced fixtures omit the helper.
+if [[ -f "${ROOT}/scripts/standard_app_bundle_budget.py" ]]; then
+    echo "[setup-source-home] measure built standard app bundles"
+    for capsule in "${APP_CAPSULES[@]}"; do
+        python3 -I "${ROOT}/scripts/standard_app_bundle_budget.py" \
+            "${ROOT}/capsules/${capsule}" "${ROOT}"
+    done
+fi
+
 prepare_media_provider_prerequisite
 
 echo "[setup-source-home] install native providers and stamp manifest"

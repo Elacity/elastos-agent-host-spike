@@ -74,9 +74,13 @@ if (
 raw_parts = entrypoint.split("/")
 is_bus_v2_standard_app = contract == "elastos:bus@2.0.0" and role in ("app", "viewer")
 if is_bus_v2_standard_app:
-    if any(part in ("", ".", "..") for part in raw_parts):
+    parts = list(raw_parts)
+    if len(parts) > 1 and parts[-1] == "":
+        parts = parts[:-1]
+    parts = [part for part in parts if part != "."]
+    if not parts or any(part in ("", ".", "..") for part in parts):
         raise SystemExit("component entrypoint must stay within the capsule directory")
-    entry_parts = raw_parts
+    entry_parts = parts
 else:
     if ".." in raw_parts:
         raise SystemExit("component entrypoint must stay within the capsule directory")
