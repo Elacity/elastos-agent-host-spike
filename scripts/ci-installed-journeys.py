@@ -2667,6 +2667,12 @@ try {
 }
 """
 
+# Passkey node: 180s. Process-group stop after node exits: 5s. Browser-exit wait: 5s.
+# Both 5s waits are shorter than the 180s registration deadline.
+PASSKEY_REGISTRATION_S = 180
+PASSKEY_GROUP_STOP_S = 5
+BROWSER_EXIT_WAIT_S = 5
+
 # The providers a signed Home starts and then leaves running at idle.
 # browser-engine-adapter starts only where the Runtime has a browser engine.
 IDLE_PROVIDERS = (
@@ -2908,23 +2914,56 @@ def _command_listing():
         raise RuntimeError("the browser process could not be checked") from error
 
 
+def stop_process_group(proc, wait_s=PASSKEY_GROUP_STOP_S):
+    """Kill the node session and every Chromium child. Limit: wait_s seconds."""
+    if proc is None:
+        return
+    pid = proc.pid
+    if not isinstance(pid, int) or pid <= 1:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            return
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if proc.poll() is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            return
+    try:
+        proc.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def register_configured_home(home, browse, environment, profile):
     script = home / "idle-passkey.private.mjs"
     package = Path(__file__).resolve().parents[1] / "elastos/tools/browser-playwright-engine/package.json"
     script.write_text(PASSKEY_REGISTRATION)
     env = dict(environment, PERF_PLAYWRIGHT_PACKAGE=str(package))
+    proc = None
     try:
         with (home / "idle-passkey.private.log").open("wb") as handle:
+            proc = subprocess.Popen(
+                ["node", str(script), f"http://{browse}", str(profile)],
+                env=env, stdout=handle, stderr=handle, start_new_session=True)
             try:
-                completed = subprocess.run(["node", str(script), f"http://{browse}", str(profile)],
-                                           env=env, stdout=handle, stderr=handle, check=False, timeout=180)
+                returncode = proc.wait(timeout=PASSKEY_REGISTRATION_S)
             except subprocess.TimeoutExpired as error:
                 raise RuntimeError("passkey registration failed") from error
-        if completed.returncode != 0:
+        if returncode != 0:
             raise RuntimeError("passkey registration failed")
     finally:
+        stop_process_group(proc)
         script.unlink(missing_ok=True)
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + BROWSER_EXIT_WAIT_S
     while time.monotonic() < deadline and str(profile) in _command_listing():
         time.sleep(0.2)
     if str(profile) in _command_listing():

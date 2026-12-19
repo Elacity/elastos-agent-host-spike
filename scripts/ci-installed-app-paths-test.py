@@ -2,16 +2,19 @@
 """scripts/ci-installed-app-paths.py: its rule on plain path lists, its reading of a
 pull request in throwaway git repositories, and the rule against this repository."""
 import errno
+import hashlib
 import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -623,6 +626,197 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertEqual(set(counts), set(self.journey.CENSUS_ROLES))
         info = (bindir / "did-provider").lstat()
         self.assertTrue(stat.S_ISREG(info.st_mode))
+
+    def test_passkey_timeout_kills_the_browser_process_group(self):
+        bindir = self.root / "node-bin"
+        bindir.mkdir()
+        child_file = self.root / "child.pid"
+        node = bindir / "node"
+        node.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "open(os.environ['PASSKEY_CHILD_PID_FILE'], 'w', encoding='utf-8').write(str(child.pid))\n"
+            "time.sleep(120)\n",
+            encoding="utf-8")
+        node.chmod(0o700)
+        home = self.root / "passkey-home"
+        home.mkdir()
+        profile = home / "idle-browser-profile"
+        profile.mkdir()
+        env = dict(os.environ)
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        env["PASSKEY_CHILD_PID_FILE"] = str(child_file)
+        started = time.monotonic()
+        with mock.patch.object(self.journey, "PASSKEY_REGISTRATION_S", 1):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.register_configured_home(home, "localhost:1", env, profile)
+        self.assertEqual(str(caught.exception), "passkey registration failed")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue(child_file.is_file(), "fake node did not record its child")
+        child = int(child_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+        try:
+            os.kill(child, 9)
+        except OSError:
+            pass
+        self.fail("passkey timeout left a child process running")
+
+
+def _sha256_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _owner_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def _write_receipt(path, receipt):
+    path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+class RestartReceiptCargoProfileTest(unittest.TestCase):
+    """Restart accepts the old receipt and the receipt that records cargo_profile."""
+
+    def setUp(self):
+        parent = Path.home() if sys.platform.startswith("linux") else None
+        self.base = Path(tempfile.mkdtemp(prefix="perf-restart-receipt.", dir=parent)).resolve()
+        self.base.chmod(0o700)
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def _git(self, revision):
+        return subprocess.check_output(
+            ["git", "-C", str(REPO), "rev-parse", revision], text=True).strip()
+
+    def _mac_fixture(self):
+        home = self.base / "mac home"
+        data = home / "Library/Application Support/elastos"
+        for path in (home, data, data / "bin", data / "receipts"):
+            _owner_dir(path)
+        runtime = data / "bin/elastos"
+        runtime.write_bytes(b"#!/bin/sh\nexit 0\n")
+        runtime.chmod(0o700)
+        components = data / "components.json"
+        components.write_text('{"profile":"source-home"}\n', encoding="utf-8")
+        capsules = data / "receipts/source-home-capsules.json"
+        capsules.write_text(
+            '{"schema":"elastos.source-home.managed-capsules/v1","capsules":[]}\n',
+            encoding="utf-8")
+        receipt = {
+            "schema": "elastos.source-home.installation-receipt/v1",
+            "source": {"commit": self._git("HEAD"), "tree": self._git("HEAD^{tree}"), "clean": True},
+            "runtime": {
+                "built_sha256": "sha256:" + _sha256_file(runtime),
+                "installed_sha256": "sha256:" + _sha256_file(runtime),
+                "parity": True,
+            },
+            "components_sha256": "sha256:" + _sha256_file(components),
+            "source_home_capsule_metadata_receipt_sha256": "sha256:" + _sha256_file(capsules),
+            "platform": "darwin-arm64",
+            "installation_time_utc": "2026-08-28T12:00:00Z",
+        }
+        _write_receipt(data / "receipts/source-home-installation.json", receipt)
+        return home, data / "receipts/source-home-installation.json", receipt
+
+    def _linux_fixture(self):
+        home = self.base / "linux home"
+        xdg = self.base / "xdg data"
+        data = xdg / "elastos"
+        for path in (home, xdg, data, data / "bin", data / "receipts",
+                     data / "capsules/home/browser", data / "capsules/system/browser"):
+            _owner_dir(path)
+        runtime = data / "bin/elastos"
+        shutil.copyfile(Path(sys.executable).resolve(), runtime)
+        runtime.chmod(0o700)
+        components = data / "components.json"
+        components.write_bytes(b'{"profile":"source-home"}\n')
+        components.chmod(0o600)
+        capsules = data / "receipts/source-home-capsules.json"
+        capsules.write_bytes(b'{"schema":"elastos.source-home.managed-capsules/v1","capsules":[]}\n')
+        capsules.chmod(0o600)
+        for name in ("home", "system"):
+            target = data / f"capsules/{name}/browser/index.html"
+            shutil.copyfile(REPO / f"capsules/{name}/browser/index.html", target)
+            target.chmod(0o600)
+        machine = os.uname().machine.lower()
+        platform = "linux-amd64" if machine in {"x86_64", "amd64"} else "linux-arm64"
+        receipt = {
+            "schema": "elastos.source-home.installation-receipt/v1",
+            "source": {"commit": self._git("HEAD"), "tree": self._git("HEAD^{tree}"), "clean": True},
+            "runtime": {
+                "built_sha256": "sha256:" + _sha256_file(runtime),
+                "installed_sha256": "sha256:" + _sha256_file(runtime),
+                "parity": True,
+            },
+            "components_sha256": "sha256:" + _sha256_file(components),
+            "source_home_capsule_metadata_receipt_sha256": "sha256:" + _sha256_file(capsules),
+            "platform": platform,
+            "installation_time_utc": "2026-08-28T12:00:00Z",
+        }
+        _write_receipt(data / "receipts/source-home-installation.json", receipt)
+        return home, xdg, data / "receipts/source-home-installation.json", receipt
+
+    def _run_mac(self, home):
+        return subprocess.run(
+            [str(REPO / "scripts/mac-source-home-restart.sh"),
+             "--test-home", str(home), "--addr", "127.0.0.1:9", "--dry-run"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+
+    def _run_linux(self, home, xdg):
+        return subprocess.run(
+            [str(REPO / "scripts/linux-source-home-restart.sh"),
+             "--home", str(home), "--xdg-data-home", str(xdg),
+             "--addr", "127.0.0.1:9", "--dry-run"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+
+    def _assert_shapes(self, receipt_path, receipt, runner, runtime_code, profile_code):
+        old = runner()
+        self.assertEqual(old.returncode, 0, old.stderr)
+        for profile in ("release", "dev"):
+            receipt["runtime"]["cargo_profile"] = profile
+            _write_receipt(receipt_path, receipt)
+            accepted = runner()
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        receipt["runtime"]["cargo_profile"] = "debug"
+        _write_receipt(receipt_path, receipt)
+        refused = runner()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(refused.stderr.strip().endswith(profile_code), refused.stderr)
+        receipt["runtime"]["cargo_profile"] = "Release"
+        _write_receipt(receipt_path, receipt)
+        mixed = runner()
+        self.assertNotEqual(mixed.returncode, 0)
+        self.assertTrue(mixed.stderr.strip().endswith(profile_code), mixed.stderr)
+        receipt["runtime"]["cargo_profile"] = "release"
+        receipt["runtime"]["extra"] = True
+        _write_receipt(receipt_path, receipt)
+        extra = runner()
+        self.assertNotEqual(extra.returncode, 0)
+        self.assertTrue(extra.stderr.strip().endswith(runtime_code), extra.stderr)
+
+    def test_restart_accepts_old_and_cargo_profile_receipts(self):
+        linux_home, linux_xdg, linux_receipt, linux_value = self._linux_fixture()
+        self._assert_shapes(
+            linux_receipt, linux_value,
+            lambda: self._run_linux(linux_home, linux_xdg),
+            "installation_receipt_runtime",
+            "installation_receipt_runtime_profile")
+        if sys.platform != "darwin":
+            return
+        mac_home, mac_receipt, mac_value = self._mac_fixture()
+        self._assert_shapes(
+            mac_receipt, mac_value,
+            lambda: self._run_mac(mac_home),
+            "installation receipt rejected: runtime",
+            "installation receipt rejected: runtime_profile")
 
 
 if __name__ == "__main__":

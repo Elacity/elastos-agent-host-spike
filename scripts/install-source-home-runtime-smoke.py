@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -689,6 +690,30 @@ def test_setup_private_directories(fixture):
             raise AssertionError("setup followed a managed directory symlink")
 
 
+def test_setup_cargo_profile_follows_binary_overrides(fixture):
+    setup = SETUP.read_text(encoding="utf-8")
+    header = setup.split("ROOT=", 1)[0]
+    start = setup.index("source_home_cargo_profile() {")
+    end = setup.index("\nsource_home_runtime_bin() {", start)
+    function = setup[start:end]
+    body = "\nsource_home_cargo_profile\n"
+
+    def profile(extra):
+        env = os.environ.copy()
+        env.pop("SETUP_SOURCE_HOME_RUNTIME_BIN", None)
+        env.pop("SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN", None)
+        env.update(extra)
+        result = run(["/bin/bash", "-c", header + function + body], env=env)
+        return result.stdout.strip()
+
+    if profile({}) != "release":
+        raise AssertionError("setup records a non-release profile when it builds the Runtime")
+    if profile({"SETUP_SOURCE_HOME_RUNTIME_BIN": str(fixture / "override-runtime")}) != "dev":
+        raise AssertionError("setup recorded release for an unverified Runtime override")
+    if profile({"SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN": str(fixture / "override-ipfs")}) != "dev":
+        raise AssertionError("setup recorded release for an unverified ipfs-provider override")
+
+
 def test_receipt_bound_binaries_and_owner_only_media_tools(fixture):
     setup = SETUP.read_text(encoding="utf-8")
     for marker in (
@@ -766,10 +791,11 @@ def assert_setup_orchestration():
         '--data-dir "${DATA_DIR}"',
         'source_home_runtime_bin',
         '--platform "${PLATFORM}"',
-        '--cargo-profile release',
+        '--cargo-profile "$(source_home_cargo_profile)"',
     ):
         if binding not in main:
             raise AssertionError(f"setup stable Runtime binding missing: {binding}")
+    assert_setup_cargo_profile_bindings(setup)
     stage_block = setup.split('built_runtime="$(source_home_runtime_bin)"', 1)[1].split('\n\ncat <<EOF', 1)[0]
     if 'trap \'rm -rf "${runtime_stage_dir}"\' EXIT' not in stage_block:
         raise AssertionError("setup stage cleanup trap is missing")
@@ -779,6 +805,36 @@ def assert_setup_orchestration():
         < stage_block.index('install -m 0700 "${built_runtime}" "${runtime_stage_dir}/elastos"')
     ):
         raise AssertionError("setup stage cleanup trap is not positioned before staging copy")
+
+
+SETUP_CARGO_PROFILE_WORDS = (
+    '--cargo-profile "$(source_home_cargo_profile)"',
+    "source_home_cargo_profile()",
+)
+
+
+def assert_setup_cargo_profile_bindings(setup):
+    main = setup.split('echo "[setup-source-home] repo:', 1)[1]
+    if SETUP_CARGO_PROFILE_WORDS[0] not in main:
+        raise AssertionError(
+            f"setup stable Runtime binding missing: {SETUP_CARGO_PROFILE_WORDS[0]}")
+    if SETUP_CARGO_PROFILE_WORDS[1] not in setup:
+        raise AssertionError(
+            f"setup stable Runtime binding missing: {SETUP_CARGO_PROFILE_WORDS[1]}")
+
+
+def test_setup_cargo_profile_scan_words_fire():
+    setup = SETUP.read_text(encoding="utf-8")
+    assert_setup_cargo_profile_bindings(setup)
+    for word in SETUP_CARGO_PROFILE_WORDS:
+        if word not in setup:
+            raise AssertionError(f"setup cargo profile scan word is absent: {word}")
+        mutated = setup.replace(word, "", 1)
+        try:
+            assert_setup_cargo_profile_bindings(mutated)
+        except AssertionError:
+            continue
+        raise AssertionError(f"setup cargo profile scan did not fire for {word}")
 
 
 def test_cargo_profile_is_recorded(temp_root):
@@ -802,7 +858,14 @@ def test_cargo_profile_is_recorded(temp_root):
 
 
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        test_setup_cargo_profile_scan_words_fire()
+        print("PASS source-home Runtime installation receipt smoke self-test")
+        return
+    if sys.argv[1:]:
+        raise SystemExit("usage: install-source-home-runtime-smoke.py [--self-test]")
     assert_setup_orchestration()
+    test_setup_cargo_profile_scan_words_fire()
     outer = Path(tempfile.mkdtemp(prefix="source-home-runtime-smoke."))
     try:
         fixture = outer / "fixture"
@@ -817,6 +880,7 @@ def main():
         test_untrusted_built_runtime(fixture)
         test_setup_stage_cleanup(fixture)
         test_setup_private_directories(fixture)
+        test_setup_cargo_profile_follows_binary_overrides(fixture)
         test_receipt_bound_binaries_and_owner_only_media_tools(fixture)
         unexpected = [path for path in outer.iterdir() if path.name != "fixture"]
         if unexpected:

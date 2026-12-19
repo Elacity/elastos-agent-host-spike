@@ -256,12 +256,17 @@ def validate_installation_receipt(receipt_path, data_dir, gateway, source_root):
         reject("installation_receipt_source")
     if source.get("clean") is not True:
         reject("installation_receipt_source_clean")
-    if not isinstance(runtime, dict) or set(runtime) != {
+    if not isinstance(runtime, dict) or set(runtime) - {"cargo_profile"} != {
         "built_sha256",
         "installed_sha256",
         "parity",
     }:
         reject("installation_receipt_runtime")
+    if "cargo_profile" in runtime and runtime.get("cargo_profile") not in (
+        "release",
+        "dev",
+    ):
+        reject("installation_receipt_runtime_profile")
     if (
         runtime.get("parity") is not True
         or runtime.get("built_sha256") != runtime.get("installed_sha256")

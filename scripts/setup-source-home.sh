@@ -153,6 +153,15 @@ require_reviewed_media_tools_dir() {
     done
 }
 
+source_home_cargo_profile() {
+    # Override binaries are not built by this script, so the receipt records dev.
+    if [[ -n "${SETUP_SOURCE_HOME_RUNTIME_BIN:-}" || -n "${SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN:-}" ]]; then
+        printf '%s\n' "dev"
+        return
+    fi
+    printf '%s\n' "release"
+}
+
 source_home_runtime_bin() {
     if [[ -n "${SETUP_SOURCE_HOME_RUNTIME_BIN:-}" ]]; then
         require_reviewed_owner_only_path "${SETUP_SOURCE_HOME_RUNTIME_BIN}" "SETUP_SOURCE_HOME_RUNTIME_BIN" file
@@ -1724,7 +1733,7 @@ built_runtime="$(source_home_runtime_bin)"
         --data-dir "${DATA_DIR}" \
         --built-runtime "${runtime_stage_dir}/elastos" \
         --platform "${PLATFORM}" \
-        --cargo-profile release
+        --cargo-profile "$(source_home_cargo_profile)"
 )
 
 cat <<EOF

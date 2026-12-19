@@ -330,16 +330,19 @@ elif unsafe == "hardlink":
 print(json.dumps({"schema":"elastos.principal-root-upgrade/v1","ok":True}))
 '''
 
-    def write_install_receipt(self, *, commit=SOURCE_COMMIT, tree=SOURCE_TREE, clean=True):
+    def write_install_receipt(self, *, commit=SOURCE_COMMIT, tree=SOURCE_TREE, clean=True, cargo_profile=None):
         runtime_hash = "sha256:" + sha256(self.runtime)
+        runtime = {
+            "built_sha256": runtime_hash,
+            "installed_sha256": runtime_hash,
+            "parity": True,
+        }
+        if cargo_profile is not None:
+            runtime["cargo_profile"] = cargo_profile
         value = {
             "schema": INSTALL_SCHEMA,
             "source": {"commit": commit, "tree": tree, "clean": clean},
-            "runtime": {
-                "built_sha256": runtime_hash,
-                "installed_sha256": runtime_hash,
-                "parity": True,
-            },
+            "runtime": runtime,
             "components_sha256": "sha256:" + sha256(self.components),
             "source_home_capsule_metadata_receipt_sha256": "sha256:" + sha256(self.capsule_receipt),
             "platform": expected_platform(),
@@ -488,6 +491,26 @@ def dry_run_proof(base):
     assert_rejected(fixture, "installation_receipt_source_identity", extra=("--dry-run",))
     fixture.install_receipt.write_bytes(original_receipt)
     fixture.install_receipt.chmod(0o600)
+
+    for profile in ("release", "dev"):
+        fixture.write_install_receipt(cargo_profile=profile)
+        plan = json.loads(fixture.run("--dry-run").stdout)
+        if plan.get("ok") is not True or plan.get("dry_run") is not True:
+            raise AssertionError(f"restart refused a receipt that records cargo_profile {profile}")
+    fixture.write_install_receipt(cargo_profile="debug")
+    assert_rejected(fixture, "installation_receipt_runtime_profile", extra=("--dry-run",))
+    fixture.write_install_receipt(cargo_profile="Release")
+    assert_rejected(fixture, "installation_receipt_runtime_profile", extra=("--dry-run",))
+    fixture.write_install_receipt(cargo_profile="release")
+    receipt = json.loads(fixture.install_receipt.read_text(encoding="utf-8"))
+    receipt["runtime"]["extra"] = True
+    write(fixture.install_receipt, (json.dumps(receipt, indent=2) + "\n").encode())
+    assert_rejected(fixture, "installation_receipt_runtime", extra=("--dry-run",))
+    fixture.install_receipt.write_bytes(original_receipt)
+    fixture.install_receipt.chmod(0o600)
+    plan = json.loads(fixture.run("--dry-run").stdout)
+    if plan.get("ok") is not True:
+        raise AssertionError("restart refused an installation receipt with no cargo_profile")
 
     source_dirt = ROOT / f".linux-source-home-restart-smoke-dirt-{os.getpid()}"
     try:
