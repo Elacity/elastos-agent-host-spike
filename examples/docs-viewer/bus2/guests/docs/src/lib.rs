@@ -347,6 +347,7 @@ impl Room {
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
             UiBlock::Button(_)
             | UiBlock::Composer(_)
+            | UiBlock::Choice(_)
             | UiBlock::Tabs(_)
             | UiBlock::ModalConfirm(_)
             | UiBlock::FilePickerIntent(_) => {
@@ -390,6 +391,7 @@ fn nested_block(block: &Nested) -> UiBlock {
         }
         Nested::Button(v) => UiBlock::Button(v.clone()),
         Nested::Composer(v) => UiBlock::Composer(v.clone()),
+        Nested::Choice(v) => UiBlock::Choice(v.clone()),
         Nested::Rule => UiBlock::Rule,
         Nested::Image(v) => UiBlock::Image(v.clone()),
     }
@@ -413,6 +415,7 @@ fn as_nested(block: UiBlock) -> Nested {
         )),
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
+        UiBlock::Choice(v) => Nested::Choice(v),
         UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) | UiBlock::FilePickerIntent(_) => {
             unreachable!("Docs uses static nested blocks")
         }
@@ -669,6 +672,10 @@ mod tests {
             UiBlock::Button(b) | UiBlock::Composer(b) => {
                 b.action.len() + b.label.iter().map(span_len).sum::<usize>()
             }
+            UiBlock::Choice(choice) => {
+                let control = &choice.control;
+                control.action.len() + control.label.iter().map(span_len).sum::<usize>()
+            }
             UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) | UiBlock::FilePickerIntent(_) => {
                 unreachable!("Docs uses static blocks")
             }
@@ -765,6 +772,9 @@ mod tests {
                         UiBlock::Image(i) => out.push_str(&i.alt),
                         UiBlock::Button(b) | UiBlock::Composer(b) => {
                             text(&Paragraph(b.label.clone()), out)
+                        }
+                        UiBlock::Choice(choice) => {
+                            text(&Paragraph(choice.control.label.clone()), out)
                         }
                         UiBlock::Tabs(_)
                         | UiBlock::ModalConfirm(_)

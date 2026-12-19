@@ -1,10 +1,9 @@
 import test from 'node:test';
-import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {observeWindowErrors,walletWindowLifetime} from './lib/walletconnect-phone-window-fixture.mjs';
 import {windowResources,windowTestOptions} from './lib/walletconnect-window-resources.mjs';
-import {afterBrowserSignal} from './lib/browser-smoke-ready.mjs';
+import {refreshWalletWindow} from './lib/walletconnect-window-refresh.mjs';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function setup(t,engine,mutation){
  if(process.env.WALLETCONNECT_FIX1_BREAK==='B6')mutation={file:'walletconnect-client.mjs',from:"const {connectWithView} = await import('./walletconnect-pairing.mjs');\n        signal?.throwIfAborted();",to:"const {connectWithView} = await import('./walletconnect-pairing.mjs');"};
@@ -21,12 +20,7 @@ async function setup(t,engine,mutation){
  r.reopen=async()=>{await settle(r.frame);await page.goto(fixture.origin);r.frame=page.frames().find(f=>f.url().includes('/apps/wallet-walletconnect/'));await r.frame.locator('main').waitFor();};
  r.state=name=>r.frame.locator(`main[data-state="${name}"]`).waitFor({timeout:20000});
  r.click=name=>r.frame.getByRole('button',{name,exact:true}).click();
- r.refresh=(detail={applied:true})=>{
-  const requestId=randomUUID();
-  return afterBrowserSignal(r.frame,'elastos-walletconnect-connection-settled',null,
-   ()=>r.frame.evaluate(requestId=>window.dispatchEvent(new CustomEvent('focus',{detail:{requestId}})),requestId),
-   {requestId,detail});
- };
+ r.refresh=detail=>refreshWalletWindow(r.frame,detail);
  r.link=async()=>{await r.state('internet-ready');await r.click('Connect wallet');await r.state('qr-shown');await r.click('Copy link');await r.frame.getByText('Link copied.',{exact:true}).waitFor();await peer.pair(await page.evaluate(()=>window.copied));await r.state('linked');};
  r.request=(id,extra={})=>fixture.state.approvals.push({request_id:id,status:'pending',address:peer.address,chain_namespace:'eip155:8453',intent:'browser_personal_sign',proof_type:'siwe',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Fix 1 '+id,expires_at:Math.floor(Date.now()/1000)+900,...extra});
  r.choose=async id=>{await r.refresh();await r.click('View requests');await r.frame.locator(`[data-focus-key="select-request:${id}"]`).click();};

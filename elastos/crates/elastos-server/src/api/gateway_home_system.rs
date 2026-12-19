@@ -1435,7 +1435,7 @@ pub(super) async fn home_v2_frame(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    // Documents is principal-scoped: a signed-in Guest reads the frame of
+    // A signed-in Guest reads the frame of
     // the principal on this token. The route does not substitute another
     // principal from the query. A proof binding that does not load is refused.
     if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
@@ -1445,7 +1445,7 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &headers, &app).await
     };
     Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
@@ -1480,6 +1480,20 @@ pub(super) async fn home_v2_frame_submit(
     .await
 }
 
+pub(super) async fn home_v2_frame_change(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        || crate::api::routes::ResidentFrameChange::parse(&body),
+        "change",
+    )
+    .await
+}
+
 async fn forward_frame_input<T: serde::Serialize>(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1490,8 +1504,8 @@ async fn forward_frame_input<T: serde::Serialize>(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    if home_frame_guest(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let input = match input() {
         Ok(input) => input,
@@ -1507,7 +1521,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     let Some(coords) = frame_coords(&state.data_dir) else {
         return unavailable();
     };
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+    let Some((client, shell)) =
+        frame_shell(&coords.api_url, &coords.attach_secret, &context, headers).await
     else {
         return unavailable();
     };
@@ -1533,11 +1548,12 @@ async fn forward_frame_input<T: serde::Serialize>(
                 Err(_) => unavailable(),
             };
         }
-        return if kind == "submit" {
-            Json(serde_json::json!({ "submitted": true })).into_response()
-        } else {
-            Json(serde_json::json!({ "pressed": true })).into_response()
+        let key = match kind {
+            "submit" => "submitted",
+            "change" => "changed",
+            _ => "pressed",
         };
+        return Json(serde_json::json!({ key: true })).into_response();
     }
     if status == StatusCode::UNAUTHORIZED {
         drop_frame_shell(
@@ -1548,21 +1564,6 @@ async fn forward_frame_input<T: serde::Serialize>(
         .await;
     }
     (status, frame_bytes(response).await).into_response()
-}
-
-/// A token with no proof binding is the device owner. The launch-token
-/// verifier admits `proof_binding_id == None` only for schema
-/// `elastos.home.launch-token/v4`, and only as the device principal for
-/// `home` and `home-cli`. Every other verified token carries a binding.
-/// A missing binding is therefore the owner, and this function returns false.
-fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
-    let Some(id) = context.proof_binding_id() else {
-        return false;
-    };
-    !matches!(
-        crate::auth::load_principal_for_proof_binding(data_dir, id),
-        Ok(principal) if principal.role != crate::auth::RuntimePrincipalRole::Guest
-    )
 }
 
 /// Home submits a press as its verified principal through an attach shell.
@@ -1594,7 +1595,7 @@ pub(super) async fn home_v2_press(
     };
     for attempt in 0..2 {
         let Some((client, shell)) =
-            frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+            frame_shell(&coords.api_url, &coords.attach_secret, &context, &headers).await
         else {
             return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
         };
@@ -1628,12 +1629,11 @@ pub(super) async fn home_v2_press(
 }
 
 /// A token with no proof binding is the device owner. Every other verified
-/// token carries a binding. Documents is not owner-only, so a loaded Guest
-/// is admitted. The binding is read from the Home launch auth store. On a
+/// token carries a binding for the same principal in the Home launch auth store. On a
 /// child Runtime that store is the parent named by
 /// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. An unreadable binding and a
 /// binding for another principal are different refusals.
-fn home_frame_binding_refusal(
+pub(super) fn home_frame_binding_refusal(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
 ) -> Option<&'static str> {
@@ -1754,15 +1754,15 @@ async fn home_attach_frame_shell(
     client: &reqwest::Client,
     api_url: &str,
     attach_secret: &str,
-    context: &HomeLaunchTokenContext,
+    headers: &HeaderMap,
 ) -> anyhow::Result<String> {
-    let principal = context.principal_id();
+    let token = gateway_home_token::frame_home_token(headers)?;
     Ok(client
         .post(format!("{}/api/auth/attach", api_url))
         .json(&serde_json::json!({
             "secret": attach_secret,
             "scope": "shell",
-            "principal": principal,
+            "home_token": token,
         }))
         .send()
         .await?
@@ -1813,6 +1813,7 @@ async fn frame_shell(
     api_url: &str,
     secret: &str,
     context: &HomeLaunchTokenContext,
+    headers: &HeaderMap,
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
@@ -1848,7 +1849,7 @@ async fn frame_shell(
         }
         FrameLookup::Mint(client, guard) => (client, guard),
     };
-    let token = home_attach_frame_shell(&client, api_url, secret, context)
+    let token = home_attach_frame_shell(&client, api_url, secret, headers)
         .await
         .ok();
     if let Some(token) = &token {
@@ -1994,7 +1995,10 @@ pub(super) async fn testing_frame_shell_for_session(
         "grant",
         crate::auth::PrincipalKind::Human,
     );
-    frame_shell(api_url, secret, &context)
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "localhost".parse().unwrap());
+    headers.insert("x-elastos-home-token", "test-frame-token".parse().unwrap());
+    frame_shell(api_url, secret, &context, &headers)
         .await
         .map(|(_, token)| token)
 }
@@ -2072,13 +2076,15 @@ async fn ask_resident_frame(
 async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
+    headers: &HeaderMap,
     app: &str,
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
         return (0, Vec::new());
     };
     let principal = context.principal_id();
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
+    let Some((client, shell)) =
+        frame_shell(&coords.api_url, &coords.attach_secret, context, headers).await
     else {
         return (0, Vec::new());
     };
@@ -2088,7 +2094,7 @@ async fn managed_frame_nodes(
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context).await
+                frame_shell(&coords.api_url, &coords.attach_secret, context, headers).await
             else {
                 return (0, Vec::new());
             };
@@ -3878,6 +3884,40 @@ fn home_services_local_exit_shared(
         .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID))
 }
 
+// The owner can stop sharing for the whole Home. Grant checks above still
+// require the account that issued the grant to share its own Exit.
+pub(super) fn shared_exit_settings_time(data_dir: &std::path::Path) -> anyhow::Result<Option<u64>> {
+    let mut latest = None;
+    let mut unreadable = false;
+    for (principal, _) in exit_principals(data_dir)? {
+        let Some(context) = ctx_or_warn(data_dir, &principal, "shared_exit_settings_time") else {
+            continue;
+        };
+        let selection = match home_services_selection_state(data_dir, &context) {
+            Ok(selection) => selection,
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %principal.principal_id,
+                    error = %err,
+                    "shared_exit_settings_time: services state unreadable; skipped"
+                );
+                unreadable = true;
+                continue;
+            }
+        };
+        if selection
+            .local_offer_ids
+            .contains(HOME_BROWSER_EXIT_LOCAL_OFFER_ID)
+        {
+            latest = latest.max(Some(selection.updated_at));
+        }
+    }
+    if unreadable && latest.is_none() {
+        anyhow::bail!("shared Exit settings are unreadable");
+    }
+    Ok(latest)
+}
+
 fn home_services_supported_request(kind: &str, uri: &str) -> bool {
     (kind == HOME_REMOTE_EXIT_SERVICE_KIND && uri == HOME_BROWSER_EXIT_PEER_SERVICE_URI)
         || (kind == crate::carrier::ENGINE_SERVICE_KIND
@@ -4272,7 +4312,7 @@ fn home_services_send_access_decision(
             "id": home_services_remote_exit_id(&request.service_display_name, &request.request_id),
             "grant_id": home_services_remote_exit_grant_id(&request.request_id),
             "peer_did": &runtime.peer_id,
-            "carrier_service": "elastos://exit/open_stream",
+            "carrier_service": crate::config_file::browser_exit_binding(data_dir)?.service(),
             "allowed_schemes": ["tcp", "tls"],
             "allowed_ports": [80, 443],
             "expires_at": request.grant_expires_at,
@@ -4437,7 +4477,13 @@ fn home_services_sync_access_decisions(
         {
             continue;
         }
-        match home_services_merge_access_decision(context, &mut state, &payload, &runtime.peer_id) {
+        match home_services_merge_access_decision(
+            data_dir,
+            context,
+            &mut state,
+            &payload,
+            &runtime.peer_id,
+        ) {
             Ok(merged) => changed |= merged,
             // Keep going. Returning here would drop decisions already merged
             // in this batch: gossip_recv has advanced, and the save is below.
@@ -4526,6 +4572,7 @@ fn home_services_merge_model_catalog(
 }
 
 fn home_services_merge_access_decision(
+    data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     state: &mut HomeServicesSelectionState,
     payload: &serde_json::Value,
@@ -4614,7 +4661,12 @@ fn home_services_merge_access_decision(
         remote_exit: if decision == "approved"
             && record.service_kind == HOME_REMOTE_EXIT_SERVICE_KIND
         {
-            Some(home_services_remote_exit_grant(context, record, payload)?)
+            Some(home_services_remote_exit_grant(
+                &crate::config_file::browser_exit_binding(data_dir)?,
+                context,
+                record,
+                payload,
+            )?)
         } else {
             None
         },
@@ -4772,11 +4824,12 @@ pub(in crate::api::gateway) fn home_services_refresh_exit_config(
         && tokio::runtime::Handle::current().block_on(
             crate::setup::walletconnect::browser_helper_running(config, platform),
         );
-    let config = crate::setup::walletconnect::exit_config(
+    let config = crate::setup::walletconnect::runtime_exit_config(
+        data_dir,
         config.clone(),
         walletconnect.as_ref().map(|(_, provider)| provider),
         browser_running,
-    );
+    )?;
     let request_id = hex::encode(Sha256::digest(serde_json::to_vec(&config)?));
     let request =
         serde_json::json!({"op":"refresh_config", "request_id":request_id, "config":config});
@@ -5032,6 +5085,17 @@ fn ctx_or_warn(
         .ok()
 }
 
+fn exit_principals(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<(crate::auth::PrincipalRecord, bool)>> {
+    let principals = crate::auth::active_passkey_principals(data_dir)?;
+    anyhow::ensure!(
+        principals.len() <= 64,
+        "Exit authority scope is unavailable"
+    );
+    Ok(passkey_principals_once(principals))
+}
+
 pub(crate) fn authorize_home_service_exit(
     data_dir: &std::path::Path,
     network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
@@ -5039,15 +5103,12 @@ pub(crate) fn authorize_home_service_exit(
     request: &serde_json::Value,
     now: u64,
 ) -> anyhow::Result<crate::carrier::BrowserExitGrant> {
-    let principals = crate::auth::active_passkey_principals(data_dir)?;
-    anyhow::ensure!(
-        principals.len() <= 64,
-        "Exit authority scope is unavailable"
-    );
+    let _exit = crate::carrier::BrowserExitPermit::admit(data_dir)?;
+    let principals = exit_principals(data_dir)?;
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .ok_or_else(|| anyhow::anyhow!("Exit signing identity unavailable"))?;
     let mut authorized = None;
-    for (principal, _) in passkey_principals_once(principals) {
+    for (principal, _) in principals {
         let Some(context) = ctx_or_warn(data_dir, &principal, "authorize_home_service_exit") else {
             continue;
         };
@@ -5238,6 +5299,7 @@ fn home_services_exit_provider_config_path(data_dir: &std::path::Path) -> std::p
 }
 
 fn home_services_remote_exit_grant(
+    binding: &exit_provider::ExitBinding,
     context: &HomeLaunchTokenContext,
     record: &HomeServicesRemoteOfferRequestRecord,
     payload: &serde_json::Value,
@@ -5252,6 +5314,13 @@ fn home_services_remote_exit_grant(
             anyhow::anyhow!("approved Browser Exit decision did not include a remote Exit grant")
         })?;
     refuse_service_decision_ticket(grant)?;
+    let service = match grant.get("carrier_service") {
+        None => exit_provider::DEFAULT_REMOTE_CARRIER_EXIT_SERVICE,
+        Some(value) => value
+            .as_str()
+            .filter(|service| binding.accepts(service))
+            .ok_or_else(|| anyhow::anyhow!("Browser Exit grant names an unbound service"))?,
+    };
     let provider_peer_id = home_services_payload_text(grant, "peer_did", 256)
         .or_else(|| home_services_payload_text(payload, "provider_peer_id", 256))
         .ok_or_else(|| anyhow::anyhow!("approved Browser Exit grant is missing a provider peer"))?;
@@ -5293,7 +5362,7 @@ fn home_services_remote_exit_grant(
         "id": &id,
         "grant_id": &grant_id,
         "peer_did": provider_peer_id,
-        "carrier_service": "elastos://exit/open_stream",
+        "carrier_service": service,
         "allowed_principals": [context.principal_id()],
         "allowed_hosts": ["*"],
         "allowed_schemes": ["tcp", "tls"],
@@ -6714,9 +6783,19 @@ async fn home_realtime_snapshot(
         .entries
         .iter()
         .map(|entry| {
+            let action = entry
+                .action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
+            let secondary = entry
+                .secondary_action_ref
+                .as_ref()
+                .map(|action| action.action_id.as_str())
+                .unwrap_or("");
             format!(
-                "{}:{}:{}:{}",
-                entry.id, entry.kind, entry.severity, entry.read
+                "{}:{}:{}:{}:{}:{}",
+                entry.id, entry.kind, entry.severity, entry.read, action, secondary
             )
         })
         .collect::<Vec<_>>();
@@ -12034,6 +12113,7 @@ mod service_decision_ticket_tests {
             });
             exit["connect_ticket"] = ticket.clone();
             let err = home_services_remote_exit_grant(
+                &Default::default(),
                 &context,
                 &record,
                 &serde_json::json!({"created_at": now, "remote_exit_grant": exit}),
@@ -12086,6 +12166,7 @@ mod service_decision_ticket_tests {
         }
 
         let exit = home_services_remote_exit_grant(
+            &Default::default(),
             &context,
             &record,
             &serde_json::json!({"created_at": now, "remote_exit_grant": {
@@ -12128,11 +12209,183 @@ mod service_decision_ticket_tests {
         .expect("a model decision with no ticket is a grant");
         assert!(model.get("connect_ticket").is_none(), "{model}");
     }
+
+    #[test]
+    fn an_unbound_exit_service_is_refused() {
+        let peer = iroh::SecretKey::from_bytes(&[0x44; 32])
+            .public()
+            .to_string();
+        let now = now_ts();
+        let context = context();
+        let record = record(&peer);
+        let expiry = now + 120;
+        let exit_id = home_services_remote_exit_grant_id(&record.request_id);
+        let bound = exit_provider::ExitBinding::numbered("01-02").expect("01-02");
+        let payload = |service: serde_json::Value| {
+            serde_json::json!({
+                "created_at": now,
+                "remote_exit_grant": {
+                    "schema": "elastos.service.remote-exit-grant/v1",
+                    "peer_did": peer,
+                    "grant_id": exit_id,
+                    "expires_at": expiry,
+                    "max_active_streams": 4,
+                    "max_active_streams_per_principal": 2,
+                    "carrier_service": service,
+                }
+            })
+        };
+        let numbered = "elastos://exit:01-02/open_stream";
+        let accepted = home_services_remote_exit_grant(
+            &bound,
+            &context,
+            &record,
+            &payload(serde_json::json!(numbered)),
+        )
+        .expect("the bound number is a grant");
+        assert_eq!(accepted["carrier_service"], numbered);
+        let alias = exit_provider::DEFAULT_REMOTE_CARRIER_EXIT_SERVICE;
+        let accepted = home_services_remote_exit_grant(
+            &bound,
+            &context,
+            &record,
+            &payload(serde_json::json!(alias)),
+        )
+        .expect("the wire alias stays accepted");
+        assert_eq!(accepted["carrier_service"], alias);
+
+        let unbound = exit_provider::ExitBinding::default();
+        for (binding, service, label) in [
+            (
+                &bound,
+                serde_json::json!("elastos://exit:99-99/open_stream"),
+                "wrong number",
+            ),
+            (
+                &unbound,
+                serde_json::json!("elastos://exit:01-02/open_stream"),
+                "unbound Home",
+            ),
+            (
+                &bound,
+                serde_json::json!("elastos://peer/browser-exit"),
+                "stored peer approval uri",
+            ),
+            (&bound, serde_json::json!(99), "non-string"),
+        ] {
+            let err =
+                home_services_remote_exit_grant(binding, &context, &record, &payload(service))
+                    .expect_err(label);
+            assert!(
+                err.to_string().contains("unbound service"),
+                "{label}: {err}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod home_frame_binding_tests {
     use super::{home_frame_binding_refusal, HomeLaunchTokenContext};
+    #[cfg(unix)]
+    use axum::http::StatusCode;
+
+    #[cfg(unix)]
+    fn guest_token(data: &std::path::Path) -> String {
+        use super::super::*;
+        use elastos_runtime::auth::AuthSessionGrantV1;
+
+        let guest = crate::auth::store_test_human_principal(data, "person:guest");
+        assert_eq!(guest.role, crate::auth::RuntimePrincipalRole::Guest);
+        let now = crate::auth::now_ts();
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.into(),
+            grant_id: "grant:guest".into(),
+            session_id: "auth:guest".into(),
+            principal_id: guest.principal_id,
+            proof_binding_id: guest.proof_binding_id,
+            issued_at: now,
+            expires_at: now + 600,
+            apps: vec![HOME_CAPSULE_ID.into()],
+        };
+        crate::auth::store_session_grant(data, grant.clone()).unwrap();
+        issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant).unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn assert_guest_inputs(
+        data: &std::path::Path,
+        token: &str,
+        expected: StatusCode,
+        reason: &str,
+    ) {
+        use super::super::*;
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = gateway_tests::cs_child_saves::ParentPerson::state_on(data);
+        let origin = "http://localhost:61180";
+        let app = gateway_router_with_api_url(state, origin.into());
+        for (kind, body) in crate::api::routes::tests::PEOPLE_INPUTS {
+            let request = Request::post(format!("/api/apps/home/frame/{kind}"))
+                .header("host", "localhost:61180")
+                .header("origin", origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", format!("{origin}/home/"))
+                .header("x-elastos-home-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            assert_eq!(status, expected, "{kind}: {body:?}");
+            assert_eq!(body, reason, "{kind}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_guest_input_reaches_the_runtime_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert_guest_inputs(
+            data,
+            &guest_token(data),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the app Runtime is unavailable",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_guest_input_refuses_missing_and_mismatched_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let token = guest_token(data);
+        let refused = |reason| assert_guest_inputs(data, &token, StatusCode::FORBIDDEN, reason);
+
+        // Keep the issued grant active while its binding changes hands.
+        let mut binding = "test-binding:replacement".to_string();
+        crate::auth::mutate_auth_state_for_test(data, |state| {
+            std::mem::swap(&mut state.principals[0].proof_binding_id, &mut binding);
+        });
+        refused("unreadable proof binding").await;
+
+        let other = crate::auth::store_test_human_principal(data, "person:other");
+        crate::auth::mutate_auth_state_for_test(data, |state| {
+            let record = state
+                .principals
+                .iter_mut()
+                .find(|p| p.principal_id == other.principal_id)
+                .unwrap();
+            record.proof_binding_id = binding;
+        });
+        refused("mismatched proof binding").await;
+    }
 
     #[test]
     fn a_principal_load_error_fails_closed_and_an_unbound_owner_is_admitted() {

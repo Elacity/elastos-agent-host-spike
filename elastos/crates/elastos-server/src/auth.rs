@@ -39,9 +39,6 @@ use crate::auth_state_files::{
 };
 use crate::host_lock::FileLock;
 
-#[cfg(any(unix, test))]
-use crate::auth_state_files::set_secret_file_permissions;
-
 pub(crate) mod envelope_bound;
 mod object_adapter;
 pub(crate) use object_adapter::{
@@ -130,6 +127,21 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod reads;
+#[cfg(unix)]
+pub(crate) mod recovery_archive_custody;
+pub(crate) mod setup_lifecycle;
+#[cfg(all(test, unix))]
+use reads::stored_principal_kind;
+pub use reads::{
+    active_passkey_principals, ensure_recovered_root_reassignable, guest_registration_enabled,
+    is_auth_session_active, list_passkey_principals, load_active_session_grant,
+    load_principal_for_proof_binding, load_principal_root_protection,
+};
+pub(crate) use reads::{
+    confirmed_initial_profile_name, load_owner_principals, owner_setup_pending,
+    principal_stored_localhost_root, stored_principal_record,
+};
+use reads::{scan_principal_root_with_protection, validate_principal_root_object_binding_in_state};
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -1183,6 +1195,8 @@ pub struct AuthState {
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_enrollment: Option<OwnerEnrollment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_setup_completed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guest_registrations: Vec<GuestRegistration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1219,6 +1233,7 @@ impl Default for AuthState {
         Self {
             schema: AUTH_STATE_SCHEMA.to_string(),
             owner_enrollment: None,
+            owner_setup_completed_at: None,
             guest_registrations: Vec::new(),
             owner_recovery: None,
             challenges: Vec::new(),
@@ -1800,11 +1815,13 @@ pub fn arm_owner_enrollment(
         return enrollment_denied();
     }
     require_secure_owner_persistence(data_dir)?;
+    setup_lifecycle::refuse_arm_if_setup_closed(data_dir)?;
     let secret = zeroize::Zeroizing::new(random_secret_hex());
     let digest = claimant_digest(&secret)?;
     let (_, runtime_id) = elastos_identity::load_or_create_did(data_dir)?;
     let now = now_ts();
     mutate_auth_state(data_dir, |state| {
+        setup_lifecycle::refuse_closed_setup(state)?;
         let identity = elastos_identity::IdentityManager::new(data_dir.to_path_buf())?;
         require_unowned(data_dir, state, &identity, false)?;
         if let Some(previous) = &state.owner_enrollment {
@@ -1917,23 +1934,31 @@ fn require_owner_recovery(
 /// Wrong codes allowed before the armed code is burned.
 const MAX_OWNER_RECOVERY_FAILURES: u8 = 5;
 
-/// Cheap gate run before any passkey or Kit work. An unarmed or expired Home
-/// refuses without writing; a wrong code is counted, and the fifth wrong code
-/// burns the armed code so the operator must arm a new one.
+/// Cheap gate run before any passkey or Kit work. An unarmed Home refuses
+/// without writing. An expired code is removed and then refused. A wrong code
+/// is counted, and the fifth wrong code burns the armed code.
 pub(crate) fn check_owner_recovery_code(
     data_dir: &Path,
     client: &OwnerRecoveryClient<'_>,
 ) -> anyhow::Result<()> {
     let now = now_ts();
-    let state = load_auth_state(data_dir)?;
-    let armed = state.owner_recovery.as_ref().ok_or(OwnerEnrollmentDenied)?;
-    if armed.expires_at <= now {
-        return enrollment_denied();
-    }
-    if require_owner_recovery(&state, client, now).is_ok() {
+    let view = reads::OwnerSetupView::read(data_dir)?;
+    // The view refuses both missing and expired codes. Only expiry needs a write.
+    let Some(refused_digest) = (match view.refused_digest(client, now) {
+        Err(error)
+            if error.is::<OwnerEnrollmentDenied>()
+                && reads::verify_ready(data_dir)?
+                    .state()
+                    .owner_recovery
+                    .as_ref()
+                    .is_some_and(|armed| armed.expires_at <= now) =>
+        {
+            return setup_lifecycle::scrub_expired_owner_recovery(data_dir);
+        }
+        result => result?,
+    }) else {
         return Ok(());
-    }
-    let refused_digest = armed.secret_digest;
+    };
     mutate_auth_state(data_dir, |state| {
         if let Some(armed) = state
             .owner_recovery
@@ -1942,7 +1967,7 @@ pub(crate) fn check_owner_recovery_code(
         {
             armed.failed_attempts = armed.failed_attempts.saturating_add(1);
             if armed.failed_attempts >= MAX_OWNER_RECOVERY_FAILURES {
-                state.owner_recovery = None;
+                setup_lifecycle::clear_owner_recovery(state);
             }
         }
         Ok(())
@@ -1997,8 +2022,9 @@ pub(crate) fn complete_owner_recovery(
         anyhow::bail!("recovery kit root does not match its principal");
     }
     mutate_auth_state(data_dir, |state| {
-        authorize_principal_protection(state, &kit.principal_id)?;
         let now = now_ts();
+        setup_lifecycle::refuse_expired_owner_recovery(data_dir, state, now)?;
+        authorize_principal_protection(state, &kit.principal_id)?;
         require_owner_recovery(state, client, now)?;
         normalize_principal_records(state);
         let replaced = state
@@ -2126,7 +2152,7 @@ pub(crate) fn complete_owner_recovery(
             grant: grant.clone(),
             revoked_at: None,
         });
-        state.owner_recovery = None;
+        setup_lifecycle::clear_owner_recovery(state);
         push_audit_event(data_dir, state, event)?;
         // Last effect before the single auth write: the credential file. A
         // crash between the two leaves only an orphan credential, which a
@@ -2360,6 +2386,7 @@ pub(crate) fn begin_owner_enrollment_with_intent(
     validate_owner_enrollment_intent(intent)?;
     mutate_auth_state(data_dir, |state| {
         identity.reload_credentials()?;
+        setup_lifecycle::guard_closed_begin(state)?;
         if let Some(record) = &state.owner_enrollment {
             if let OwnerEnrollmentPhase::Verified { verification } = &record.phase {
                 check_owner_claim(data_dir, record, request)?;
@@ -2538,6 +2565,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
     let result = mutate_auth_state(data_dir, |state| {
         identity.reload_credentials()?;
         let Some(mut record) = state.owner_enrollment.clone() else {
+            setup_lifecycle::refuse_setup_replay(state, request.claimant, ceremony_id)?;
             if !state.principals.is_empty() {
                 return Ok(None);
             }
@@ -2613,31 +2641,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
         {
             return enrollment_denied();
         }
-        if let OwnerEnrollmentPhase::Consumed { session_id, .. } = &record.phase {
-            let stored = state
-                .sessions
-                .iter()
-                .find(|session| &session.grant.session_id == session_id)
-                .ok_or(OwnerEnrollmentDenied)?;
-            let principal = state
-                .principals
-                .iter()
-                .find(|principal| principal.proof_binding_id == stored.grant.proof_binding_id)
-                .ok_or(OwnerEnrollmentDenied)?;
-            ensure_proof_binding_not_revoked(principal)?;
-            if stored.revoked_at.is_some()
-                || stored.grant.expires_at <= now
-                || !identity.credentials().iter().any(|credential| {
-                    credential.credential_id == verification.candidate.credential.credential_id
-                        && credential.public_key == verification.candidate.credential.public_key
-                        && credential.rp_id == verification.candidate.credential.rp_id
-                        && credential.sign_count >= verification.candidate.credential.sign_count
-                })
-            {
-                return enrollment_denied();
-            }
-            return Ok(Some(stored.grant.clone()));
-        }
+        setup_lifecycle::refuse_consumed_enrollment(data_dir, state, &record.phase, now)?;
         require_unowned(data_dir, state, identity, true)?;
         #[cfg(test)]
         owner_enrollment_test_fault(data_dir, OwnerEnrollmentTestFault::BeforeCredential)?;
@@ -2720,6 +2724,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
             session_id: grant.session_id.clone(),
         };
         state.owner_enrollment = Some(record);
+        setup_lifecycle::close_setup_key(data_dir, state, now)?;
         // Principal, grant, audit and consumption use this ONE terminal auth write.
         #[cfg(test)]
         owner_enrollment_test_fault(data_dir, OwnerEnrollmentTestFault::BeforeTerminal)?;
@@ -3500,7 +3505,7 @@ mod owner_recovery_tests {
                 );
             }
 
-            assert_eq!(auth_bytes(&home), before, "{case}: {error}");
+            setup_lifecycle::assert_saved_recovery_for_test(home.root.path(), &before, case);
             home.identity.reload_credentials().unwrap();
             assert_eq!(home.identity.credentials().len(), credentials, "{case}");
             if case == "agent-admin" {
@@ -3563,22 +3568,19 @@ mod owner_recovery_tests {
 
     #[cfg(unix)]
     #[test]
-    fn owner_recovery_unarmed_or_expired_refuses_without_writing() {
+    fn owner_recovery_preserves_unarmed_and_scrubs_expired() {
         let home = home();
         let before = auth_bytes(&home);
         assert!(check(&home, &random_secret_hex()).is_err());
         assert_eq!(auth_bytes(&home), before, "unarmed");
 
         let code = arm(&home);
-        mutate_auth_state(home.root.path(), |state| {
-            state.owner_recovery.as_mut().unwrap().expires_at = now_ts() - 1;
-            Ok(())
-        })
-        .unwrap();
-        let before = auth_bytes(&home);
-        assert!(check(&home, &code).is_err());
-        assert!(check(&home, &random_secret_hex()).is_err());
-        assert_eq!(auth_bytes(&home), before, "expired");
+        setup_lifecycle::assert_expired_recovery_scrubbed_for_test(home.root.path(), &code);
+    }
+
+    #[test]
+    fn concurrent_expired_recovery_requests_are_both_denied() {
+        setup_lifecycle::assert_concurrent_expiry_for_test(home().root.path());
     }
 
     #[cfg(unix)]
@@ -3974,20 +3976,21 @@ mod owner_enrollment_tests {
                     serde_json::to_value(identity.credentials()).unwrap(),
                     serde_json::to_value(credentials_before).unwrap()
                 );
-                let grant =
-                    complete_intent(root.path(), &mut identity, &secret, None, Some(&intent))
-                        .unwrap()
-                        .unwrap();
-                let replay = complete_intent(
+                let settled =
+                    complete_intent(root.path(), &mut identity, &secret, None, Some(&intent));
+                if fault == OwnerEnrollmentTestFault::AfterTerminal {
+                    assert!(settled.is_err());
+                } else {
+                    assert!(settled.unwrap().is_some());
+                }
+                assert!(complete_intent(
                     root.path(),
                     &mut identity,
                     &secret,
                     Some(&response),
                     Some(&intent),
                 )
-                .unwrap()
-                .unwrap();
-                assert_eq!(grant.session_id, replay.session_id);
+                .is_err());
                 let auth = load_auth_state(root.path()).unwrap();
                 assert_eq!(
                     (
@@ -4006,12 +4009,8 @@ mod owner_enrollment_tests {
                     expected_name
                 );
                 assert_eq!(auth.principals[0].role, RuntimePrincipalRole::Admin);
-                let OwnerEnrollmentPhase::Consumed { verification, .. } =
-                    auth.owner_enrollment.unwrap().phase
-                else {
-                    panic!("enrollment did not settle");
-                };
-                assert_eq!(verification.intent, Some(intent.clone()));
+                assert!(auth.owner_enrollment.is_none());
+                assert!(auth.owner_setup_completed_at.is_some());
             }
         }
     }
@@ -4054,12 +4053,8 @@ mod owner_enrollment_tests {
         );
         assert_eq!(auth.principals[0].display_name, "Private label");
         assert!(auth.principals[0].initial_profile_display_name.is_none());
-        let OwnerEnrollmentPhase::Consumed { verification, .. } =
-            auth.owner_enrollment.unwrap().phase
-        else {
-            panic!("enrollment did not settle");
-        };
-        assert!(verification.intent.is_none());
+        assert!(auth.owner_enrollment.is_none());
+        assert!(auth.owner_setup_completed_at.is_some());
     }
 
     #[cfg(unix)]
@@ -4205,8 +4200,6 @@ mod owner_enrollment_tests {
                             None,
                             now_ts(),
                         )
-                        .unwrap()
-                        .unwrap()
                     })
                 })
                 .collect();
@@ -4215,11 +4208,13 @@ mod owner_enrollment_tests {
                 .map(|worker| worker.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(grants[0].grant_id, grants[1].grant_id);
+        setup_lifecycle::assert_one_owner_grant_for_test(&grants);
+        assert_eq!(grants.iter().filter(|result| result.is_err()).count(), 1);
         let auth = load_auth_state(root.path()).unwrap();
+        assert!(auth.owner_enrollment.is_none());
         assert_eq!(
             (auth.principals.len(), auth.sessions.len(), auth.audit.len()),
-            (1, 1, 1)
+            (1, 1, 2)
         );
         assert_eq!(
             elastos_identity::IdentityManager::new(root.path().into())
@@ -4228,6 +4223,7 @@ mod owner_enrollment_tests {
                 .len(),
             1
         );
+        setup_lifecycle::assert_setup_key_absent_for_test(root.path(), &secret);
     }
 
     #[cfg(unix)]
@@ -4498,7 +4494,7 @@ mod owner_enrollment_tests {
                 assert_eq!(resume.0, "one-operation");
                 assert!(resume.1.is_none());
             }
-            let grant = complete_owner_enrollment(
+            let settled = complete_owner_enrollment(
                 root.path(),
                 &mut identity,
                 &local(&secret),
@@ -4506,24 +4502,22 @@ mod owner_enrollment_tests {
                 None,
                 None,
                 now_ts(),
-            )
-            .unwrap()
-            .unwrap();
-            let replay = complete_owner_enrollment(
-                root.path(),
-                &mut identity,
-                &local(&secret),
-                "one-operation",
-                None,
-                None,
-                now_ts(),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                serde_json::to_value(&grant).unwrap(),
-                serde_json::to_value(replay).unwrap()
             );
+            if fault == OwnerEnrollmentTestFault::AfterTerminal {
+                assert!(settled.is_err());
+            } else {
+                assert!(settled.unwrap().is_some());
+            }
+            assert!(complete_owner_enrollment(
+                root.path(),
+                &mut identity,
+                &local(&secret),
+                "one-operation",
+                None,
+                None,
+                now_ts(),
+            )
+            .is_err());
             let auth = load_auth_state(root.path()).unwrap();
             assert_eq!(
                 (
@@ -4532,14 +4526,12 @@ mod owner_enrollment_tests {
                     auth.sessions.len(),
                     auth.audit.len()
                 ),
-                (1, 1, 1, 1)
+                (1, 1, 1, 2)
             );
             assert_eq!(auth.principals[0].role, RuntimePrincipalRole::Admin);
             assert_eq!(auth.principals[0].display_name, "Owner");
-            assert!(matches!(
-                auth.owner_enrollment.unwrap().phase,
-                OwnerEnrollmentPhase::Consumed { .. }
-            ));
+            assert!(auth.owner_enrollment.is_none());
+            assert!(auth.owner_setup_completed_at.is_some());
             mutate_auth_state(root.path(), |state| {
                 state.sessions[0].grant.expires_at = now_ts() - 1;
                 Ok(())
@@ -4558,39 +4550,6 @@ mod owner_enrollment_tests {
             assert_eq!(load_auth_state(root.path()).unwrap().sessions.len(), 1);
         }
     }
-}
-
-pub(crate) fn owner_setup_pending(data_dir: &Path) -> anyhow::Result<bool> {
-    Ok(load_auth_state(data_dir)?
-        .owner_enrollment
-        .is_some_and(|record| matches!(record.phase, OwnerEnrollmentPhase::Verified { .. })))
-}
-
-pub(crate) fn confirmed_initial_profile_name(
-    data_dir: &Path,
-    grant: &AuthSessionGrantV1,
-) -> anyhow::Result<Option<String>> {
-    let state = load_auth_state(data_dir)?;
-    if !state.sessions.iter().any(|s| {
-        s.grant.grant_id == grant.grant_id
-            && s.grant.session_id == grant.session_id
-            && s.grant.principal_id == grant.principal_id
-            && s.grant.proof_binding_id == grant.proof_binding_id
-            && s.revoked_at.is_none()
-            && s.grant.expires_at > now_ts()
-    }) {
-        return enrollment_denied();
-    }
-    let principal = state
-        .principals
-        .iter()
-        .find(|p| {
-            p.principal_id == grant.principal_id && p.proof_binding_id == grant.proof_binding_id
-        })
-        .ok_or(OwnerEnrollmentDenied)?;
-    refuse_named_quarantine(&state, &grant.principal_id)?;
-    ensure_proof_binding_not_revoked(principal)?;
-    Ok(principal.initial_profile_display_name.clone())
 }
 
 pub fn auth_state_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -4957,7 +4916,9 @@ fn mutate_auth_state<T>(
         .map(|p| p.principal_id.clone())
         .collect::<std::collections::BTreeSet<_>>();
     ensure_audit_chain_state(data_dir, &mut state)?;
+    let loaded_legacy = setup_lifecycle::legacy_setup_on_load(&state);
     let value = mutation(&mut state)?;
+    setup_lifecycle::scrub_loaded_legacy_setup(data_dir, &mut state, loaded_legacy)?;
     save_auth_state(data_dir, &state, Some(&baseline))?;
     if wallet_signin::observe_auth_commit(
         data_dir,
@@ -4989,30 +4950,12 @@ fn recovery_archive_key_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-pub fn load_or_create_recovery_archive_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
-    let path = recovery_archive_key_path(data_dir)?;
-    if path.is_file() {
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {path:?}"))?;
-        if bytes.len() != 32 {
-            anyhow::bail!("invalid recovery archive key");
-        }
-        set_secret_file_permissions(&path)?;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(key);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
-    std::fs::write(&path, key)?;
-    set_secret_file_permissions(&path)?;
-    Ok(key)
-}
+pub use recovery_archive_custody::load_or_create_recovery_archive_key;
 
 #[cfg(not(unix))]
-pub fn load_or_create_recovery_archive_key(_data_dir: &Path) -> anyhow::Result<[u8; 32]> {
+pub fn load_or_create_recovery_archive_key(
+    _data_dir: &Path,
+) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
     Err(unsupported_on_this_platform())
 }
 
@@ -5165,12 +5108,6 @@ pub fn load_auth_state(data_dir: &Path) -> anyhow::Result<AuthState> {
         state.sessions.extend(sessions);
     }
     Ok(state)
-}
-
-/// The owner's principals, and nothing else of the sign-in file. Agent code
-/// reads people through this, so no protection record crosses the boundary.
-pub(crate) fn load_owner_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
-    Ok(load_auth_state(data_dir)?.principals)
 }
 
 fn load_auth_state_with_identity(
@@ -5956,7 +5893,7 @@ fn plant_principal_kind(
         record["localhost_root"] = serde_json::json!(root);
     }
     std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    set_secret_file_permissions(&path).unwrap();
+    crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
     invalidate_verified_auth_state_cache(data_dir);
 }
 
@@ -6628,50 +6565,6 @@ pub(crate) fn revoke_session_grant_approved(
     })
 }
 
-pub fn load_active_session_grant(
-    data_dir: &Path,
-    session_id: &str,
-    now: u64,
-) -> anyhow::Result<AuthSessionGrantV1> {
-    let state = load_auth_state(data_dir)?;
-    let stored = state
-        .sessions
-        .iter()
-        .find(|stored| stored.grant.session_id == session_id)
-        .ok_or_else(|| anyhow!("auth session not found"))?;
-    if stored.revoked_at.is_some() || stored.grant.expires_at <= now {
-        anyhow::bail!("auth session is not active");
-    }
-    refuse_named_quarantine(&state, &stored.grant.principal_id)?;
-    if stored
-        .grant
-        .proof_binding_id
-        .starts_with("proof:signin-wallet:")
-    {
-        let owner = wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)?;
-        if owner.principal_id != stored.grant.principal_id {
-            anyhow::bail!("wallet session account changed");
-        }
-    }
-    Ok(stored.grant.clone())
-}
-
-pub fn is_auth_session_active(data_dir: &Path, session_id: &str, now: u64) -> anyhow::Result<bool> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state.sessions.iter().any(|stored| {
-        stored.grant.session_id == session_id
-            && stored.revoked_at.is_none()
-            && stored.grant.expires_at > now
-            && quarantine_reason(&state, &stored.grant.principal_id).is_none()
-            && (!stored
-                .grant
-                .proof_binding_id
-                .starts_with("proof:signin-wallet:")
-                || wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)
-                    .is_ok_and(|p| p.principal_id == stored.grant.principal_id))
-    }))
-}
-
 /// One gate for every protection-map read and write that names a principal.
 fn authorize_principal_protection(state: &AuthState, principal_id: &str) -> anyhow::Result<()> {
     refuse_named_quarantine(state, principal_id)
@@ -6774,24 +6667,6 @@ fn ensure_users_ai_protection_owner(
         );
     }
     Ok(())
-}
-
-pub fn load_principal_root_protection(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-) -> anyhow::Result<Option<PrincipalRootProtectionV1>> {
-    let state = load_auth_state(data_dir)?;
-    authorize_principal_protection(&state, principal_id)?;
-    let Some(protection) = state.principal_root_protections.iter().find(|stored| {
-        stored.principal_id == principal_id && stored.localhost_root == localhost_root
-    }) else {
-        // An agent's protection is kept in the agent records file, never here.
-        return crate::agents::stored_protection(data_dir, principal_id, localhost_root);
-    };
-    validate_sign_in_file_protection(protection)?;
-    ensure_users_ai_protection_owner(&state, protection)?;
-    Ok(Some(protection.clone()))
 }
 
 pub(crate) fn mark_recovery_kit_handed_to_person(
@@ -7657,11 +7532,11 @@ pub(crate) fn recovery_archive_from_kit(
     let archive_key = load_or_create_recovery_archive_key(data_dir)?;
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let bytes = serde_json::to_vec(kit)?;
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(kit)?);
     Ok(PrincipalRootRecoveryArchiveV1 {
         cipher: kit.crypto.cipher.clone(),
         nonce: b64_url(&nonce),
-        encrypted_recovery_kit: encrypt_aes256_gcm_bytes(&archive_key, &nonce, &bytes)?,
+        encrypted_recovery_kit: encrypt_aes256_gcm_bytes(archive_key.as_ref(), &nonce, &bytes)?,
         created_at: kit.created_at,
     })
 }
@@ -7679,7 +7554,8 @@ pub(crate) fn recovery_kit_from_archive(
         anyhow::bail!("recovery kit archive nonce must be 12 bytes");
     }
     let ciphertext = b64_url_decode(&archive.encrypted_recovery_kit)?;
-    let plaintext = decrypt_aes256_gcm_bytes(&archive_key, &nonce, &ciphertext)?;
+    let raw = decrypt_aes256_gcm_bytes(&archive_key[..], &nonce, &ciphertext)?;
+    let plaintext = zeroize::Zeroizing::new(raw);
     serde_json::from_slice(&plaintext).map_err(Into::into)
 }
 
@@ -7770,15 +7646,6 @@ pub(crate) fn b64_url_decode(value: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(Into::into)
 }
 
-pub fn list_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state
-        .principals
-        .into_iter()
-        .filter(|principal| principal.proof_binding.passkey.is_some())
-        .collect())
-}
-
 pub fn active_passkey_principal_count(data_dir: &Path) -> anyhow::Result<usize> {
     Ok(active_passkey_principals(data_dir)?.len())
 }
@@ -7788,25 +7655,6 @@ pub fn active_admin_passkey_principal_count(data_dir: &Path) -> anyhow::Result<u
         .into_iter()
         .filter(is_admin)
         .count())
-}
-
-pub fn active_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state
-        .principals
-        .into_iter()
-        .filter(|principal| {
-            principal
-                .proof_binding
-                .passkey
-                .as_ref()
-                .is_some_and(|passkey| passkey.revoked_at.is_none())
-        })
-        .collect())
-}
-
-pub fn guest_registration_enabled(data_dir: &Path) -> anyhow::Result<bool> {
-    Ok(load_auth_state(data_dir)?.guest_registration_enabled)
 }
 
 pub fn set_guest_registration_enabled(
@@ -7859,24 +7707,6 @@ pub(crate) fn set_guest_registration_enabled_approved(
 
 pub fn is_admin(record: &PrincipalRecord) -> bool {
     record.role == RuntimePrincipalRole::Admin
-}
-
-pub fn load_principal_for_proof_binding(
-    data_dir: &Path,
-    proof_binding_id: &str,
-) -> anyhow::Result<PrincipalRecord> {
-    if proof_binding_id.starts_with("proof:signin-wallet:") {
-        return wallet_signin::principal(data_dir, proof_binding_id);
-    }
-    let state = load_auth_state(data_dir)?;
-    let principal = state
-        .principals
-        .iter()
-        .find(|principal| principal.proof_binding_id == proof_binding_id)
-        .ok_or_else(|| anyhow!("proof binding not found"))?
-        .clone();
-    refuse_named_quarantine(&state, &principal.principal_id)?;
-    Ok(principal)
 }
 
 pub fn ensure_proof_binding_not_revoked(record: &PrincipalRecord) -> anyhow::Result<()> {
@@ -8176,26 +8006,6 @@ pub(crate) fn demote_passkey_to_guest_approved(
     })
 }
 
-pub fn ensure_recovered_root_reassignable(
-    data_dir: &Path,
-    proof_binding_id: &str,
-    recovered_principal_id: &str,
-    recovered_localhost_root: &str,
-    recovered_data_key_id: &str,
-) -> anyhow::Result<()> {
-    let mut state = load_auth_state(data_dir)?;
-    normalize_principal_records(&mut state);
-    authorize_principal_protection(&state, recovered_principal_id)?;
-    ensure_recovered_root_reassignable_in_state(
-        &state,
-        proof_binding_id,
-        recovered_principal_id,
-        recovered_localhost_root,
-        recovered_data_key_id,
-    )?;
-    Ok(())
-}
-
 pub struct RecoveredRootReassignment {
     pub proof_binding_id: String,
     pub recovered_principal_id: String,
@@ -8373,7 +8183,8 @@ pub(crate) fn attach_recovery_archive(
     protection: &mut PrincipalRootProtectionV1,
     kit: &RecoveryKitV1,
 ) -> anyhow::Result<bool> {
-    let created = !recovery_archive_key_path(data_dir)?.is_file();
+    let path = recovery_archive_key_path(data_dir)?;
+    let created = !path.with_extension("key.enc").try_exists()? && !path.is_file();
     let archive = recovery_archive_from_kit(data_dir, kit)?;
     protection
         .protectors
@@ -9069,35 +8880,6 @@ fn verified_device_localhost_root(did: &str) -> String {
     format!("localhost://Users/{}", hex::encode(&digest[..12]))
 }
 
-/// The root a principal owns. Human records retain their stored root, including
-/// a migrated root; Agent records use the root of their minted kind (A5-S3,
-/// rong-ruling-a5-s3-0025 C3). A legacy record with no kind field reads as
-/// Human. A missing record or unreadable state refuses.
-pub(crate) fn principal_stored_localhost_root(
-    data_dir: Option<&Path>,
-    principal_id: &str,
-) -> Result<String, String> {
-    let data_dir = data_dir.ok_or("principal roots require a local runtime data directory")?;
-    let state = load_auth_state(data_dir).map_err(|err| err.to_string())?;
-    if let Some(reason) = quarantine_reason(&state, principal_id) {
-        return Err(format!("quarantined agent record: {reason}"));
-    }
-    let record = state
-        .principals
-        .into_iter()
-        .find(|principal| principal.principal_id == principal_id)
-        .ok_or_else(|| {
-            format!("principal '{principal_id}' has no stored record; its root cannot be chosen")
-        })?;
-    match record.kind {
-        PrincipalKind::Human if record.localhost_root.starts_with("localhost://Users/") => {
-            Ok(record.localhost_root)
-        }
-        PrincipalKind::Human => Err("stored human principal root is invalid".to_string()),
-        PrincipalKind::Agent => Ok(principal_kind_localhost_root(principal_id, record.kind)),
-    }
-}
-
 /// A principal's root, resolved once where the principal is bound (C6 P1,
 /// rong-ruling-1455b-s3c1a-1430-1000). Only this module constructs one.
 /// A remote principal's root owns no localhost path.
@@ -9122,57 +8904,6 @@ enum RootArm {
 }
 
 impl ResolvedPrincipalRoot {
-    /// Stored records take their stored kind and root. Without a record, only
-    /// this Runtime's own device DID takes the device arm.
-    pub(crate) fn resolve(
-        data_dir: &Path,
-        auth_data_dir: &Path,
-        principal_id: &str,
-    ) -> anyhow::Result<Self> {
-        let state = load_auth_state(auth_data_dir)?;
-        refuse_named_quarantine(&state, principal_id)?;
-        if let Some(root) = state
-            .principals
-            .into_iter()
-            .find(|principal| principal.principal_id == principal_id)
-        {
-            let kind = root.kind;
-            let root = match kind {
-                PrincipalKind::Human if root.localhost_root.starts_with("localhost://Users/") => {
-                    root.localhost_root
-                }
-                PrincipalKind::Human => anyhow::bail!("stored human principal root is invalid"),
-                PrincipalKind::Agent => principal_kind_localhost_root(principal_id, kind),
-            };
-            return Ok(Self {
-                principal_id: principal_id.to_string(),
-                arm: RootArm::Local(root),
-                kind: Some(kind),
-                record_store: Some(auth_data_dir.to_path_buf()),
-            });
-        }
-        let device = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?;
-        if let Some(did) =
-            device.filter(|did| PrincipalId::device_did(did).as_str() == principal_id)
-        {
-            // Today's device root: the one Users rule, applied to `device:<did>`.
-            // No stored record gave it.
-            return Ok(Self {
-                principal_id: principal_id.to_string(),
-                arm: RootArm::Local(verified_device_localhost_root(&did)),
-                kind: None,
-                record_store: None,
-            });
-        }
-        // The store above was already searched for this principal. A second
-        // lookup here could only answer from a store that changed after that
-        // search; admitting such a record would let a race choose a root the
-        // caller did not verify. Refuse instead.
-        Err(anyhow::anyhow!(
-            "principal '{principal_id}' has no stored record; its root cannot be chosen"
-        ))
-    }
-
     /// The principal this root was resolved for. A launch context carries no
     /// separate id: the root is the one record of whose data it describes.
     pub(crate) fn principal_id(&self) -> &str {
@@ -9223,11 +8954,6 @@ impl ResolvedPrincipalRoot {
             kind: None,
             record_store: None,
         }
-    }
-
-    fn refuse_if_quarantined(&self, data_dir: &Path) -> anyhow::Result<()> {
-        let state = load_auth_state(data_dir)?;
-        refuse_named_quarantine(&state, &self.principal_id)
     }
 
     fn local_binding(&self, object_uri: &str) -> anyhow::Result<(&str, &str)> {
@@ -9356,12 +9082,7 @@ pub(crate) fn principal_root_data_key_from_protection(
     {
         return open_agent_root_data_key(data_dir, protection);
     }
-    let archive = protection
-        .protectors
-        .iter()
-        .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
-        .and_then(|protector| protector.archive.as_ref())
-        .ok_or_else(|| anyhow!("principal-root protection has no recoverable data key archive"))?;
+    let archive = reads::recovery_kit_archive(protection)?;
     let kit = recovery_kit_from_archive(data_dir, archive)?;
     verify_recovery_kit_material(&kit)?;
     if kit.principal_id != protection.principal_id
@@ -9460,68 +9181,6 @@ pub(crate) fn object_uri_is_under_root(localhost_root: &str, object_uri: &str) -
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The stored record for `principal_id`, or None when none is stored.
-pub(crate) fn stored_principal_record(
-    data_dir: &Path,
-    principal_id: &str,
-) -> anyhow::Result<Option<PrincipalRecord>> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state
-        .principals
-        .into_iter()
-        .find(|principal| principal.principal_id == principal_id))
-}
-
-/// The kind the stored record for `principal_id` was minted with.
-fn stored_principal_kind(data_dir: &Path, principal_id: &str) -> anyhow::Result<PrincipalKind> {
-    stored_principal_record(data_dir, principal_id)?
-        .map(|principal| principal.kind)
-        .ok_or_else(|| anyhow!("principal has no stored record; its kind cannot be chosen"))
-}
-
-/// Binds an object URI to its stored kind and root, or this Runtime's device.
-fn validate_principal_root_object_binding_in_state(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-) -> anyhow::Result<()> {
-    let state = load_auth_state(data_dir)?;
-    refuse_named_quarantine(&state, principal_id)?;
-    if let Some(record) = state
-        .principals
-        .iter()
-        .find(|principal| principal.principal_id == principal_id)
-    {
-        if record.kind == PrincipalKind::Human {
-            if !record.localhost_root.starts_with("localhost://Users/")
-                || localhost_root != record.localhost_root
-                || !object_uri_is_under_root(localhost_root, object_uri)
-            {
-                anyhow::bail!("principal localhost root must be the stored human root");
-            }
-            return Ok(());
-        }
-        return validate_principal_root_object_binding_for_kind(
-            principal_id,
-            localhost_root,
-            object_uri,
-            record.kind,
-        );
-    }
-    if principal_id.starts_with("device:") {
-        let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
-        if localhost_root != resolved.localhost_root()
-            || !object_uri_is_under_root(localhost_root, object_uri)
-        {
-            anyhow::bail!("principal localhost root must be the verified device root");
-        }
-        return Ok(());
-    }
-    let kind = stored_principal_kind(data_dir, principal_id)?;
-    validate_principal_root_object_binding_for_kind(principal_id, localhost_root, object_uri, kind)
-}
-
 pub(crate) fn validate_principal_root_object_path(
     data_dir: &Path,
     object_uri: &str,
@@ -9540,8 +9199,10 @@ pub(crate) enum PrincipalRootScanMode {
     /// Report: plaintext (including files over 16 MiB with no label) and
     /// damaged or unchecked files. Selects nothing.
     Readiness,
-    /// Select whole-bytes plaintext for migration within the migration
-    /// limits, refusing by name a file over a limit.
+    #[cfg(unix)]
+    /// The wrapped Home key passed structural checks while the vault was locked.
+    LockedReadiness,
+    /// Select whole plaintext files for migration. Refuse files over a limit by name.
     Plan,
 }
 
@@ -9668,45 +9329,6 @@ fn principal_root_plaintext_total_refusal(localhost_root: &str, object_uri: &str
          try again; then move them back and try again.",
         principal_root_home_relative_path(localhost_root, object_uri),
     )
-}
-
-/// Scans under a root's stored protection. When the root holds envelopes,
-/// its key archive must also open, once per scan, as before.
-fn scan_principal_root_with_protection(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
-    protection: Option<&PrincipalRootProtectionV1>,
-    mode: PrincipalRootScanMode,
-) -> anyhow::Result<PrincipalRootScan> {
-    let declared_kind = match protection {
-        Some(stored) if stored_principal_record(data_dir, principal_id)?.is_none() => {
-            if stored.principal_id != principal_id
-                || stored.localhost_root != localhost_root
-                || !stored.localhost_root.starts_with("localhost://Users/")
-            {
-                anyhow::bail!(
-                    "record-less stored protection requires its own localhost://Users/ root"
-                );
-            }
-            Some(PrincipalKind::Human)
-        }
-        _ => None,
-    };
-    let scan = scan_declared_principal_root_objects(
-        data_dir,
-        principal_id,
-        localhost_root,
-        inventory,
-        protection.map(|protection| protection.data_key_id.as_str()),
-        mode,
-        declared_kind,
-    )?;
-    if let Some(protection) = protection.filter(|_| scan.encrypted > 0) {
-        principal_root_data_key_from_protection(data_dir, protection)?;
-    }
-    Ok(scan)
 }
 
 /// Activation commits a key binding, so it refuses the first damaged file.
@@ -10705,7 +10327,7 @@ pub(crate) fn encrypt_aes256_gcm_bytes_with_aad(
     Ok(b64_url(&ciphertext))
 }
 
-fn decrypt_aes256_gcm_bytes_with_aad(
+pub(crate) fn decrypt_aes256_gcm_bytes_with_aad(
     key: &[u8],
     nonce: &[u8],
     ciphertext: &[u8],
@@ -13008,7 +12630,7 @@ pub(crate) mod valid_agent {
 fn write_auth_state_value(data_dir: &Path, value: &Value) {
     let path = auth_state_path(data_dir).unwrap();
     std::fs::write(&path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
-    set_secret_file_permissions(&path).unwrap();
+    crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
     invalidate_verified_auth_state_cache(data_dir);
 }
 

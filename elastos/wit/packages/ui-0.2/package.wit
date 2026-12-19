@@ -1,0 +1,46 @@
+// Modular UI package. Shares core error and grant types for independent versioning.
+
+package elastos:ui@0.2.0;
+
+interface ui {
+  use elastos:core/types@0.1.0.{bus-error, grant-id};
+  variant span { plain(string), strong(string), emphasis(string), code(string) }
+  record image { grant: grant-id, alt: string }
+  record button { action: string, label: list<span>, grant: option<grant-id> }
+  record control { action: string, grant: option<grant-id> }
+  record tab { label: list<span>, content: list<span>, selection: option<control> }
+  record confirmation { opener: button, prompt: list<span> }
+  record selection { options: list<string>, selected: string }
+  variant choice-state { toggle(bool), select(selection) }
+  record choice { control: button, state: choice-state }
+  // A block inside a list. Its lists hold spans only, so depth stops at 2.
+  variant nested {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<list<span>>>),
+    rule,
+    image(image),
+    button(button),
+    composer(button),
+    choice(choice),
+  }
+  variant item { spans(list<span>), blocks(list<nested>) }
+  variant block {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<item>>),
+    rule,
+    image(image),
+    button(button),
+    composer(button),
+    tabs(list<tab>),
+    modal-confirm(confirmation),
+    choice(choice),
+    file-picker-intent(button),
+  }
+  present: async func(document: list<block>) -> result<_, bus-error>;
+}

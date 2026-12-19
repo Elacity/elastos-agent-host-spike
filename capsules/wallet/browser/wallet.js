@@ -318,7 +318,7 @@ function boot() {
 
 function walletSelectionBlocked() {
   return Boolean((modalNode && !modalNode.hidden)
-    || document.querySelector("#wallet-settings-drawer:not([hidden]), #wallet-activity-drawer:not([hidden]), .wallet-request button:disabled")
+    || document.querySelector("#wallet-settings-drawer:not([hidden]), #wallet-activity-drawer:not([hidden]), .wallet-request button:disabled:not([data-wallet-review])")
     || heroNode?.classList.contains("is-flipped") || accountsSectionNode?.classList.contains("is-flipped"));
 }
 

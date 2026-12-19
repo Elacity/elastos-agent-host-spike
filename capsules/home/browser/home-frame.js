@@ -8,7 +8,7 @@ const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
 let nextWidgetId = 0;
 
-export function paintFrame(root, frame, readImage, press, authorized, submit, picker) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, change, picker) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -20,7 +20,13 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, pi
   // a screen reader's place stay where they were. All controls use the
   // current revision. Only the same app and sign-in can reuse a draft.
   const unavailable = frame === unavailableFrame;
-  const seen = JSON.stringify([app, nodes, unavailable, typeof picker === "function"]);
+  const seen = JSON.stringify([
+    app,
+    nodes,
+    unavailable,
+    typeof picker === "function",
+    typeof change === "function",
+  ]);
   const last = painted.get(root);
   const signedIn = typeof authorized !== "function" || authorized();
   const sameSession = last && last.app === app && signedIn &&
@@ -28,9 +34,11 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, pi
   if (sameSession && last.seen === seen) {
     const revisionChanged = last.revision !== revision;
     const submitChanged = last.submit !== submit;
+    const changeChanged = last.change !== change;
     last.revision = revision;
     last.press = press;
     last.submit = submit;
+    last.change = change;
     last.picker = picker;
     last.authorized = authorized;
     if (revisionChanged) {
@@ -39,6 +47,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, pi
       // A new revision retires an open confirmation so it cannot send the previous one.
       dismissModals(last);
     }
+    if (revisionChanged || changeChanged) refreshChoices(last.items);
     if (revisionChanged || submitChanged) {
       for (const draft of last.drafts.values()) draft.refresh();
     }
@@ -122,11 +131,12 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, pi
     } else {
       const blockUrls = [];
       read.urls = blockUrls;
+      read.choices = [];
       const groupsBefore = tabGroups.length;
       const modalsBefore = modals.length;
       const controlsBefore = controls.length;
       const el = paintBlock(doc, block, read);
-      const item = { key, el, urls: blockUrls };
+      const item = { key, el, urls: blockUrls, choices: read.choices };
       if (tabGroups.length > groupsBefore) item.tabGroups = tabGroups.slice(groupsBefore);
       if (modals.length > modalsBefore) item.modals = modals.slice(modalsBefore);
       if (controls.length > controlsBefore) item.controls = controls.slice(controlsBefore);
@@ -151,6 +161,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, pi
     revision,
     press,
     submit,
+    change,
     picker,
     drafts,
     authorized,
@@ -193,6 +204,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, pi
     }
   }
   restoreFrameClose(target, chrome);
+  refreshChoices(nextItems);
   for (const [action, draft] of drafts) {
     if (unavailable) {
       // A failed read hides the panel but does not replace the app's document.
@@ -431,6 +443,7 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "status_badge") return paintStatusBadge(doc, block);
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "toggle" || kind === "select") return paintChoice(doc, block, read);
   if (kind === "tabs") return paintTabs(doc, block, read);
   if (kind === "file-picker-intent") return paintPicker(doc, block, read);
   if (kind === "modal-confirm") return paintConfirm(doc, block, read);
@@ -486,6 +499,86 @@ function paintBlock(doc, block, read, depth = 1) {
     return button;
   }
   return spans(doc.createElement("p"), [], doc);
+}
+
+function refreshChoices(items) {
+  for (const item of items) {
+    for (const refresh of item.choices) refresh();
+  }
+}
+
+function paintChoice(doc, block, { root, choices }) {
+  const toggle = block.kind === "toggle";
+  const wrapper = box(doc.createElement("div"));
+  const label = spans(doc.createElement("label"), block.spans, doc);
+  const control = box(doc.createElement(toggle ? "input" : "select"));
+  if (toggle) {
+    control.type = "checkbox";
+  } else {
+    for (const id of block.options) {
+      const option = doc.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      control.appendChild(option);
+    }
+  }
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  label.appendChild(control);
+  wrapper.appendChild(label);
+  wrapper.appendChild(status);
+  const current = () => {
+    const state = painted.get(root);
+    return state && state.app && root.dataset.app === state.app &&
+      containsNode(state.target, control) && (!state.authorized || state.authorized())
+      ? state : null;
+  };
+  const restore = () => {
+    if (toggle) control.checked = block.checked;
+    else control.value = block.selected;
+  };
+  let shownRevision;
+  let sent = false;
+  choices.push(() => {
+    const state = current();
+    if (state && shownRevision !== state.revision) {
+      shownRevision = state.revision;
+      sent = false;
+      restore();
+      status.textContent = "";
+    }
+    control.disabled = sent || block.disabled !== false || typeof block.action !== "string" ||
+      !state || !state.revision || typeof state.change !== "function";
+  });
+  // Native controls emit one change for keyboard and pointer. The Runtime
+  // accepts one event per action and revision, even if a reply is lost.
+  control.onchange = async () => {
+    const state = current();
+    if (control.disabled || !state) return;
+    const value = toggle ? control.checked : control.value;
+    if (toggle ? typeof value !== "boolean" : !block.options.includes(value)) {
+      restore();
+      return;
+    }
+    const { app, revision, change } = state;
+    sent = true;
+    control.disabled = true;
+    status.textContent = "";
+    try {
+      await change({ app, revision, action: block.action, value });
+    } catch (error) {
+      const latest = current();
+      if (latest?.revision !== revision) return;
+      restore();
+      const retry = !error?.status || error.status === 503;
+      sent = !retry;
+      control.disabled = sent || typeof latest.change !== "function";
+      status.textContent = retry
+        ? "Home could not confirm this change. Try again."
+        : "This control is no longer available.";
+    }
+  };
+  return wrapper;
 }
 
 // The same revision and action gate applies to each declared press control.
@@ -1186,7 +1279,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.picker);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change, options.picker);
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       failures += 1;
