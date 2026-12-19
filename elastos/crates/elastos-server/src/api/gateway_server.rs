@@ -256,6 +256,10 @@ pub(super) async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
+    #[cfg(unix)]
+    if let Err(error) = crate::lock_home_wallet(&data_dir, None).await {
+        eprintln!("[gateway] Home wallet stayed unlocked: {error}");
+    }
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();

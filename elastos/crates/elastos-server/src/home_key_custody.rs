@@ -248,6 +248,12 @@ impl HomeKeyVault {
             .contains_key(&home_key(dir))
     }
 
+    pub(crate) fn passphrase_kek(dir: &Path) -> Result<Key> {
+        let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+        let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+        Ok(vault._kek.clone())
+    }
+
     pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
         let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
         let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;

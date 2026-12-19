@@ -993,9 +993,9 @@ Falsifier procedure (run against a temporary edit, then restore the profile):
   `both_file_profiles_bind_one_storage_parameter_contract` fails.
 - `(allow default)` in place of `(deny default)` (WP04) makes the outside
   `Init` succeed, so the outside tests fail.
-- Append `(allow file-read* (literal (param "READ_FIXTURE_KEY")))` (WP24).
-  The fixture binds this historical parameter and `READ_FIXTURE_STORE` to
-  the same sibling `wallet-state.json`. The latter grants metadata access.
+- Append `(allow file-read* (literal (param "READ_FIXTURE_STORE")))` (WP24).
+  The fixture already binds `READ_FIXTURE_STORE` for metadata on the sibling
+  `wallet-state.json`. The append grants a full read of that planted store.
   `confined_outside_read_is_denied` fails because reading the planted store
   lets `Init` succeed, and
   `both_file_profiles_bind_one_storage_parameter_contract` fails because the

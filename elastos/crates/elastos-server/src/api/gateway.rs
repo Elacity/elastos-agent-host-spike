@@ -182,6 +182,8 @@ mod gateway_wallet_adapter;
 mod gateway_wallet_signin;
 #[path = "gateway_walletconnect.rs"]
 mod gateway_walletconnect;
+#[path = "home_lock_gateway.rs"]
+mod home_lock_gateway;
 #[cfg(test)]
 #[path = "gateway_provider_proxy_tests/http_hosted.rs"]
 pub(crate) mod http_hosted_agent;
@@ -908,6 +910,11 @@ fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String)
             "/api/auth/sessions/sign-out",
             post(super::auth_gateway::sign_out_session),
         )
+        .route(
+            "/api/auth/home/unlock",
+            post(home_lock_gateway::home_unlock),
+        )
+        .route("/api/auth/home/lock", post(home_lock_gateway::home_lock))
         .route(
             "/api/auth/sessions/refresh",
             post(super::auth_gateway::refresh_session),

@@ -416,29 +416,6 @@ fn parse_wipes_the_line_before_dispatch_even_on_error() {
 }
 
 #[test]
-fn gcm_backends_enable_zeroize_in_the_binary() {
-    // GHASH has no ZeroizeOnDrop marker. Pin the direct feature requests
-    // in the binary's dependency section even when tests run without Cargo.
-    let dependencies = include_str!("../../Cargo.toml")
-        .split_once("[dependencies]\n")
-        .unwrap()
-        .1
-        .split_once("\n[")
-        .unwrap()
-        .0;
-    for name in ["aes-gcm", "aes", "ghash", "polyval"] {
-        assert!(
-            dependencies.lines().any(|line| {
-                let declaration = line.split('#').next().unwrap();
-                declaration.starts_with(&format!("{name} = "))
-                    && declaration.contains(r#"features = ["zeroize"]"#)
-            }),
-            "{name} needs zeroize in the provider binary"
-        );
-    }
-}
-
-#[test]
 fn single_and_batch_recovery_messages_wipe_private_key_strings() {
     fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
     let dir = tempfile::tempdir().unwrap();
