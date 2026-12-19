@@ -17438,14 +17438,25 @@ pub(crate) mod tests {
 
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
-    struct StreamHooks;
+    // Keep independent tests from competing for the same two process-wide slots.
+    static STREAM_TEST: Mutex<()> = Mutex::const_new(());
+
+    enum StreamHooks {
+        Registry,
+        Delay(u64),
+        HoldAck,
+    }
 
     #[async_trait::async_trait]
     impl peer_receive::CarrierPeerRequestHooks<u8, WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>
         for StreamHooks
     {
-        async fn finish(&self, send: &mut WriteHalf<DuplexStream>, _: bool) -> Result<()> {
-            Ok(send.shutdown().await?)
+        async fn finish(&self, send: &mut WriteHalf<DuplexStream>, ack: bool) -> Result<()> {
+            send.shutdown().await?;
+            if ack && matches!(self, Self::HoldAck) {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
         }
         async fn invoke(
             &self,
@@ -17455,6 +17466,14 @@ pub(crate) mod tests {
             data: &serde_json::Value,
             transport: &CarrierTransportObservation,
         ) -> Result<serde_json::Value> {
+            if !matches!(self, Self::Registry) {
+                if let Self::Delay(seconds @ 1..) = self {
+                    tokio::time::sleep(Duration::from_secs(*seconds)).await;
+                }
+                return Ok(
+                    serde_json::json!({"ok":true,"result":{"status":"ok","data":{"data":"YWJj"}}}),
+                );
+            }
             carrier_provider_invoke_registry(
                 &registry,
                 data,
@@ -17480,38 +17499,225 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn content_stream_reply(
         home: &Path,
         registry: &Arc<ProviderRegistry>,
         request: serde_json::Value,
     ) -> Vec<u8> {
+        stream_exchange(home, registry, 42, StreamHooks::Registry, request, true)
+            .await
+            .unwrap()
+    }
+
+    async fn stream_exchange(
+        home: &Path,
+        registry: &Arc<ProviderRegistry>,
+        peer: u8,
+        hooks: StreamHooks,
+        request: serde_json::Value,
+        terminated: bool,
+    ) -> Result<Vec<u8>> {
         let (mut client, server) = tokio::io::duplex(256);
-        write_json_line(&mut client, &request).await.unwrap();
+        let serve = serve_duplex(server, home, registry, peer, hooks);
+        let mut reply = Vec::new();
+        let exchange = async {
+            client.write_all(&serde_json::to_vec(&request)?).await?;
+            if terminated {
+                client.write_all(b"\n").await?;
+            }
+            client.shutdown().await?;
+            Ok(client.read_to_end(&mut reply).await?)
+        };
+        tokio::try_join!(exchange, serve)?;
+        Ok(reply)
+    }
+
+    async fn serve_duplex(
+        server: DuplexStream,
+        home: &Path,
+        registry: &Arc<ProviderRegistry>,
+        peer: u8,
+        hooks: StreamHooks,
+    ) -> Result<()> {
         let (recv, mut send) = tokio::io::split(server);
-        let transport = iroh_transport_observation(&authenticated_test_source_endpoint()).unwrap();
-        let serve = handle_file_stream(
+        let transport =
+            iroh_transport_observation(&iroh::SecretKey::from_bytes(&[peer; 32]).public())?;
+        handle_file_stream(
             &mut send,
             recv,
-            1,
+            peer,
             peer_receive::CarrierPeerRequestContext {
                 data_dir: home,
                 provider_registry: Some(Arc::downgrade(registry)),
                 transport: &transport,
-                hooks: &StreamHooks,
+                hooks: &hooks,
             },
+        )
+        .await
+    }
+
+    async fn stream_probe(peer: u8, hooks: StreamHooks) -> Vec<u8> {
+        let request = serde_json::json!({"op":"content_stream","cid":FIXTURE_CID});
+        stream_exchange(
+            Path::new("."),
+            &Arc::new(ProviderRegistry::new()),
+            peer,
+            hooks,
+            request,
+            true,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn assert_stream_busy(reply: &[u8], reason: &str) {
+        assert!(reply.ends_with(b"\n"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(reply).unwrap(),
+            serde_json::json!({"ok":false,"code":"busy","error":reason})
         );
-        let mut reply = Vec::new();
-        tokio::try_join!(serve, async { Ok(client.read_to_end(&mut reply).await?) }).unwrap();
-        reply
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn content_stream_limits_each_sender_before_global_capacity() {
+        let _serial = STREAM_TEST.lock().await;
+        let mut first = Box::pin(stream_probe(1, StreamHooks::Delay(10)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let duplicate = stream_probe(1, StreamHooks::Delay(0)).await;
+        assert_stream_busy(&duplicate, "This Home is already sending you content.");
+        let mut second = Box::pin(stream_probe(2, StreamHooks::Delay(10)));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(stream_probe(1, StreamHooks::Delay(0)).await, duplicate);
+        let full = stream_probe(3, StreamHooks::Delay(0)).await;
+        assert_stream_busy(&full, "This Home is busy sending content. Try again soon.");
+        for request in [
+            serde_json::json!({"op":"content_stream","cid":"."}),
+            serde_json::json!({"op":"content_stream","cid":FIXTURE_CID,"max_bytes":-1}),
+        ] {
+            assert_stream_refusal(
+                &stream_exchange(
+                    Path::new("."),
+                    &Arc::new(ProviderRegistry::new()),
+                    3,
+                    StreamHooks::Delay(0),
+                    request,
+                    true,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        drop(first);
+        assert_eq!(&stream_probe(1, StreamHooks::Delay(0)).await[8..], b"abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn content_stream_holds_capacity_until_body_write_expires() {
+        let _serial = STREAM_TEST.lock().await;
+        // Only the header fits. The client leaves it unread.
+        let (mut client, server) = tokio::io::duplex(8);
+        let registry = Arc::new(ProviderRegistry::new());
+        let send = serve_duplex(server, Path::new("."), &registry, 1, StreamHooks::Delay(0));
+        let request = serde_json::json!({"op":"content_stream","cid":FIXTURE_CID});
+        let start = tokio::time::Instant::now();
+        // The 31 s watchdog catches a missing 30 s write deadline.
+        let guarded = tokio::time::timeout(Duration::from_secs(31), send);
+        let (result, ()) = tokio::join!(guarded, async {
+            write_json_line(&mut client, &request).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let reply = stream_probe(1, StreamHooks::Delay(0)).await;
+            assert_stream_busy(&reply, "This Home is already sending you content.");
+        });
+        assert!(result
+            .expect("missing write deadline")
+            .unwrap_err()
+            .is::<tokio::time::error::Elapsed>());
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        assert_eq!(&stream_probe(1, StreamHooks::Delay(0)).await[8..], b"abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn content_stream_releases_capacity_before_ack() {
+        let _serial = STREAM_TEST.lock().await;
+        let mut ack = Box::pin(stream_probe(1, StreamHooks::HoldAck));
+        assert!(futures_util::poll!(&mut ack).is_pending());
+        let mut second = Box::pin(stream_probe(2, StreamHooks::Delay(10)));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(&stream_probe(1, StreamHooks::Delay(0)).await[8..], b"abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn content_stream_allows_a_minute_to_prepare() {
+        let _serial = STREAM_TEST.lock().await;
+        assert_eq!(&stream_probe(1, StreamHooks::Delay(59)).await[8..], b"abc");
+        let start = tokio::time::Instant::now();
+        assert_stream_refusal(&stream_probe(1, StreamHooks::Delay(61)).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        assert_eq!(&stream_probe(1, StreamHooks::Delay(0)).await[8..], b"abc");
     }
 
     #[tokio::test]
+    async fn content_stream_requires_request_newline() {
+        let request = serde_json::json!({"op":"content_stream","cid":FIXTURE_CID});
+        let error = stream_exchange(
+            Path::new("."),
+            &Arc::new(ProviderRegistry::new()),
+            1,
+            StreamHooks::Delay(0),
+            request,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Incomplete request");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn content_stream_request_round_trips_over_iroh() {
+        let _serial = STREAM_TEST.lock().await;
+        let bytes = vec![7; 65537];
+        let cid = raw_bytes_cid(&bytes);
+        let reads = Arc::new(StdMutex::new(Vec::new()));
+        let holder = start_content_holder_runtime(
+            31,
+            std::collections::BTreeMap::from([(String::new(), bytes.clone())]),
+            reads.clone(),
+        )
+        .await;
+        holder.publish(&cid);
+        let home = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[32; 32]);
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, home.path().to_owned(), None)
+                .await
+                .unwrap();
+        let conn = node
+            .endpoint
+            .connect(holder.addr, CARRIER_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut sink = Vec::new();
+        let result = request_content_stream(&mut send, &mut recv, &mut sink, &cid, 65537).await;
+        shutdown_test_carrier_node(node).await;
+        shutdown_test_carrier_node(holder.node).await;
+        assert_eq!(result.unwrap(), (65537, Sha256::digest(&bytes).into()));
+        assert_eq!(sink, bytes);
+        assert_eq!(reads.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn content_stream_serves_published_cid() {
+        let _serial = STREAM_TEST.lock().await;
         assert_stream_payload(b"published content").await;
         let bytes: Vec<_> = (0..(2 * 65536 + 1)).map(|n| n as u8).collect();
         assert_stream_payload(&bytes).await;
     }
 
+    #[cfg(unix)]
     async fn assert_stream_payload(bytes: &[u8]) {
         let home = tempfile::tempdir().unwrap();
         let cid = raw_bytes_cid(bytes);
@@ -17540,6 +17746,17 @@ pub(crate) mod tests {
         let reply = content_stream_reply(home.path(), &registry, request.clone()).await;
         assert_eq!(&reply[..8], &(bytes.len() as u64).to_be_bytes());
         assert_eq!(&reply[8..], bytes);
+        let (client, server) = tokio::io::duplex(256);
+        let (mut recv, mut send) = tokio::io::split(client);
+        let mut sink = Vec::new();
+        let (_, (length, digest)) = tokio::try_join!(
+            serve_duplex(server, home.path(), &registry, 42, StreamHooks::Registry),
+            request_content_stream(&mut send, &mut recv, &mut sink, &cid, bytes.len() as u64)
+        )
+        .unwrap();
+        assert_eq!(length, bytes.len() as u64);
+        assert_eq!(digest.as_slice(), Sha256::digest(bytes).as_slice());
+        assert_eq!(sink, bytes);
         let mut limited = request;
         limited["max_bytes"] = 3.into();
         assert_stream_refusal(&content_stream_reply(home.path(), &registry, limited).await);
@@ -17552,8 +17769,10 @@ pub(crate) mod tests {
         assert_eq!(error["error"], "This Home cannot send the content.");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn content_stream_checks_sharing_before_read_and_before_header() {
+        let _serial = STREAM_TEST.lock().await;
         let home = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
         let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -17571,16 +17790,9 @@ pub(crate) mod tests {
         let fetch = || content_stream_reply(home.path(), &registry, request.clone());
         assert_stream_refusal(&fetch().await);
         assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
-        #[cfg(unix)]
-        {
-            crate::library::publish_cid_for_contacts_for_test(
-                home.path(),
-                "publisher",
-                FIXTURE_CID,
-            );
-            assert_stream_refusal(&fetch().await);
-            assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
-        }
+        crate::library::publish_cid_for_contacts_for_test(home.path(), "publisher", FIXTURE_CID);
+        assert_stream_refusal(&fetch().await);
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
         crate::library::publish_cid_for_test(home.path(), FIXTURE_CID);
         assert_stream_refusal(&fetch().await);
         assert!(read.load(std::sync::atomic::Ordering::SeqCst));

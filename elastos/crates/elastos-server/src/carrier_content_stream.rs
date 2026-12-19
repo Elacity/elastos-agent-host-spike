@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -14,9 +15,39 @@ const CHUNK_SIZE: usize = 64 * 1024;
 const ERROR_LIMIT: usize = 16 * 1024;
 const MAX_BYTES: u64 = elastos_common::MAX_WHOLE_CONTENT_BYTES as u64;
 
-// The local provider still returns one encoded value. Limit concurrent
-// reads and decode directly into a reusable buffer, never a second object.
-static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+// Allow 60 s for the local read and 5 s more for the header to reach the
+// client (65 s total). Each subsequent read or write has 30 s of idle time.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(65);
+
+// The provider returns one encoded object per read. Check the authenticated
+// peer first, then the two-object limit under one lock. Never hold it over I/O.
+static READS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+struct ReadSlot<'a>(&'a str);
+
+impl<'a> ReadSlot<'a> {
+    fn reserve(peer: &'a str) -> Result<Self, &'static str> {
+        let mut active = READS.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(peer) {
+            return Err("This Home is already sending you content.");
+        }
+        if active.len() >= 2 {
+            return Err("This Home is busy sending content. Try again soon.");
+        }
+        active.insert(peer.to_owned());
+        Ok(Self(peer))
+    }
+}
+
+impl Drop for ReadSlot<'_> {
+    fn drop(&mut self) {
+        READS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.0);
+    }
+}
 
 pub(super) async fn serve<K, S, R, H>(
     send: &mut S,
@@ -30,8 +61,8 @@ where
     R: AsyncRead + Unpin + Send,
     H: CarrierPeerRequestHooks<K, S, R>,
 {
+    let mut busy = None;
     let prepare = async {
-        let permit = READS.try_acquire()?;
         let registry = context
             .provider_registry
             .as_ref()
@@ -44,6 +75,11 @@ where
             None => MAX_BYTES,
             Some(n) => n.as_u64().context("Invalid size")?.min(MAX_BYTES),
         };
+        let permit =
+            ReadSlot::reserve(&context.transport.sending_runtime_did).map_err(|reason| {
+                busy = Some(reason);
+                anyhow::Error::msg(reason)
+            })?;
         // Build a fresh fetch. The peer invocation owns local-only access,
         // admission before the read and the recheck after it (counted once).
         let fetch = json!({
@@ -80,8 +116,11 @@ where
         ensure!(len <= max, "Content exceeds the requested size");
         Ok::<_, anyhow::Error>((permit, data, len))
     };
-    let Ok(Ok((_permit, data, len))) = timeout(IDLE_TIMEOUT, prepare).await else {
-        let error = json!({"ok":false,"error":"This Home cannot send the content."});
+    let Ok(Ok((permit, data, len))) = timeout(PREPARE_TIMEOUT, prepare).await else {
+        let error = match busy {
+            Some(reason) => json!({"code":"busy","error":reason,"ok":false}),
+            None => json!({"ok":false,"error":"This Home cannot send the content."}),
+        };
         timeout(IDLE_TIMEOUT, super::write_json_line(send, &error)).await??;
         return timeout(IDLE_TIMEOUT, context.hooks.finish(send, false)).await?;
     };
@@ -97,6 +136,10 @@ where
         timeout(IDLE_TIMEOUT, send.write_all(&buf[..count])).await??;
     }
     ensure!(remaining == 0, "Incomplete content");
+    // A slow acknowledgement no longer owns any payload or read capacity.
+    drop(buf);
+    drop(data);
+    drop(permit);
     context.hooks.finish(send, true).await
 }
 
@@ -125,13 +168,16 @@ pub async fn receive_content_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>
     max_bytes: u64,
 ) -> Result<(u64, [u8; 32])> {
     let mut header = [0; 8];
-    timeout(IDLE_TIMEOUT, reader.read_exact(&mut header)).await??;
+    timeout(HEADER_TIMEOUT, reader.read_exact(&mut header)).await??;
     if header[0] == b'{' {
         let mut line = header.to_vec();
         let mut limited = reader.take((ERROR_LIMIT - header.len()) as u64);
         timeout(IDLE_TIMEOUT, limited.read_to_end(&mut line)).await??;
         ensure!(line.ends_with(b"\n"), "Invalid error reply");
-        let _: serde_json::Value = serde_json::from_slice(&line)?;
+        let error: serde_json::Value = serde_json::from_slice(&line)?;
+        if error["code"] == "busy" {
+            anyhow::bail!("The other Home is busy sending content. Try again soon.");
+        }
         anyhow::bail!("The other Home could not send the content.");
     }
     let declared = u64::from_be_bytes(header);
@@ -258,6 +304,35 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn busy_reply_offers_retry_without_copying_peer_text() {
+        let mut reply = &b"{\"code\":\"busy\",\"error\":\"untrusted\",\"ok\":false}\n"[..];
+        let mut sink = Vec::new();
+        let error = receive_content_stream(&mut reply, &mut sink, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The other Home is busy sending content. Try again soon."
+        );
+        assert!(sink.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn header_wait_outlasts_provider_preparation() {
+        let (_tx, mut rx) = tokio::io::duplex(8);
+        let start = tokio::time::Instant::now();
+        // The 66 s watchdog catches a missing 65 s header deadline.
+        let mut sink = tokio::io::sink();
+        let read = receive_content_stream(&mut rx, &mut sink, 3);
+        let err = timeout(Duration::from_secs(66), read)
+            .await
+            .expect("missing header deadline")
+            .unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(65));
     }
 
     #[tokio::test(start_paused = true)]
