@@ -312,7 +312,12 @@
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # +18: wipe the provider Init key and wire buffer, including old buffers
 # released during growth. Measured 17766 -> 17784 with scripts/core-size.py.
+# Runtime uses carrier_owner and try_claim_carrier to keep one listener per
+# registry. clear_carrier_invoker releases its invoker before shutdown.
+# python3 scripts/core-size.py --check measured 17785 lines within the 17787 limit.
 # +55: the Chain registration watches its helper across resolver restarts,
 # releases the observer with the route and reserves an unsettled name for retry.
 # Other providers keep their shutdown sequence. Measured 17 Dec 2026.
-17839
+# S13 adds 7 lines for Carrier listener ownership to S12's 17839 lines.
+# python3 scripts/core-size.py measured 17846 lines on the merged tree.
+17846

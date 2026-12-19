@@ -1516,6 +1516,13 @@ fn rows() -> Vec<HeldRow> {
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity before Home starts and returns only its public DID."),
     ),
     row(
+        "elastos-server/src/server_infra/managed/carrier.rs",
+        "serve_carrier",
+        "load_existing_did",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime rechecks the admitted DID and starts the Carrier listener with the installed signer."),
+    ),
+    row(
         "elastos-server/src/server_infra/managed/chain.rs",
         "local_chain_issuer",
         "load_existing_device_key",
