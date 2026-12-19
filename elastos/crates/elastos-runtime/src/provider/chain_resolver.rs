@@ -1707,6 +1707,31 @@ mod tests {
             }})
         }
 
+        #[tokio::test]
+        async fn chain_route_checks_survive_restart() {
+            let _lock = tests_lock().lock().await;
+            let started = start(None).await;
+            let bridge = &started.bridge;
+            let saved = bridge.chain_restart_plan().unwrap();
+            let row = serde_json::json!({
+                "id":"local", "kind":"bitcoin_rest", "rpc_url":"https://local.test",
+                "display_name":"Local BTC", "native_symbol":"BTC", "provider":"operator", "mainnet":false
+            });
+            let duplicate = raw_init(serde_json::json!({"networks":[row,row]}));
+            let first = bridge.send_raw(&duplicate).await;
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.1\n");
+            let second = bridge.send_raw(&duplicate).await;
+            bridge.shutdown().await.unwrap();
+            for result in [first, second] {
+                assert!(
+                    matches!(result, Err(BridgeError::Refused(s)) if s == "www_chain_routes_refused")
+                );
+            }
+            assert_eq!(bridge.chain_resolver_restarts(), 1);
+            // Keep operator settings out of assertion output.
+            assert!(bridge.chain_restart_plan().unwrap() == saved);
+        }
+
         fn other_issuer_hex() -> String {
             let key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
             format!("0x{}", hex::encode(key.verifying_key().to_bytes()))

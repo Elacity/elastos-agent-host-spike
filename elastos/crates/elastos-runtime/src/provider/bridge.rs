@@ -157,7 +157,7 @@ pub struct BridgeTail {
     /// Chain's resolver file. Empty for every other helper. A restart keeps
     /// the new helper here, on the bridge the caller already holds.
     chain_resolver: std::sync::Mutex<Option<Arc<super::chain_resolver::ChainResolver>>>,
-    chain_routes: Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>,
+    chain_routes: Option<Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>>,
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_brokers: Mutex<BrokerTasks>,
@@ -1658,7 +1658,8 @@ impl ProviderBridge {
         if component_key != "elastos-component-worker" {
             config.base_path = data_dir.to_string_lossy().into_owned();
         }
-        if component_key == "chain-provider" {
+        let chain = component_key == "chain-provider";
+        if chain {
             // A refused chain directory is refused before any executable work.
             Self::ensure_chain_provider_root(data_dir)?;
             // Closed list from this process. The helper applies it in Init.
@@ -1677,7 +1678,8 @@ impl ProviderBridge {
                 .map_err(BridgeError::Refused)?;
         let mut bridge = Self::bridge_from_launch(launched)?;
         bridge.tail.worker = component_key == "elastos-component-worker";
-        if attach_resolver && component_key == "chain-provider" {
+        bridge.tail.chain_routes = chain.then(Default::default);
+        if attach_resolver && chain {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
                 component_key,
                 authority,
@@ -2894,7 +2896,7 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
-        let routes = Arc::clone(&self.chain_routes);
+        let routes = self.chain_routes.clone();
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
         let request_span = tracing::Span::current();
@@ -3010,7 +3012,7 @@ impl ProviderBridge {
                 if n == 0 {
                     return Err(BridgeError::ProcessExited);
                 }
-                if op == "init" {
+                if let (Some(routes), "init") = (routes, op.as_str()) {
                     let config = &request["config"];
                     let extra = config.get("extra").unwrap_or(config);
                     let reply = serde_json::from_str(&line).map_err(BridgeError::Serde)?;
@@ -3556,6 +3558,30 @@ mod tests {
     const OUTSIDE: &str = "https://evil.example";
     const ERROR: &str = "www_chain_routes_refused";
 
+    fn reply_bridge(reply: &Value) -> ProviderBridge {
+        let input = std::io::Cursor::new(format!("{reply}\n").into_bytes());
+        ProviderBridge::from_io(input, tokio::io::sink())
+    }
+
+    #[tokio::test]
+    async fn chain_init_requires_routes() {
+        let legacy = json!({"provider":"chain","network_count":4});
+        for data in [legacy, json!([]), Value::Null] {
+            let mut bridge = reply_bridge(&json!({"status":"ok","data":data}));
+            bridge.tail.chain_routes = Some(Default::default());
+            let result = bridge.send_raw(&json!({"op":"init","config":{}})).await;
+            assert!(matches!(result, Err(BridgeError::Refused(s)) if s == ERROR));
+        }
+    }
+
+    #[tokio::test]
+    async fn non_chain_init_keeps_its_own_networks_and_routes() {
+        let data = json!({"provider":"chain","routes":{"Local: Home":"🌍"}});
+        let reply = json!({"status":"ok","data":data});
+        let init = json!({"op":"init","config":{"networks":{"local":true}}});
+        assert_eq!(reply_bridge(&reply).send_raw(&init).await.unwrap(), reply);
+    }
+
     fn second_config() -> ProviderConfig {
         let fixture = include_str!("../../../../tests/fixtures/chain-second-init.json");
         let extra: Value = serde_json::from_str(fixture).unwrap();
@@ -3587,10 +3613,9 @@ mod tests {
                 child.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        (
-            ProviderBridge::from_io(BufReader::new(reader), writer),
-            child,
-        )
+        let mut bridge = ProviderBridge::from_io(BufReader::new(reader), writer);
+        bridge.tail.chain_routes = Some(Default::default());
+        (bridge, child)
     }
 
     macro_rules! init_case {

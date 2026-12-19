@@ -58,9 +58,7 @@ impl ChainRouteState {
                 next.overrides.insert(id, normalized(url).into());
             }
         }
-        if let Some(rows) = reply["data"].get("routes") {
-            next.check(rows)?;
-        }
+        next.check(&reply["data"]["routes"])?;
         *self = next;
         Some(())
     }
@@ -143,9 +141,12 @@ mod tests {
     }
     macro_rules! rule {
         ($name:ident, $config:tt, $routes:tt => $expected:literal) => {
+            rule!($name, $config, $routes => $expected, OP);
+        };
+        ($name:ident, $config:tt, $routes:tt => $expected:literal, $base:expr) => {
             #[test]
             fn $name() {
-                let settings = json!({"BASE_RPC_URL":OP, "BITCOIN_REST_URL":"https://btc.test"});
+                let settings = json!({"BASE_RPC_URL":$base, "BITCOIN_REST_URL":"https://btc.test"});
                 let reply = json!({"status":"ok","data":{"routes":$routes}});
                 let mut state = ChainRouteState::default();
                 assert_eq!(state.accept(&json!($config), &settings, &reply).is_some(), $expected);
@@ -164,6 +165,8 @@ mod tests {
     rule!(extra_source_key, {}, [edited("source", json!({"kind":"network","x":1}))] => false);
     rule!(long_raw_url, {}, [route(BASE, EVM, &format!("{OP:<4097}"))] => false);
     rule!(trim_url, {}, [route(BASE, EVM, &format!("{OP}/ "))] => true);
+    rule!(trim_config_rpc_url, {"networks":[network(BASE, EVM, &format!(" {NEW}// "))]}, [route(BASE, EVM, NEW)] => true);
+    rule!(trim_operator_url, {}, [route(BASE, EVM, OP)] => true, format!(" {OP}// "));
     rule!(empty_list, {"networks":[]}, [] => false);
     rule!(top_level_networks_with_extra, {"extra":{}, "networks":[network(BASE, EVM, NEW)]}, [route(BASE, EVM, NEW)] => true);
     rule!(unknown_kind, {"networks":[network(BASE, "other", NEW)]}, [] => false);
@@ -188,7 +191,7 @@ mod tests {
         let mut state = ChainRouteState::default();
         let first = json!({PROTECTED: network(BASE, EVM, NEW)});
         let full = json!({"networks": [network(BTC, REST, NEW)]});
-        let ok = json!({"status": "ok"});
+        let ok = json!({"status": "ok", "data":{"routes":[]}});
         state.accept(&first, &Value::Null, &ok).unwrap();
         assert!(state.permits(BASE, EVM, NEW));
         state.accept(&full, &Value::Null, &ok).unwrap();
@@ -200,10 +203,12 @@ mod tests {
     fn only_accepted_inits_change_routes() {
         let mut state = ChainRouteState::default();
         let config = json!({"networks":[network(BASE, EVM, NEW)]});
-        let ok = json!({"status":"ok"});
+        let ok = json!({"status":"ok","data":{"routes":[route(BASE, EVM, NEW)]}});
+        let missing = json!({"status":"ok","data":{}});
         let bad = json!({"status":"ok","data":{"routes":null}});
         let error = json!({"status":"error"});
         state.accept(&config, &Value::Null, &error).unwrap();
+        assert!(state.accept(&config, &Value::Null, &missing).is_none());
         assert!(state.accept(&config, &Value::Null, &bad).is_none());
         assert!(!state.permits(BASE, EVM, NEW));
         state.accept(&config, &Value::Null, &ok).unwrap();
