@@ -2742,12 +2742,22 @@ fn resource_invoke_dispatch(
             body["network"] = serde_json::Value::String(network.to_string());
         }
     }
-    let resource = build_capability_resource(&scheme, &operation, &body)?;
+    // Only the in-Runtime bridge serves the workspace. Leave the document
+    // intact for the gateway's strict PutRequest decoder.
+    let resource = if scheme == "assistant" {
+        if uri != crate::provider_resource::ASSISTANT_WORKSPACE {
+            return Err("Invalid Assistant workspace URI".into());
+        }
+        uri
+    } else {
+        let resource = build_capability_resource(&scheme, &operation, &body)?;
+        body["op"] = serde_json::Value::String(operation.clone());
+        resource
+    };
     let required_action = provider_operation_action(&scheme, &operation).ok_or_else(|| {
         format!("Unsupported provider operation action mapping: {scheme}/{operation}")
     })?;
     ensure_generic_wallet_capability(&resource, required_action)?;
-    body["op"] = serde_json::Value::String(operation.clone());
 
     Ok(ResourceInvokeDispatch {
         scheme,
@@ -3063,6 +3073,28 @@ async fn dispatch_admitted_effect(
         if let Some(refusal) = agent_run_without_account(bridge_ctx, &dispatch.operation) {
             return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
         }
+    }
+
+    if dispatch.scheme == "assistant" {
+        let put = (dispatch.operation == "put").then(|| dispatch.request.take());
+        let (outcome, response) = match crate::api::gateway::GatewayState::bus_assistant_workspace(
+            bridge_ctx.data_dir.as_deref(),
+            bridge_ctx.principal_id.as_deref(),
+            put,
+        ) {
+            Ok(data) => ("ok", provider_ok_result(data)),
+            Err((status, code, message)) => {
+                let mut refusal = resource_error_response(code, &message);
+                refusal["status"] = status.as_u16().into();
+                let outcome = match status.as_u16() {
+                    409 => "conflict",
+                    503 => "error",
+                    _ => "denied",
+                };
+                (outcome, refusal)
+            }
+        };
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
     // A model run is bound to this bridge's caller, never to the body.
@@ -4363,12 +4395,44 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
     handle_request_with_launch(line, ctx, None).await
 }
 
+// Only a local workspace put can use the HTTP body allowance. Borrow the
+// raw JSON before allocating a Value, and keep all envelope fields together
+// within the ordinary frame limit. Socket and remote limits stay unchanged.
+fn fits_workspace_put(line: &str) -> bool {
+    const LIMIT: usize = crate::api::gateway::GatewayState::WORKSPACE_BODY_LIMIT;
+    if line.len() > MAX_RESOURCE_FRAME_BYTES + LIMIT {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        request: Invoke<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Invoke<'a> {
+        r#type: &'a str,
+        uri: &'a str,
+        operation: &'a str,
+        #[serde(borrow)]
+        body: &'a serde_json::value::RawValue,
+    }
+    let Ok(Envelope { request }) = serde_json::from_str(line) else {
+        return false;
+    };
+    let bytes = request.body.get().len();
+    request.r#type == "resource_invoke"
+        && request.uri == crate::provider_resource::ASSISTANT_WORKSPACE
+        && request.operation == "put"
+        && bytes <= LIMIT
+        && line.len() - bytes <= MAX_RESOURCE_FRAME_BYTES
+}
+
 async fn handle_request_with_launch(
     line: &str,
     ctx: &Option<BridgeContext>,
     component: Option<&elastos_compute::providers::ComponentProvider>,
 ) -> Result<serde_json::Value> {
-    if line.len() > MAX_RESOURCE_FRAME_BYTES {
+    if line.len() > MAX_RESOURCE_FRAME_BYTES && !fits_workspace_put(line) {
         return Ok(request_too_large_envelope());
     }
 
@@ -4937,6 +5001,11 @@ pub async fn handle_remote_request_with_audit_dir(
                 Some(resource_error_response(
                     "principal_context_required",
                     "principal-root storage requires an in-runtime protected storage bridge",
+                ))
+            } else if dispatch.scheme == "assistant" {
+                Some(resource_error_response(
+                    "principal_context_required",
+                    "Open Assistant on the Runtime that stores your workspace.",
                 ))
             } else if dispatch.scheme == "model" && dispatch.operation != "offers_list" {
                 // The HTTP route refuses runs too, as plain text; answer here
@@ -14302,9 +14371,17 @@ fn after() {
             "send_raw",
             "reserve_model_create",
             "bus_model_provider_request",
+            "bus_assistant_workspace",
         ] {
+            let admitted_only = |before: &str, after: &str| {
+                after.contains(name) && !before.contains(name) && !authorize.contains(name)
+            };
             assert!(effect.contains(name), "{name} left the admitted effect");
             assert!(!checks.contains(name), "{name} runs before the plan admit");
+            assert!(admitted_only(&checks, &effect), "{name} outside admission");
+            // Both mutations must be detected for every listed effect.
+            assert!(!admitted_only(&format!("{checks} {name}("), &effect));
+            assert!(!admitted_only(&checks, &effect.replace(name, "")));
         }
         // A capability ask is not an approved-step effect. It stays in the
         // bridge's own request handler, and neither effect function calls it.

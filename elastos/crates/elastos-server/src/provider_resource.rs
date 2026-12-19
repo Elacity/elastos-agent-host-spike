@@ -13,6 +13,8 @@ use elastos_runtime::capability::Action;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+// The local Bus binds this name. The generic session proxy has no launch principal.
+pub(crate) const ASSISTANT_WORKSPACE: &str = "elastos://assistant/workspace-v2";
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
 
 /// Build the capability resource string for a provider request.
@@ -123,6 +125,11 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
 
     match scheme {
         "localhost" | "webspace" => localhost_op_required_action(op),
+        "assistant" => match op {
+            "get" => Some(Action::Read),
+            "put" => Some(Action::Write),
+            _ => None,
+        },
         "launch" => match op {
             "read" => Some(Action::Read),
             "digest" => Some(Action::Read),
