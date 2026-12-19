@@ -1534,6 +1534,7 @@ impl ProviderBridge {
         })
     }
 
+    /// Admit only Runtime-selected private engine sockets
     fn protocol_pipes() -> Result<super::os_entry::ChildStdio, BridgeError> {
         let (stdin_read, to_child) = pipe_pair()?;
         let (from_child, stdout_write) = pipe_pair()?;
@@ -1851,8 +1852,8 @@ impl ProviderBridge {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Admit only Runtime-selected private engine sockets for the native model provider.
-    #[cfg(target_os = "macos")]
+    /// Start the confined provider and return Runtime's hosted effect listener.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn spawn_confined_model(
         binary: &CheckedExecutable,
         config: ProviderConfig,
@@ -1866,25 +1867,24 @@ impl ProviderBridge {
         ),
         BridgeError,
     > {
-        let (bridge, sockets, vacant, config, listener) =
-            Self::spawn_model_checked(binary, config).await?;
-        Ok((
-            bridge,
-            sockets,
-            vacant,
-            config,
-            listener.expect("macOS hosted listener"),
-        ))
+        Self::spawn_model_checked(binary, config).await
     }
 
-    #[cfg(target_os = "linux")]
-    pub async fn spawn_confined_model_linux(
-        binary: &CheckedExecutable,
-        config: ProviderConfig,
-    ) -> Result<(Self, BTreeMap<String, String>, Vec<String>, ProviderConfig), BridgeError> {
-        let (bridge, sockets, vacant, config, _listener) =
-            Self::spawn_model_checked(binary, config).await?;
-        Ok((bridge, sockets, vacant, config))
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn bind_hosted_socket(hosted: &Path) -> Result<tokio::net::UnixListener, BridgeError> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = hosted.as_os_str().as_encoded_bytes();
+        if path.len() >= 104
+            || !path.iter().all(|&byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+            })
+        {
+            return Err(BridgeError::Refused("invalid hosted socket path".into()));
+        }
+        let listener = tokio::net::UnixListener::bind(hosted).map_err(BridgeError::Spawn)?;
+        std::fs::set_permissions(hosted, std::fs::Permissions::from_mode(0o600))
+            .map_err(BridgeError::Spawn)?;
+        Ok(listener)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1897,7 +1897,7 @@ impl ProviderBridge {
             BTreeMap<String, String>,
             Vec<String>,
             ProviderConfig,
-            Option<tokio::net::UnixListener>,
+            tokio::net::UnixListener,
         ),
         BridgeError,
     > {
@@ -1928,8 +1928,10 @@ impl ProviderBridge {
                 "model start refused: slot capacity".into(),
             ));
         }
+        use std::os::unix::fs::PermissionsExt;
         let ipc_dir = tempfile::Builder::new()
             .prefix("em-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .map_err(BridgeError::Spawn)?;
         let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
@@ -1988,26 +1990,10 @@ impl ProviderBridge {
             }
         }
         sockets = retained;
-        #[cfg(target_os = "macos")]
-        let listener = Some({
-            let hosted = ipc_path.join("hosted.sock");
-            let hosted_text = hosted
-                .to_str()
-                .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
-            if hosted_text.len() >= 104
-                || !hosted_text.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-                })
-            {
-                return Err(BridgeError::Refused("hosted socket path too long".into()));
-            }
-            let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
-            config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
-            paths.push(hosted);
-            listener
-        });
-        #[cfg(not(target_os = "macos"))]
-        let listener = None;
+        let hosted = ipc_path.join("hosted.sock");
+        let listener = Self::bind_hosted_socket(&hosted)?;
+        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
+        paths.push(hosted);
         let plan =
             super::model_plan::ModelInputs::new(&config, paths).map_err(BridgeError::Refused)?;
         let executable = binary.duplicate();
@@ -3571,12 +3557,8 @@ mod tests {
                 "helpers" => ProviderBridge::spawn_with_owned_helpers(&executable, config)
                     .await
                     .map(|_| ()),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 "model" => ProviderBridge::spawn_confined_model(&executable, config)
-                    .await
-                    .map(|_| ()),
-                #[cfg(target_os = "linux")]
-                "model" => ProviderBridge::spawn_confined_model_linux(&executable, config)
                     .await
                     .map(|_| ()),
                 _ => panic!("unknown route"),
@@ -6340,7 +6322,7 @@ int main(void) {
             extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":authority}),
             ..Default::default()
         };
-        let result = ProviderBridge::spawn_confined_model_linux(&checked, config).await;
+        let result = ProviderBridge::spawn_confined_model(&checked, config).await;
         assert!(matches!(result, Err(BridgeError::Refused(reason))
             if reason == "provider executable differs from verified release checksum"));
         assert!(!marker.exists(), "the changed model provider did not exec");
@@ -6686,18 +6668,10 @@ int main(void) {
         let config: ProviderConfig =
             serde_json::from_value(fixture["provider_config"].clone()).unwrap();
         let offer_id = fixture["offer_id"].as_str().unwrap();
-        #[cfg(target_os = "macos")]
         let (bridge, sockets, _, _, _hosted_listener) =
             ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(binary), config)
                 .await
                 .unwrap();
-        #[cfg(target_os = "linux")]
-        let (bridge, sockets, _, _) = ProviderBridge::spawn_confined_model_linux(
-            &CheckedExecutable::for_test(binary),
-            config,
-        )
-        .await
-        .unwrap();
         let socket = sockets[offer_id].clone();
         let input = serde_json::json!({
             "schema": "elastos.model.input.text/v1",
@@ -6889,12 +6863,11 @@ int main(void) {
         config.extra["journal_dir"] =
             serde_json::json!(base.join("providers/model-provider/journal"));
         config.extra["runtime_provider_authority"] = authority;
-        let spawned = ProviderBridge::spawn_confined_model_linux(
-            &CheckedExecutable::for_test(&probe),
-            config,
-        )
-        .await;
-        let (bridge, sockets, vacant, _) = spawned.unwrap();
+        let checked = CheckedExecutable::for_test(&probe);
+        let (bridge, sockets, vacant, _, _listener) =
+            ProviderBridge::spawn_confined_model(&checked, config.clone())
+                .await
+                .unwrap();
         let pid = bridge._local_provider_pid.load(Ordering::Acquire);
         assert_ne!(pid, 0, "egress-filtered provider payload pid");
         // One `name=value` line per kernel observation, each asserted alone.
@@ -6930,6 +6903,21 @@ int main(void) {
             !process_exists(&pid.to_string()),
             "provider survived shutdown"
         );
+
+        // A second launch fails after the provider observes its own Init path.
+        fs::write(observed.with_file_name("reject_init"), b"").unwrap();
+        let failed = ProviderBridge::spawn_confined_model(&checked, config).await;
+        assert!(
+            matches!(failed, Err(BridgeError::InitFailed(reason)) if reason.contains("test refusal"))
+        );
+        let rejected = fs::read_to_string(&observed).unwrap();
+        let path = rejected
+            .lines()
+            .find_map(|line| line.strip_prefix("hosted_socket="))
+            .unwrap();
+        assert_ne!(path, inherited["hosted_socket"]);
+        assert!(path.ends_with("/hosted.sock"));
+        assert!(!Path::new(path).parent().unwrap().exists());
     }
 
     // === Slice 10: spawn_confined and Confined ===
@@ -7007,6 +6995,10 @@ int main(void) {
             ProviderBridge::spawn_model_checked(&CheckedExecutable::for_test(&binary), config)
                 .await
                 .unwrap();
+        let hosted = Path::new(accepted.extra["runtime_hosted_socket"].as_str().unwrap());
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(hosted.parent().unwrap()), 0o700);
+        assert_eq!(mode(hosted), 0o600);
         bridge.shutdown().await.unwrap();
         drop(listener);
         assert_eq!(sockets.len(), 1);
@@ -7227,6 +7219,20 @@ int main(void) {
             .get()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hosted_socket_refuses_unsafe_or_overlong_paths_before_bind() {
+        for path in [
+            "/bad path/hosted.sock".to_string(),
+            format!("/{}", "x".repeat(103)),
+        ] {
+            assert!(matches!(
+                ProviderBridge::bind_hosted_socket(Path::new(&path)),
+                Err(BridgeError::Refused(_))
+            ));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_model_init_refresh_keeps_hosted_transport_identity() {
@@ -7238,21 +7244,40 @@ int main(void) {
             extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":committed_authority("model")}),
             ..Default::default()
         };
-        let (bridge, _, _, config) = ProviderBridge::spawn_confined_model_linux(
-            &CheckedExecutable::for_test(&binary),
-            config,
-        )
-        .await
-        .unwrap();
-        assert!(
-            config.extra.get("runtime_hosted_socket").is_none(),
-            "Linux initial Init uses its existing hosted transport"
+        let (bridge, sockets, vacant, mut update, listener) =
+            ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&binary), config)
+                .await
+                .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hosted = addr.as_pathname().unwrap();
+        let socket = hosted.to_str().unwrap();
+        assert_eq!(update.extra["runtime_hosted_socket"], socket);
+        assert!(hosted.ends_with("hosted.sock"));
+        assert_eq!(hosted.parent(), Path::new(&vacant[0]).parent());
+        assert_eq!(
+            fs::metadata(hosted).unwrap().permissions().mode() & 0o777,
+            0o600
         );
-        bridge
-            .init_provider(config.clone(), INIT_TIMEOUT)
+        let registry = super::super::ProviderRegistry::new();
+        let bridge = Arc::new(bridge);
+        bridge.register_local_model_ownership(&registry).await;
+        registry.set_local_model_sockets(sockets, vacant).await;
+        registry.set_hosted_model_socket(socket.into()).await;
+        let provider = super::super::CapsuleProvider::with_scheme(bridge.clone(), "model");
+        registry
+            .register_sub_provider("model", Arc::new(provider))
             .await
             .unwrap();
-        bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+        update
+            .extra
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_hosted_socket");
+        let refreshed = registry
+            .refresh_local_model_configuration(&update, false)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.extra["runtime_hosted_socket"], socket);
         let (pid, birth) = bridge
             .confined_model_identity()
             .expect("live Linux provider");
@@ -7272,7 +7297,8 @@ int main(void) {
         assert!(matches!(bridge.record_confined_model_run(&request),
             Err(BridgeError::Provider { code, .. }) if code == "context_rejected"));
         bridge.settle_confined_model_run(&run_id, false);
-        bridge.shutdown().await.unwrap();
+        registry.unregister_sub_provider("model").await.unwrap();
+        assert!(!hosted.exists());
         assert_eq!(bridge.confined_model_identity(), None);
         assert_eq!(bridge._local_provider_pid.load(Ordering::Acquire), 0);
         assert_eq!(bridge._local_provider_birth.load(Ordering::Acquire), 0);

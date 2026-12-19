@@ -1,7 +1,7 @@
 // Stand-in model provider for the Linux model-provider launch route test. It
 // answers each request line and records the kernel state it inherited in
 // `<Init journal_dir>/observed`, one `name=value` line per observation:
-// `provider_pid` and `inet_socket`. Runtime reads the child's kernel status
+// `provider_pid`, `inet_socket` and `hosted_socket`. Runtime reads the child's kernel status
 // from /proc while it is alive; the provider has no prctl observation grant.
 //
 // Init selects the confined journal path. The probe publishes the complete
@@ -75,33 +75,27 @@ fn main() {
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        if line.contains("\"init\"") {
-            let rest = line
-                .split("\"journal_dir\"")
-                .nth(1)
-                .expect("Init must bind the model-provider journal");
-            let journal = rest
-                .trim_start()
-                .strip_prefix(':')
-                .unwrap()
-                .trim_start()
-                .strip_prefix('"')
-                .unwrap()
-                .split('"')
-                .next()
-                .unwrap();
-            let journal = std::path::Path::new(journal);
+        let reply = if line.contains("\"init\"") {
+            // Runtime serializes these paths as plain strings in the scratch Home.
+            let field = |key: &str| line.split_once(key).unwrap().1.split('"').nth(1).unwrap();
+            let journal = std::path::Path::new(field("\"journal_dir\""));
+            let hosted = field("\"runtime_hosted_socket\"");
             let pending = journal.join("observed.pending");
-            std::fs::write(&pending, observations()).unwrap();
+            std::fs::write(
+                &pending,
+                format!("{}hosted_socket={hosted}\n", observations()),
+            )
+            .unwrap();
             std::fs::rename(pending, journal.join("observed")).unwrap();
-        }
-        // The startup route checks the model-provider status contract; every
-        // other line gets the plain ok reply.
-        let reply = if line.contains("\"status\"") {
-            "{\"status\":\"ok\",\"data\":{\"provider\":\"model-provider\",\
-\"protocol_version\":\"elastos.model-provider/v1\"}}"
+            if journal.join("reject_init").exists() {
+                r#"{"status":"error","code":"invalid","message":"test refusal"}"#
+            } else {
+                r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1","offers_ready":1}}"#
+            }
+        } else if line.contains("\"status\"") {
+            r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#
         } else {
-            "{\"status\":\"ok\"}"
+            r#"{"status":"ok"}"#
         };
         let _ = writeln!(stdout, "{reply}");
         let _ = stdout.flush();

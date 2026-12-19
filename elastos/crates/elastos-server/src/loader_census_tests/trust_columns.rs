@@ -143,9 +143,8 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["prepared.configure_", "command(&mut command)"].concat(),
             os_path: "",
         },
-        // The retired direct-command rows keep their launch classes and zero
-        // inventory counts. Their evidence binds each wrapper to the checked
-        // delegate; macOS reaches the OS tool through the child watcher.
+        // Keep retired direct commands at zero. Both platforms now use the
+        // checked delegate. macOS reaches the OS tool through the child watcher.
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
             function: "spawn_confined_model_linux",
@@ -154,7 +153,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Self::spawn_model_", "checked(binary, config).await?"].concat(),
+            evidence: "retired Linux model wrapper".into(),
             os_path: "",
         },
         TrustColumn {
@@ -167,7 +166,7 @@ fn columns() -> Vec<TrustColumn> {
             verified_when: "at-every-start",
             evidence: [
                 "Self::spawn_model_",
-                "checked(binary, config).await?; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
+                "checked(binary, config).await; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
             ]
             .concat(),
             os_path: "/usr/bin/sandbox-exec",
@@ -2036,10 +2035,12 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             "empty source evidence: {:?}",
             (column.file, column.function, column.call)
         );
-        // This historical row keeps its former trust columns and proves that
-        // the removed wrapper stays absent instead of binding a live call.
+        // Historical rows prove that the removed wrappers stay absent.
         if column.file == "elastos-runtime/src/provider/bridge.rs"
-            && column.function == "spawn_confined_model_with_engine_bundle"
+            && matches!(
+                column.function,
+                "spawn_confined_model_linux" | "spawn_confined_model_with_engine_bundle"
+            )
             && column.call == "command"
         {
             assert!(!code.contains(column.function), "retired wrapper returned");

@@ -883,7 +883,7 @@ pub struct ProviderRegistry {
     pub(super) local_model_owner: RwLock<Option<super::engine_owner::EngineOwner>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     local_model_refresh: Arc<Mutex<()>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     hosted_model_socket: RwLock<Option<String>>,
 }
 
@@ -948,7 +948,7 @@ impl ProviderRegistry {
             local_model_owner: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             local_model_refresh: Arc::new(Mutex::new(())),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             hosted_model_socket: RwLock::new(None),
         }
     }
@@ -982,13 +982,10 @@ impl ProviderRegistry {
             owner.provider_exited().await;
         }
         *self.local_model_sockets.write().await = None;
-        #[cfg(target_os = "macos")]
-        {
-            *self.hosted_model_socket.write().await = None;
-        }
+        *self.hosted_model_socket.write().await = None;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn set_hosted_model_socket(&self, socket: String) {
         *self.hosted_model_socket.write().await = Some(socket);
     }
@@ -1044,7 +1041,6 @@ impl ProviderRegistry {
             sockets.insert(id, socket);
         }
         config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
-        #[cfg(target_os = "macos")]
         if let Some(socket) = self.hosted_model_socket.read().await.as_deref() {
             config.extra["runtime_hosted_socket"] = serde_json::json!(socket);
         }
@@ -3262,7 +3258,6 @@ mod tests {
             Some(crate::provider::engine_owner::EngineOwner::new(
                 crate::provider::engine_owner::tests::authority(),
             ));
-        #[cfg(target_os = "macos")]
         registry.set_hosted_model_socket("hosted".into()).await;
         registry
             .register_sub_provider("model", Arc::new(MockProvider::new()))
@@ -3271,7 +3266,6 @@ mod tests {
         registry.unregister_sub_provider("model").await.unwrap();
         assert!(registry.local_model_owner.read().await.is_none());
         assert!(registry.local_model_sockets.read().await.is_none());
-        #[cfg(target_os = "macos")]
         assert!(registry.hosted_model_socket.read().await.is_none());
     }
     use super::*;
@@ -3296,10 +3290,15 @@ mod tests {
             ]}),
             ..Default::default()
         };
+        config.extra["runtime_hosted_socket"] = serde_json::json!("/manual.sock");
         registry
             .apply_local_model_sockets(&mut config)
             .await
             .unwrap();
+        assert_eq!(config.extra["runtime_hosted_socket"], "/manual.sock");
+        registry
+            .set_hosted_model_socket("/launch.sock".into())
+            .await;
         assert_eq!(
             config.extra["runtime_local_sockets"]["local-a"],
             "/tmp/elastos-model-fixture.sock"
@@ -3312,6 +3311,7 @@ mod tests {
             .apply_local_model_sockets(&mut config)
             .await
             .unwrap();
+        assert_eq!(config.extra["runtime_hosted_socket"], "/launch.sock");
         assert_eq!(
             config.extra["runtime_local_sockets"]["local-b"],
             "/tmp/elastos-model-spare.sock"

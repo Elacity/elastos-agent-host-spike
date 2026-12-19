@@ -400,8 +400,10 @@ The Runtime half of any extension is Anders's (P4).
 
 ### The hosted transport
 
-On macOS and Linux, the provider accepts a hosted run only when Runtime
-supplies its Unix socket in `runtime_hosted_socket` at init
+On macOS and Linux, Runtime binds `hosted.sock` with mode `0600` in the private
+launch directory. Runtime serves the launched provider, keeps the path through
+configuration refresh and removes it at shutdown. The provider accepts a hosted
+run only when Runtime supplies `runtime_hosted_socket` at init
 (`src/config.rs:116-118`). Without it, the provider refuses every hosted
 adapter itself, before any socket (`require_external_http_containment`,
 `src/adapters.rs:115-132`, and
@@ -447,8 +449,7 @@ count of connections and the control.
   `X-Elastos-Hosted-Access: refused`, which the provider reads as the
   Runtime's refusal before dispatch (`map_effect_http_status`,
   `src/adapters.rs:2799-2834`), and the run settles as
-  `hosted_effect_refused`. Off macOS the provider refuses every hosted run
-  itself, so there the control prints a skip reason.
+  `hosted_effect_refused`. This profile control runs on macOS.
 - `generated_profile_denies_the_hosted_connect` launches the stand-in text,
   the stand-in counts zero connections, and this is not the Runtime's refusal.
 
@@ -562,7 +563,7 @@ The model's Linux half is the model caller of the shared seccomp journey in
 `linux_model_journey_runs_under_the_seccomp_allow_list` drives all nine model
 operations under the model allow list: `init` and `status` first, then
 `offers_list`, `runs_create`, `runs_get`, `runs_events`, `runs_cancel`, one
-unsupported operation and `shutdown` last. Like the current Linux launcher,
+unsupported operation and `shutdown` last. To exercise the refusal path,
 this test omits `runtime_hosted_socket` from init. The provider refuses
 hosted dispatch before it opens a socket, so
 `runs_create` stores a run that answers `terminal.error` `context_rejected`
@@ -828,8 +829,7 @@ is absent on a host OS other than macOS. On macOS a missing `sandbox-exec`
 fails the gate. When it is present and the sandbox refuses to launch the bound
 binary, they fail. The unconfined controls need no sandbox and run on every
 Unix host, except `model_hosted_run_reaches_runtime_socket_when_unconfined`:
-off macOS the provider refuses every hosted run before any socket, so that
-control prints a skip reason there and returns.
+that control prints a skip reason and returns on other systems.
 `model_bound_copy_serves_under_profile` is a control that runs under the
 profile, so when `sandbox-exec` is missing on a host OS other than macOS it
 prints a skip reason and returns, as the confined tests do. The three

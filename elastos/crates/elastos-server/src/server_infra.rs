@@ -1984,7 +1984,7 @@ async fn setup_server_infrastructure_impl(
                         });
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     let bridge_result: Result<
-                        (provider::ProviderBridge, Option<()>, _, Option<()>),
+                        (provider::ProviderBridge, (), (), provider::BridgeProviderConfig, ()),
                         provider::bridge::BridgeError,
                     > = match confinement {
                         Ok(()) => unreachable!(
@@ -1992,74 +1992,50 @@ async fn setup_server_infrastructure_impl(
                         ),
                         Err(refusal) => Err(refusal),
                     };
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let bridge_result = match confinement {
-                        Ok(()) => provider::ProviderBridge::spawn_confined_model(
-                            &path,
-                            model_config.clone(),
-                        )
-                        .await
-                        .map(
-                            |(bridge, sockets, vacant, config, listener)| {
-                                (bridge, Some((sockets, vacant)), config, Some(listener))
-                            },
-                        ),
-                        Err(refusal) => Err(refusal),
-                    };
-                    #[cfg(target_os = "linux")]
-                    let bridge_result = match confinement {
-                        Ok(()) => provider::ProviderBridge::spawn_confined_model_linux(
-                            &path,
-                            model_config.clone(),
-                        )
-                        .await
-                        .map(|(bridge, sockets, vacant, config)| {
-                            (bridge, Some((sockets, vacant)), config, None::<()>)
-                        }),
+                        Ok(()) => {
+                            provider::ProviderBridge::spawn_confined_model(
+                                &path,
+                                model_config.clone(),
+                            )
+                            .await
+                        }
                         Err(refusal) => Err(refusal),
                     };
                     match bridge_result {
-                        Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
+                        Ok((bridge, sockets, vacant, confined_config, hosted_listener)) => {
                             #[cfg(unix)]
                             let projection_changed =
                                 model_config.extra["offers"] != confined_config.extra["offers"];
                             model_config = confined_config;
-                            #[cfg(any(target_os = "macos", target_os = "linux"))]
-                            if let Some((sockets, vacant)) = local_sockets {
-                                provider_registry
-                                    .set_local_model_sockets(sockets, vacant)
-                                    .await;
-                                bridge
-                                    .register_local_model_ownership(&provider_registry)
-                                    .await;
-                                #[cfg(target_os = "macos")]
-                                if let Some(socket) =
-                                    model_config.extra["runtime_hosted_socket"].as_str()
-                                {
-                                    provider_registry
-                                        .set_hosted_model_socket(socket.to_owned())
-                                        .await;
-                                }
-                            }
                             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            let _ = local_sockets;
-                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                            let _ = (sockets, vacant, hosted_listener);
+                            #[cfg(not(unix))]
                             let _ = model_config;
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = hosted_listener;
                             let bridge = Arc::new(bridge);
-                            #[cfg(target_os = "macos")]
-                            if let Some(listener) = hosted_listener {
-                                if let Err(error) = api::model_provider_egress::start(
-                                    listener,
-                                    bridge.clone(),
-                                    data_dir.clone(),
-                                ) {
-                                    tracing::warn!(%error, "model hosted egress broker unavailable");
-                                }
-                            }
                             let startup =
                                 settle_model_startup(&bridge, &provider_registry, async {
+                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    {
+                                        provider_registry
+                                            .set_local_model_sockets(sockets, vacant)
+                                            .await;
+                                        bridge
+                                            .register_local_model_ownership(&provider_registry)
+                                            .await;
+                                        let socket = model_config.extra["runtime_hosted_socket"]
+                                            .as_str()
+                                            .context("hosted socket unavailable")?;
+                                        provider_registry
+                                            .set_hosted_model_socket(socket.to_owned())
+                                            .await;
+                                        api::model_provider_egress::start(
+                                            hosted_listener,
+                                            bridge.clone(),
+                                            data_dir.clone(),
+                                        )?;
+                                    }
                                     #[cfg(unix)]
                                     if projection_changed {
                                         api::publish_model_offer_projection(
@@ -6154,6 +6130,9 @@ fn main() {
                 vec![],
             )
             .await;
+        registry
+            .set_hosted_model_socket("/hosted.sock".into())
+            .await;
         let (bridge, process) =
             test_provider_bridge(serde_json::json!({"status":"ok"}), Duration::ZERO);
         let result = settle_model_startup(&bridge, &registry, async {
@@ -6186,6 +6165,15 @@ fn main() {
             config.extra, original,
             "failed startup retained socket ownership"
         );
+        // A replacement pool must not expose the failed launch's path.
+        registry
+            .set_local_model_sockets(Default::default(), vec!["spare".into()])
+            .await;
+        registry
+            .apply_local_model_sockets(&mut config)
+            .await
+            .unwrap();
+        assert!(config.extra.get("runtime_hosted_socket").is_none());
         assert!(registry
             .registration_for_uri("elastos://model/offers")
             .await
@@ -16190,12 +16178,43 @@ fn main() {
             .parse()
             .unwrap();
         let kernel_status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-        // Stopping the model target shuts the recorded child down.
-        infrastructure
-            .provider_registry
-            .unregister_sub_provider("model")
+        let hosted = report
+            .lines()
+            .find_map(|line| line.strip_prefix("hosted_socket="))
+            .unwrap();
+        let registry = &infrastructure.provider_registry;
+        let mut config = model_provider_bridge_config(&data_dir).unwrap();
+        assert!(config.extra.get("runtime_hosted_socket").is_none());
+        let refreshed = registry
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
+        assert!(refreshed.extra["runtime_local_aliases"].is_object());
+        assert_eq!(refreshed.extra["runtime_hosted_socket"], hosted);
+        assert_eq!(model_probe_report(&data_dir).await, report);
+
+        // A listener alone can queue a connection. The broker must accept and
+        // close this non-provider peer before reading any request bytes.
+        let mut peer = tokio::net::UnixStream::connect(hosted).await.unwrap();
+        let mut byte = [0];
+        let read = tokio::io::AsyncReadExt::read(&mut peer, &mut byte);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), read)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        registry.unregister_sub_provider("model").await.unwrap();
+        assert!(!Path::new(hosted).exists());
+        registry
+            .set_local_model_sockets(Default::default(), vec![])
+            .await;
+        registry
+            .apply_local_model_sockets(&mut config)
+            .await
+            .unwrap();
+        assert!(config.extra.get("runtime_hosted_socket").is_none());
         if let Some(carrier) = infrastructure.carrier_service.as_mut() {
             carrier.shutdown().await.unwrap();
         }
