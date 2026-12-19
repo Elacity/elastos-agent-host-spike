@@ -4,6 +4,7 @@ use super::*;
 use crate::auth::ResolvedPrincipalRoot;
 use serde_json::Value;
 use std::path::Path;
+#[cfg(not(unix))]
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -35,6 +36,81 @@ pub(super) struct PutRequest {
     migration_revision: Option<String>,
 }
 
+// Unix locks the existing Home directory itself. Its inode survives each
+// atomic object replacement and a read or refused write creates no lock file.
+// Order: workspace, legacy writer (if any), principal object. All are
+// synchronous with no deadlines. No await or process startup in this scope.
+#[cfg(unix)]
+fn workspace_guard(data_dir: &Path) -> anyhow::Result<crate::host_lock::FileLock> {
+    let directory = std::fs::File::open(data_dir)?;
+    Ok(crate::host_lock::FileLock::exclusive(directory)?)
+}
+
+// The three synchronous legacy writers start their guard before passing
+// their directory to ensure_legacy_writable or preserve_legacy_home_agent.
+// Bind that lock to the caller's guard so it lasts through the final write.
+#[cfg(unix)]
+type LegacyLock = std::cell::RefCell<Option<crate::host_lock::FileLock>>;
+
+#[cfg(unix)]
+thread_local! {
+    static LEGACY_WRITER: std::cell::RefCell<std::rc::Weak<LegacyLock>> =
+        const { std::cell::RefCell::new(std::rc::Weak::new()) };
+}
+
+#[cfg(unix)]
+pub(super) fn mutation_guard() -> anyhow::Result<std::rc::Rc<LegacyLock>> {
+    let guard = std::rc::Rc::new(LegacyLock::default());
+    LEGACY_WRITER.with_borrow_mut(|slot| {
+        anyhow::ensure!(
+            slot.strong_count() == 0,
+            "Assistant workspace write already active"
+        );
+        *slot = std::rc::Rc::downgrade(&guard);
+        Ok(guard)
+    })
+}
+
+#[cfg(unix)]
+fn lock_legacy_workspace(data_dir: &Path) -> anyhow::Result<()> {
+    let guard = LEGACY_WRITER
+        .with_borrow(std::rc::Weak::upgrade)
+        .ok_or_else(|| anyhow::anyhow!("Assistant workspace write guard missing"))?;
+    let mut lock = guard.borrow_mut();
+    anyhow::ensure!(lock.is_none(), "Assistant workspace write already active");
+    *lock = Some(workspace_guard(data_dir)?);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn legacy_write_guard_owns_one_lock_until_drop() {
+    let home = tempfile::tempdir().unwrap();
+    let bind = || lock_legacy_workspace(home.path());
+    assert_eq!(
+        bind().unwrap_err().to_string(),
+        "Assistant workspace write guard missing"
+    );
+    let guard = mutation_guard().unwrap();
+    let busy = "Assistant workspace write already active";
+    assert_eq!(mutation_guard().unwrap_err().to_string(), busy);
+    bind().unwrap();
+    assert_eq!(bind().unwrap_err().to_string(), busy);
+    let other = std::fs::File::open(home.path()).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(guard);
+    other.try_lock().unwrap();
+}
+
+#[cfg(not(unix))]
+fn workspace_guard(_dir: &Path) -> anyhow::Result<MutexGuard<'static, ()>> {
+    mutation_guard()
+}
+
+#[cfg(not(unix))]
 pub(super) fn mutation_guard() -> anyhow::Result<MutexGuard<'static, ()>> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -99,11 +175,9 @@ pub(super) async fn put(
 }
 
 impl GatewayState {
+    pub(crate) const WORKSPACE_BODY_LIMIT: usize = MAX_BYTES;
+
     // The Bus has already checked the manifest and spent the capability.
-    // Resolve the launch principal in the trusted store, but perform object
-    // I/O here so the same held-record protection applies as on HTTP.
-    // As on HTTP, read and save take the workspace lock before the
-    // principal object lock. Both are synchronous and have no deadline.
     pub(crate) fn bus_assistant_workspace(
         data_dir: Option<&Path>,
         principal: Option<&str>,
@@ -117,8 +191,25 @@ impl GatewayState {
             )
         };
         let (dir, id) = data_dir.zip(principal).ok_or_else(context_required)?;
-        let root = ResolvedPrincipalRoot::resolve(dir, &home_launch_auth_data_dir(dir), id)
-            .map_err(|_| context_required())?;
+        let auth_dir = home_launch_auth_data_dir(dir);
+        // A trusted sign-in store alone does not make this a managed child.
+        // Match both the launch role and the actual gateway-owned directory.
+        #[cfg(unix)]
+        let dir = if crate::host_lock::is_subordinate_managed_runtime()
+            && dir == crate::runtime_control::managed_home_child_data_dir(&auth_dir)
+        {
+            let parent = auth_dir.canonicalize().map_err(|_| context_required())?;
+            if dir.canonicalize().map_err(|_| context_required())?
+                != crate::runtime_control::managed_home_child_data_dir(&parent)
+            {
+                return Err(context_required());
+            }
+            auth_dir.as_path()
+        } else {
+            dir
+        };
+        let root =
+            ResolvedPrincipalRoot::resolve(dir, &auth_dir, id).map_err(|_| context_required())?;
         let unavailable = if put.is_some() {
             "Assistant cannot save the workspace. Keep your draft and try again."
         } else {
@@ -139,7 +230,10 @@ impl GatewayState {
             read(dir, &root)
         };
         result.map_err(|error| {
-            if let Some(held) = error.downcast_ref::<crate::auth::ProtectedRecordKeptElsewhere>() {
+            if let Some(held) = error
+                .chain()
+                .find(|cause| cause.is::<crate::auth::ProtectedRecordKeptElsewhere>())
+            {
                 (
                     StatusCode::FORBIDDEN,
                     "protected_record_kept_elsewhere",
@@ -221,6 +315,8 @@ pub(super) fn ensure_legacy_writable(
     data_dir: &Path,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    lock_legacy_workspace(data_dir)?;
     if load(data_dir, context.root())?.is_some() {
         anyhow::bail!(MIGRATED);
     }
@@ -315,7 +411,7 @@ fn response(stored: &StoredWorkspace) -> Value {
 }
 
 fn read(data_dir: &Path, context: &ResolvedPrincipalRoot) -> anyhow::Result<Value> {
-    let _guard = mutation_guard()?;
+    let _guard = workspace_guard(data_dir)?;
     if let Some(stored) = load(data_dir, context)? {
         return Ok(response(&stored));
     }
@@ -331,7 +427,7 @@ fn save(
     context: &ResolvedPrincipalRoot,
     request: PutRequest,
 ) -> anyhow::Result<Value> {
-    let _guard = mutation_guard()?;
+    let _guard = workspace_guard(data_dir)?;
     let current = load(data_dir, context)?;
     let revision = current.as_ref().map(|stored| stored.revision).unwrap_or(0);
     if revision != request.if_revision {
@@ -401,6 +497,8 @@ pub(super) fn preserve_legacy_home_agent(
     context: &HomeLaunchTokenContext,
     input: &mut HomeBrowserStateUpdate,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    lock_legacy_workspace(data_dir)?;
     let existing = legacy_home_agent(data_dir, context.root())?;
     let adopted = load(data_dir, context.root())?.is_some();
     let Some(session) = input.session.as_mut() else {

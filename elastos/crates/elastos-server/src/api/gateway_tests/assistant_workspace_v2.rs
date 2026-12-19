@@ -192,6 +192,198 @@ mod component {
     }
 
     #[tokio::test]
+    async fn managed_home_child_uses_the_gateway_workspace() {
+        const CHILD: &str = "ELASTOS_TEST_WORKSPACE_CHILD_PRINCIPAL";
+        if let Ok(principal) = std::env::var(CHILD) {
+            let parent =
+                PathBuf::from(std::env::var_os(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV).unwrap());
+            let child = crate::runtime_control::managed_home_child_data_dir(&parent);
+            let ctx = bridge(&child, &principal);
+            let initial = invoke(&ctx, "get", json!({})).await;
+            let data = &initial["result"]["data"];
+            assert_eq!(
+                data["legacy"]["assistant"]["draft"],
+                "legacy assistant draft"
+            );
+            let saved = invoke(&ctx, "put", adopt(data, json!({"draft":"from child"}))).await;
+            assert_eq!(saved["result"]["data"]["revision"], 1, "{}", saved["code"]);
+            assert_eq!(
+                invoke(&ctx, "get", json!({})).await["result"]["data"]["document"]["draft"],
+                "from child"
+            );
+            let outside = tempfile::tempdir().unwrap();
+            let foreign = bridge(outside.path(), &principal);
+            let empty = invoke(&foreign, "get", json!({})).await;
+            assert_eq!(empty["result"]["data"]["revision"], 0);
+            let denied = invoke(&foreign, "put", adopt(&empty["result"]["data"], json!({}))).await;
+            assert_eq!(denied["code"], "protected_record_kept_elsewhere");
+            // A redirected child cannot select the parent by its path spelling.
+            std::fs::rename(&child, child.with_extension("original")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &child).unwrap();
+            let denied = invoke(&ctx, "get", json!({})).await;
+            assert_eq!(denied["code"], "principal_context_required");
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let sources = fixture.seed();
+        let parent = fixture.dir.path();
+        let child = crate::runtime_control::managed_home_child_data_dir(parent);
+        std::fs::create_dir_all(&child).unwrap();
+        {
+            let _auth = set_test_home_launch_auth_data_dir(parent);
+            let ctx = bridge(&child, &fixture.principal);
+            let read = invoke(&ctx, "get", json!({})).await;
+            assert_eq!(read["result"]["data"]["legacy"]["assistant"], Value::Null);
+            let denied = invoke(&ctx, "put", adopt(&read["result"]["data"], json!({}))).await;
+            assert_eq!(denied["code"], "protected_record_kept_elsewhere");
+        }
+        // One isolated child, one attempt. Reap its whole group on a 30 s timeout.
+        let test = concat!(
+            module_path!(),
+            "::managed_home_child_uses_the_gateway_workspace"
+        );
+        let mut process = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.split_once("::").unwrap().1])
+            .env(CHILD, &fixture.principal)
+            .env(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, parent)
+            .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = process.id().unwrap();
+        let Ok(status) = tokio::time::timeout(Duration::from_secs(30), process.wait()).await else {
+            crate::update_controller::child::signal_group(pid, libc::SIGKILL).unwrap();
+            process.wait().await.unwrap();
+            panic!("managed Home did not finish in 30 seconds");
+        };
+        assert!(status.unwrap().success());
+        assert_bounded_eq!(fixture.read(NEW_OBJECT)["legacy"], sources);
+        let reply = fixture
+            .app()
+            .oneshot(request(V2, &fixture.assistant, None))
+            .await
+            .unwrap();
+        assert_eq!(json_body(reply).await["document"]["draft"], "from child");
+        assert!(!child.with_extension("original").join("Users").exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_put_accepts_large_documents_and_bounds_only_the_local_put() {
+        let fixture = Fixture::new();
+        let ctx = bridge(fixture.dir.path(), &fixture.principal);
+        let initial = invoke(&ctx, "get", json!({})).await;
+        let doc = json!({"draft": "a".repeat(2 * 1024 * 1024)});
+        let saved = invoke(&ctx, "put", adopt(&initial["result"]["data"], doc.clone())).await;
+        assert_eq!(saved["result"]["data"]["revision"], 1, "{}", saved["code"]);
+        assert_bounded_eq!(
+            invoke(&ctx, "get", json!({})).await["result"]["data"]["document"],
+            doc
+        );
+        let limit = gateway_assistant_workspace_v2::MAX_BYTES;
+        let mut body = json!({"draft":""});
+        body["draft"] = "x".repeat(limit - body.to_string().len()).into();
+        assert_eq!(
+            invoke(&ctx, "put", body.clone()).await["code"],
+            "invalid_workspace"
+        );
+        body["draft"] = format!("{}x", body["draft"].as_str().unwrap()).into();
+        assert_eq!(invoke(&ctx, "put", body).await["code"], "request_too_large");
+        let above_frame = "x".repeat(limit + 1024 * 1024 + 1);
+        let reply = handle_component_resource_request(&above_frame, ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply["response"]["code"], "request_too_large");
+        let padding = "x".repeat(1024 * 1024);
+        for (kind, uri, op) in [
+            ("resource_invoke", URI, "get"),
+            (
+                "resource_invoke",
+                "elastos://assistant/workspace-v2?",
+                "put",
+            ),
+            ("request_capability", URI, "put"),
+        ] {
+            let line =
+                json!({"request":{"type":kind,"uri":uri,"operation":op,"body":{URI:padding}}});
+            let reply = handle_component_resource_request(&line.to_string(), ctx.clone())
+                .await
+                .unwrap();
+            assert_eq!(reply["response"]["code"], "request_too_large");
+        }
+        let padded = json!({"request":{"type":"resource_invoke","uri":URI,"operation":"put","body":{},"extra":padding}});
+        let reply = handle_component_resource_request(&padded.to_string(), ctx)
+            .await
+            .unwrap();
+        assert_eq!(reply["response"]["code"], "request_too_large");
+        assert_eq!(fixture.read(NEW_OBJECT)["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_writers_wait_for_the_home_lock_before_reading_revision() {
+        let fixture = Fixture::new();
+        let ctx = bridge(fixture.dir.path(), &fixture.principal);
+        let initial = invoke(&ctx, "get", json!({})).await;
+        let body = adopt(&initial["result"]["data"], json!({"draft":"stale"}));
+        let app = fixture.app();
+        let assistant = json!({"schema":"elastos.assistant.workspace/v1","if_revision":0,"sessions":[],"draft":"old"});
+        let agent =
+            json!({"schema":"elastos.home-agent.workspace/v1","if_revision":0,"document":{}});
+        let home = json!({"session":{"windows":[],"agent":{"changed":true}}});
+        let requests = [
+            request(V2, &fixture.assistant, Some(body.clone())),
+            request(V1, &fixture.assistant, Some(assistant)),
+            request(AGENT, &fixture.agent, Some(agent)),
+            request(HOME, &fixture.shell, Some(home)),
+            request(V2, &fixture.assistant, None),
+        ];
+        let lock = std::fs::File::open(fixture.dir.path()).unwrap();
+        lock.lock().unwrap();
+        let writers = requests.map(|request| {
+            let app = app.clone();
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current()
+                    .block_on(app.oneshot(request))
+                    .unwrap()
+            })
+        });
+        let mut writer = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(invoke(&ctx, "put", body))
+        });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut writer).await;
+        assert!(
+            early.is_err(),
+            "save completed while another writer owned the Home lock"
+        );
+        assert!(writers.iter().all(|w| !w.is_finished()));
+        assert!(!fixture.location(NEW_OBJECT).1.exists());
+        let mut winner = initial["result"]["data"].clone();
+        winner["revision"] = json!(1);
+        winner["document"] = json!({"draft":"winner"});
+        fixture.write(NEW_OBJECT, &winner);
+        drop(lock);
+        let refused = writer.await.unwrap();
+        assert_eq!(refused["status"], 409);
+        assert_eq!(refused["code"], "assistant_workspace_revision_conflict");
+        for (i, response) in writers.into_iter().enumerate() {
+            let response = response.await.unwrap();
+            if i == 4 {
+                assert_eq!(json_body(response).await["document"], winner["document"]);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::CONFLICT, "writer {i}");
+            let code = if i == 0 {
+                "assistant_workspace_revision_conflict"
+            } else {
+                "assistant_workspace_migrated"
+            };
+            assert_eq!(json_body(response).await["code"], code);
+        }
+        assert_bounded_eq!(fixture.read(NEW_OBJECT), winner);
+    }
+
+    #[tokio::test]
     async fn component_bridge_assistant_workspace_v2_requires_exact_uri_principal_and_write_authority(
     ) {
         let fixture = Fixture::new();

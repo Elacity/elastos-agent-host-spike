@@ -4396,12 +4396,44 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
     handle_request_with_launch(line, ctx, None).await
 }
 
+// Only a local workspace put can use the HTTP body allowance. Borrow the
+// raw JSON before allocating a Value, and keep all envelope fields together
+// within the ordinary frame limit. Socket and remote limits stay unchanged.
+fn fits_workspace_put(line: &str) -> bool {
+    const LIMIT: usize = crate::api::gateway::GatewayState::WORKSPACE_BODY_LIMIT;
+    if line.len() > MAX_RESOURCE_FRAME_BYTES + LIMIT {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        request: Invoke<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Invoke<'a> {
+        r#type: &'a str,
+        uri: &'a str,
+        operation: &'a str,
+        #[serde(borrow)]
+        body: &'a serde_json::value::RawValue,
+    }
+    let Ok(Envelope { request }) = serde_json::from_str(line) else {
+        return false;
+    };
+    let bytes = request.body.get().len();
+    request.r#type == "resource_invoke"
+        && request.uri == crate::provider_resource::ASSISTANT_WORKSPACE
+        && request.operation == "put"
+        && bytes <= LIMIT
+        && line.len() - bytes <= MAX_RESOURCE_FRAME_BYTES
+}
+
 async fn handle_request_with_launch(
     line: &str,
     ctx: &Option<BridgeContext>,
     component: Option<&elastos_compute::providers::ComponentProvider>,
 ) -> Result<serde_json::Value> {
-    if line.len() > MAX_RESOURCE_FRAME_BYTES {
+    if line.len() > MAX_RESOURCE_FRAME_BYTES && !fits_workspace_put(line) {
         return Ok(request_too_large_envelope());
     }
 
@@ -14268,9 +14300,17 @@ fn after() {
             "send_raw",
             "reserve_model_create",
             "bus_model_provider_request",
+            "bus_assistant_workspace",
         ] {
+            let admitted_only = |before: &str, after: &str| {
+                after.contains(name) && !before.contains(name) && !authorize.contains(name)
+            };
             assert!(effect.contains(name), "{name} left the admitted effect");
             assert!(!checks.contains(name), "{name} runs before the plan admit");
+            assert!(admitted_only(&checks, &effect), "{name} outside admission");
+            // Both mutations must be detected for every listed effect.
+            assert!(!admitted_only(&format!("{checks} {name}("), &effect));
+            assert!(!admitted_only(&checks, &effect.replace(name, "")));
         }
         // A capability ask is not an approved-step effect. It stays in the
         // bridge's own request handler, and neither effect function calls it.
