@@ -386,7 +386,13 @@ export function validateConnectionDisclosures(repoRoot = root) {
 
 function loadStandardAppBundleBudget(repoRoot) {
   const path = "elastos/perf-budgets.json";
-  const budgets = JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  let budgets;
+  try {
+    budgets = JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  } catch (error) {
+    assert.fail(`${path}: cannot read perf-budgets.json: ${error.message}`);
+  }
+  assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
   const mib = budgets.standard_app_bundle_mib;
   assert(Number.isInteger(mib) && mib > 0, `${path}: standard_app_bundle_mib must be a positive integer`);
   return { mib, bytes: mib * 1024 * 1024 };
@@ -400,35 +406,74 @@ function isBusV2StandardAppBundle(manifest) {
     && manifest.bus_contract === "elastos:bus@2.0.0";
 }
 
-function standardAppBundleFileBytes(repoRoot, capsuleDir, relative) {
-  const capsuleRoot = realpathSync(resolve(repoRoot, capsuleDir));
-  const file = resolve(capsuleRoot, relative);
-  let stat;
-  try {
-    stat = lstatSync(file);
-  } catch (error) {
-    assert.equal(error?.code, "ENOENT", `${capsuleDir}: cannot stat ${relative}: ${error}`);
-    assert.fail(`${capsuleDir}: missing standard app bundle file ${relative}`);
-  }
-  assert(!stat.isSymbolicLink(), `${capsuleDir}: standard app bundle file ${relative} must not be a symlink`);
-  assert(stat.isFile(), `${capsuleDir}: standard app bundle file ${relative} must be a regular file`);
+function relativePathParts(raw, field, label, { trim = false } = {}) {
+  assert(typeof raw === "string", `${label}: standard app bundle ${field} must be a string path`);
+  const value = trim ? raw.trim() : raw;
+  assert(value.trim().length > 0, `${label}: standard app bundle ${field} must not be empty`);
   assert(
-    realpathSync(file).startsWith(capsuleRoot + sep),
-    `${capsuleDir}: standard app bundle file ${relative} must stay in its capsule`,
+    !isAbsolute(value) && !win32.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.includes("\0"),
+    `${label}: standard app bundle ${field} must be a relative path`,
   );
-  return stat.size;
+  const parts = value.split(/[\\/]/);
+  assert(
+    parts.every((part) => part !== "" && part !== "." && part !== ".."),
+    `${label}: standard app bundle ${field} must not contain empty, '.' or '..' segments`,
+  );
+  return parts;
 }
 
-function standardAppBundleBytes(repoRoot, capsuleDir, manifest) {
-  const parts = ["capsule.json", manifest.entrypoint];
-  if (manifest.icon !== undefined) {
-    for (const size of [32, 64, 128, 256]) {
-      parts.push(`${manifest.icon}/icon-${size}.png`);
+function inspectStandardAppBundleFile(
+  repoRoot,
+  capsuleDir,
+  relative,
+  field,
+  { allowMissingLeaf = false, trim = false } = {},
+) {
+  const capsuleRoot = realpathSync(resolve(repoRoot, capsuleDir));
+  const parts = relativePathParts(relative, field, capsuleDir, { trim });
+  let cursor = capsuleRoot;
+  let leafStat = null;
+  for (let index = 0; index < parts.length; index += 1) {
+    cursor = resolve(cursor, parts[index]);
+    const isLeaf = index === parts.length - 1;
+    let stat;
+    try {
+      stat = lstatSync(cursor);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        if (allowMissingLeaf) return null;
+        assert.fail(`${capsuleDir}: missing standard app bundle file ${relative}`);
+      }
+      assert.fail(`${capsuleDir}: cannot stat ${relative}: ${error.message}`);
+    }
+    assert(!stat.isSymbolicLink(), `${capsuleDir}: standard app bundle file ${relative} must not be a symlink`);
+    if (isLeaf) {
+      assert(stat.isFile(), `${capsuleDir}: standard app bundle file ${relative} must be a regular file`);
+      leafStat = stat;
+    } else {
+      assert(stat.isDirectory(), `${capsuleDir}: standard app bundle path ${relative} has a non-directory parent`);
     }
   }
-  let total = 0;
-  for (const relative of parts) {
-    total += standardAppBundleFileBytes(repoRoot, capsuleDir, relative);
+  assert(
+    realpathSync(cursor).startsWith(capsuleRoot + sep),
+    `${capsuleDir}: standard app bundle file ${relative} must stay in its capsule`,
+  );
+  return leafStat;
+}
+
+function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
+  let total = inspectStandardAppBundleFile(repoRoot, capsuleDir, "capsule.json", "manifest").size;
+  total += entryStat.size;
+  if (manifest.icon !== undefined) {
+    const iconDir = relativePathParts(manifest.icon, "icon", capsuleDir, { trim: true }).join("/");
+    for (const size of [32, 64, 128, 256]) {
+      total += inspectStandardAppBundleFile(
+        repoRoot,
+        capsuleDir,
+        `${iconDir}/icon-${size}.png`,
+        "icon",
+      ).size;
+    }
   }
   return total;
 }
@@ -466,19 +511,18 @@ export function checkProductData(repoRoot = root) {
       }
       if (isBusV2StandardAppBundle(manifest)) {
         const capsuleDir = dirname(path);
-        const entry = resolve(repoRoot, capsuleDir, manifest.entrypoint);
         // Checked-in trees omit gitignored *.wasm; build_cmd and
         // build-component-capsule.sh own assembly. Skip only a true absence.
-        // A dangling symlink, escaping link, or non-file fails closed.
-        let entryStat;
-        try {
-          entryStat = lstatSync(entry);
-        } catch (error) {
-          if (error?.code === "ENOENT") entryStat = null;
-          else throw error;
-        }
+        // A dangling symlink, escaping link, parent symlink, or non-file fails closed.
+        const entryStat = inspectStandardAppBundleFile(
+          repoRoot,
+          capsuleDir,
+          manifest.entrypoint,
+          "entrypoint",
+          { allowMissingLeaf: true },
+        );
         if (entryStat !== null) {
-          const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest);
+          const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
           assert(
             total <= budget.bytes,
             `${path}: standard app bundle is ${total} bytes; the limit is ${budget.bytes} bytes (${budget.mib} MiB)`,

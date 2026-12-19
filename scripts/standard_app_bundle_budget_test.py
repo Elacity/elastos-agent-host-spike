@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -97,6 +99,363 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             budget.check_capsule(self.capsule, self.root, entry)
         self.assertIn("icon must be a string", str(raised.exception))
+
+    def test_refuses_role_app_over_2_mib_and_accepts_exact_boundary(self) -> None:
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["role"] = "app"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        limit = 2 * 1024 * 1024
+        manifest_bytes = manifest_path.stat().st_size
+        icon_bytes = sum(
+            (self.capsule / manifest["icon"] / f"icon-{size}.png").stat().st_size
+            for size in (32, 64, 128, 256)
+        )
+        exact_component = limit - manifest_bytes - icon_bytes
+        entry = self.capsule / manifest["entrypoint"]
+        entry.write_bytes(b"\0" * exact_component)
+        budget.check_capsule(self.capsule, self.root, entry)
+        entry.write_bytes(b"\0" * (exact_component + 1))
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(self.capsule, self.root, entry)
+        self.assertIn("2 MiB", str(raised.exception))
+
+    def test_accepts_exact_2_mib_boundary_for_viewer(self) -> None:
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["role"], "viewer")
+        limit = 2 * 1024 * 1024
+        manifest_bytes = manifest_path.stat().st_size
+        icon_bytes = sum(
+            (self.capsule / manifest["icon"] / f"icon-{size}.png").stat().st_size
+            for size in (32, 64, 128, 256)
+        )
+        entry = self.capsule / manifest["entrypoint"]
+        entry.write_bytes(b"\0" * (limit - manifest_bytes - icon_bytes))
+        budget.check_capsule(self.capsule, self.root, entry)
+
+    def test_load_budget_and_manifest_refuse_invalid_zero_bool_non_object(self) -> None:
+        budget_path = self.root / "elastos" / "perf-budgets.json"
+        for payload in (
+            "{",
+            "null",
+            "[]",
+            "{}",
+            json.dumps({"standard_app_bundle_mib": 0}),
+            json.dumps({"standard_app_bundle_mib": -1}),
+            json.dumps({"standard_app_bundle_mib": True}),
+            json.dumps({"standard_app_bundle_mib": 2.5}),
+            json.dumps({"standard_app_bundle_mib": "2"}),
+        ):
+            budget_path.write_text(payload, encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                budget.load_budget(self.root)
+        budget_path.unlink()
+        with self.assertRaises(SystemExit):
+            budget.load_budget(self.root)
+
+        shutil.copy(ROOT / "elastos" / "perf-budgets.json", budget_path)
+        manifest_path = self.capsule / "capsule.json"
+        for bad_manifest in ("{", "[]"):
+            manifest_path.write_text(bad_manifest, encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                budget.check_capsule(self.capsule, self.root)
+
+    def test_refuses_in_capsule_directory_symlinks(self) -> None:
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entrypoint"] = "nested/documents.component.wasm"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        real_nested = self.capsule / "real_nested"
+        real_nested.mkdir()
+        (real_nested / "documents.component.wasm").write_bytes(b"ok")
+        os.symlink(real_nested, self.capsule / "nested")
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(
+                self.capsule, self.root, self.capsule / "nested" / "documents.component.wasm"
+            )
+        self.assertIn("must not be a symlink", str(raised.exception))
+
+        # Replace symlinked nested with a real dir, then symlink icons inside the capsule.
+        (self.capsule / "nested").unlink()
+        real_nested.rename(self.capsule / "nested")
+        budget.check_capsule(
+            self.capsule, self.root, self.capsule / "nested" / "documents.component.wasm"
+        )
+        real_icons = self.capsule / "real_icons"
+        (self.capsule / "icons").rename(real_icons)
+        os.symlink(real_icons, self.capsule / "icons")
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(
+                self.capsule, self.root, self.capsule / "nested" / "documents.component.wasm"
+            )
+        self.assertIn("must not be a symlink", str(raised.exception))
+
+    def test_icon_trimming_and_path_segment_validation(self) -> None:
+        entry = self.capsule / "documents.component.wasm"
+        entry.write_bytes(b"ok")
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        # Trimmed icon and ordinary spaces in directory name must still pass.
+        manifest["icon"] = "  icons  "
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        budget.check_capsule(self.capsule, self.root, entry)
+
+        spaced = self.capsule / "my icons"
+        shutil.copytree(self.capsule / "icons", spaced)
+        manifest["icon"] = "my icons"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        budget.check_capsule(self.capsule, self.root, entry)
+
+        for bad_icon in ("", "   ", ".", "..", "icons/.", "../icons", "/abs", "icons\\..\\x"):
+            manifest["icon"] = bad_icon
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                budget.check_capsule(self.capsule, self.root, entry)
+
+        manifest["icon"] = "icons"
+        for bad_entry in ("./documents.component.wasm", "nested/../documents.component.wasm"):
+            manifest["entrypoint"] = bad_entry
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                budget.check_capsule(self.capsule, self.root)
+
+    def test_cli_3arg_confines_to_capsule_dir_and_4arg_confines_to_out_dir(self) -> None:
+        script = str(ROOT / "scripts" / "standard_app_bundle_budget.py")
+        outside = self.root / "outside.wasm"
+        outside.write_bytes(b"ok")
+
+        # 3-arg CLI mode must refuse both relative and absolute paths outside capsule_dir.
+        rel_escape = subprocess.run(
+            [sys.executable, "-I", script, str(self.capsule), str(self.root), "../outside.wasm"],
+            cwd=str(self.capsule),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(rel_escape.returncode, 0)
+        self.assertIn("must stay in its capsule", rel_escape.stderr)
+
+        abs_escape = subprocess.run(
+            [sys.executable, "-I", script, str(self.capsule), str(self.root), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(abs_escape.returncode, 0)
+        self.assertIn("must stay in its capsule", abs_escape.stderr)
+
+        # 2-arg and 3-arg CLI modes accept an in-capsule entrypoint within budget.
+        in_capsule = self.capsule / "documents.component.wasm"
+        in_capsule.write_bytes(b"ok")
+        for args in (
+            [str(self.capsule), str(self.root)],
+            [str(self.capsule), str(self.root), str(in_capsule)],
+        ):
+            ok = subprocess.run(
+                [sys.executable, "-I", script, *args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # 4-arg CLI mode confines entrypoint to out_dir and enforces budget and symlinks.
+        out_dir = self.root / "component-out"
+        out_dir.mkdir()
+        out_entry = out_dir / "documents.component.wasm"
+        out_entry.write_bytes(b"ok")
+        ok_out = subprocess.run(
+            [sys.executable, "-I", script, str(self.capsule), str(self.root), str(out_entry), str(out_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_out.returncode, 0, ok_out.stderr)
+
+        out_entry.write_bytes(b"\0" * (2 * 1024 * 1024 + 1))
+        over_out = subprocess.run(
+            [sys.executable, "-I", script, str(self.capsule), str(self.root), str(out_entry), str(out_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(over_out.returncode, 0)
+        self.assertIn("2 MiB", over_out.stderr)
+
+        real_dir = out_dir / "real_dir"
+        real_dir.mkdir()
+        (real_dir / "documents.component.wasm").write_bytes(b"ok")
+        os.symlink(real_dir, out_dir / "link_dir")
+        link_out = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                script,
+                str(self.capsule),
+                str(self.root),
+                str(out_dir / "link_dir" / "documents.component.wasm"),
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(link_out.returncode, 0)
+        self.assertIn("must not be a symlink", link_out.stderr)
+
+    def _run_build_script(
+        self,
+        *,
+        component_size: int | None = None,
+        component_text: str | None = None,
+        out_dir: pathlib.Path | None = None,
+        plant_symlink: tuple[pathlib.Path, pathlib.Path] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        (self.capsule / "Cargo.toml").write_text(
+            '[package]\nname = "documents"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        bin_dir = self.root / "fake-bin"
+        bin_dir.mkdir(exist_ok=True)
+        cargo_py = bin_dir / "fake_cargo.py"
+        cargo_py.write_text(
+            "\n".join(
+                [
+                    "import json, os, pathlib, sys",
+                    "args = sys.argv[1:]",
+                    "cmd = args[0]",
+                    "if cmd == 'metadata':",
+                    "    manifest = pathlib.Path(args[args.index('--manifest-path') + 1]).resolve()",
+                    "    print(json.dumps({'packages': [{'manifest_path': str(manifest), 'targets': [{'name': 'documents', 'crate_types': ['cdylib']}]}]}))",
+                    "elif cmd == 'build':",
+                    "    target_dir = pathlib.Path(os.environ['CARGO_TARGET_DIR'])",
+                    "    core = target_dir / 'wasm32-unknown-unknown' / 'release' / 'documents.wasm'",
+                    "    core.parent.mkdir(parents=True, exist_ok=True)",
+                    "    core.write_bytes(b'fake-core')",
+                    "elif cmd == 'run':",
+                    "    sep = args.index('--')",
+                    "    out_path = pathlib.Path(args[sep + 2])",
+                    "    out_path.parent.mkdir(parents=True, exist_ok=True)",
+                    "    size = os.environ.get('FAKE_COMPONENT_SIZE')",
+                    "    if size is not None:",
+                    "        out_path.write_bytes(b'\\0' * int(size))",
+                    "    else:",
+                    "        out_path.write_bytes(os.environ['FAKE_COMPONENT_TEXT'].encode('utf-8'))",
+                    "    plant = os.environ.get('FAKE_PLANT_SYMLINK')",
+                    "    if plant:",
+                    "        target, link = plant.split('=', 1)",
+                    "        os.symlink(target, link)",
+                    "else:",
+                    "    raise SystemExit(f'unexpected cargo command: {cmd}')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cargo_sh = bin_dir / "cargo"
+        cargo_sh.write_text('#!/bin/sh\nexec "$FAKE_PYTHON" "$FAKE_CARGO_PY" "$@"\n', encoding="utf-8")
+        os.chmod(cargo_sh, 0o755)
+        rustc_sh = bin_dir / "rustc"
+        rustc_sh.write_text("#!/bin/sh\necho /fake/sysroot\n", encoding="utf-8")
+        os.chmod(rustc_sh, 0o755)
+
+        fake_home = self.root / "fake-home"
+        fake_home.mkdir(exist_ok=True)
+        env = os.environ.copy()
+        env.pop("CARGO_TARGET_DIR", None)
+        env.pop("COMPONENT_CAPSULE_OUT_DIR", None)
+        env.pop("FAKE_COMPONENT_SIZE", None)
+        env.pop("FAKE_COMPONENT_TEXT", None)
+        env.pop("FAKE_PLANT_SYMLINK", None)
+        env["CARGO_BIN"] = str(cargo_sh)
+        env["RUSTC_BIN"] = str(rustc_sh)
+        env["FAKE_PYTHON"] = sys.executable
+        env["FAKE_CARGO_PY"] = str(cargo_py)
+        env["HOME"] = str(fake_home)
+        if component_size is not None:
+            env["FAKE_COMPONENT_SIZE"] = str(component_size)
+        if component_text is not None:
+            env["FAKE_COMPONENT_TEXT"] = component_text
+        if out_dir is not None:
+            env["COMPONENT_CAPSULE_OUT_DIR"] = str(out_dir)
+        if plant_symlink is not None:
+            env["FAKE_PLANT_SYMLINK"] = f"{plant_symlink[0]}={plant_symlink[1]}"
+
+        return subprocess.run(
+            ["/bin/bash", str(ROOT / "scripts" / "build-component-capsule.sh"), str(self.capsule)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_build_component_capsule_script_refuses_oversize_without_writing_or_printing_digest(self) -> None:
+        entry = self.capsule / "documents.component.wasm"
+        result = self._run_build_script(component_size=2 * 1024 * 1024 + 1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("2 MiB", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(entry.exists(), "oversized build must not leave an artifact on disk")
+
+        # A failed oversized build must not clobber a prior good artifact either.
+        entry.write_bytes(b"prior-good")
+        result = self._run_build_script(component_size=2 * 1024 * 1024 + 1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("2 MiB", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(entry.read_bytes(), b"prior-good")
+
+    def test_build_component_capsule_script_refuses_symlink_without_clobbering_target(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        victim = outside / "victim.wasm"
+        victim.write_bytes(b"keep-victim-bytes")
+        entry = self.capsule / "documents.component.wasm"
+        os.symlink(victim, entry)
+
+        result = self._run_build_script(component_text="overwrite-attempt")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not be a symlink", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(victim.read_bytes(), b"keep-victim-bytes")
+        self.assertTrue(entry.is_symlink())
+
+        # A symlink planted after the pre-build check must also be refused at promotion.
+        entry.unlink()
+        result = self._run_build_script(
+            component_text="overwrite-attempt",
+            plant_symlink=(victim, entry),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not be a symlink", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(victim.read_bytes(), b"keep-victim-bytes")
+        self.assertTrue(entry.is_symlink())
+
+        # A symlinked parent directory under OUT_DIR must also be refused.
+        entry.unlink()
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entrypoint"] = "nested/documents.component.wasm"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        os.symlink(outside, self.capsule / "nested")
+
+        result = self._run_build_script(component_text="overwrite-attempt")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not be a symlink", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((outside / "documents.component.wasm").exists())
+
+    def test_build_component_capsule_script_promotes_valid_build_and_prints_digest(self) -> None:
+        out_dir = self.root / "out-valid"
+        payload = "valid-component-bytes"
+        result = self._run_build_script(component_text=payload, out_dir=out_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dest = out_dir / "documents.component.wasm"
+        self.assertEqual(dest.read_bytes(), payload.encode("utf-8"))
+        expected_sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        self.assertEqual(result.stdout.strip(), f"{expected_sha}  {dest}")
 
 
 if __name__ == "__main__":

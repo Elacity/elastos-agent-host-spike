@@ -2,7 +2,7 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -442,6 +442,186 @@ test("product data refuses a dangling standard app bundle entrypoint symlink", (
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /must not be a symlink/);
   } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data accepts an exact 2 MiB Bus v2 standard app bundle", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const wasm = resolve(capsuleDir, manifest.entrypoint);
+    const limit = 2 * 1024 * 1024;
+    const manifestBytes = readFileSync(manifestPath).length;
+    const iconBytes = [32, 64, 128, 256].reduce(
+      (sum, size) => sum + readFileSync(resolve(capsuleDir, manifest.icon, `icon-${size}.png`)).length,
+      0,
+    );
+    writeFileSync(wasm, Buffer.alloc(limit - manifestBytes - iconBytes));
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a Bus v2 role=app standard app bundle over 2 MiB and accepts exact 2 MiB", () => {
+  const fixture = dataFixture();
+  try {
+    const docsDir = resolve(fixture, "capsules/documents");
+    const appDir = resolve(fixture, "capsules/demo-app");
+    mkdirSync(resolve(appDir, "icons"), { recursive: true });
+    const manifest = JSON.parse(readFileSync(resolve(docsDir, "capsule.json"), "utf8"));
+    manifest.name = "demo-app";
+    manifest.role = "app";
+    manifest.entrypoint = "demo.component.wasm";
+    const manifestPath = resolve(appDir, "capsule.json");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    for (const size of [32, 64, 128, 256]) {
+      copyFileSync(resolve(docsDir, "icons", `icon-${size}.png`), resolve(appDir, "icons", `icon-${size}.png`));
+    }
+    const limit = 2 * 1024 * 1024;
+    const manifestBytes = readFileSync(manifestPath).length;
+    const iconBytes = [32, 64, 128, 256].reduce(
+      (sum, size) => sum + readFileSync(resolve(appDir, "icons", `icon-${size}.png`)).length,
+      0,
+    );
+    const wasm = resolve(appDir, manifest.entrypoint);
+    writeFileSync(wasm, Buffer.alloc(limit - manifestBytes - iconBytes));
+    let result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+
+    writeFileSync(wasm, Buffer.alloc(limit - manifestBytes - iconBytes + 1));
+    result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses invalid, zero, boolean, missing, or non-object perf-budgets.json", () => {
+  const fixture = dataFixture();
+  try {
+    const budgetPath = resolve(fixture, "elastos/perf-budgets.json");
+    for (const payload of [
+      "{",
+      "null",
+      "[]",
+      "{}",
+      JSON.stringify({ standard_app_bundle_mib: 0 }),
+      JSON.stringify({ standard_app_bundle_mib: -1 }),
+      JSON.stringify({ standard_app_bundle_mib: true }),
+      JSON.stringify({ standard_app_bundle_mib: 2.5 }),
+      JSON.stringify({ standard_app_bundle_mib: "2" }),
+    ]) {
+      writeFileSync(budgetPath, payload);
+      const result = spawnSync(
+        process.execPath,
+        [resolve(root, "scripts/check-product-data.mjs"), fixture],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(result.status, 0, `expected failure for ${payload}`);
+      assert.match(result.stderr, /standard_app_bundle_mib|perf-budgets\.json/);
+    }
+    unlinkSync(budgetPath);
+    const missing = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /perf-budgets\.json/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses dangling or escaping parent symlinks, in-capsule directory symlinks, and dot segments", () => {
+  const fixture = dataFixture();
+  const outside = mkdtempSync(join(tmpdir(), "product-data-outside-"));
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const original = resolve(capsuleDir, "documents.component.wasm");
+    if (existsSync(original)) unlinkSync(original);
+
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.entrypoint = "nested/documents.component.wasm";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const runCheck = () => spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+
+    // Dangling parent symlink must fail closed rather than looking like ENOENT.
+    const nested = resolve(capsuleDir, "nested");
+    symlinkSync(resolve(capsuleDir, "missing-dir"), nested);
+    let result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // Escaping parent symlink to an empty outside folder must also fail closed.
+    unlinkSync(nested);
+    symlinkSync(outside, nested);
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // In-capsule directory symlink for entrypoint must fail closed.
+    unlinkSync(nested);
+    const realNested = resolve(capsuleDir, "real_nested");
+    mkdirSync(realNested, { recursive: true });
+    writeFileSync(resolve(realNested, "documents.component.wasm"), Buffer.alloc(16));
+    symlinkSync(realNested, nested);
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // Real nested directory with valid component passes, and absent leaf in real dir passes.
+    unlinkSync(nested);
+    renameSync(realNested, nested);
+    result = runCheck();
+    assert.equal(result.status, 0, result.stderr);
+    unlinkSync(resolve(nested, "documents.component.wasm"));
+    result = runCheck();
+    assert.equal(result.status, 0, result.stderr);
+
+    // In-capsule directory symlink for icons must fail closed when entrypoint is built.
+    writeFileSync(resolve(nested, "documents.component.wasm"), Buffer.alloc(16));
+    const realIcons = resolve(capsuleDir, "real_icons");
+    renameSync(resolve(capsuleDir, "icons"), realIcons);
+    symlinkSync(realIcons, resolve(capsuleDir, "icons"));
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not be a symlink/);
+
+    // Restore icons and verify dot segment in entrypoint is refused.
+    unlinkSync(resolve(capsuleDir, "icons"));
+    renameSync(realIcons, resolve(capsuleDir, "icons"));
+    manifest.entrypoint = "./documents.component.wasm";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /must not contain empty, '\.' or '\.\.' segments/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
     rmSync(fixture, { recursive: true, force: true });
   }
 });

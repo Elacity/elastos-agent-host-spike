@@ -18,10 +18,19 @@ const TARGET: &str = "wasm32-unknown-unknown";
 /// Bytes and MiB label for a standard Bus v2 app/viewer bundle
 /// (`capsule.json` + entrypoint + declared icons), from the PERF-1 table.
 fn standard_app_bundle_limit() -> anyhow::Result<(u64, u64)> {
-    let mib = parse_standard_app_bundle_mib(PERF_BUDGETS_JSON)?;
+    parse_standard_app_bundle_limit(PERF_BUDGETS_JSON)
+}
+
+fn parse_standard_app_bundle_limit(json: &str) -> anyhow::Result<(u64, u64)> {
+    let mib = parse_standard_app_bundle_mib(json)?;
     let bytes = mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow::anyhow!("standard_app_bundle_mib overflows a byte budget"))?;
+    let walk_limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
+    anyhow::ensure!(
+        bytes <= walk_limit,
+        "standard_app_bundle_mib ({mib} MiB) exceeds bundle walk byte budget ({walk_limit} bytes)"
+    );
     Ok((bytes, mib))
 }
 
@@ -45,6 +54,74 @@ fn is_standard_app_bundle_role(role: &CapsuleRole) -> bool {
     matches!(role, CapsuleRole::App | CapsuleRole::Viewer)
 }
 
+struct BundleBudget {
+    limit: u64,
+    mib: Option<u64>,
+    used: u64,
+}
+
+impl BundleBudget {
+    fn for_role(role: &CapsuleRole) -> anyhow::Result<Self> {
+        let walk_limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
+        let (limit, mib) = if is_standard_app_bundle_role(role) {
+            let (max_bytes, mib) = standard_app_bundle_limit()?;
+            (max_bytes, Some(mib))
+        } else {
+            (walk_limit, None)
+        };
+        Ok(Self {
+            limit,
+            mib,
+            used: 0,
+        })
+    }
+
+    fn charge(&mut self, bytes: u64) -> anyhow::Result<()> {
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("bundle exceeds byte budget"))?;
+        if self.used > self.limit {
+            if let Some(mib) = self.mib {
+                anyhow::bail!(
+                    "standard app bundle is {} bytes; the limit is {} bytes ({mib} MiB)",
+                    self.used,
+                    self.limit
+                );
+            }
+            anyhow::bail!("bundle exceeds byte budget");
+        }
+        Ok(())
+    }
+}
+
+fn check_standard_app_bundle_budget(
+    dir: &Path,
+    manifest: &CapsuleManifest,
+    manifest_bytes: &[u8],
+    component_bytes: &[u8],
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    if !is_standard_app_bundle_role(&manifest.role) {
+        return Ok(());
+    }
+    let mut budget = BundleBudget::for_role(&manifest.role)?;
+    budget.charge(manifest_bytes.len() as u64)?;
+    budget.charge(component_bytes.len() as u64)?;
+    if let Some(icon) = &manifest.icon {
+        for size in [32, 64, 128, 256] {
+            let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
+            let file = bundle_file(dir, &path, false)
+                .with_context(|| format!("cannot open icon {}", path.display()))?;
+            let meta = file.metadata()?;
+            anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+            budget.charge(meta.len())?;
+        }
+    }
+    Ok(())
+}
+
 pub struct BuildOptions {
     pub dir: PathBuf,
     pub out: Option<PathBuf>,
@@ -53,10 +130,11 @@ pub struct BuildOptions {
 
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let dir = dir.canonicalize()?;
-    let (manifest, _) = checked_entry(&dir)?;
+    let (manifest, manifest_bytes) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
     let component = build_component(&dir)?;
+    check_standard_app_bundle_budget(&dir, &manifest, &manifest_bytes, &component)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -289,38 +367,16 @@ fn assemble_clean_bundle(
     out_dir: &Path,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
-    use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
     use std::io::{Read, Write};
 
     let dest = bundle_destination(dir, out_dir)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
-    let standard_app = is_standard_app_bundle_role(&manifest.role);
-    let (limit, mib) = if standard_app {
-        let (max_bytes, mib) = standard_app_bundle_limit()?;
-        (BUNDLE_WALK_BUDGET.max_total_bytes.min(max_bytes), Some(mib))
-    } else {
-        (BUNDLE_WALK_BUDGET.max_total_bytes, None)
-    };
-    let mut used = 0u64;
-    let mut charge = |bytes: u64| -> anyhow::Result<()> {
-        used = used
-            .checked_add(bytes)
-            .ok_or_else(|| anyhow::anyhow!("bundle exceeds byte budget"))?;
-        if used > limit {
-            if let Some(mib) = mib {
-                anyhow::bail!(
-                    "standard app bundle is {used} bytes; the limit is {limit} bytes ({mib} MiB)"
-                );
-            }
-            anyhow::bail!("bundle exceeds byte budget");
-        }
-        Ok(())
-    };
+    let mut budget = BundleBudget::for_role(&manifest.role)?;
     for (path, bytes) in [
         ("capsule.json", manifest_bytes),
         (&manifest.entrypoint, component_bytes),
     ] {
-        charge(bytes.len() as u64)?;
+        budget.charge(bytes.len() as u64)?;
         bundle_file(staging.path(), Path::new(path), true)?.write_all(bytes)?;
     }
     if let Some(icon) = &manifest.icon {
@@ -330,7 +386,7 @@ fn assemble_clean_bundle(
                 .with_context(|| format!("cannot open icon {}", path.display()))?;
             let meta = file.metadata()?;
             anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
-            charge(meta.len())?;
+            budget.charge(meta.len())?;
             let mut output = bundle_file(staging.path(), &path, true)?;
             let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut output)?;
             anyhow::ensure!(copied == meta.len(), "icon size changed during build");
@@ -1575,6 +1631,113 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
+    #[cfg(unix)]
+    fn assemble_clean_bundle_accepts_exact_2_mib_standard_app() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        let project = project.canonicalize().unwrap();
+        let manifest_bytes = std::fs::read(project.join("capsule.json")).unwrap();
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest.role, elastos_common::CapsuleRole::App);
+        let limit = 2 * 1024 * 1024;
+        let component = vec![0u8; limit - manifest_bytes.len()];
+        assert_eq!(manifest_bytes.len() + component.len(), limit);
+        let out = project.with_file_name("out-exact-2mib");
+        super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, &component, &out)
+            .expect("standard app bundle at exact 2 MiB boundary must be accepted");
+        assert!(out.join("hello.component.wasm").is_file());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn assemble_clean_bundle_keeps_64_mib_walk_budget_for_non_standard_roles() {
+        use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
+
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        let project = project.canonicalize().unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(project.join("capsule.json")).unwrap()).unwrap();
+        value["role"] = "shell".into();
+        let manifest_bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(project.join("capsule.json"), &manifest_bytes).unwrap();
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest.role, elastos_common::CapsuleRole::Shell);
+
+        // Non-App/Viewer roles are not limited to 2 MiB.
+        let over_2_mib = vec![0u8; 2 * 1024 * 1024 + 1];
+        let ok_out = project.with_file_name("out-shell-over-2mib");
+        super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, &over_2_mib, &ok_out)
+            .expect("shell bundle over 2 MiB must remain allowed under the 64 MiB walk budget");
+        assert!(ok_out.join("hello.component.wasm").is_file());
+
+        // Non-App/Viewer roles still hit the 64 MiB bundle walk budget.
+        value["icon"] = "icons".into();
+        let manifest_bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(project.join("capsule.json"), &manifest_bytes).unwrap();
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        let icons = project.join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        std::fs::File::create(icons.join("icon-32.png"))
+            .unwrap()
+            .set_len(BUNDLE_WALK_BUDGET.max_total_bytes)
+            .unwrap();
+        for size in [64, 128, 256] {
+            std::fs::write(icons.join(format!("icon-{size}.png")), b"x").unwrap();
+        }
+        let over_out = project.with_file_name("out-shell-over-64mib");
+        let err =
+            super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, b"ok", &over_out)
+                .expect_err("shell bundle over 64 MiB walk budget must be refused")
+                .to_string();
+        assert!(err.contains("byte budget"), "{err}");
+        assert!(!err.contains("2 MiB"), "{err}");
+        assert!(!over_out.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_refuses_standard_app_over_2_mib() {
+        with_set_home(
+            "ELASTOS_TEST_BUILD_CAPSULE_2MIB_CHILD",
+            "build_cmd::tests::build_capsule_refuses_standard_app_over_2_mib",
+            || {
+                use wasm_encoder::Section;
+
+                with_fake_cargo(&bus_v2_core(), |project| {
+                    let fake = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                        .next()
+                        .unwrap();
+                    let dir = project.canonicalize().unwrap();
+                    let out = dir.join("hello.component.wasm");
+                    std::fs::write(&out, b"prior-good").unwrap();
+                    let core = fake.join("core.wasm");
+                    let mut bytes = std::fs::read(&core).unwrap();
+                    let pad = vec![0u8; 2 * 1024 * 1024];
+                    wasm_encoder::CustomSection {
+                        name: "pad".into(),
+                        data: pad.as_slice().into(),
+                    }
+                    .append_to(&mut bytes);
+                    std::fs::write(core, bytes).unwrap();
+                    let err = run(dir.clone())
+                        .expect_err("elastos build-capsule must refuse standard app over 2 MiB")
+                        .to_string();
+                    assert!(err.contains("2 MiB"), "{err}");
+                    assert_eq!(
+                        std::fs::read(&out).unwrap(),
+                        b"prior-good",
+                        "refused build-capsule must not overwrite the existing entrypoint"
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
     fn parse_standard_app_bundle_mib_refuses_invalid_or_zero() {
         let err = super::parse_standard_app_bundle_mib("{")
             .unwrap_err()
@@ -1601,9 +1764,31 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             err.contains("must declare standard_app_bundle_mib"),
             "missing budget must fail closed: {err}"
         );
+        let err = super::parse_standard_app_bundle_mib(r#"{"standard_app_bundle_mib":true}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("must declare standard_app_bundle_mib"),
+            "boolean budget must fail closed: {err}"
+        );
+        let overflowing = format!(r#"{{"standard_app_bundle_mib":{}}}"#, u64::MAX);
+        let err = super::parse_standard_app_bundle_limit(&overflowing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("overflows"),
+            "overflowing budget must fail closed: {err}"
+        );
+        let err = super::parse_standard_app_bundle_limit(r#"{"standard_app_bundle_mib":65}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds bundle walk byte budget"),
+            "budget above walk cap must fail closed: {err}"
+        );
         assert_eq!(
-            super::parse_standard_app_bundle_mib(super::PERF_BUDGETS_JSON).unwrap(),
-            2
+            super::parse_standard_app_bundle_limit(super::PERF_BUDGETS_JSON).unwrap(),
+            (2 * 1024 * 1024, 2)
         );
     }
 
