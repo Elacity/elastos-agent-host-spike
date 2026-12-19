@@ -629,6 +629,29 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
     managed_runtime_child_data_dir_for_os(child_home, std::env::consts::OS)
 }
 
+/// Managed runtimes copy the signed release and the executables they require.
+/// The owning Home keeps every capsule folder and the archive cache. A child
+/// with no local folder admits any signed capsule member from that Home.
+#[cfg(unix)]
+pub(crate) fn managed_native_capsule_owner<'a>(data: &'a Path, name: &str) -> Option<&'a Path> {
+    // An empty name is not a capsule member. The path check below is the
+    // whole gate: the signed release still has to name this component.
+    if name.is_empty() {
+        return None;
+    }
+    let owner = data.ancestors().nth(6)?;
+    [
+        RUNTIME_KIND_MANAGED_HOME,
+        RUNTIME_KIND_MANAGED_CHAT,
+        RUNTIME_KIND_MANAGED_IDENTITY,
+    ]
+    .into_iter()
+    .any(|kind| {
+        data == managed_runtime_child_data_dir(&managed_runtime_child_home_dir(owner, kind))
+    })
+    .then_some(owner)
+}
+
 #[cfg(unix)]
 pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
     managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
@@ -1299,6 +1322,21 @@ fn runtime_notices_enabled() -> bool {
         != Some("1")
 }
 
+/// A managed child has its own Home and shares the gateway's provider binaries.
+#[cfg(unix)]
+pub fn configure_subordinate_runtime(
+    child: &mut std::process::Command,
+    data_dir: &Path,
+    child_home: &Path,
+) {
+    child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
+    child.env("HOME", child_home).env(
+        "XDG_DATA_HOME",
+        managed_runtime_child_xdg_data_home(child_home),
+    );
+}
+
 #[cfg(unix)]
 async fn ensure_managed_runtime(
     data_dir: &Path,
@@ -1536,10 +1574,10 @@ async fn ensure_managed_runtime(
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
         .stdin(std::process::Stdio::null());
-    if subordinate_gateway_host {
-        child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    if let Some(child_home_dir) = child_home_dir.as_ref() {
+        sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
+        configure_subordinate_runtime(&mut child, data_dir, child_home_dir);
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
-        child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
         child.env(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
             &home_launch_signer_did,
@@ -1548,13 +1586,6 @@ async fn ensure_managed_runtime(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
             data_dir,
         );
-        if let Some(child_home_dir) = child_home_dir.as_ref() {
-            sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
-            child.env("HOME", child_home_dir).env(
-                "XDG_DATA_HOME",
-                managed_runtime_child_xdg_data_home(child_home_dir),
-            );
-        }
     }
     if let Some(owner) = gateway_owner.as_ref() {
         owner.configure(&mut child)?;
@@ -2526,6 +2557,13 @@ mod tests {
 
     #[cfg(unix)]
     fn sign_managed_provider_home() -> crate::installed_release::tests::Fixture {
+        sign_managed_provider_home_with(&[])
+    }
+
+    #[cfg(unix)]
+    fn sign_managed_provider_home_with(
+        extra: &[(&str, &str)],
+    ) -> crate::installed_release::tests::Fixture {
         use std::os::unix::fs::PermissionsExt;
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let script = b"#!/bin/sh\nprintf started > \"$1\"\n";
@@ -2536,16 +2574,48 @@ mod tests {
         for (name, provides) in [
             ("localhost-provider", "localhost://*"),
             ("did-provider", "elastos://did/*"),
-        ] {
+            ("object-provider", "elastos://object/*"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             let path = bin_dir.join(name);
             std::fs::write(&path, script).unwrap();
             // Same mode as installed_release::tests::start_fixture. Linux
             // fexecve refuses a script with no execute bit.
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let folder = fixture.data.join("capsules").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(match name {
+                "localhost-provider" => {
+                    include_str!("../../../capsules/localhost-provider/capsule.json")
+                }
+                "did-provider" => include_str!("../../../../capsules/did-provider/capsule.json"),
+                "object-provider" => {
+                    include_str!("../../../../capsules/object-provider/capsule.json")
+                }
+                "model-provider" => {
+                    include_str!("../../../../capsules/model-provider/capsule.json")
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
+            let metadata = crate::installed_release::tests::cache_native_capsule(
+                &fixture.data,
+                &folder,
+                &archive,
+            );
             external.insert(
                 name.to_string(),
                 serde_json::json!({
                     "install_path": format!("bin/{name}"),
+                    "capsule_metadata": {"install_path": format!("capsules/{name}"), "platforms": {"*": metadata}},
                     "provider_runtime": {
                         "role": "provider",
                         "substrate": "native",
@@ -2556,6 +2626,8 @@ mod tests {
                     "platforms": {
                         platform.as_str(): {
                             "checksum": format!("sha256:{}", sha256_bytes(script)),
+                            "release_path": name, "size": script.len(),
+                            "cid": crate::installed_release::tests::raw_cid(script),
                             "install_path": format!("bin/{name}")
                         }
                     }
@@ -2572,6 +2644,8 @@ mod tests {
                 "platforms": {
                     platform.as_str(): {
                         "checksum": format!("sha256:{}", sha256_bytes(script)),
+                        "release_path": "shell", "size": script.len(),
+                        "cid": crate::installed_release::tests::raw_cid(script),
                         "install_path": "bin/shell"
                     }
                 }
@@ -2588,7 +2662,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        fixture.bind_components();
+        fixture.bind_native_records();
         // A signed Home can also carry the parent opt-in. The child must not
         // inherit it: admission stays on the publisher signature.
         std::fs::write(fixture.data.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -2603,6 +2677,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn run_signed_home_command(command: &mut std::process::Command) -> ExitStatus {
+        let mut child = command.spawn().unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("signed Home command timed out: {command:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
     fn start_signed_provider(data: &Path, name: &str) -> String {
         let path = data.join("bin").join(name);
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
@@ -2612,7 +2703,10 @@ mod tests {
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
         prepared.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
         assert_eq!(std::fs::read(&marker).unwrap(), b"started");
         crate::binaries::checked_native_provider_with_data_dir(data, &path)
             .verify_at_spawn()
@@ -2691,6 +2785,103 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn signed_home_child_leaves_model_repair_to_the_gateway() {
+        use crate::binaries::{resolve_verified_native_provider_binary, AdmittedProvider};
+
+        const NAME: &str = "model-provider";
+        const PROBE: &str = "ELASTOS_TEST_MODEL_REPAIR_CHILD";
+        if let Some(child) = std::env::var_os(PROBE) {
+            let data = crate::sources::default_data_dir();
+            assert_eq!(data, PathBuf::from(child));
+            // The signed capsule is visible through the shared bin directory.
+            // Starting it here would give the repair journey a second provider.
+            assert!(AdmittedProvider::admit(&data, NAME).unwrap().is_some());
+            assert!(
+                resolve_verified_native_provider_binary(NAME)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+            assert!(
+                resolve_verified_native_provider_binary("localhost-provider")
+                    .unwrap()
+                    .is_some()
+            );
+            start_signed_provider(&data, "localhost-provider");
+            return;
+        }
+
+        let parent = sign_managed_provider_home_with(&[(NAME, "elastos://model/*")]);
+        let child = sync_managed_child(&parent.data);
+        let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
+        start_signed_provider(&parent.data, NAME);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        configure_subordinate_runtime(&mut command, &parent.data, &home);
+        let status = run_signed_home_command(
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, &child),
+        );
+        assert!(
+            status.success() && child.join(".localhost-provider.started").is_file(),
+            "managed child failed: {status}"
+        );
+    }
+
+    /// `object-provider` is a native provider the primary Runtime starts. The
+    /// managed child does not copy its binary or its capsule folder. Admission
+    /// uses the owning Home's folder and still refuses a changed manifest.
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_starts_object_provider_that_main_starts() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "object-provider";
+        let binary = parent.data.join("bin").join(name);
+        assert!(
+            !child.join("bin").join(name).exists(),
+            "the child does not copy a non-core provider binary"
+        );
+        assert!(
+            !child.join("capsules").join(name).exists(),
+            "the child does not copy the capsule folder"
+        );
+        let parent_sum = start_signed_provider(&parent.data, name);
+        let prepared = crate::setup::verify_installed_component_start(&child, name, &binary)
+            .expect("child admits the owning Home capsule");
+        assert_eq!(prepared.signed_checksum().unwrap().to_string(), parent_sum);
+        let marker = child.join(format!(".{name}.started"));
+        let mut command = std::process::Command::new(prepared.exec_path());
+        command.arg(&marker);
+        prepared.attach_std(&mut command, false).unwrap();
+        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"started");
+        let admitted = crate::binaries::AdmittedProvider::admit_path(&child, name, &binary)
+            .expect("object-provider admission")
+            .expect("object-provider has authority");
+        assert_eq!(admitted.key(), name);
+        assert_eq!(admitted.path(), binary.as_path());
+        admitted
+            .checked_executable(&child)
+            .expect("allow-listed start admits the same folder");
+
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(&manifest, changed).unwrap();
+        let error =
+            crate::setup::verify_installed_component_start(&child, name, &binary).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn signed_home_child_follows_the_consumed_release_not_a_stale_publisher_copy() {
         let parent = sign_managed_provider_home();
         parent.publish_consumed();
@@ -2726,6 +2917,27 @@ mod tests {
             0o600
         );
         assert_eq!(projected_mode(&child.join("sources.json")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_refuses_a_changed_provider_capsule_at_the_owner() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "localhost-provider";
+        let exe = child.join("bin").join(name);
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(manifest, changed).unwrap();
+        let error = crate::setup::verify_installed_component_start(&child, name, &exe).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
     }
 
     #[cfg(unix)]

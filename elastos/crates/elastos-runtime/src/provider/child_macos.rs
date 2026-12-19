@@ -343,15 +343,15 @@ fn watcher_pin(reader: &mut impl Read) -> Result<String, String> {
 fn server_test_harness() -> bool {
     std::env::current_exe().is_ok_and(|path| server_test_harness_path(&path))
 }
-#[cfg(not(feature = "test-hooks"))]
-fn server_test_harness_path(_path: &Path) -> bool {
-    false
-}
-#[cfg(feature = "test-hooks")]
 fn server_test_harness_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("elastos_server-"))
+    // Cargo replaces main in the CLI tests too. Only match its hashed test
+    // executable, since other installed programs also use the elastos- prefix.
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    cfg!(feature = "test-hooks")
+        && (name.starts_with("elastos_server-")
+            || name.strip_prefix("elastos-").is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            }))
 }
 
 #[cfg(test)]
@@ -363,7 +363,12 @@ mod r24_tests {
             server_test_harness_path(Path::new("elastos_server-fake")),
             cfg!(feature = "test-hooks")
         );
+        assert_eq!(
+            server_test_harness_path(Path::new("deps/elastos-0123456789abcdef")),
+            cfg!(feature = "test-hooks")
+        );
         assert!(!server_test_harness_path(Path::new("elastos")));
+        assert!(!server_test_harness_path(Path::new("elastos-provider")));
     }
     #[test]
     fn r25_descriptor_sweep_keeps_open_fds_above_lowered_soft_limit() {
@@ -501,7 +506,8 @@ fn configure_test_watch(command: &mut Command) {
     // The server unit-test harness re-execs itself. Its fixture enters the
     // watcher. The installed binary enters through main and keeps its argv.
     if server_test_harness() {
-        command.args(["--exact", "watch_reexec_fixture", "--quiet", "--nocapture"]);
+        let fixture = "test_support::watch_reexec_fixture";
+        command.args(["--exact", fixture, "--quiet", "--nocapture"]);
     }
 }
 

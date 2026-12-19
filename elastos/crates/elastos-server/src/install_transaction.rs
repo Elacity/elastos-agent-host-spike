@@ -25,6 +25,36 @@ pub(crate) use support::validate_support_path;
 
 const INSTALL_LOCK: &str = ".elastos.install.lock";
 const JOURNAL: &str = ".elastos.update-journal.json";
+
+/// `InstallationGuard::acquire` lost the race for `.elastos.install.lock`.
+///
+/// The display text stays the sentence callers already match. Waiters use this
+/// type. A different lock error is not this race.
+#[derive(Debug)]
+pub(crate) struct InstallationLockBusy;
+
+impl std::fmt::Display for InstallationLockBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("another writer owns the installation lock")
+    }
+}
+
+impl std::error::Error for InstallationLockBusy {}
+
+/// The cutover test holds the updater's installation lock until repair may run.
+#[cfg(all(debug_assertions, unix))]
+pub struct HeldInstallationLock {
+    _guard: InstallationGuard,
+}
+
+#[cfg(all(debug_assertions, unix))]
+impl HeldInstallationLock {
+    pub fn acquire(binary_parent: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            _guard: InstallationGuard::acquire(binary_parent)?,
+        })
+    }
+}
 const JOURNAL_TMP: &str = ".elastos.update-journal.tmp";
 const STAGE: &str = ".elastos.update-stage";
 const ROLLBACK: &str = ".elastos.update-rollback";
@@ -189,6 +219,16 @@ pub(crate) struct InstallationGuard {
 impl InstallationGuard {
     #[cfg(unix)]
     pub(crate) fn acquire(binary_parent: &Path) -> anyhow::Result<Self> {
+        Self::acquire_with_busy(binary_parent, |_| InstallationLockBusy.into())
+    }
+
+    // Home repair waits on a typed lock race. Archive publication also needs
+    // the original WouldBlock error when its deadline expires.
+    #[cfg(unix)]
+    fn acquire_with_busy(
+        binary_parent: &Path,
+        busy: fn(std::io::Error) -> anyhow::Error,
+    ) -> anyhow::Result<Self> {
         if !binary_parent.is_absolute() {
             bail!("installation binary parent must be an absolute existing path");
         }
@@ -205,7 +245,7 @@ impl InstallationGuard {
         check_file(&lock, &lock_path, true)?;
         let lock = crate::host_lock::FileLock::try_exclusive(lock).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
-                anyhow::Error::new(err).context(WriterUnavailable::Busy)
+                busy(err)
             } else {
                 anyhow::Error::new(err).context("lock installation")
             }
@@ -338,6 +378,11 @@ pub(crate) fn acquire_installed_writer(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    #[cfg(unix)]
+    let guard = InstallationGuard::acquire_with_busy(&parent, |err| {
+        anyhow::Error::new(err).context(WriterUnavailable::Busy)
+    })?;
+    #[cfg(windows)]
     let guard = InstallationGuard::acquire(&parent)?;
     match fs::symlink_metadata(parent.join(JOURNAL)) {
         Ok(_) => bail!(WriterUnavailable::PendingRecovery),

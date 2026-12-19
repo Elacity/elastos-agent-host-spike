@@ -2168,9 +2168,9 @@ async fn run_upgrade_with_restart(
 
 /// A pre-records Home has no support that repair may admit. The updater
 /// admits and stages the next release instead; launch keeps the refusal.
-pub(crate) fn allow_pre_records_update(error: anyhow::Error) -> anyhow::Result<()> {
+pub(crate) fn allow_pre_records_update(error: anyhow::Error) -> anyhow::Result<bool> {
     if error.is::<crate::capsule_record::UpdateRequired>() {
-        Ok(())
+        Ok(false)
     } else {
         Err(error)
     }
@@ -2198,6 +2198,7 @@ async fn repair_current_release(
         carrier_context,
     )
     .await
+    .map(|_| ())
 }
 
 /// A ready host is accepted only while the frozen support still matches its durable plan.

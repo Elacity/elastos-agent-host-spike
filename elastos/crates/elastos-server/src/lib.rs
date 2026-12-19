@@ -101,6 +101,8 @@ pub use host_trust::capture_at_startup as capture_host_trust_at_startup;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
+#[cfg(all(debug_assertions, unix))]
+pub use install_transaction::HeldInstallationLock;
 pub(crate) mod installed_release;
 pub mod ipfs;
 #[cfg(test)]
@@ -169,11 +171,3 @@ pub mod provider_claims;
 pub mod provider_claims_tests;
 
 pub mod config_file;
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn watch_reexec_fixture() {
-    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
-        assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
-    }
-}

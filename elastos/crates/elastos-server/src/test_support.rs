@@ -5,6 +5,15 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// Both server test targets re-exec this entry to run the macOS child watcher.
+#[cfg(target_os = "macos")]
+#[test]
+fn watch_reexec_fixture() {
+    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
+        assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
+    }
+}
+
 /// Pin the bytes of an isolated executable fixture for provider start tests.
 pub(crate) fn fixture_executable(path: &Path) -> elastos_runtime::provider::CheckedExecutable {
     use sha2::Digest as _;

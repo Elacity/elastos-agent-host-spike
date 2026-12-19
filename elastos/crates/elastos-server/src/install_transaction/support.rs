@@ -330,6 +330,7 @@ pub(super) fn verify_archive(
         .resolve_installed_path(store, dir)
         .context("capsule outside signed destinations")?;
     futures_lite::future::block_on(crate::setup::judge_installed_closure(store, &row, pins))
+        .map(|_| ())
 }
 
 #[cfg(unix)]

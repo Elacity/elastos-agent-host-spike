@@ -82,6 +82,7 @@ pub(crate) async fn start_gateway_server_with_ready(
     data_dir: PathBuf,
     on_ready: Option<fn(&str)>,
 ) -> anyhow::Result<()> {
+    let shutdown = shutdown_signal()?;
     start_gateway_server_with_shutdown(
         addr,
         provider_registry,
@@ -89,7 +90,7 @@ pub(crate) async fn start_gateway_server_with_ready(
         cache_dir,
         data_dir,
         on_ready,
-        shutdown_signal()?,
+        shutdown,
     )
     .await
 }
@@ -411,18 +412,23 @@ fn another_live_gateway_owner(data_dir: &std::path::Path) -> bool {
     }
 }
 
-fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+pub(crate) fn shutdown_signal(
+) -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         // Register synchronously so TERM during startup remains queued for drain.
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
+        crate::update_controller::arm_home_restart_signal()?;
         Ok(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
-            }
+            let signal = tokio::select! {
+                // A user interrupt takes priority over a queued repair TERM.
+                biased;
+                _ = interrupt.recv() => SignalKind::interrupt(),
+                _ = terminate.recv() => SignalKind::terminate(),
+            };
+            crate::update_controller::home_shutdown_started(signal);
         })
     }
     #[cfg(not(unix))]
