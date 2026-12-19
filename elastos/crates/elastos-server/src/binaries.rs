@@ -213,10 +213,23 @@ pub fn resolve_verified_provider_binary(
     Ok(checked_native_provider(&path))
 }
 
+/// The gateway owns the model journal and the warm engine. A managed child
+/// shares the gateway `bin/` through `ELASTOS_CAPSULE_BIN_DIR` and copies the
+/// parent `components.json`, so it can resolve `model-provider`. After the
+/// signed binary became the authority, a missing child `capsule.json` no
+/// longer blocks that start. Leave the provider unselected here so Stop still
+/// sees one Runtime-owned engine.
+fn leave_model_provider_to_gateway(name: &str) -> bool {
+    name == "model-provider" && crate::host_lock::is_subordinate_managed_runtime()
+}
+
 pub fn resolve_verified_native_provider_binary_with_data_dir(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
+    if leave_model_provider_to_gateway(name) {
+        return Ok(None);
+    }
     let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
     resolve_verified_native_provider_binary_with_bin_dir(data_dir, name, bin_dir.as_deref())
 }
@@ -339,7 +352,7 @@ pub struct AdmittedProvider {
 
 /// Manifest bytes compiled into this Runtime. The fence binding is the
 /// template match in `rights`, not a second signature on these bytes. These
-/// three helpers have no separate signed manifest: the binary is the
+/// four helpers have no separate signed manifest: the binary is the
 /// authority. Every other provider still reads `capsules/<key>/capsule.json`
 /// from the data directory.
 fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
@@ -352,6 +365,9 @@ fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
         )),
         "chain-provider" => Some(include_str!(
             "../../../../capsules/chain-provider/capsule.json"
+        )),
+        "model-provider" => Some(include_str!(
+            "../../../../capsules/model-provider/capsule.json"
         )),
         _ => None,
     }
@@ -378,9 +394,9 @@ fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
 
 impl AdmittedProvider {
     /// `Ok(None)` when no row resolves for `key` here; `Err` when a resolved
-    /// row or its manifest does not verify. Localhost, object, and chain read
-    /// the manifest compiled into this binary. Every other provider still
-    /// reads `capsules/<key>/capsule.json`.
+    /// row or its manifest does not verify. Localhost, object, chain, and
+    /// model-provider read the manifest compiled into this binary. Every
+    /// other provider still reads `capsules/<key>/capsule.json`.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
         let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
         let signers = setup::installed_release_signers(data_dir)?;
@@ -1145,7 +1161,8 @@ ns['main']()
     }
 
     #[cfg(unix)]
-    /// The three first-party helpers admit from the manifest in the binary.
+    /// Localhost, object, and chain admit from the manifest in the binary.
+    /// model-provider is covered by the dedicated test below.
     #[test]
     fn embedded_helpers_admit_when_no_capsule_file_exists() {
         for (key, raw) in [
@@ -1282,6 +1299,208 @@ ns['main']()
                     .unwrap();
             assert!(admitted.is_none(), "{key}");
         }
+    }
+
+    #[cfg(unix)]
+    /// model-provider authority (rights and engine_rights) comes from the
+    /// signed binary. A missing or tampered on-disk capsule.json cannot widen
+    /// or replace it.
+    #[test]
+    fn model_provider_admits_embedded_authority_when_on_disk_manifest_is_missing_or_tampered() {
+        let raw = include_str!("../../../../capsules/model-provider/capsule.json");
+        let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+        let expected = manifest.authority.as_ref().unwrap();
+        assert!(
+            !expected.engine_rights.is_empty(),
+            "compiled-in model-provider authority must declare engine_rights"
+        );
+        let (_temp, data_dir) =
+            helper_home("model-provider", manifest.provides.as_deref().unwrap());
+        let path = data_dir.join("capsules/model-provider/capsule.json");
+        assert!(!path.exists());
+
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        let authority = admitted.unwrap().authority().clone();
+        assert_eq!(&authority, expected);
+        assert_eq!(authority.engine_rights, expected.engine_rights);
+        assert!(log.is_empty(), "missing file must be silent: {log}");
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, raw.as_bytes()).unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(admitted.unwrap().authority(), expected);
+        assert!(log.is_empty(), "equal file must be silent: {log}");
+
+        let mut tampered: serde_json::Value = serde_json::from_str(raw).unwrap();
+        tampered["permissions"]["confinement"]["engine_rights"][0]["rules"][0] =
+            serde_json::json!("(allow process-exec (literal (param \"ENGINE_COPY_TAMPERED\")))");
+        std::fs::write(&path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+        let parsed: CapsuleManifest = serde_json::from_slice(&std::fs::read(&path).unwrap())
+            .expect(
+                "tampered fixture must stay parseable so the test is not an empty-rights refusal",
+            );
+        assert_eq!(
+            parsed.authority.as_ref().unwrap().rights,
+            expected.rights,
+            "tamper keeps provider rights and changes only engine_rights"
+        );
+        assert_ne!(
+            parsed.authority.as_ref().unwrap().engine_rights,
+            expected.engine_rights
+        );
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(admitted.unwrap().authority(), expected);
+        assert!(
+            log.contains("differs from the signed binary") && log.contains("ignoring"),
+            "{log}"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "model-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(admitted.unwrap().authority(), expected);
+        assert!(
+            log.contains("is ignored") && log.contains("signed binary is the authority"),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    /// Pinning model-provider authority in the signed binary lets a managed
+    /// child admit the provider. The child must still leave the start to the
+    /// gateway, or the installed Stop journey sees two engines.
+    #[test]
+    fn subordinate_runtime_leaves_model_provider_start_to_the_gateway() {
+        if !run_isolated(
+            "binaries::tests::subordinate_runtime_leaves_model_provider_start_to_the_gateway",
+        ) {
+            return;
+        }
+        struct RestoreSubordinate(Option<std::ffi::OsString>);
+        impl Drop for RestoreSubordinate {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => {
+                        std::env::set_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", value)
+                    }
+                    None => std::env::remove_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST"),
+                }
+            }
+        }
+
+        let raw = include_str!("../../../../capsules/model-provider/capsule.json");
+        let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+        let (_temp, data_dir) =
+            helper_home("model-provider", manifest.provides.as_deref().unwrap());
+        let localhost_raw = include_str!("../../../capsules/localhost-provider/capsule.json");
+        let localhost_manifest: CapsuleManifest = serde_json::from_str(localhost_raw).unwrap();
+        let localhost_bytes = b"localhost-provider-binary";
+        std::fs::write(data_dir.join("bin/localhost-provider"), localhost_bytes).unwrap();
+        let localhost_checksum = format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(localhost_bytes))
+        );
+        let mut components: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("components.json")).unwrap())
+                .unwrap();
+        components["external"]["localhost-provider"] = serde_json::json!({
+            "install_path": "bin/localhost-provider",
+            "platforms": {
+                current_platform(): {
+                    "checksum": localhost_checksum,
+                    "install_path": "bin/localhost-provider"
+                }
+            },
+            "provider_runtime": native_runtime(
+                localhost_manifest.provides.as_deref().unwrap()
+            )
+        });
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+
+        let _restore =
+            RestoreSubordinate(std::env::var_os("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST"));
+        std::env::remove_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST");
+        let owner =
+            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
+                .unwrap();
+        assert!(
+            owner.is_some(),
+            "the gateway owner still selects the installed model-provider"
+        );
+        let admitted = AdmittedProvider::admit_with_bin_dir(
+            &data_dir,
+            "model-provider",
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            admitted.is_some(),
+            "admission stays available so the signed authority can still be read"
+        );
+
+        std::env::set_var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+        let child =
+            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "model-provider")
+                .unwrap();
+        let child_localhost =
+            resolve_verified_native_provider_binary_with_data_dir(&data_dir, "localhost-provider")
+                .unwrap();
+        let child_admit = AdmittedProvider::admit_with_bin_dir(
+            &data_dir,
+            "model-provider",
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            child.is_none(),
+            "a managed child must leave model-provider to the gateway"
+        );
+        assert!(
+            child_admit.is_some(),
+            "the child may still admit the signed authority"
+        );
+        assert!(
+            child_localhost.is_some(),
+            "the child still selects localhost-provider"
+        );
     }
 
     #[cfg(unix)]
