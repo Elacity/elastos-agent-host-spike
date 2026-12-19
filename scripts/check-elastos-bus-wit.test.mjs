@@ -138,3 +138,15 @@ test("Bus v1 removal check refuses a paragraph that does not refuse the init sca
     /refuses a Bus v1 scaffold/,
   );
 });
+
+test("Bus v1 removal check reads a CRLF removal paragraph", () => {
+  const doc = [
+    "Earlier date 2026-01-01 stays outside.",
+    "",
+    "Runtime removes Bus v1 on 2027-03-31 (`BUS_V1_REMOVAL_DATE`).",
+    "`elastos init` refuses a Bus v1 scaffold on or after that day.",
+    "",
+    "Later date 2028-01-01 stays outside.",
+  ].join("\r\n");
+  assertBusV1RemovalDateStated(doc, "2027-03-31", "sample");
+});

@@ -61,7 +61,9 @@ mod tests {
         const CHILD: &str = "ELASTOS_INIT_REMOVAL_NOTICE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let kind = std::env::var("ELASTOS_INIT_REMOVAL_NOTICE_KIND").unwrap();
-            run_init("sample".into(), kind).unwrap();
+            elastos_common::with_utc_ymd_override("2027-03-30", || {
+                run_init("sample".into(), kind).unwrap();
+            });
             return;
         }
         let notice = elastos_common::bus_v1_deprecation_notice();

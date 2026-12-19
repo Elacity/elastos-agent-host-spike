@@ -318,7 +318,7 @@ mod tests {
     fn generated_component_manifest_is_current_and_has_no_ambient_authority() {
         let value = component_manifest("sample-app");
         let manifest: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
-        manifest.validate().unwrap();
+        elastos_common::with_utc_ymd_override("2027-03-30", || manifest.validate().unwrap());
         assert_eq!(
             value["wit_world_sha256"],
             elastos_common::elastos_bus_v1_wit_sha256()
@@ -345,7 +345,7 @@ mod tests {
         let manifest: CapsuleManifest =
             serde_json::from_str(&std::fs::read_to_string(dir.join("capsule.json")).unwrap())
                 .unwrap();
-        manifest.validate().unwrap();
+        elastos_common::with_utc_ymd_override("2027-03-30", || manifest.validate().unwrap());
     }
 
     #[test]

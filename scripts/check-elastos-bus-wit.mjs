@@ -34,12 +34,13 @@ const includes = (text, value, message = `${value} missing`) => {
 // the init refusal. A bare date elsewhere in the file does not count.
 export function assertBusV1RemovalDateStated(doc, removalDate, label) {
   assert.match(removalDate, /^\d{4}-\d{2}-\d{2}$/, `${label} date must be YYYY-MM-DD`);
+  const text = doc.replace(/\r\n/g, "\n");
   const marker = "BUS_V1_REMOVAL_DATE";
-  const at = doc.indexOf(marker);
+  const at = text.indexOf(marker);
   assert.ok(at >= 0, `${label} must name ${marker} beside ${removalDate}`);
-  const before = doc.lastIndexOf("\n\n", at);
-  const after = doc.indexOf("\n\n", at);
-  const paragraph = doc.slice(before < 0 ? 0 : before + 2, after < 0 ? doc.length : after);
+  const before = text.lastIndexOf("\n\n", at);
+  const after = text.indexOf("\n\n", at);
+  const paragraph = text.slice(before < 0 ? 0 : before + 2, after < 0 ? text.length : after);
   assert.ok(
     paragraph.includes(removalDate),
     `${label} must state ${marker} ${removalDate} in the removal paragraph`,
@@ -328,11 +329,8 @@ export function checkBusWit() {
     "utf8",
   );
   const modelDoc = readFileSync(resolve(repoRoot, "docs/CAPSULE_MODEL.md"), "utf8");
-  assert.match(
-    manifestSource,
-    new RegExp(`Recorded sunset: \`${removalDate}\``),
-    "manifest.rs must record the BUS_V1_REMOVAL_DATE it defines",
-  );
+  // The constant is the removal day. Both capsule docs must state that same
+  // day. This gate does not pin the wording of the Rust comment.
   assertBusV1RemovalDateStated(authoringDoc, removalDate, "CAPSULE_AUTHORING.md");
   assertBusV1RemovalDateStated(modelDoc, removalDate, "CAPSULE_MODEL.md");
 

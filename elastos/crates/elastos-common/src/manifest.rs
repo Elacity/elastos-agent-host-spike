@@ -497,13 +497,12 @@ pub const ELASTOS_BUS_V2_CONTRACT: &str = "elastos:bus@2.0.0";
 pub const ELASTOS_BUS_V2_WORLD: &str = "product-capsule-v2";
 pub const ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT: &str = "elastos.runtime-projection/v1";
 /// UTC calendar day when Runtime refuses new and existing `elastos:bus@v1`
-/// capsules. Docs and `scripts/check-elastos-bus-wit.mjs` must match this exact
-/// string.
+/// capsules. `docs/CAPSULE_AUTHORING.md` and `docs/CAPSULE_MODEL.md` state
+/// this same day, and `scripts/check-elastos-bus-wit.mjs` checks that.
 ///
-/// Recorded sunset: `2027-03-31`. The plan names this day and `2027-06-30`
-/// and leaves the choice to a human. The earlier day is the recorded date.
-/// An unanswered choice takes the stricter sunset. `elastos init` scaffolds
-/// Bus v1 before this day and refuses that scaffold on or after it.
+/// Removal day: 2027-03-31. `elastos init` scaffolds Bus v1 before this day
+/// and refuses that scaffold on or after it. `--type bus2` stays the Bus v2
+/// scaffold.
 pub const BUS_V1_REMOVAL_DATE: &str = "2027-03-31";
 
 const ELASTOS_BUS_V1_WIT: &[u8] = include_bytes!("../../../wit/elastos-bus-v1.wit");
@@ -544,9 +543,9 @@ pub fn validate_bus_v1_sunset(today_yyyymmdd: &str) -> Result<(), String> {
     Ok(())
 }
 
-// The plan's line estimate did not include this calendar and clock check.
-// It stays in this unit: a day that is not a real UTC date, and a clock that
-// cannot name one, refuse Bus v1 admission instead of warning or admitting.
+// Kept in this unit: a day that is not a real UTC date, and a clock that
+// cannot name one, refuse Bus v1. The test clock is compiled only for tests
+// and the test-hooks feature. Product builds read the host clock.
 fn is_yyyy_mm_dd(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10
@@ -607,17 +606,32 @@ fn enforce_bus_v1_sunset_as_of(today_yyyymmdd: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Day before [`BUS_V1_REMOVAL_DATE`]. A test build uses this when the test
+/// does not pin a clock, so existing Bus v1 fixtures do not follow the wall
+/// clock.
+#[cfg(any(test, feature = "test-hooks"))]
+const BUS_V1_TEST_DAY_BEFORE_REMOVAL: &str = "2027-03-30";
+
 /// Today's UTC `YYYY-MM-DD`, or a refusal when the host clock is before
-/// 1970-01-01 UTC or does not yield that form.
+/// 1970-01-01 UTC or does not yield that form. A test build that does not
+/// pin a clock uses the day before removal. A product build reads the host
+/// clock.
 fn utc_ymd_today() -> Result<String, String> {
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(clock) = test_clock_override() {
-        return match clock {
-            TestClock::Ymd(date) => Ok(date),
-            TestClock::Instant(now) => utc_ymd_from_system_time(now),
-        };
+    {
+        if let Some(clock) = test_clock_override() {
+            match clock {
+                TestClock::Ymd(date) => Ok(date),
+                TestClock::Instant(now) => utc_ymd_from_system_time(now),
+            }
+        } else {
+            Ok(BUS_V1_TEST_DAY_BEFORE_REMOVAL.to_string())
+        }
     }
-    utc_ymd_from_system_time(SystemTime::now())
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        utc_ymd_from_system_time(SystemTime::now())
+    }
 }
 
 fn utc_ymd_from_system_time(now: SystemTime) -> Result<String, String> {
@@ -694,6 +708,9 @@ fn with_test_clock<R>(clock: TestClock, body: impl FnOnce() -> R) -> R {
 }
 
 /// Run `body` as if today's UTC date were `date`.
+///
+/// This clock exists for tests. Product builds do not compile it. A test
+/// that does not call it reads the day before [`BUS_V1_REMOVAL_DATE`].
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn with_utc_ymd_override<R>(date: &str, body: impl FnOnce() -> R) -> R {
     with_test_clock(TestClock::Ymd(date.to_string()), body)
@@ -2647,14 +2664,16 @@ mod tests {
 
     #[test]
     fn nested_utc_ymd_override_restores_the_outer_date() {
-        with_utc_ymd_override("2027-03-30", || {
-            assert_eq!(utc_ymd_today().unwrap(), "2027-03-30");
+        // The outer day is not the unset-test day. A drop that clears the
+        // clock would return that day and this assertion would fail.
+        with_utc_ymd_override("2027-03-29", || {
+            assert_eq!(utc_ymd_today().unwrap(), "2027-03-29");
             with_utc_ymd_override(BUS_V1_REMOVAL_DATE, || {
                 assert_eq!(utc_ymd_today().unwrap(), BUS_V1_REMOVAL_DATE);
             });
             assert_eq!(
                 utc_ymd_today().unwrap(),
-                "2027-03-30",
+                "2027-03-29",
                 "the outer UTC date must return after the inner override"
             );
         });
@@ -2662,6 +2681,18 @@ mod tests {
             test_clock_override().is_none(),
             "the clock override must not leak"
         );
+    }
+
+    #[test]
+    fn unpinned_bus_v1_tests_stay_on_the_day_before_removal() {
+        assert!(
+            test_clock_override().is_none(),
+            "this test must read the unset test clock"
+        );
+        let today = utc_ymd_today().unwrap();
+        assert_eq!(today, "2027-03-30", "{today}");
+        assert!(today.as_str() < BUS_V1_REMOVAL_DATE, "{today}");
+        assert_eq!(BUS_V1_REMOVAL_DATE, "2027-03-31");
     }
 
     #[test]
