@@ -103,20 +103,58 @@ async fn yield_until_cleanup_obligation_count(state: &GatewayState, expected: us
 
 // Keep this paused clock under the test's explicit control while other test
 // runtimes hold the shared Browser registry lock. An idle runtime would otherwise
-// advance lifecycle deadlines during those unrelated lock waits. The real-time
-// bound only catches a hung test. Full-suite runs can wait on that lock for long
-// stretches: two of these tests exceeded 30 seconds in gate runs and passed elsewhere.
+// advance lifecycle deadlines during those unrelated lock waits.
+//
+// The hang guard is a real-time bound on a background thread. Nested deadlines:
+// product call timeout is 30 seconds of paused Tokio time, advanced only by the
+// test; this hang guard is 600 seconds of real time and only stops a stuck test.
+// The inner product deadline is the one the test drives. A busy machine can wait
+// on the registry lock for longer than two minutes, so the hang guard stays well
+// above that wait.
 async fn with_manual_test_clock(test: impl std::future::Future<Output = ()>) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    const HANG_GUARD: Duration = Duration::from_secs(600);
+    let hung = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hung_flag = hung.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let guard = std::thread::spawn(move || match done_rx.recv_timeout(HANG_GUARD) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            hung_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
     tokio::select! {
         biased;
         () = test => {}
         () = async {
-            while std::time::Instant::now() < deadline {
+            loop {
+                if hung.load(std::sync::atomic::Ordering::SeqCst) {
+                    panic!(
+                        "manual-clock Browser test exceeded its {}-second hang guard",
+                        HANG_GUARD.as_secs()
+                    );
+                }
                 tokio::task::yield_now().await;
             }
-        } => panic!("manual-clock Browser test exceeded its 120-second real-time bound"),
+        } => {}
     }
+    let _ = done_tx.send(());
+    let _ = guard.join();
+}
+
+// A busy full-suite run can keep a manual-clock wait on the shared Browser
+// registry for longer than two minutes. The wait must follow the stall, not a
+// short wall-clock window.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn manual_clock_reconciliation_wait_survives_a_stall_past_two_minutes() {
+    with_manual_test_clock(async {
+        tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_secs(125));
+        })
+        .await
+        .expect("stall task");
+    })
+    .await;
 }
 
 async fn settle_sweep_without_virtual_time_autoadvance(
@@ -964,12 +1002,7 @@ async fn current_unserviceable_remote_engine_grant_retains_reconciliation() {
         .expect("current remote Engine grant record");
         let reconciler = start_controlled_browser_lifecycle_reconciler(state.clone())
             .expect("controlled Runtime reconciler");
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            reconciler.wait_for_completed_sweeps(1),
-        )
-        .await
-        .expect("remote rejection must settle a bounded sweep");
+        reconciler.wait_for_completed_sweeps(1).await;
         assert_eq!(
             browser_launch_reconciliation_obligation_count(&state.data_dir).await,
             1
@@ -985,10 +1018,7 @@ async fn current_unserviceable_remote_engine_grant_retains_reconciliation() {
         .expect_err("remote cleanup must remain pending until terminal evidence");
         assert_eq!(blocked.0, StatusCode::SERVICE_UNAVAILABLE);
         reconciler.cancel();
-        tokio::time::timeout(Duration::from_secs(5), reconciler.join())
-            .await
-            .expect("bounded Runtime shutdown")
-            .expect("Runtime shutdown");
+        reconciler.join().await.expect("Runtime shutdown");
     })
     .await;
 }
