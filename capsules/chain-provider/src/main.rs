@@ -317,7 +317,7 @@ impl ChainProvider {
             bitcoin_rpc_user: None,
             bitcoin_rpc_password: None,
             now_unix_seconds: now_ts,
-            sleep: std::thread::sleep,
+            sleep: backends::wait_for_retry,
             rate_limited_origins: Mutex::new(HashMap::new()),
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,

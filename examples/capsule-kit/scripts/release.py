@@ -3,7 +3,9 @@ import argparse, hashlib, importlib.util, json, os, re, shutil, signal, stat, su
 import tempfile, unicodedata
 from pathlib import Path
 
-MODULE = Path(__file__).absolute()
+# The guest gate calls ../scripts/release_test.py. Resolve that path before
+# counting ancestors to find the sibling viewer's bundle workspace.
+MODULE = Path(__file__).resolve()
 loader = importlib.util.spec_from_file_location('build_run', MODULE.with_name('build_run.py'))
 build_run = importlib.util.module_from_spec(loader)
 loader.loader.exec_module(build_run)

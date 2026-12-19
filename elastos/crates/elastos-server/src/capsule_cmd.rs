@@ -93,6 +93,9 @@ fn load_capsule_manifest(
     manifest
         .validate()
         .map_err(|e| anyhow!("Invalid capsule manifest for '{}': {}", name, e))?;
+    if manifest.has_pinned_requirements() {
+        bail!("pinned requirements need signed bundle admission");
+    }
     if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
         bail!(crate::runtime::BOUNDED_V2_REFUSAL);
     }
@@ -341,13 +344,13 @@ mod tests {
 
     /// The `capsule` command reads the manifest through this one function
     /// (the command itself needs a running Runtime and supervisor, so the
-    /// row is on the function). A pinned manifest is refused by its parse.
+    /// row is on the function). Name-only commands require an unpinned manifest.
     #[test]
-    fn the_capsule_commands_manifest_parse_refuses_a_pinned_requirement() {
+    fn the_capsule_command_refuses_an_unadmitted_pinned_requirement() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("capsule.json"), PINNED).unwrap();
         let error = load_capsule_manifest(directory.path(), "pinned-fixture").unwrap_err();
-        let expected = "Invalid capsule manifest for 'pinned-fixture': unknown field `cid`";
+        let expected = "pinned requirements need signed bundle admission";
         assert!(error.to_string().starts_with(expected), "{error}");
     }
 
