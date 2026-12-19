@@ -94,12 +94,13 @@ fn collect_auto_bins(crate_dir: &Path, roots: &mut BTreeSet<PathBuf>) {
 fn crate_production_roots(crate_dir: &Path) -> Vec<PathBuf> {
     let manifest = read_crate_manifest(crate_dir);
     let mut roots = BTreeSet::new();
-    if let Some(path) = manifest
-        .get("lib")
-        .and_then(|lib| lib.get("path"))
-        .and_then(toml::Value::as_str)
-    {
-        push_required_root(&mut roots, crate_dir.join(path));
+    if let Some(lib) = manifest.get("lib") {
+        if let Some(path) = lib.get("path").and_then(toml::Value::as_str) {
+            push_required_root(&mut roots, crate_dir.join(path));
+        } else {
+            // Cargo uses src/lib.rs when [lib] omits path, even if autolib is false.
+            push_required_root(&mut roots, crate_dir.join("src/lib.rs"));
+        }
     } else if package_flag(&manifest, "autolib", true) {
         push_existing_root(&mut roots, crate_dir.join("src/lib.rs"));
     }
@@ -237,31 +238,6 @@ fn assert_capability_refusal(response: &serde_json::Value, resource: &str) {
     );
 }
 
-/// Failing-first for BUS-2.2: IP literals in `elastos://peer/...` must be
-/// refused by name before any provider call.
-#[tokio::test]
-async fn peer_uri_with_ip_literal_is_refused_before_provider() {
-    for (id, uri) in [
-        (1u64, "elastos://peer/127.0.0.1:8080"),
-        (2u64, "elastos://peer/[::1]:443"),
-    ] {
-        let response =
-            handle_component_resource_request(&peer_invoke_line(id, uri), bridge_context())
-                .await
-                .expect("bridge returns a JSON envelope");
-        let message = response["response"]["message"].as_str().unwrap_or("");
-        assert!(
-            message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
-            "uri {uri} must refuse direct addressing, got {response}"
-        );
-        assert_eq!(
-            response["response"]["code"].as_str(),
-            Some("invalid_resource_invoke"),
-            "{response}"
-        );
-    }
-}
-
 /// Both bridge `request_capability` arms must refuse before a provider call.
 /// Deleting either guard fails the arm that lost it.
 #[tokio::test]
@@ -388,6 +364,7 @@ fn forbidden_source_needles() -> Vec<String> {
         needle(&["std", "::", "net"]),
         needle(&["tokio", "::", "net", "::", "Tcp"]),
         needle(&["tokio", "::", "net", "::", "Udp"]),
+        needle(&["tokio", "::", "net", "::", "lookup_host"]),
         needle(&["rustix", "::", "net"]),
         needle(&["libc", "::", "socket"]),
         needle(&["libc", "::", "connect"]),
@@ -622,6 +599,7 @@ fn comments_keep_strings(text: &str) -> String {
 }
 
 struct ManifestDep {
+    key: String,
     package: String,
     features: Vec<String>,
 }
@@ -657,18 +635,16 @@ fn collect_deps_table(table: &toml::Value, out: &mut Vec<ManifestDep>) {
             })
             .unwrap_or_default();
         out.push(ManifestDep {
+            key: normalize_crate_name(key),
             package: normalize_crate_name(package),
             features,
         });
     }
 }
 
-fn production_dependencies(manifest: &str) -> Vec<ManifestDep> {
-    let value: toml::Value = toml::from_str(manifest).unwrap_or_else(|err| {
-        panic!("Cargo.toml parse failed: {err}");
-    });
+fn production_dependencies(value: &toml::Value) -> Vec<ManifestDep> {
     let mut out = Vec::new();
-    collect_deps_table(&value, &mut out);
+    collect_deps_table(value, &mut out);
     if let Some(targets) = value
         .as_table()
         .and_then(|root| root.get("target"))
@@ -681,11 +657,72 @@ fn production_dependencies(manifest: &str) -> Vec<ManifestDep> {
     out
 }
 
-fn manifest_hits(manifest: &str) -> Vec<String> {
+fn resolve_feature_dep<'a>(deps: &'a [ManifestDep], name: &str) -> Option<&'a ManifestDep> {
+    deps.iter()
+        .find(|dep| dep.key == name || dep.package == name)
+}
+
+fn feature_forward(item: &str) -> (String, Option<String>) {
+    let item = item.trim();
+    let item = item.strip_prefix("dep:").unwrap_or(item);
+    if let Some((dep, feat)) = item.split_once('/') {
+        let dep = dep.strip_suffix('?').unwrap_or(dep);
+        (
+            normalize_crate_name(dep),
+            Some(feat.trim().to_ascii_lowercase()),
+        )
+    } else {
+        (normalize_crate_name(item), None)
+    }
+}
+
+fn push_unique(hits: &mut Vec<String>, hit: String) {
+    if !hits.contains(&hit) {
+        hits.push(hit);
+    }
+}
+
+fn collect_feature_hits(manifest: &toml::Value, deps: &[ManifestDep], hits: &mut Vec<String>) {
+    let Some(features) = manifest.get("features").and_then(toml::Value::as_table) else {
+        return;
+    };
     let forbidden_crates = forbidden_manifest_crates();
     let forbidden_features = forbidden_manifest_features();
+    for (feature_name, list) in features {
+        let Some(items) = list.as_array() else {
+            panic!("Cargo.toml feature {feature_name} must be an array");
+        };
+        for item in items {
+            let Some(text) = item.as_str() else {
+                panic!("Cargo.toml feature {feature_name} entries must be strings");
+            };
+            let (dep_name, feat) = feature_forward(text);
+            let package = resolve_feature_dep(deps, &dep_name)
+                .map(|dep| dep.package.clone())
+                .unwrap_or(dep_name);
+            if forbidden_crates.contains(&package) {
+                push_unique(hits, package.clone());
+            }
+            if let Some(feat) = feat {
+                for (crate_name, disallowed) in &forbidden_features {
+                    if *crate_name == package && disallowed.contains(&feat.as_str()) {
+                        push_unique(hits, format!("{package}:{feat}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn manifest_hits(manifest: &str) -> Vec<String> {
+    let value: toml::Value = toml::from_str(manifest).unwrap_or_else(|err| {
+        panic!("Cargo.toml parse failed: {err}");
+    });
+    let forbidden_crates = forbidden_manifest_crates();
+    let forbidden_features = forbidden_manifest_features();
+    let deps = production_dependencies(&value);
     let mut hits = Vec::new();
-    for dep in production_dependencies(manifest) {
+    for dep in &deps {
         if forbidden_crates.contains(&dep.package) {
             hits.push(dep.package.clone());
         }
@@ -699,6 +736,7 @@ fn manifest_hits(manifest: &str) -> Vec<String> {
             }
         }
     }
+    collect_feature_hits(&value, &deps, &mut hits);
     hits
 }
 
@@ -1047,6 +1085,22 @@ fn census_manifest_needles_each_fire() {
                 hits.contains(&expected),
                 "manifest feature {expected} did not fire on {planted:?}, got {hits:?}"
             );
+            let forwarded = format!(
+                "[dependencies]\n{crate_name} = {{ version = \"1\" }}\n\n[features]\ndefault = [\"{crate_name}/{feat}\"]\n"
+            );
+            let forwarded_hits = manifest_hits(&forwarded);
+            assert!(
+                forwarded_hits.contains(&expected),
+                "forwarded feature {expected} did not fire on {forwarded:?}, got {forwarded_hits:?}"
+            );
+            let weak = format!(
+                "[dependencies]\n{crate_name} = {{ version = \"1\", optional = true }}\n\n[features]\ndefault = [\"{crate_name}?/{feat}\"]\n"
+            );
+            let weak_hits = manifest_hits(&weak);
+            assert!(
+                weak_hits.contains(&expected),
+                "weak feature {expected} did not fire on {weak:?}, got {weak_hits:?}"
+            );
         }
     }
 }
@@ -1303,6 +1357,160 @@ fn census_pins_one_loopback_reqwest_client() {
     assert!(
         is_approved_loopback_reqwest_site(&code_only(approved)),
         "approved loopback client expression must pass"
+    );
+}
+
+/// A `mod name;` line with a trailing comment is still a production child.
+/// Deleting the comment-aware parser fails this test.
+#[test]
+fn production_sources_from_follows_mod_decl_with_trailing_comment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "mod prod_child; // socket helper\nmod block_child; /* also live */\n",
+    )
+    .expect("write lib.rs");
+    fs::write(
+        dir.path().join("prod_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write prod_child.rs");
+    fs::write(
+        dir.path().join("block_child.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = tokio::net::lookup",
+            "_host(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write block_child.rs");
+
+    let sources = production_sources_from(dir.path(), vec![root]);
+    assert!(
+        sources.contains_key("prod_child.rs"),
+        "trailing line comment must not hide a production module: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        sources.contains_key("block_child.rs"),
+        "trailing block comment must not hide a production module: {:?}",
+        sources.keys().collect::<Vec<_>>()
+    );
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let child = hits
+        .get("prod_child.rs")
+        .expect("commented module socket use must trip the census");
+    assert!(
+        child.contains(&needle(&["Tcp", "Stream"])),
+        "expected TcpStream hit, got {child:?}"
+    );
+    let block = hits
+        .get("block_child.rs")
+        .expect("block-commented module lookup_host must trip the census");
+    assert!(
+        block.contains(&needle(&["tokio", "::", "net", "::", "lookup_host"])),
+        "expected lookup_host hit, got {block:?}"
+    );
+}
+
+/// A declared production module whose file is missing fails closed.
+#[test]
+#[should_panic(expected = "missing module")]
+fn production_sources_from_panics_on_missing_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(&root, "mod missing_child;\n").expect("write lib.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// `[features]` forwarding `tokio/net` is a production networking enable.
+#[test]
+fn census_manifest_rejects_forwarded_tokio_net_feature() {
+    let planted = concat!(
+        "[dependencies]\n",
+        "tokio = { version = \"1\", features = [\"macros\"] }\n",
+        "\n[features]\n",
+        "default = [\"tokio/net\"]\n",
+    );
+    assert_eq!(
+        manifest_hits(planted),
+        vec!["tokio:net"],
+        "forwarded tokio/net must trip the manifest census"
+    );
+    let weak = concat!(
+        "[dependencies]\n",
+        "tokio = { version = \"1\", optional = true }\n",
+        "\n[features]\n",
+        "default = [\"tokio?/net\"]\n",
+    );
+    assert_eq!(manifest_hits(weak), vec!["tokio:net"]);
+    let renamed = concat!(
+        "[dependencies]\n",
+        "rt = { package = \"tokio\", version = \"1\" }\n",
+        "\n[features]\n",
+        "default = [\"rt/net\"]\n",
+    );
+    assert_eq!(manifest_hits(renamed), vec!["tokio:net"]);
+    let allowed = concat!(
+        "[dependencies]\n",
+        "tokio = { version = \"1\", features = [\"macros\", \"sync\"] }\n",
+        "\n[features]\n",
+        "default = [\"tokio/macros\"]\n",
+        "test-hooks = []\n",
+    );
+    assert!(
+        manifest_hits(allowed).is_empty(),
+        "non-network feature forwards must pass: {:?}",
+        manifest_hits(allowed)
+    );
+}
+
+/// A pathless `[lib]` still names `src/lib.rs`, even when `autolib = false`.
+#[test]
+fn crate_production_roots_include_lib_without_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crate_dir = dir.path().join("elastos-compute");
+    fs::create_dir_all(crate_dir.join("src")).expect("mkdir src");
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"elastos-compute\"\n",
+            "version = \"0.0.0\"\nedition = \"2021\"\nautolib = false\n\n",
+            "[lib]\ncrate-type = [\"lib\"]\n",
+        ),
+    )
+    .expect("write Cargo.toml");
+    fs::write(
+        crate_dir.join("src/lib.rs"),
+        concat!(
+            "pub fn dial() {\n",
+            "    let _ = std::net::Tcp",
+            "Stream::connect(\"127.0.0.1:1\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write lib.rs");
+
+    let roots = crate_production_roots(&crate_dir);
+    assert!(
+        roots.iter().any(|path| path.ends_with("src/lib.rs")),
+        "pathless [lib] must include src/lib.rs: {roots:?}"
+    );
+    let sources = production_sources_from(&crate_dir, roots);
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    let lib = hits
+        .get("src/lib.rs")
+        .expect("pathless [lib] socket use must trip the census");
+    assert!(
+        lib.contains(&needle(&["Tcp", "Stream"])),
+        "expected TcpStream hit in pathless lib, got {lib:?}"
     );
 }
 

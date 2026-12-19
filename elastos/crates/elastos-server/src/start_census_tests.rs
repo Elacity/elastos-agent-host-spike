@@ -983,9 +983,9 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
             continue;
         }
         if let Some(name) = module_decl(trimmed) {
-            if let Some(resolved) = resolve_module(path, name, path_attr.take().as_deref()) {
-                found.push(resolved);
-            }
+            let resolved = resolve_module(path, name, path_attr.take().as_deref())
+                .unwrap_or_else(|| panic!("missing module {name} declared in {}", path.display()));
+            found.push(resolved);
             continue;
         }
         path_attr = None;
@@ -995,9 +995,14 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
         if let Some(relative) = quoted(rest) {
             if relative.ends_with(".rs") {
                 let candidate = dir.join(relative);
-                if candidate.is_file() {
-                    found.push(candidate);
+                if !candidate.is_file() {
+                    panic!(
+                        "missing include {} from {}",
+                        candidate.display(),
+                        path.display()
+                    );
                 }
+                found.push(candidate);
             }
         }
     }
@@ -1011,7 +1016,29 @@ fn quoted(rest: &str) -> Option<String> {
     Some(rest[open + 1..open + 1 + close].to_string())
 }
 
+/// True when `rest` after a module `;` is empty or only comments.
+fn module_decl_tail_is_clear(rest: &str) -> bool {
+    let mut rest = rest.trim_start();
+    loop {
+        if rest.is_empty() || rest.starts_with("//") {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            let Some(end) = after.find("*/") else {
+                return false;
+            };
+            rest = after[end + 2..].trim_start();
+            continue;
+        }
+        return false;
+    }
+}
+
 /// The module name on a line that declares a module file.
+///
+/// A trailing `//` or `/* */` comment after `;` is part of a valid declaration.
+/// An inline `mod name {` stays out of the file walk. Any other `mod` line
+/// fails closed so a production file cannot escape the census.
 fn module_decl(line: &str) -> Option<&str> {
     let mut rest = line;
     while let Some(after) = rest.strip_prefix("pub") {
@@ -1024,9 +1051,21 @@ fn module_decl(line: &str) -> Option<&str> {
     }
     let rest = rest.strip_prefix("mod ")?;
     let name = rest.trim_start();
-    let end = name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-    if end == 0 || name[end..].trim_start() != ";" {
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(name.len());
+    if end == 0 {
+        panic!("unparsed module declaration: {line}");
+    }
+    let after = name[end..].trim_start();
+    if after.starts_with('{') {
         return None;
+    }
+    let Some(after_semi) = after.strip_prefix(';') else {
+        panic!("unparsed module declaration: {line}");
+    };
+    if !module_decl_tail_is_clear(after_semi) {
+        panic!("unparsed module declaration: {line}");
     }
     Some(&name[..end])
 }

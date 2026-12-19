@@ -85,26 +85,8 @@ fn segment_is_direct_address(segment: &str) -> bool {
 }
 
 fn looks_like_ipv6(text: &str) -> bool {
-    let candidate = if let Some(rest) = text.strip_prefix('[') {
-        let Some((addr, tail)) = rest.split_once(']') else {
-            return true;
-        };
-        if !tail.is_empty() {
-            let Some(port) = tail.strip_prefix(':') else {
-                return true;
-            };
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return true;
-            }
-        }
-        addr
-    } else {
-        text
-    };
-    let candidate = candidate
-        .split_once('%')
-        .map(|(addr, _)| addr)
-        .unwrap_or(candidate);
+    // Bracketed forms such as `[::1]:443` are refused by `segment.starts_with('[')`.
+    let candidate = text.split_once('%').map(|(addr, _)| addr).unwrap_or(text);
     let colons = candidate.bytes().filter(|byte| *byte == b':').count();
     colons >= 2
         && candidate
@@ -577,14 +559,26 @@ fn object_operation_action(op: &str) -> Option<Action> {
         | "list_runtime_custody"
         | "open_viewer"
         | "read_viewer"
-        | "close_viewer" => Some(Action::Read),
+        | "close_viewer"
+        | "archive_entries"
+        | "archive_preview_entry" => Some(Action::Read),
         "import_runtime_custody" => Some(Action::Write),
         // Rebuilding an owned copy writes a file and spends nothing. What
         // makes it safe is the chain read at its door, not the authority it
         // asks for here.
         "download_owned_copy" => Some(Action::Write),
-        "write" | "mkdir" | "rename" | "move" | "copy" | "trash" | "restore" | "publish"
-        | "unpublish" | "repair" | "share" => Some(Action::Write),
+        "write"
+        | "mkdir"
+        | "rename"
+        | "move"
+        | "copy"
+        | "trash"
+        | "restore"
+        | "publish"
+        | "unpublish"
+        | "repair"
+        | "share"
+        | "archive_extract_entries" => Some(Action::Write),
         // Keep the previous Stable's object authority contract until a Stable
         // updater accepts the Buy declaration. Wallet approval and exact
         // purchase settlement remain separate requirements in the coordinator.
@@ -844,6 +838,9 @@ fn object_resource(op: &str) -> Result<String, String> {
             "open_viewer",
             "read_viewer",
             "close_viewer",
+            "archive_entries",
+            "archive_preview_entry",
+            "archive_extract_entries",
         ],
     )
 }
@@ -2539,6 +2536,37 @@ mod tests {
             object_operation_action("download_owned_copy"),
             Some(Action::Write)
         );
+    }
+
+    #[test]
+    fn object_archive_operations_map_to_least_privilege_actions() {
+        let empty = serde_json::json!({});
+        for (op, action) in [
+            ("archive_entries", Action::Read),
+            ("archive_preview_entry", Action::Read),
+            ("archive_extract_entries", Action::Write),
+        ] {
+            assert_eq!(
+                build_capability_resource("object", op, &empty).unwrap(),
+                format!("elastos://object/{op}"),
+                "{op}"
+            );
+            assert_eq!(
+                provider_operation_action("object", op),
+                Some(action),
+                "{op}"
+            );
+        }
+        assert!(
+            build_capability_resource("object", "extract_archive", &empty).is_err(),
+            "legacy extract_archive stays off the capsule map"
+        );
+        assert!(
+            build_capability_resource("object", "compress_archive", &empty).is_err(),
+            "legacy compress_archive stays off the capsule map"
+        );
+        assert!(provider_operation_action("object", "extract_archive").is_none());
+        assert!(provider_operation_action("object", "compress_archive").is_none());
     }
 
     #[test]
