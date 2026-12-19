@@ -12,6 +12,7 @@
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::capsule::CapsuleId;
 
@@ -20,6 +21,96 @@ use super::RequestHandler;
 
 /// Maximum line length from a capsule (1 MB). Prevents OOM from malicious guests.
 const MAX_LINE_BYTES: usize = 1_048_576;
+
+/// Per-frame deadline for an incomplete or stalled async request.
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+    Incomplete,
+    InvalidUtf8,
+    Io,
+}
+
+fn error_json(code: &str, message: impl Into<String>) -> String {
+    serde_json::to_string(&ResponseEnvelope {
+        id: 0,
+        response: RuntimeResponse::error(code, message),
+    })
+    .unwrap_or_default()
+}
+
+fn too_large_json() -> String {
+    error_json(
+        "request_too_large",
+        format!("Request exceeds maximum size of {MAX_LINE_BYTES} bytes"),
+    )
+}
+
+fn read_bounded_line(reader: &mut impl BufRead) -> BoundedLine {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(_) => return BoundedLine::Io,
+        };
+        if available.is_empty() {
+            return if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Incomplete
+            };
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |i| i);
+        if buf.len() + take > MAX_LINE_BYTES {
+            return BoundedLine::TooLarge;
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return match String::from_utf8(buf) {
+                Ok(line) => BoundedLine::Line(line),
+                Err(_) => BoundedLine::InvalidUtf8,
+            };
+        }
+    }
+}
+
+async fn read_bounded_line_async(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> BoundedLine {
+    use tokio::io::AsyncBufReadExt;
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(bytes) => bytes,
+            Err(_) => return BoundedLine::Io,
+        };
+        if available.is_empty() {
+            return if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Incomplete
+            };
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |i| i);
+        if buf.len() + take > MAX_LINE_BYTES {
+            return BoundedLine::TooLarge;
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return match String::from_utf8(buf) {
+                Ok(line) => BoundedLine::Line(line),
+                Err(_) => BoundedLine::InvalidUtf8,
+            };
+        }
+    }
+}
 
 /// I/O bridge for a single runtime-controlled process
 ///
@@ -64,26 +155,20 @@ impl CapsuleIoBridge {
     /// Returns the JSON response string, or None if the input is invalid.
     /// Rejects lines exceeding MAX_LINE_BYTES to prevent OOM from malicious capsules.
     pub async fn process_line(&self, line: &str) -> Option<String> {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
-
-        if line.len() > MAX_LINE_BYTES {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if raw.len() > MAX_LINE_BYTES {
             tracing::warn!(
                 "Capsule {} sent oversized request ({} bytes, max {})",
                 self.capsule_id,
-                line.len(),
+                raw.len(),
                 MAX_LINE_BYTES
             );
-            let error_response = ResponseEnvelope {
-                id: 0,
-                response: RuntimeResponse::error(
-                    "request_too_large",
-                    format!("Request exceeds maximum size of {} bytes", MAX_LINE_BYTES),
-                ),
-            };
-            return serde_json::to_string(&error_response).ok();
+            return Some(too_large_json());
+        }
+
+        let line = raw.trim();
+        if line.is_empty() {
+            return None;
         }
 
         // Parse request envelope
@@ -124,33 +209,122 @@ impl CapsuleIoBridge {
         }
     }
 
+    pub async fn process_lines_async(
+        &self,
+        mut reader: impl tokio::io::AsyncBufRead + Unpin,
+        mut writer: impl tokio::io::AsyncWrite + Unpin,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        loop {
+            // One FRAME_READ_TIMEOUT covers the whole frame, including later bytes.
+            let frame = match tokio::time::timeout(
+                FRAME_READ_TIMEOUT,
+                read_bounded_line_async(&mut reader),
+            )
+            .await
+            {
+                Ok(frame) => frame,
+                Err(_) => {
+                    let reply = error_json(
+                        "request_timeout",
+                        format!(
+                            "Request frame exceeded {} seconds",
+                            FRAME_READ_TIMEOUT.as_secs()
+                        ),
+                    );
+                    let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = writer.flush().await;
+                    break;
+                }
+            };
+            if !self.write_frame_reply_async(frame, &mut writer).await {
+                break;
+            }
+        }
+    }
+
     /// Process multiple lines and return responses
     ///
     /// This is useful for testing with in-memory buffers.
-    pub async fn process_lines<R, W>(&self, reader: R, mut writer: W)
+    pub async fn process_lines<R, W>(&self, mut reader: R, mut writer: W)
     where
         R: BufRead,
         W: Write,
     {
-        for line_result in reader.lines() {
-            match line_result {
-                Ok(line) => {
-                    if let Some(response_json) = self.process_line(&line).await {
-                        if writeln!(writer, "{}", response_json).is_err() {
-                            break;
-                        }
-                        if writer.flush().is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Error reading from capsule {}: {}", self.capsule_id, e);
-                    break;
-                }
+        loop {
+            if !self
+                .write_frame_reply(read_bounded_line(&mut reader), &mut writer)
+                .await
+            {
+                break;
             }
         }
     }
+
+    async fn write_frame_reply(&self, frame: BoundedLine, writer: &mut impl Write) -> bool {
+        let (reply, stop) = match self.frame_reply(frame).await {
+            FrameReply::Skip => return true,
+            FrameReply::Write { reply, stop } => (reply, stop),
+            FrameReply::Stop => return false,
+        };
+        if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
+            return false;
+        }
+        !stop
+    }
+
+    async fn write_frame_reply_async(
+        &self,
+        frame: BoundedLine,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> bool {
+        use tokio::io::AsyncWriteExt;
+        let (reply, stop) = match self.frame_reply(frame).await {
+            FrameReply::Skip => return true,
+            FrameReply::Write { reply, stop } => (reply, stop),
+            FrameReply::Stop => return false,
+        };
+        if writer
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .is_err()
+            || writer.flush().await.is_err()
+        {
+            return false;
+        }
+        !stop
+    }
+
+    async fn frame_reply(&self, frame: BoundedLine) -> FrameReply {
+        match frame {
+            BoundedLine::Eof | BoundedLine::Io => FrameReply::Stop,
+            BoundedLine::Line(line) => match self.process_line(&line).await {
+                Some(reply) => FrameReply::Write { reply, stop: false },
+                None => FrameReply::Skip,
+            },
+            BoundedLine::TooLarge => FrameReply::Write {
+                reply: too_large_json(),
+                stop: true,
+            },
+            BoundedLine::Incomplete => FrameReply::Write {
+                reply: error_json("incomplete_request", "Request ended before a newline"),
+                stop: true,
+            },
+            BoundedLine::InvalidUtf8 => FrameReply::Write {
+                reply: error_json(
+                    "parse_error",
+                    "Failed to parse request: request is not valid UTF-8",
+                ),
+                stop: true,
+            },
+        }
+    }
+}
+
+enum FrameReply {
+    Skip,
+    Stop,
+    Write { reply: String, stop: bool },
 }
 
 #[cfg(test)]
@@ -328,6 +502,78 @@ mod tests {
         let reply = String::from_utf8(output).unwrap();
         assert!(reply.contains("request_too_large"), "{reply}");
         assert_eq!(reply.lines().count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_limit_times_out_mid_request() {
+        use tokio::io::AsyncWriteExt;
+        let (bridge, _) = create_test_bridge().await;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        let mut output = Vec::new();
+        tx.write_all(b"{").await.unwrap();
+        let start = tokio::time::Instant::now();
+        let slow = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            tx.write_all(b" ").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        bridge
+            .process_lines_async(tokio::io::BufReader::new(rx), &mut output)
+            .await;
+        slow.abort();
+        assert_eq!(start.elapsed().as_secs(), 15);
+        let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+        assert!(
+            matches!(reply.response, RuntimeResponse::Error { code, .. } if code == "request_timeout")
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_preserves_exact_ping_and_stops_on_overflow() {
+        let (bridge, _) = create_test_bridge().await;
+        let ping = r#"{"id":7,"request":{"type":"ping"}}"#;
+        let mut frame = ping.to_string();
+        frame.push_str(&" ".repeat(MAX_LINE_BYTES - ping.len()));
+        let input = format!("{frame}\n{frame} \n{ping}\n");
+        let mut sync = Vec::new();
+        let mut output = Vec::new();
+        bridge.process_lines(input.as_bytes(), &mut sync).await;
+        bridge
+            .process_lines_async(input.as_bytes(), &mut output)
+            .await;
+        assert_eq!(sync, output);
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.lines();
+        let ok: ResponseEnvelope = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert!(matches!(ok.response, RuntimeResponse::Pong));
+        let err: ResponseEnvelope = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert!(
+            matches!(err.response, RuntimeResponse::Error { code, .. } if code == "request_too_large")
+        );
+        assert!(lines.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_limit_rejects_padding_and_incomplete_input() {
+        let (bridge, _) = create_test_bridge().await;
+        let ping = br#"{"id":7,"request":{"type":"ping"}}"#;
+        let padded = " ".repeat(MAX_LINE_BYTES + 1);
+        let reply = bridge.process_line(&padded).await.unwrap();
+        assert!(reply.contains("request_too_large"));
+        for (input, expected) in [
+            (ping.as_slice(), "incomplete_request"),
+            (b"\xff\n", "parse_error"),
+        ] {
+            let mut sync = Vec::new();
+            let mut output = Vec::new();
+            bridge.process_lines(input, &mut sync).await;
+            bridge.process_lines_async(input, &mut output).await;
+            assert_eq!(sync, output);
+            let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+            assert!(
+                matches!(reply.response, RuntimeResponse::Error { code, .. } if code == expected)
+            );
+        }
     }
 
     #[tokio::test]
