@@ -71,6 +71,45 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
+export function checkMessagingWit(messagingWit, proofMessagingWit) {
+  assert.equal(
+    messagingWit,
+    proofMessagingWit,
+    "messaging WIT copies must match",
+  );
+  // Compare all declarations in order. A comment cannot supply a missing case
+  // and a reserved name in a comment cannot authorize a new interface.
+  const declarations = (wit) => wit.replace(/\/\/[^\n]*/g, "").trim().replace(/\s+/g, " ");
+  assert.equal(declarations(messagingWit), declarations(`
+    package elastos:messaging@0.1.0;
+    interface types {
+      type person = string;
+      type message-id = string;
+      type webspace-ref = string;
+      variant messaging-error {
+        unreachable(string), busy(string), rejected(string), no-capability(string),
+        offline(string), timeout(string), payload-too-large(string),
+      }
+      variant inbox-event {
+        received(tuple<message-id, person, string>), delivered(message-id), read(message-id),
+      }
+    }
+    interface inbox {
+      use types.{person, message-id, webspace-ref, messaging-error, inbox-event};
+      send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
+      next-event: async func() -> result<inbox-event, messaging-error>;
+    }
+  `), "messaging declarations changed from the elastos:messaging@0.1.0 contract");
+  for (const reserved of ["voicecall", "videocall", "email", "streaming"]) {
+    includes(messagingWit, reserved, `messaging WIT must reserve ${reserved}`);
+  }
+  assert.ok(
+    !messagingWit.includes("elastos:carrier"),
+    "messaging WIT must not name a low-level call package",
+  );
+  assert.ok(!/\btarget-did\b/.test(messagingWit), "messaging WIT must address a person");
+}
+
 export function checkBusWit() {
   // The isolated proof host supplies test credentials. Product launch admission
   // supplies actor identity and authority bounds, so its WIT omits that extension.
@@ -220,29 +259,7 @@ export function checkBusWit() {
     "examples/bus2-proof/wit/deps/elastos-messaging-0.1.0/package.wit",
   );
   const messagingWit = readFileSync(messagingWitPath, "utf8");
-  assert.equal(
-    messagingWit,
-    readFileSync(proofMessagingWitPath, "utf8"),
-    "messaging WIT copies must match",
-  );
-  includes(messagingWit, "package elastos:messaging@0.1.0;");
-  includes(
-    messagingWit,
-    "send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;",
-  );
-  includes(
-    messagingWit,
-    "next-event: async func() -> result<inbox-event, messaging-error>;",
-  );
-  includes(messagingWit, "type person = string;");
-  for (const reserved of ["voicecall", "videocall", "email", "streaming"]) {
-    includes(messagingWit, reserved, `messaging WIT must reserve ${reserved}`);
-  }
-  assert.ok(
-    !messagingWit.includes("elastos:carrier"),
-    "messaging WIT must not name a low-level call package",
-  );
-  assert.ok(!/\btarget-did\b/.test(messagingWit), "messaging WIT must address a person");
+  checkMessagingWit(messagingWit, readFileSync(proofMessagingWitPath, "utf8"));
 
   // Guests import the seven world interfaces plus the types interface for the
   // shared record and variant definitions, and the messaging service package.

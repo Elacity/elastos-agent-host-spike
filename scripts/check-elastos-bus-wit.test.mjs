@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { checkBusWit, extractTable } from "./check-elastos-bus-wit.mjs";
+import { checkBusWit, checkMessagingWit, extractTable } from "./check-elastos-bus-wit.mjs";
 
-// The eight-interface authority table the v2 WIT world and both Rust
+// The ten interfaces from the Bus v2 world and messaging package that both Rust
 // allowlists (componentize tool and runtime admission) must carry.
 const v2AuthorityTable = [
   "elastos:bus/types@2.0.0",
@@ -100,3 +101,59 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
     assert.deepEqual(extractTable(source, tableName), v2AuthorityTable);
   });
 }
+
+const messaging = readFileSync(new URL(
+  "../elastos/wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit", import.meta.url,
+), "utf8");
+
+test("messaging accepts the contract and rejects mismatched copies", () => {
+  const annotated = messaging.replace("interface types {", "interface types { // Person: Ada Li 👋");
+  checkMessagingWit(annotated, annotated);
+  assert.throws(() => checkMessagingWit(messaging, annotated), /messaging WIT copies must match/);
+});
+
+test("messaging rejects matching copies with changed declarations", () => {
+  for (const item of [
+    "no-capability(string),", "delivered(message-id),", "package elastos:messaging@0.1.0;",
+    "type person = string;", "type message-id = string;", "type webspace-ref = string;",
+    "unreachable(string),", "busy(string),", "rejected(string),",
+    "offline(string),", "timeout(string),", "payload-too-large(string),",
+    "received(tuple<message-id, person, string>),", "read(message-id),",
+    "send: async", "next-event: async", "attachments: list<webspace-ref>",
+    "result<message-id, messaging-error>", "result<inbox-event, messaging-error>",
+  ]) {
+    assert.ok(messaging.includes(item), item);
+    // Retain the deleted text in a comment to catch substring-only checks.
+    const changed = messaging.replace(item, "") + `\n// ${item}\n`;
+    assert.throws(() => checkMessagingWit(changed, changed), /messaging declarations changed/, item);
+  }
+});
+
+test("messaging rejects extra authorities in both copies", () => {
+  for (const name of ["voicecall", "videocall", "email", "streaming"]) {
+    const missing = messaging.replaceAll(name, "");
+    assert.throws(() => checkMessagingWit(missing, missing), { message: `messaging WIT must reserve ${name}` });
+    const changed = messaging + `\ninterface ${name} {}\n`;
+    assert.throws(() => checkMessagingWit(changed, changed), /messaging declarations changed/, name);
+  }
+  for (const item of ["extra: func();", "resource handle;", "record route { ip: string }"]) {
+    const changed = messaging.replace("interface inbox {", `interface inbox { ${item}`);
+    assert.throws(() => checkMessagingWit(changed, changed), /messaging declarations changed/, item);
+  }
+});
+
+test("messaging rejects replacement fields and payloads in both copies", () => {
+  for (const field of ["IP", "Ip", "hosts", "peerIp", "ports", "ticket", "address", "?", "#", "", ".", "..", "::1"]) {
+    const changed = messaging.replace("to: person", `${field}: person`);
+    assert.throws(() => checkMessagingWit(changed, changed), /messaging declarations changed/, field);
+  }
+  for (const [from, to] of [
+    ["delivered(message-id)", "delivered(person)"],
+    ["busy(string)", "busy(u32)"],
+    ["send: async func", "send: func"],
+    ["next-event: async func", "next-event: func"],
+  ]) {
+    const changed = messaging.replace(from, to);
+    assert.throws(() => checkMessagingWit(changed, changed), /messaging declarations changed/, from);
+  }
+});

@@ -127,29 +127,42 @@ mod tests {
         validate_bus_v2(&bus_v2_fixture()).expect("the committed v2 fixture must validate");
     }
 
-    fn messaging_inbox_component() -> Vec<u8> {
-        wat::parse_str(
-            r#"(component
-              (import "elastos:messaging/inbox@0.1.0" (instance))
-              (core module $m
-                (func (export "run") (result i32)
-                  i32.const 0))
-              (core instance $i (instantiate $m))
-              (type $reply (result))
-              (type $run (func (result $reply)))
-              (func $run (type $run) (canon lift (core func $i "run")))
-              (instance $lifecycle (export "run" (func $run)))
-              (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle))
-            )"#,
-        )
-        .expect("messaging inbox WAT must parse")
+    // This test runs in both the server and the standalone componentizer.
+    // Admission checks instance names. The committed fixture exercises run.
+    fn component_importing(name: &str) -> Vec<u8> {
+        use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType};
+
+        let mut component = ComponentBuilder::default();
+        let ty = component.type_instance(None, &InstanceType::new());
+        let instance = component.import(name, ComponentTypeRef::Instance(ty));
+        component.export(
+            REQUIRED_V2_EXPORT,
+            ComponentExportKind::Instance,
+            instance,
+            None,
+        );
+        component.finish()
     }
 
     #[test]
     fn validate_bus_v2_accepts_messaging_inbox_import() {
-        validate_bus_v2(&messaging_inbox_component()).unwrap_or_else(|err| {
-            panic!("encoder must admit the messaging inbox import, got: {err}");
-        });
+        for name in [
+            "elastos:messaging/types@0.1.0",
+            "elastos:messaging/inbox@0.1.0",
+        ] {
+            validate_bus_v2(&component_importing(name))
+                .unwrap_or_else(|err| panic!("encoder must admit {name}, got: {err}"));
+        }
+    }
+
+    #[test]
+    fn validate_bus_v2_refuses_internal_call_import() {
+        let name = "elastos:carrier/call@0.1.0";
+        let err = validate_bus_v2(&component_importing(name)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
+        );
     }
 
     #[test]

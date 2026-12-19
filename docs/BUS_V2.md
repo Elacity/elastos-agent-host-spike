@@ -55,6 +55,12 @@ scheme and required capability action; they include operations that are mapped
 but not dispatchable, which the resource builder currently refuses. `wit` rows
 name each imported interface and function; `types` supplies data types only,
 and lifecycle is a guest export.
+
+The table uses the full interface ID for the separate `elastos:messaging@0.1.0`
+package. Its `types` interface supplies data only. The contract lets apps send
+WebSpace references to a person and await inbox events. Runtime owns device
+selection. Host dispatch is pending.
+
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
 or installed behavior. Existing count and dispatch-gap checks remain useful limits.
@@ -87,6 +93,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| wit | carrier | Messaging service for a person | elastos:messaging/inbox@0.1.0 | - | send next-event |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
 | mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
