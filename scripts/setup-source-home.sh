@@ -1710,7 +1710,7 @@ if [[ -n "${ELASTOS_BROWSER_VM_CONTROL_SOCKET:-}" || -n "${ELASTOS_BROWSER_VM_CO
     install_browser_source_home_config
 fi
 stamp_source_home_build_provenance() {
-    python3 - "${DATA_DIR}" "$(source_home_runtime_bin)" "${SOURCE_HOME_BINARY_NAMES_JSON}" <<'PY'
+    python3 - "${DATA_DIR}" "$(source_home_runtime_bin)" "${SOURCE_HOME_BINARY_NAMES_JSON}" "${ROOT:-}" <<'PY'
 import hashlib
 import json
 import os
@@ -1719,34 +1719,190 @@ import stat
 import sys
 import tempfile
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 data_dir = pathlib.Path(sys.argv[1])
 runtime_bin = pathlib.Path(sys.argv[2])
 binary_names = json.loads(sys.argv[3])
+source_root = pathlib.Path(sys.argv[4]).resolve() if len(sys.argv) > 4 and sys.argv[4] else None
+MAX_CARGO_CONFIG_BYTES = 1024 * 1024
 
-override_keys = [
-    key for key, value in os.environ.items()
-    if value != "" and (
-        key.startswith("CARGO_PROFILE_RELEASE_")
-        or (key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))
-    )
-]
-if os.environ.get("CARGO_ENCODED_RUSTFLAGS"):
-    override_keys.append("CARGO_ENCODED_RUSTFLAGS")
-rustflags = os.environ.get("RUSTFLAGS", "").strip().split()
-index = 0
-benign = True
-while index < len(rustflags):
-    token = rustflags[index]
-    if token in ("-Dwarnings", "--deny=warnings"):
-        index += 1
-    elif token in ("-D", "--deny") and index + 1 < len(rustflags) and rustflags[index + 1] == "warnings":
-        index += 2
-    else:
-        benign = False
-        break
-if not benign:
-    override_keys.append("RUSTFLAGS")
-override_keys = sorted(set(override_keys))
+
+def benign_rustflags(text):
+    tokens = text.strip().split()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-Dwarnings", "--deny=warnings"):
+            index += 1
+        elif token in ("-D", "--deny") and index + 1 < len(tokens) and tokens[index + 1] == "warnings":
+            index += 2
+        else:
+            return False
+    return True
+
+
+def env_build_overrides():
+    overrides = []
+    for key, value in os.environ.items():
+        if value == "":
+            continue
+        upper = key.upper()
+        if (
+            upper.startswith("CARGO_PROFILE_RELEASE_")
+            or upper == "CARGO_BUILD_RUSTFLAGS"
+            or (upper.startswith("CARGO_TARGET_") and upper.endswith("_RUSTFLAGS"))
+            or upper == "CARGO_ENCODED_RUSTFLAGS"
+            or upper == "CARGO_BUILD_TARGET"
+            or upper.startswith("CARGO_UNSTABLE_")
+        ):
+            overrides.append(key)
+        elif upper in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"):
+            if value.strip().lower() not in ("0", "false"):
+                overrides.append(key)
+        elif upper == "RUSTC_BOOTSTRAP":
+            if value.strip() != "0":
+                overrides.append(key)
+        elif upper == "RUSTFLAGS" and not benign_rustflags(value):
+            overrides.append(key)
+    return overrides
+
+
+def scan_toml_overrides(text):
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+        except ValueError:
+            return ["cargo-config:unreadable"]
+        found = []
+        profile = parsed.get("profile")
+        if isinstance(profile, dict) and "release" in profile:
+            found.append("cargo-config:profile.release")
+        build = parsed.get("build")
+        if isinstance(build, dict):
+            if "rustflags" in build:
+                found.append("cargo-config:build.rustflags")
+            if "incremental" in build and build["incremental"] is not False:
+                found.append("cargo-config:build.incremental")
+            if "target" in build:
+                found.append("cargo-config:build.target")
+        targets = parsed.get("target")
+        if isinstance(targets, dict):
+            for table in targets.values():
+                if isinstance(table, dict) and "rustflags" in table:
+                    found.append("cargo-config:target.rustflags")
+                    break
+        if "unstable" in parsed:
+            found.append("cargo-config:unstable")
+        return found
+
+    found = []
+    section = ""
+    for raw_line in text.splitlines():
+        chars = []
+        quote = None
+        escaped = False
+        for ch in raw_line:
+            if quote:
+                chars.append(ch)
+                if quote == '"' and escaped:
+                    escaped = False
+                elif quote == '"' and ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+                chars.append(ch)
+            elif ch == "#":
+                break
+            else:
+                chars.append(ch)
+        stripped = "".join(chars).strip()
+        if not stripped:
+            continue
+        if stripped.startswith("["):
+            header = stripped.strip("[]").strip()
+            section = header
+            if header == "profile.release" or header.startswith("profile.release."):
+                found.append("cargo-config:profile.release")
+            elif header == "unstable" or header.startswith("unstable."):
+                found.append("cargo-config:unstable")
+            continue
+        if "=" not in stripped:
+            continue
+        key_part, val_part = stripped.split("=", 1)
+        key_norm = key_part.strip().strip('"').strip("'")
+        val_norm = val_part.strip()
+        full = f"{section}.{key_norm}" if section else key_norm
+        if full == "profile.release" or full.startswith("profile.release.") or (full == "profile" and "release" in val_norm):
+            found.append("cargo-config:profile.release")
+        elif full == "build.rustflags" or (full == "build" and "rustflags" in val_norm):
+            found.append("cargo-config:build.rustflags")
+        elif (full == "build.incremental" and val_norm.lower() != "false") or (full == "build" and "incremental" in val_norm):
+            found.append("cargo-config:build.incremental")
+        elif full == "build.target" or (full == "build" and "target" in val_norm):
+            found.append("cargo-config:build.target")
+        elif (section.startswith("target.") and key_norm == "rustflags") or (key_norm.startswith("target.") and key_norm.endswith(".rustflags")) or (full == "target" and "rustflags" in val_norm):
+            found.append("cargo-config:target.rustflags")
+        elif full == "unstable" or full.startswith("unstable."):
+            found.append("cargo-config:unstable")
+    return found
+
+
+def cargo_config_overrides():
+    candidates = []
+    cargo_home = os.environ.get("CARGO_HOME", "").strip()
+    if cargo_home:
+        base = pathlib.Path(cargo_home)
+        candidates.extend((base / "config.toml", base / "config"))
+    elif os.environ.get("HOME", "").strip():
+        base = pathlib.Path(os.environ["HOME"]) / ".cargo"
+        candidates.extend((base / "config.toml", base / "config"))
+    if source_root is not None:
+        walk_dirs = [source_root / "elastos", source_root, *source_root.parents]
+        for directory in walk_dirs:
+            candidates.extend((directory / ".cargo" / "config.toml", directory / ".cargo" / "config"))
+    overrides = []
+    seen = set()
+    for path in candidates:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            overrides.append("cargo-config:unreadable")
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            overrides.append("cargo-config:unreadable")
+            continue
+        key = (info.st_dev, info.st_ino)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CARGO_CONFIG_BYTES:
+            overrides.append("cargo-config:unreadable")
+            continue
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_CARGO_CONFIG_BYTES + 1)
+            if len(raw) > MAX_CARGO_CONFIG_BYTES:
+                overrides.append("cargo-config:unreadable")
+                continue
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError):
+            overrides.append("cargo-config:unreadable")
+            continue
+        overrides.extend(scan_toml_overrides(text))
+    return overrides
+
+
+override_keys = sorted(set(env_build_overrides() + cargo_config_overrides()))
 release_settings = "shipped" if not override_keys else "overridden"
 
 

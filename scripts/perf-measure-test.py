@@ -99,21 +99,26 @@ class MeasureTest(unittest.TestCase):
             measure.sum_owned_memory(owned, {10: 10})
 
     def _sample(self, checked, cgroup=None, rss=None):
+        rss_value = checked if rss is None else rss
         return {
             "checked_bytes": checked,
             "cgroup_bytes": cgroup,
-            "processes": [{"role": "runtime", "bytes": checked}],
-            "rss_bytes": checked if rss is None else rss,
+            "processes": [{"role": "runtime", "bytes": checked, "rss_bytes": rss_value}],
+            "rss_bytes": rss_value,
         }
 
     def test_collect_sample_cgroup_and_judge_samples(self):
         owned = {1: {"role": "runtime"}, 2: {"role": "did_provider"}}
 
         def read_pid(pid):
-            return {"checked_bytes": 10 if pid == 1 else 15, "rss_bytes": 20}
+            return {"checked_bytes": 10 if pid == 1 else 15, "rss_bytes": 20 if pid == 1 else 30}
 
         counted = measure.collect_sample(owned, read_pid, None)
-        self.assertEqual((counted["checked_bytes"], counted["process_bytes"], counted["rss_bytes"]), (40, 25, 40))
+        self.assertEqual((counted["checked_bytes"], counted["process_bytes"], counted["rss_bytes"]), (50, 25, 50))
+        self.assertEqual(counted["processes"], [
+            {"role": "runtime", "bytes": 10, "rss_bytes": 20},
+            {"role": "did_provider", "bytes": 15, "rss_bytes": 30},
+        ])
         capped = measure.collect_sample(owned, read_pid, 100)
         self.assertEqual(capped["checked_bytes"], 100)
         self.assertEqual(capped["cgroup_bytes"], 100)
@@ -185,7 +190,51 @@ class MeasureTest(unittest.TestCase):
         self.assertFalse(measure.judge_samples(
             cgroup_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
         for bad_rss in (None, -1, True, "10"):
-            bad = [{"checked_bytes": 10, "cgroup_bytes": None, "processes": [], "rss_bytes": bad_rss}] * 3
+            bad = [{"checked_bytes": 10, "cgroup_bytes": None, "processes": [{"role": "runtime", "bytes": 10, "rss_bytes": 10}], "rss_bytes": bad_rss}] * 3
+            with self.assertRaises(measure.MeasurementError):
+                measure.judge_samples(
+                    bad, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
+        # Swapping the largest RSS consumer between Runtime and a provider must produce distinct receipts.
+        runtime_heavy = [
+            measure.collect_sample(
+                owned,
+                lambda pid: {"checked_bytes": 10 * MIB, "rss_bytes": 200 * MIB if pid == 1 else 60 * MIB},
+                cgroup_bytes=20 * MIB,
+            )
+            for _ in range(3)
+        ]
+        provider_heavy = [
+            measure.collect_sample(
+                owned,
+                lambda pid: {"checked_bytes": 10 * MIB, "rss_bytes": 60 * MIB if pid == 1 else 200 * MIB},
+                cgroup_bytes=20 * MIB,
+            )
+            for _ in range(3)
+        ]
+        runtime_receipt = measure.judge_samples(
+            runtime_heavy, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)
+        provider_receipt = measure.judge_samples(
+            provider_heavy, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)
+        self.assertFalse(runtime_receipt["pass"])
+        self.assertFalse(provider_receipt["pass"])
+        self.assertNotEqual(runtime_receipt, provider_receipt)
+        self.assertEqual(runtime_receipt["processes"], [
+            {"role": "runtime", "bytes": 10 * MIB, "rss_bytes": 200 * MIB},
+            {"role": "did_provider", "bytes": 10 * MIB, "rss_bytes": 60 * MIB},
+        ])
+        self.assertEqual(provider_receipt["processes"], [
+            {"role": "runtime", "bytes": 10 * MIB, "rss_bytes": 60 * MIB},
+            {"role": "did_provider", "bytes": 10 * MIB, "rss_bytes": 200 * MIB},
+        ])
+        # Missing, invalid, or mismatched per-process RSS entries must be refused.
+        for bad_procs in (
+            [],
+            [{"role": "runtime", "bytes": 10}],
+            [{"role": "runtime", "bytes": 10, "rss_bytes": -1}],
+            [{"role": "runtime", "bytes": 10, "rss_bytes": True}],
+            [{"role": "runtime", "bytes": 10, "rss_bytes": 5}],
+        ):
+            bad = [{"checked_bytes": 10, "cgroup_bytes": None, "processes": bad_procs, "rss_bytes": 10}] * 3
             with self.assertRaises(measure.MeasurementError):
                 measure.judge_samples(
                     bad, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
@@ -355,6 +404,35 @@ class MeasureTest(unittest.TestCase):
             measure.assert_release_binaries(self.root)
         self.assertIn("unreadable", str(caught.exception))
         self._provenance_receipt()
+        # A matching installation receipt passes, while one declaring cargo_profile or wrong hash fails.
+        inst_path = self.root / "receipts" / "source-home-installation.json"
+        runtime_sha = "sha256:" + hashlib.sha256(runtime.read_bytes()).hexdigest()
+        valid_inst = {
+            "schema": measure.INSTALL_SCHEMA,
+            "source": {"commit": "a" * 40, "tree": "b" * 40, "clean": True},
+            "runtime": {"built_sha256": runtime_sha, "installed_sha256": runtime_sha, "parity": True},
+            "components_sha256": "sha256:" + "c" * 64,
+            "platform": "linux-amd64",
+        }
+        inst_path.write_text(json.dumps(valid_inst, indent=2) + "\n", encoding="utf-8")
+        measure.assert_release_binaries(self.root)
+        for bad_inst in (
+            {**valid_inst, "runtime": {**valid_inst["runtime"], "cargo_profile": "dev"}},
+            {**valid_inst, "runtime": {**valid_inst["runtime"], "cargo_profile": "release"}},
+            {**valid_inst, "cargo_profile": "dev"},
+            {**valid_inst, "runtime": {**valid_inst["runtime"], "installed_sha256": "sha256:" + "0" * 64}},
+            {**valid_inst, "schema": "wrong/v0"},
+        ):
+            inst_path.write_text(json.dumps(bad_inst, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(measure.MeasurementError) as caught:
+                measure.assert_release_binaries(self.root)
+            self.assertIn("conflicts with release build provenance", str(caught.exception))
+        inst_path.unlink()
+        inst_path.symlink_to(outside)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
+        inst_path.unlink()
         chain.unlink()
         chain.symlink_to(runtime)
         with self.assertRaises(measure.MeasurementError) as caught:
@@ -416,15 +494,34 @@ class MeasureTest(unittest.TestCase):
         self._release_file("did-provider", b"did-bytes")
         self._release_file("ipfs-provider", b"ipfs-bytes")
 
+        cargo_home = self.root / "cargo-home"
+        cargo_home.mkdir()
+        stamp_home = self.root / "stamp-home"
+        stamp_home.mkdir()
+        fake_repo = self.root / "repo"
+        (fake_repo / ".cargo").mkdir(parents=True)
+        (fake_repo / ".cargo" / "config.toml").write_text('[build]\nbuild-dir = "target-build"\n', encoding="utf-8")
+        (fake_repo / "elastos" / ".cargo").mkdir(parents=True)
+        (fake_repo / "elastos" / ".cargo" / "config.toml").write_text("[build]\n# default\n", encoding="utf-8")
+
         def run_stamp(extra_env):
             env = {
                 key: value for key, value in os.environ.items()
-                if not key.startswith(("CARGO_PROFILE_RELEASE_", "CARGO_TARGET_", "SETUP_SOURCE_HOME_"))
-                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+                if not key.startswith((
+                    "CARGO_PROFILE_RELEASE_",
+                    "CARGO_TARGET_",
+                    "CARGO_BUILD_",
+                    "CARGO_UNSTABLE_",
+                    "SETUP_SOURCE_HOME_",
+                ))
+                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_INCREMENTAL", "RUSTC_BOOTSTRAP")
             }
+            env["CARGO_HOME"] = str(cargo_home)
+            env["HOME"] = str(stamp_home)
             env.update(extra_env)
             body = "\n".join((
                 "set -euo pipefail",
+                f'ROOT="{fake_repo}"',
                 f'DATA_DIR="{self.root}"',
                 'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider","ipfs-provider"]\'',
                 f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
@@ -438,8 +535,13 @@ class MeasureTest(unittest.TestCase):
         # Clean shipped environment passes the release gate.
         self.assertEqual(run_stamp({}).returncode, 0)
         measure.assert_release_binaries(self.root)
-        # Global CI warning flag (-D warnings) keeps shipped release settings.
-        self.assertEqual(run_stamp({"RUSTFLAGS": "-D warnings"}).returncode, 0)
+        # Global CI warning flag (-D warnings) and explicit non-incremental flags keep shipped settings.
+        self.assertEqual(run_stamp({
+            "RUSTFLAGS": "-D warnings",
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_BUILD_INCREMENTAL": "false",
+            "RUSTC_BOOTSTRAP": "0",
+        }).returncode, 0)
         measure.assert_release_binaries(self.root)
         # CI journey release profile overrides are recorded and rejected by the release gate.
         self.assertEqual(run_stamp({
@@ -449,11 +551,48 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("shipped release settings", str(caught.exception))
-        # Custom codegen RUSTFLAGS are rejected.
-        self.assertEqual(run_stamp({"RUSTFLAGS": "-D warnings -C opt-level=0"}).returncode, 0)
+        # CARGO_BUILD_RUSTFLAGS and other effective build-setting env overrides are rejected.
+        for override_env in (
+            {"CARGO_BUILD_RUSTFLAGS": "-C opt-level=0 -C debug-assertions=yes"},
+            {"CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=0"},
+            {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C opt-level=0"},
+            {"CARGO_INCREMENTAL": "1"},
+            {"CARGO_BUILD_INCREMENTAL": "true"},
+            {"CARGO_UNSTABLE_BUILD_STD": "core"},
+            {"RUSTC_BOOTSTRAP": "1"},
+            {"CARGO_BUILD_TARGET": "x86_64-unknown-linux-musl"},
+            {"RUSTFLAGS": "-D warnings -C opt-level=0"},
+        ):
+            with self.subTest(override_env=override_env):
+                self.assertEqual(run_stamp(override_env).returncode, 0)
+                with self.assertRaises(measure.MeasurementError) as caught:
+                    measure.assert_release_binaries(self.root)
+                self.assertIn("shipped release settings", str(caught.exception))
+        # Cargo config.toml build overrides in CARGO_HOME are rejected; benign config passes.
+        cargo_cfg = cargo_home / "config.toml"
+        for bad_toml in (
+            "[profile.release]\nopt-level = 0\n",
+            '[build]\nrustflags = ["-C", "opt-level=0"]\n',
+            "[build]\nincremental = true\n",
+            '[target.x86_64-unknown-linux-gnu]\nrustflags = ["-C", "debug-assertions=yes"]\n',
+            "[unstable]\nbuild-std = ['core']\n",
+        ):
+            with self.subTest(bad_toml=bad_toml):
+                cargo_cfg.write_text(bad_toml, encoding="utf-8")
+                self.assertEqual(run_stamp({}).returncode, 0)
+                with self.assertRaises(measure.MeasurementError) as caught:
+                    measure.assert_release_binaries(self.root)
+                self.assertIn("shipped release settings", str(caught.exception))
+        cargo_cfg.write_text('[target.x86_64-unknown-linux-musl]\nlinker = "musl-gcc"\n', encoding="utf-8")
+        self.assertEqual(run_stamp({}).returncode, 0)
+        measure.assert_release_binaries(self.root)
+        cargo_cfg.unlink()
+        cargo_cfg.symlink_to(cargo_home / "missing-config.toml")
+        self.assertEqual(run_stamp({}).returncode, 0)
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("shipped release settings", str(caught.exception))
+        cargo_cfg.unlink()
         # Provider override marks only that provider as override and fails the release gate.
         self.assertEqual(run_stamp({"SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN": str(bindir / "ipfs-provider")}).returncode, 0)
         provenance = json.loads((self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))

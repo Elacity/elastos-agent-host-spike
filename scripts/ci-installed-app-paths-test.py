@@ -442,6 +442,42 @@ class IdleRamJourneyTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as caught:
                 self.journey.require_idle_installation(blank, commit, tree, components)
             self.assertIn("platform", str(caught.exception))
+        for conflicting in (
+            {**receipt, "runtime": {**receipt["runtime"], "cargo_profile": "dev"}},
+            {**receipt, "runtime": {**receipt["runtime"], "cargo_profile": "release"}},
+            {**receipt, "cargo_profile": "dev"},
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_installation(conflicting, commit, tree, components)
+            self.assertIn("conflicts with build provenance", str(caught.exception))
+        for extra_shape in (
+            {**receipt, "runtime": {**receipt["runtime"], "extra": True}},
+            {**receipt, "source": {**receipt["source"], "extra": True}},
+            {**receipt, "extra": True},
+            {**receipt, "schema": "wrong/v0"},
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_installation(extra_shape, commit, tree, components)
+            self.assertIn("candidate", str(caught.exception))
+
+    def _mock_proc_exe(self, mapping=None):
+        """Isolate synthetic PIDs from the host's /proc/<pid>/exe links."""
+        targets = {} if mapping is None else dict(mapping)
+        real_readlink = os.readlink
+
+        def readlink(path, *args, **kwargs):
+            text = os.fspath(path)
+            if text.startswith("/proc/") and text.endswith("/exe"):
+                pid_text = text[len("/proc/"):-len("/exe")]
+                if pid_text.isdigit() and int(pid_text) in targets:
+                    value = targets[int(pid_text)]
+                    if isinstance(value, BaseException):
+                        raise value
+                    return value
+                raise OSError(errno.ENOENT, "no synthetic proc entry", text)
+            return real_readlink(path, *args, **kwargs)
+
+        return mock.patch.object(os, "readlink", side_effect=readlink)
 
     def _install_idle_providers(self, platform):
         bindir = self.root / "bin"
@@ -457,44 +493,45 @@ class IdleRamJourneyTest(unittest.TestCase):
         owned = {}
         for name in self.journey.idle_provider_names("linux-amd64"):
             owned[len(owned) + 1] = {"role": name.replace("-", "_"), "command": str(bindir / name)}
-        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        stopped = dict(owned)
-        stopped.pop(1)
-        with self.assertRaises(RuntimeError) as caught:
-            self.journey.require_idle_providers(stopped, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
-        extra = bindir / "did-provider-extra"
-        extra.write_bytes(b"not-did-provider")
-        decoy = {pid: dict(row) for pid, row in owned.items()}
-        decoy[1] = {"role": "did_provider", "command": str(extra)}
-        with self.assertRaises(RuntimeError) as caught:
-            self.journey.require_idle_providers(decoy, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
-        # An unrelated helper that merely names the provider binary in its arguments must fail.
-        helper_arg = {pid: dict(row) for pid, row in owned.items()}
-        helper_arg[1] = {"role": "other", "command": "/usr/bin/helper --input " + str(bindir / "did-provider")}
-        with self.assertRaises(RuntimeError) as caught:
-            self.journey.require_idle_providers(helper_arg, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
-        sandbox_arg = {pid: dict(row) for pid, row in owned.items()}
-        sandbox_arg[1] = {
-            "role": "other",
-            "command": "sandbox-exec -p (allow default) /usr/bin/helper --input " + str(bindir / "did-provider"),
-        }
-        with self.assertRaises(RuntimeError) as caught:
-            self.journey.require_idle_providers(sandbox_arg, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
-        (bindir / "did-provider").unlink()
-        with self.assertRaises(RuntimeError) as caught:
+        with self._mock_proc_exe():
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        self.assertIn("missing", str(caught.exception))
-        arm = self.root / "arm"
-        arm.mkdir()
-        self.root = arm
-        self._install_idle_providers("linux-amd64")
-        with self.assertRaises(RuntimeError) as caught:
-            self.journey.require_idle_providers(owned, arm, "darwin-arm64")
-        self.assertIn("browser-engine-adapter", str(caught.exception))
+            stopped = dict(owned)
+            stopped.pop(1)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(stopped, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            extra = bindir / "did-provider-extra"
+            extra.write_bytes(b"not-did-provider")
+            decoy = {pid: dict(row) for pid, row in owned.items()}
+            decoy[1] = {"role": "did_provider", "command": str(extra)}
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(decoy, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            # An unrelated helper that merely names the provider binary in its arguments must fail.
+            helper_arg = {pid: dict(row) for pid, row in owned.items()}
+            helper_arg[1] = {"role": "other", "command": "/usr/bin/helper --input " + str(bindir / "did-provider")}
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(helper_arg, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            sandbox_arg = {pid: dict(row) for pid, row in owned.items()}
+            sandbox_arg[1] = {
+                "role": "other",
+                "command": "sandbox-exec -p (allow default) /usr/bin/helper --input " + str(bindir / "did-provider"),
+            }
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(sandbox_arg, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            (bindir / "did-provider").unlink()
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertIn("missing", str(caught.exception))
+            arm = self.root / "arm"
+            arm.mkdir()
+            self.root = arm
+            self._install_idle_providers("linux-amd64")
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, arm, "darwin-arm64")
+            self.assertIn("browser-engine-adapter", str(caught.exception))
 
     def test_idle_provider_accepts_a_private_exec_copy(self):
         bindir = self._install_idle_providers("linux-amd64")
@@ -508,34 +545,58 @@ class IdleRamJourneyTest(unittest.TestCase):
             if name == "did-provider":
                 command = "sandbox-exec -p (allow default) " + str(copy)
             owned[len(owned) + 1] = {"role": "other", "command": command}
-        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        self.assertEqual(owned[1]["role"], "did_provider")
-        # Direct execution of the verified copy is accepted, but a helper naming the copy as an argument is refused.
-        owned[1] = {"role": "other", "command": str(copy) + " --stdio"}
-        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        self.assertEqual(owned[1]["role"], "did_provider")
-        owned[1] = {"role": "other", "command": "/usr/bin/helper --input " + str(copy)}
-        with self.assertRaises(RuntimeError) as caught:
+        with self._mock_proc_exe():
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
-        owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
-        copy.write_bytes(b"different-bytes")
-        with self.assertRaises(RuntimeError) as caught:
+            self.assertEqual(owned[1]["role"], "did_provider")
+            # Real Seatbelt flags (-p with multiple S-expressions and -D defines) and -- are accepted when the copy is the executable.
+            owned[1] = {
+                "role": "other",
+                "command": (
+                    '/usr/bin/sandbox-exec -p (version 1) (deny default) '
+                    '(allow process-exec (literal (param "PROVIDER_EXECUTABLE"))) '
+                    f'-D PROVIDER_EXECUTABLE={copy} {copy} --stdio'
+                ),
+            }
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
-        short = self.root / "provider-copies" / "elastos-provider-abcd" / "provider"
-        short.parent.mkdir(parents=True)
-        short.write_bytes((bindir / "did-provider").read_bytes())
-        owned[1] = {"role": "other", "command": "sandbox-exec " + str(short)}
-        with self.assertRaises(RuntimeError):
+            self.assertEqual(owned[1]["role"], "did_provider")
+            owned[1] = {"role": "other", "command": f"sandbox-exec -- {copy}"}
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        legacy = self.root / "elastos-exec-abc123" / "executable"
-        legacy.parent.mkdir()
-        legacy.write_bytes((bindir / "did-provider").read_bytes())
-        owned[1] = {"role": "other", "command": "sandbox-exec " + str(legacy)}
-        with self.assertRaises(RuntimeError) as caught:
+            self.assertEqual(owned[1]["role"], "did_provider")
+            # Direct execution of the verified copy is accepted, but a helper naming the copy as an argument is refused.
+            owned[1] = {"role": "other", "command": str(copy) + " --stdio"}
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
+            self.assertEqual(owned[1]["role"], "did_provider")
+            for decoy_command in (
+                "/usr/bin/helper --input " + str(copy),
+                "sandbox-exec -p (allow default) /usr/bin/helper --input " + str(copy),
+                "sandbox-exec -p (allow default) helper --input " + str(copy),
+                f"sandbox-exec -p (allow default) -D PROVIDER_EXECUTABLE={copy} /usr/bin/helper --input {copy}",
+                f"sandbox-exec -p (allow default) -D FOO=/tmp/x helper --input {copy}",
+                f"sandbox-exec -p (unclosed {copy}",
+            ):
+                with self.subTest(decoy_command=decoy_command):
+                    owned[1] = {"role": "other", "command": decoy_command}
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+                    self.assertIn("did not start", str(caught.exception))
+            owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
+            copy.write_bytes(b"different-bytes")
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            short = self.root / "provider-copies" / "elastos-provider-abcd" / "provider"
+            short.parent.mkdir(parents=True)
+            short.write_bytes((bindir / "did-provider").read_bytes())
+            owned[1] = {"role": "other", "command": "sandbox-exec " + str(short)}
+            with self.assertRaises(RuntimeError):
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            legacy = self.root / "elastos-exec-abc123" / "executable"
+            legacy.parent.mkdir()
+            legacy.write_bytes((bindir / "did-provider").read_bytes())
+            owned[1] = {"role": "other", "command": "sandbox-exec " + str(legacy)}
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
 
     def test_idle_provider_accepts_a_proc_executable(self):
         bindir = self._install_idle_providers("linux-amd64")
@@ -545,26 +606,13 @@ class IdleRamJourneyTest(unittest.TestCase):
             if name == "did-provider":
                 command = "/proc/self/fd/9"
             owned[len(owned) + 1] = {"role": "other", "command": command}
-        real_readlink = os.readlink
-
-        def readlink(path, *args, **kwargs):
-            if str(path).endswith("/1/exe"):
-                return str(bindir / "did-provider")
-            return real_readlink(path, *args, **kwargs)
-
-        with mock.patch.object(os, "readlink", side_effect=readlink):
+        with self._mock_proc_exe({1: str(bindir / "did-provider")}):
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
         self.assertEqual(owned[1]["role"], "did_provider")
         # When /proc/<pid>/exe resolves to another executable, command text must not override it.
         spoofed = {pid: dict(row) for pid, row in owned.items()}
         spoofed[1] = {"role": "other", "command": str(bindir / "did-provider")}
-
-        def helper_exe(path, *args, **kwargs):
-            if str(path).endswith("/1/exe"):
-                return "/usr/bin/helper"
-            return real_readlink(path, *args, **kwargs)
-
-        with mock.patch.object(os, "readlink", side_effect=helper_exe):
+        with self._mock_proc_exe({1: "/usr/bin/helper"}):
             with self.assertRaises(RuntimeError) as caught:
                 self.journey.require_idle_providers(spoofed, self.root, "linux-amd64")
         self.assertIn("did not start", str(caught.exception))
@@ -573,16 +621,10 @@ class IdleRamJourneyTest(unittest.TestCase):
         copy_dir.mkdir(parents=True)
         copy = copy_dir / "provider"
         copy.write_bytes((bindir / "did-provider").read_bytes())
-
-        def copy_exe(path, *args, **kwargs):
-            if str(path).endswith("/1/exe"):
-                return str(copy)
-            return real_readlink(path, *args, **kwargs)
-
-        with mock.patch.object(os, "readlink", side_effect=copy_exe):
+        with self._mock_proc_exe({1: str(copy)}):
             self.journey.require_idle_providers(owned, self.root, "linux-amd64")
         self.assertEqual(owned[1]["role"], "did_provider")
-        with mock.patch.object(os, "readlink", side_effect=OSError(errno.ENOENT, "gone")):
+        with self._mock_proc_exe():
             with self.assertRaises(RuntimeError) as caught:
                 self.journey.require_idle_providers(owned, self.root, "linux-amd64")
         self.assertIn("did not start", str(caught.exception))
@@ -593,7 +635,8 @@ class IdleRamJourneyTest(unittest.TestCase):
         owned = {}
         for name in names:
             owned[len(owned) + 1] = {"role": "other", "command": str(bindir / name)}
-        self.journey.require_idle_providers(owned, self.root, "linux-amd64")
+        with self._mock_proc_exe():
+            self.journey.require_idle_providers(owned, self.root, "linux-amd64")
         self.assertEqual(
             [owned[index]["role"] for index in range(1, len(names) + 1)],
             [name.replace("-", "_") for name in names])
@@ -615,24 +658,47 @@ class IdleRamJourneyTest(unittest.TestCase):
                 "role": "other",
                 "command": os.path.realpath(bindir / name),
             }
-        self.journey.require_idle_providers(owned, data, "linux-amd64")
-        self.assertEqual(owned[1]["role"], "did_provider")
-        self.assertIn("Application Support", owned[1]["command"])
-        copy = data / "provider-copies" / "elastos-provider-Ab12Cd" / "provider"
-        copy.parent.mkdir(parents=True)
-        copy.write_bytes((bindir / "did-provider").read_bytes())
-        owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
-        self.journey.require_idle_providers(owned, data, "linux-amd64")
-        self.assertEqual(owned[1]["role"], "did_provider")
-        linked = self.root / "link-elastos"
-        linked.symlink_to(data)
-        owned[1] = {"role": "other", "command": "sandbox-exec " + os.path.realpath(copy)}
-        self.journey.require_idle_providers(owned, linked, "linux-amd64")
-        self.assertEqual(owned[1]["role"], "did_provider")
-        copy.write_bytes(b"different-bytes")
-        with self.assertRaises(RuntimeError) as caught:
+        with self._mock_proc_exe():
             self.journey.require_idle_providers(owned, data, "linux-amd64")
-        self.assertIn("did not start", str(caught.exception))
+            self.assertEqual(owned[1]["role"], "did_provider")
+            self.assertIn("Application Support", owned[1]["command"])
+            copy = data / "provider-copies" / "elastos-provider-Ab12Cd" / "provider"
+            copy.parent.mkdir(parents=True)
+            copy.write_bytes((bindir / "did-provider").read_bytes())
+            storage_root = data / "did"
+            storage_root.mkdir()
+            owned[1] = {"role": "other", "command": "sandbox-exec -p (allow default) " + str(copy)}
+            self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            owned[1] = {
+                "role": "other",
+                "command": (
+                    f"/usr/bin/sandbox-exec -p (version 1) (deny default) "
+                    f"-D STORAGE_ROOT={storage_root} -D PROVIDER_EXECUTABLE={copy} {copy} --stdio"
+                ),
+            }
+            self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            owned[1] = {
+                "role": "other",
+                "command": (
+                    f"/usr/bin/sandbox-exec -p (version 1) (deny default) "
+                    f"-D STORAGE_ROOT={storage_root} -D PROVIDER_EXECUTABLE={copy} "
+                    f"/usr/bin/helper --input {copy}"
+                ),
+            }
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
+            linked = self.root / "link-elastos"
+            linked.symlink_to(data)
+            owned[1] = {"role": "other", "command": "sandbox-exec " + os.path.realpath(copy)}
+            self.journey.require_idle_providers(owned, linked, "linux-amd64")
+            self.assertEqual(owned[1]["role"], "did_provider")
+            copy.write_bytes(b"different-bytes")
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_idle_providers(owned, data, "linux-amd64")
+            self.assertIn("did not start", str(caught.exception))
 
     def test_perf_idle_ram_one_argument_is_bound_under_nounset(self):
         text = (REPO / "scripts/ci-installed-journeys.sh").read_text(encoding="utf-8")
@@ -684,7 +750,8 @@ class IdleRamJourneyTest(unittest.TestCase):
             7: {"ppid": 4, "start": "boot", "command": str(bindir / "did-provider-extra")},
             8: {"ppid": 4, "start": "boot", "command": "/proc/self/fd/9"},
         }
-        owned = self.journey.owned_processes(rows, 4, self.root)
+        with self._mock_proc_exe():
+            owned = self.journey.owned_processes(rows, 4, self.root)
         self.assertEqual(owned[4]["role"], "runtime")
         self.assertEqual(owned[5]["role"], "did_provider")
         self.assertEqual(owned[6]["role"], "wallet_provider")

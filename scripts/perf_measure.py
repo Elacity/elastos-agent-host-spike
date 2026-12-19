@@ -18,6 +18,17 @@ MAX_BINARY_BYTES = 2 * 1024 * 1024 * 1024
 MAX_PROVENANCE_BYTES = 256 * 1024
 BINARY_CHUNK = 1024 * 1024
 PROVENANCE_SCHEMA = "elastos.source-home.build-provenance/v1"
+INSTALL_SCHEMA = "elastos.source-home.installation-receipt/v1"
+INSTALL_KEYS = frozenset({
+    "schema",
+    "source",
+    "runtime",
+    "components_sha256",
+    "source_home_capsule_metadata_receipt_sha256",
+    "platform",
+    "installation_time_utc",
+})
+INSTALL_RUNTIME_KEYS = frozenset({"built_sha256", "installed_sha256", "parity"})
 SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 ROLE = re.compile(r"[a-z0-9_]{1,32}")
 PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
@@ -165,7 +176,7 @@ def sample_process(pid, proc_root=None, platform=None):
     raise MeasurementError("process memory sample is unavailable")
 
 
-def sum_owned_memory(owned, readings):
+def sum_owned_memory(owned, readings, rss_readings=None):
     """Add every owned pid. Skipping a child provider changes the total."""
     if not isinstance(owned, dict) or not owned:
         raise MeasurementError("owned process list is empty")
@@ -175,15 +186,21 @@ def sum_owned_memory(owned, readings):
         amount = readings.get(pid)
         if not ROLE.fullmatch(role or "") or type(amount) is not int or amount < 0:
             raise MeasurementError("owned process memory sample is missing")
+        entry = {"role": role, "bytes": amount}
+        if rss_readings is not None:
+            rss = rss_readings.get(pid)
+            if type(rss) is not int or rss < 0:
+                raise MeasurementError("owned process memory sample is missing")
+            entry["rss_bytes"] = rss
         total += amount
-        processes.append({"role": role, "bytes": amount})
+        processes.append(entry)
     return total, processes
 
 
 def collect_sample(owned, read_pid, cgroup_bytes=None):
     if cgroup_bytes is not None and (type(cgroup_bytes) is not int or cgroup_bytes < 0):
         raise MeasurementError("cgroup memory sample is unreadable")
-    readings, rss_total = {}, 0
+    readings, rss_readings, rss_total = {}, {}, 0
     for pid in owned:
         sample = read_pid(pid)
         if not isinstance(sample, dict):
@@ -192,8 +209,9 @@ def collect_sample(owned, read_pid, cgroup_bytes=None):
         if type(checked) is not int or checked < 0 or type(rss) is not int or rss < 0:
             raise MeasurementError("owned process memory sample is missing")
         readings[pid] = checked
+        rss_readings[pid] = rss
         rss_total += rss
-    total, processes = sum_owned_memory(owned, readings)
+    total, processes = sum_owned_memory(owned, readings, rss_readings)
     checked = max(total, rss_total) if cgroup_bytes is None else max(total, rss_total, cgroup_bytes)
     return {"checked_bytes": checked, "process_bytes": total, "processes": processes, "cgroup_bytes": cgroup_bytes, "rss_bytes": rss_total}
 
@@ -222,9 +240,22 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
         checked = sample.get("checked_bytes") if isinstance(sample, dict) else None
         rss = sample.get("rss_bytes") if isinstance(sample, dict) else None
         cgroup = sample.get("cgroup_bytes") if isinstance(sample, dict) else None
+        processes = sample.get("processes") if isinstance(sample, dict) else None
         if (type(checked) is not int or checked < 0
                 or type(rss) is not int or rss < 0
-                or not isinstance(sample.get("processes"), list)):
+                or not isinstance(processes, list) or not processes):
+            raise MeasurementError("idle memory sample is incomplete")
+        process_rss_total = 0
+        for row in processes:
+            if not isinstance(row, dict):
+                raise MeasurementError("idle memory sample is incomplete")
+            role, proc_bytes, proc_rss = row.get("role"), row.get("bytes"), row.get("rss_bytes")
+            if (not ROLE.fullmatch(role or "")
+                    or type(proc_bytes) is not int or proc_bytes < 0
+                    or type(proc_rss) is not int or proc_rss < 0):
+                raise MeasurementError("idle memory sample is incomplete")
+            process_rss_total += proc_rss
+        if process_rss_total != rss:
             raise MeasurementError("idle memory sample is incomplete")
         if require_cgroup and (type(cgroup) is not int or cgroup < 0):
             raise MeasurementError("cgroup memory sample is unreadable")
@@ -336,6 +367,37 @@ def _read_build_provenance(root):
     return parsed["binaries"]
 
 
+def _check_installation_receipt_conflict(root, runtime_digest):
+    """Refuse an installation receipt that declares conflicting or unexpected runtime metadata."""
+    path = Path(root) / "receipts" / "source-home-installation.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise MeasurementError("installation receipt is unreadable") from error
+    descriptor, size = _open_regular_file(path, MAX_PROVENANCE_BYTES, "installation receipt")
+    try:
+        raw = b"".join(_read_bounded(descriptor, size, BINARY_CHUNK, "installation receipt"))
+    finally:
+        os.close(descriptor)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise MeasurementError("installation receipt is unreadable") from error
+    if not isinstance(parsed, dict) or not set(parsed).issubset(INSTALL_KEYS):
+        raise MeasurementError("installation receipt conflicts with release build provenance")
+    if "schema" in parsed and parsed.get("schema") != INSTALL_SCHEMA:
+        raise MeasurementError("installation receipt conflicts with release build provenance")
+    runtime = parsed.get("runtime")
+    if (not isinstance(runtime, dict)
+            or set(runtime) != INSTALL_RUNTIME_KEYS
+            or runtime.get("parity") is not True
+            or runtime.get("built_sha256") != runtime_digest
+            or runtime.get("installed_sha256") != runtime_digest):
+        raise MeasurementError("installation receipt conflicts with release build provenance")
+
+
 def assert_release_binaries(data, required_binaries=None):
     """Refuse any binary missing shipped release provenance, or any link in place of one."""
     root = Path(data)
@@ -368,3 +430,4 @@ def assert_release_binaries(data, required_binaries=None):
             raise MeasurementError(f"installed binary {name} is not a release build")
         if entry.get("release_settings") != "shipped" or entry.get("profile_overrides") != []:
             raise MeasurementError(f"installed binary {name} did not use shipped release settings")
+    _check_installation_receipt_conflict(root, digests["elastos"])

@@ -2726,17 +2726,41 @@ def host_install_platform(sys_platform=None, machine=None):
     raise RuntimeError("idle memory journey is unavailable on this platform")
 
 
+IDLE_INSTALL_SCHEMA = "elastos.source-home.installation-receipt/v1"
+IDLE_INSTALL_KEYS = frozenset({
+    "schema",
+    "source",
+    "runtime",
+    "components_sha256",
+    "source_home_capsule_metadata_receipt_sha256",
+    "platform",
+    "installation_time_utc",
+})
+IDLE_INSTALL_SOURCE_KEYS = frozenset({"commit", "tree", "clean"})
+IDLE_INSTALL_RUNTIME_KEYS = frozenset({"built_sha256", "installed_sha256", "parity"})
+
+
 def require_idle_installation(installation, candidate, tree, components_sha256, expected_platform=None):
     """The receipt must name this checkout, a clean tree, and this host's platform."""
-    source = installation.get("source") if isinstance(installation, dict) else None
-    runtime = installation.get("runtime") if isinstance(installation, dict) else None
-    platform = installation.get("platform") if isinstance(installation, dict) else None
-    components = installation.get("components_sha256") if isinstance(installation, dict) else None
-    commit_matches = isinstance(source, dict) and source.get("commit") == candidate
-    tree_matches = isinstance(source, dict) and source.get("tree") == tree
-    clean = isinstance(source, dict) and source.get("clean") is True
-    parity = isinstance(runtime, dict) and runtime.get("parity") is True
-    same_binary = isinstance(runtime, dict) and runtime.get("built_sha256") == runtime.get("installed_sha256")
+    if not isinstance(installation, dict):
+        raise RuntimeError("installation receipt does not match this candidate")
+    source = installation.get("source")
+    runtime = installation.get("runtime")
+    platform = installation.get("platform")
+    components = installation.get("components_sha256")
+    if ("cargo_profile" in installation
+            or (isinstance(runtime, dict) and "cargo_profile" in runtime)):
+        raise RuntimeError("installation receipt conflicts with build provenance")
+    if ("schema" in installation and installation.get("schema") != IDLE_INSTALL_SCHEMA
+            or not set(installation).issubset(IDLE_INSTALL_KEYS)
+            or not isinstance(source, dict) or set(source) != IDLE_INSTALL_SOURCE_KEYS
+            or not isinstance(runtime, dict) or set(runtime) != IDLE_INSTALL_RUNTIME_KEYS):
+        raise RuntimeError("installation receipt does not match this candidate")
+    commit_matches = source.get("commit") == candidate
+    tree_matches = source.get("tree") == tree
+    clean = source.get("clean") is True
+    parity = runtime.get("parity") is True
+    same_binary = runtime.get("built_sha256") == runtime.get("installed_sha256")
     same_components = (
         isinstance(components, str) and isinstance(components_sha256, str)
         and components == components_sha256
@@ -2798,10 +2822,157 @@ def _command_starts_with_path(command, target):
     return False
 
 
-def _is_sandbox_exec_command(command):
+_SANDBOX_DEFINE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SANDBOX_OPTION_LIMIT = 256
+_SANDBOX_PATH_SPLITS_LIMIT = 32
+
+
+def _skip_sandbox_sexprs(command, pos):
+    """Advance past one or more balanced Seatbelt S-expressions."""
+    if pos >= len(command) or command[pos] != "(":
+        return None
+    consumed = False
+    while pos < len(command):
+        while pos < len(command) and command[pos].isspace():
+            pos += 1
+        if pos < len(command) and command[pos] == ";":
+            newline = command.find("\n", pos)
+            if newline < 0:
+                return None
+            pos = newline + 1
+            continue
+        if pos >= len(command) or command[pos] != "(":
+            break
+        depth = 0
+        in_string = False
+        escaped = False
+        while pos < len(command):
+            ch = command[pos]
+            pos += 1
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch == ";":
+                newline = command.find("\n", pos)
+                if newline < 0:
+                    return None
+                pos = newline + 1
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    consumed = True
+                    break
+        if depth != 0 or in_string:
+            return None
+        if pos < len(command) and not command[pos].isspace():
+            return None
+    return pos if consumed else None
+
+
+def _consume_sandbox_path(command, pos):
+    """Advance past a sandbox-exec path argument, allowing spaces only for existing paths."""
+    if pos >= len(command) or command[pos].isspace():
+        return None
+    end = pos
+    while end < len(command) and not command[end].isspace():
+        end += 1
+    if command[pos] != "/":
+        return end
+    candidates = [end]
+    cursor = end
+    while cursor < len(command) and len(candidates) < _SANDBOX_PATH_SPLITS_LIMIT:
+        while cursor < len(command) and command[cursor].isspace():
+            cursor += 1
+        if cursor >= len(command):
+            break
+        if (command.startswith(("--", "-p", "-f", "-n"), cursor)
+                and (cursor + 2 == len(command) or command[cursor + 2].isspace())):
+            break
+        if (command.startswith("-D", cursor)
+                and (cursor + 2 == len(command)
+                     or command[cursor + 2].isspace()
+                     or _SANDBOX_DEFINE_KEY_RE.match(command, cursor + 2) is not None)):
+            break
+        while cursor < len(command) and not command[cursor].isspace():
+            cursor += 1
+        candidates.append(cursor)
+    for candidate_end in reversed(candidates):
+        if os.path.exists(command[pos:candidate_end]):
+            return candidate_end
+    return end
+
+
+def _sandbox_exec_remainder(command):
+    """Return the command substring starting at sandbox-exec's executed binary."""
     if not isinstance(command, str):
-        return False
-    return command.startswith(("sandbox-exec ", "/usr/bin/sandbox-exec "))
+        return None
+    for prefix in ("/usr/bin/sandbox-exec", "sandbox-exec"):
+        if command.startswith(prefix) and len(command) > len(prefix) and command[len(prefix)].isspace():
+            pos = len(prefix) + 1
+            break
+    else:
+        return None
+    for _ in range(_SANDBOX_OPTION_LIMIT):
+        while pos < len(command) and command[pos].isspace():
+            pos += 1
+        if pos >= len(command):
+            return None
+        if command.startswith("--", pos) and (pos + 2 == len(command) or command[pos + 2].isspace()):
+            pos += 2
+            while pos < len(command) and command[pos].isspace():
+                pos += 1
+            return command[pos:] if pos < len(command) else None
+        if not command.startswith("-", pos):
+            return command[pos:]
+        if command.startswith("-p", pos) and pos + 2 < len(command) and command[pos + 2].isspace():
+            pos += 2
+            while pos < len(command) and command[pos].isspace():
+                pos += 1
+            pos = _skip_sandbox_sexprs(command, pos)
+            if pos is None:
+                return None
+            continue
+        if command.startswith("-D", pos) and pos + 2 < len(command):
+            if command[pos + 2].isspace():
+                pos += 2
+                while pos < len(command) and command[pos].isspace():
+                    pos += 1
+            else:
+                pos += 2
+            match = _SANDBOX_DEFINE_KEY_RE.match(command, pos)
+            if match is None:
+                return None
+            pos = _consume_sandbox_path(command, match.end())
+            if pos is None:
+                return None
+            continue
+        if command.startswith("-f", pos) and pos + 2 < len(command) and command[pos + 2].isspace():
+            pos += 2
+            while pos < len(command) and command[pos].isspace():
+                pos += 1
+            pos = _consume_sandbox_path(command, pos)
+            if pos is None:
+                return None
+            continue
+        if command.startswith("-n", pos) and pos + 2 < len(command) and command[pos + 2].isspace():
+            pos += 2
+            while pos < len(command) and command[pos].isspace():
+                pos += 1
+            if pos >= len(command):
+                return None
+            while pos < len(command) and not command[pos].isspace():
+                pos += 1
+            continue
+        return None
+    return None
 
 
 def _is_provider_copy_path(path, data):
@@ -2827,21 +2998,6 @@ def _command_starts_with_provider_copy(command, data):
         if end == len(command) or command[end].isspace():
             return match.group(0)
     return None
-
-
-def _provider_copy_paths(command, data):
-    """Provider copies this Home launched, without splitting a spaced path."""
-    if not isinstance(command, str):
-        return
-    seen = set()
-    for root in _path_forms(data):
-        pattern = re.compile(re.escape(root) + _PROVIDER_COPY_SUFFIX.pattern)
-        for match in pattern.finditer(command):
-            token = match.group(0)
-            if token in seen or not _bounded_path(command, token):
-                continue
-            seen.add(token)
-            yield token
 
 
 def _regular_sha256(path):
@@ -2909,15 +3065,12 @@ def _process_runs_provider(pid, command, installed):
     if direct_copy is not None:
         expected = _regular_sha256(installed)
         return expected is not None and _regular_sha256(direct_copy) == expected
-    if _is_sandbox_exec_command(command):
-        expected = None
-        for token in _provider_copy_paths(command, data):
-            if expected is None:
-                expected = _regular_sha256(installed)
-                if expected is None:
-                    return False
-            if _regular_sha256(token) == expected:
-                return True
+    sandbox_remainder = _sandbox_exec_remainder(command)
+    if sandbox_remainder is not None:
+        sandbox_copy = _command_starts_with_provider_copy(sandbox_remainder, data)
+        if sandbox_copy is not None:
+            expected = _regular_sha256(installed)
+            return expected is not None and _regular_sha256(sandbox_copy) == expected
     return False
 
 

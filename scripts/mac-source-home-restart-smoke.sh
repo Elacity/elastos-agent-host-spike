@@ -315,19 +315,16 @@ finally:
         (self.data / "bin/initrd").write_bytes(gzip.compress(archive))
         shutil.rmtree(tree)
 
-    def write_install_receipt(self, commit=SOURCE_COMMIT, clean=True, cargo_profile=None):
+    def write_install_receipt(self, commit=SOURCE_COMMIT, clean=True):
         runtime_hash = "sha256:" + sha256(self.runtime)
-        runtime = {
-            "built_sha256": runtime_hash,
-            "installed_sha256": runtime_hash,
-            "parity": True,
-        }
-        if cargo_profile is not None:
-            runtime["cargo_profile"] = cargo_profile
         receipt = {
             "schema": INSTALL_SCHEMA,
             "source": {"commit": commit, "tree": SOURCE_TREE, "clean": clean},
-            "runtime": runtime,
+            "runtime": {
+                "built_sha256": runtime_hash,
+                "installed_sha256": runtime_hash,
+                "parity": True,
+            },
             "components_sha256": "sha256:" + sha256(self.components),
             "source_home_capsule_metadata_receipt_sha256": "sha256:" + sha256(self.capsule_receipt),
             "platform": "darwin-arm64",
@@ -521,28 +518,6 @@ def run_smoke(temp_root):
         raise AssertionError("dry run claimed a retained or planned rollback")
     if main.restart_receipt.exists() or (main.data / "run").exists() or (main.home / "logs").exists():
         raise AssertionError("dry run created restart state")
-
-    original_receipt = main.install_receipt.read_bytes()
-    for profile in ("release", "dev"):
-        main.write_install_receipt(cargo_profile=profile)
-        plan = json.loads(main.run("--dry-run").stdout)
-        if plan.get("ok") is not True or plan.get("dry_run") is not True:
-            raise AssertionError(f"restart refused a receipt that records cargo_profile {profile}")
-    main.write_install_receipt(cargo_profile="debug")
-    assert_rejected(main, "installation receipt rejected: runtime_profile", "--dry-run")
-    main.write_install_receipt(cargo_profile="Release")
-    assert_rejected(main, "installation receipt rejected: runtime_profile", "--dry-run")
-    main.write_install_receipt(cargo_profile="release")
-    receipt = json.loads(main.install_receipt.read_text(encoding="utf-8"))
-    receipt["runtime"]["extra"] = True
-    main.install_receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    main.install_receipt.chmod(0o600)
-    assert_rejected(main, "installation receipt rejected: runtime", "--dry-run")
-    main.install_receipt.write_bytes(original_receipt)
-    main.install_receipt.chmod(0o600)
-    plan = json.loads(main.run("--dry-run").stdout)
-    if plan.get("ok") is not True:
-        raise AssertionError("restart refused an installation receipt with no cargo_profile")
 
     source_dirt = ROOT / f".mac-source-home-restart-smoke-dirt-{os.getpid()}"
     try:
