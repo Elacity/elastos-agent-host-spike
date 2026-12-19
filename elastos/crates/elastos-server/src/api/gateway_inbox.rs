@@ -2119,39 +2119,9 @@ mod tests {
             .find(|card| card.1 == "provider_install_request")
             .expect("provider install card")
             .2;
-        assert!(
-            !body.contains("Rights: storage") && !body.contains("Asks: localhost://"),
-            "raw capability labels must not appear: {body}"
+        assert_eq!(
+            body,
+            "This provider offers the acme-notes service.\nIt can run: get, put.\nRead personal files in me's Notes folder.\nKeep files in its own isolated storage.\nBundle CID: bafy-acme-notes\nPublisher: did:key:publisher"
         );
-        assert!(
-            body.contains("acme-notes"),
-            "scheme must appear in plain words: {body}"
-        );
-        assert!(
-            body.contains("get") && body.contains("put"),
-            "operations must appear: {body}"
-        );
-        let lower = body.to_ascii_lowercase();
-        assert!(
-            lower.contains("notes")
-                && (lower.contains("personal")
-                    || lower.contains("files")
-                    || lower.contains("folder")),
-            "ask must describe personal files: {body}"
-        );
-        assert!(
-            lower.contains("isolated") || lower.contains("own storage"),
-            "rights must describe isolated provider storage: {body}"
-        );
-        assert!(
-            body.contains("bafy-acme-notes") && body.contains("did:key:publisher"),
-            "bundle CID and publisher must stay on the card: {body}"
-        );
-        for word in ["Internet", "network", "Carrier"] {
-            assert!(
-                !body.contains(word),
-                "user text must not say {word}: {body}"
-            );
-        }
     }
 }
