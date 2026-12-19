@@ -134,6 +134,7 @@ impl SessionGrantView {
             .chain(&self.wallet_sessions)
     }
 
+    #[cfg(unix)]
     fn live_human_session(&self, stored: &StoredAuthSession, now: u64) -> bool {
         stored.revoked_at.is_none()
             && stored.grant.expires_at > now
@@ -144,6 +145,7 @@ impl SessionGrantView {
             })
     }
 
+    #[cfg(unix)]
     fn human_sessions_remain(&self, now: u64) -> bool {
         self.sessions()
             .any(|stored| self.live_human_session(stored, now))
@@ -152,6 +154,7 @@ impl SessionGrantView {
 
 /// True when either sign-in store still holds a live human session.
 /// A read that cannot prove one remains does not keep the wallet open.
+#[cfg(unix)]
 pub(crate) fn human_sessions_remain(data_dir: &Path) -> bool {
     let Ok(view) = SessionGrantView::read(data_dir) else {
         return false;

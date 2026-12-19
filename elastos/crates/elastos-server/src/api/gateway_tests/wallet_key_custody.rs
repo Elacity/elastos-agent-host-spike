@@ -518,7 +518,13 @@ mod confined {
     };
     use serde_json::json;
 
-    use super::{private_dir, register};
+    use super::{home, phrase_body, post_json, private_dir, register, router, status_body, PHRASE};
+    use crate::home_key_custody::HomeKeyVault;
+    use crate::wallet_key_custody::{
+        deliver_unlocked_home_key, lock_home_wallet, remember_wallet_bridge,
+    };
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
 
     pub(super) struct RunningWallet {
         pub(super) bridge: Arc<ProviderBridge>,
@@ -556,11 +562,10 @@ mod confined {
         manifest.authority.unwrap()
     }
 
-    fn pinned_wallet(data: &Path) -> CheckedExecutable {
+    fn pin(data: &Path, path: &Path) -> CheckedExecutable {
         use sha2::Digest;
-        let path = wallet_provider_binary();
-        let digest = hex::encode(sha2::Sha256::digest(std::fs::read(&path).unwrap()));
-        CheckedExecutable::pinned(&path, &format!("sha256:{digest}"))
+        let digest = hex::encode(sha2::Sha256::digest(std::fs::read(path).unwrap()));
+        CheckedExecutable::pinned(path, &format!("sha256:{digest}"))
             .expect("wallet-provider pin")
             .with_home_data_dir(data)
     }
@@ -577,12 +582,16 @@ mod confined {
     }
 
     pub(super) async fn spawn_wallet(data: &Path) -> RunningWallet {
+        spawn_checked(data, &pin(data, &wallet_provider_binary())).await
+    }
+
+    async fn spawn_checked(data: &Path, binary: &CheckedExecutable) -> RunningWallet {
         private_dir(&data.join("ElastOS"));
         private_dir(&data.join("ElastOS/SystemServices"));
         let confined = crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined(
             "wallet-provider",
             &wallet_authority(),
-            &pinned_wallet(data),
+            binary,
             &data.join("ElastOS/SystemServices/Wallet"),
             wallet_config(data),
         ))
@@ -739,7 +748,182 @@ mod confined {
         .await
         .expect("the locked provider still answers a read");
         let refused = invoke(registry, create_managed(false)).await.unwrap_err();
-        assert!(refused.to_string().contains("wallet_locked"), "{refused}");
+        assert_eq!(refused.to_string(), "wallet_locked");
+    }
+
+    async fn assert_can_create(registry: &ProviderRegistry) {
+        let created = invoke(registry, create_managed(true))
+            .await
+            .expect("create while unlocked");
+        assert!(
+            matches!(created.result, WalletResultV2::Ok { .. }),
+            "{created:?}"
+        );
+    }
+
+    async fn request_ok(app: &axum::Router, token: &str, path: &str, body: &str) {
+        let response = app
+            .clone()
+            .oneshot(post_json(path, body, Some(token)))
+            .await
+            .unwrap();
+        let (status, text) = status_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{path} {text}");
+    }
+
+    #[tokio::test]
+    async fn unlocked_home_delivers_the_wallet_key_when_the_provider_starts() {
+        let (_dir, root) = home();
+        let mut running = spawn_wallet(&root).await;
+        let registry = ProviderRegistry::new();
+        register(&registry, running.provider.take().unwrap()).await;
+        deliver_unlocked_home_key(&root, &running.bridge)
+            .await
+            .unwrap();
+        assert_locked(&registry).await;
+        assert!(!root
+            .join("ElastOS/SystemServices/Wallet/wallet-key.enc")
+            .exists());
+
+        HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.to_string())).unwrap();
+        deliver_unlocked_home_key(&root, &running.bridge)
+            .await
+            .unwrap();
+        assert_can_create(&registry).await;
+        lock_home_wallet(&root, Some(&registry)).await.unwrap();
+        crate::test_support::on_provider_runtime(running.bridge.shutdown())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_without_registry_after_a_prior_cycle_locks_the_provider() {
+        let (_dir, root) = home();
+        let owner = super::super::passkey_authority(&root);
+        let mut running = spawn_wallet(&root).await;
+        remember_wallet_bridge(&root, Arc::clone(&running.bridge));
+        let (app, registry) = router(&root);
+        register(&registry, running.provider.take().unwrap()).await;
+        request_ok(
+            &app,
+            &owner.home_token,
+            "/api/auth/home/unlock",
+            &phrase_body(),
+        )
+        .await;
+        assert_can_create(&registry).await;
+        request_ok(&app, &owner.home_token, "/api/auth/home/lock", "{}").await;
+        assert_locked(&registry).await;
+        request_ok(
+            &app,
+            &owner.home_token,
+            "/api/auth/home/unlock",
+            &phrase_body(),
+        )
+        .await;
+        assert_can_create(&registry).await;
+        lock_home_wallet(&root, None).await.unwrap();
+        assert!(!HomeKeyVault::is_unlocked(&root));
+        assert_locked(&registry).await;
+        crate::test_support::on_provider_runtime(running.bridge.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // Use a confined child with a fixed protocol transcript. Its exit watch
+    // belongs to this bridge, even when other wallets run in parallel.
+    fn stalled_wallet(data: &Path, prior_cycle: bool) -> CheckedExecutable {
+        let source = data.join("stalled.rs");
+        let binary = data.join("stalled");
+        let replies = if prior_cycle { "4" } else { "2" };
+        std::fs::write(
+            &source,
+            r#"
+            use std::io::{BufRead, Write};
+            fn main() {
+                let mut lines = std::io::stdin().lock().lines();
+                // Init and unlock, optionally followed by lock and unlock.
+                for _ in 0..REPLIES {
+                    lines.next().unwrap().unwrap();
+                    println!("{{\"status\":\"ok\",\"data\":{{}}}}");
+                    std::io::stdout().flush().unwrap();
+                }
+                let lock = lines.next().unwrap().unwrap();
+                assert!(lock.contains("\"op\":\"lock\""));
+                // The wallet filter admits poll/ppoll on Linux.
+                #[cfg(target_os = "macos")]
+                type Count = u32;
+                #[cfg(target_os = "linux")]
+                type Count = std::os::raw::c_ulong;
+                unsafe extern "C" { fn poll(fds: *mut std::ffi::c_void, n: Count, ms: i32) -> i32; }
+                // SAFETY: zero descriptors, so poll accesses no array.
+                unsafe { poll(std::ptr::null_mut(), 0, 30_000); }
+            }
+        "#
+            .replace("REPLIES", replies),
+        )
+        .unwrap();
+        let built = std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        pin(data, &binary)
+    }
+
+    async fn check_stalled_lock(prior_cycle: bool) {
+        let (_dir, root) = home();
+        let owner = super::super::passkey_authority(&root);
+        let mut running = spawn_checked(&root, &stalled_wallet(&root, prior_cycle)).await;
+        let exit = running.bridge.clone_exit_watch().await.unwrap();
+        remember_wallet_bridge(&root, Arc::clone(&running.bridge));
+        let (app, registry) = router(&root);
+        register(&registry, running.provider.take().unwrap()).await;
+        request_ok(
+            &app,
+            &owner.home_token,
+            "/api/auth/home/unlock",
+            &phrase_body(),
+        )
+        .await;
+        if prior_cycle {
+            request_ok(&app, &owner.home_token, "/api/auth/home/lock", "{}").await;
+            request_ok(
+                &app,
+                &owner.home_token,
+                "/api/auth/home/unlock",
+                &phrase_body(),
+            )
+            .await;
+        }
+        assert!(HomeKeyVault::is_unlocked(&root));
+        assert!(exit.borrow().is_none());
+        // The 5 s lock acknowledgement, 5 s shutdown and 5 s exit waits
+        // are sequential. The fixture sleeps for 30 s unless force-reaped.
+        request_ok(&app, &owner.home_token, "/api/auth/home/lock", "{}").await;
+        assert!(!HomeKeyVault::is_unlocked(&root));
+        let status = exit
+            .borrow()
+            .expect("the confined child was reaped before lock returned");
+        assert!(libc::WIFSIGNALED(status), "unexpected exit status {status}");
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+        register(&registry, Arc::new(super::FailingUnlock)).await;
+    }
+
+    #[tokio::test]
+    async fn hung_wallet_bridge_is_reaped_when_lock_is_not_acknowledged() {
+        check_stalled_lock(false).await;
+    }
+
+    #[tokio::test]
+    async fn lock_after_a_prior_cycle_still_reaps_a_hung_wallet_bridge() {
+        check_stalled_lock(true).await;
     }
 }
 
@@ -1264,6 +1448,172 @@ async fn failed_lock_still_revokes_the_last_human_session() {
         crate::auth::now_ts()
     )
     .is_err());
+}
+
+#[tokio::test]
+async fn remembered_bridge_receives_the_second_lock_and_shutdown_after_refusal() {
+    use crate::home_key_custody::HomeKeyVault;
+    use crate::wallet_key_custody::{
+        deliver_unlocked_home_key, lock_home_wallet, remember_wallet_bridge,
+    };
+    use elastos_runtime::provider::ProviderBridge;
+    use tokio::io::AsyncBufReadExt;
+
+    let (_dir, root) = home();
+    // Two startup deliveries and two locks. The second lock is refused,
+    // so the fifth request must be shutdown. All five lines fit in 1 KiB.
+    let replies = b"{\"status\":\"ok\"}\n{\"status\":\"ok\"}\n{\"status\":\"ok\"}\n{\"status\":\"error\"}\n{\"status\":\"ok\"}\n";
+    let (writer, reader) = tokio::io::duplex(1024);
+    let bridge = Arc::new(ProviderBridge::from_io(&replies[..], writer));
+    remember_wallet_bridge(&root, Arc::clone(&bridge));
+    for _ in 0..2 {
+        HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.to_string())).unwrap();
+        deliver_unlocked_home_key(&root, &bridge).await.unwrap();
+        lock_home_wallet(&root, None).await.unwrap();
+        assert!(!HomeKeyVault::is_unlocked(&root));
+    }
+    drop(bridge);
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let mut first = None;
+    for expected in ["unlock", "lock", "unlock", "lock", "shutdown"] {
+        let line = lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing {expected}"));
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["op"], expected);
+        if expected == "unlock" {
+            let key = request["storage_key_hex"].as_str().unwrap();
+            assert_eq!(key.len(), 64);
+            assert!(first.get_or_insert_with(|| key.to_owned()) == key);
+        }
+    }
+    assert!(lines.next_line().await.unwrap().is_none());
+}
+
+struct TrackingWallet {
+    locked: AtomicBool,
+}
+
+#[async_trait]
+impl Provider for TrackingWallet {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+    fn name(&self) -> &'static str {
+        "tracking-wallet"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        match request.get("op").and_then(Value::as_str) {
+            Some("unlock") => {
+                self.locked.store(false, Ordering::SeqCst);
+                Ok(json!({"status": "ok"}))
+            }
+            Some("lock") => {
+                self.locked.store(true, Ordering::SeqCst);
+                Ok(json!({"status": "ok"}))
+            }
+            _ => Err(ProviderError::Provider("unexpected wallet op".into())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn reunlock_load_failure_stops_the_wallet_provider() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let provider = Arc::new(TrackingWallet {
+        locked: AtomicBool::new(true),
+    });
+    let (app, registry) = router(&root);
+    register(&registry, provider.clone()).await;
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!provider.locked.load(Ordering::SeqCst));
+    let enc_path = root.join("ElastOS/SystemServices/Wallet/wallet-key.enc");
+    let original = std::fs::read(&enc_path).unwrap();
+    std::fs::set_permissions(&enc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (status, body) = status_body(
+        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, "the wallet key file permissions must be 0600");
+    assert_eq!(std::fs::read(enc_path).unwrap(), original);
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    assert!(
+        provider.locked.load(Ordering::SeqCst),
+        "a failed re-unlock must lock wallet-provider"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_reads_remaining_humans_from_the_launch_auth_dir() {
+    let (_dir, root) = home();
+    let auth = tempfile::tempdir().unwrap();
+    private_dir(&auth.path().join("identity"));
+    std::fs::copy(
+        root.join("identity/device.key"),
+        auth.path().join("identity/device.key"),
+    )
+    .unwrap();
+    let owner = super::passkey_authority(auth.path());
+    let guest = super::passkey_authority_with_name_role(
+        auth.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(auth.path());
+    let (app, _) = router(&root);
+    crate::home_key_custody::HomeKeyVault::unlock_with_kek(
+        &root,
+        zeroize::Zeroizing::new(PHRASE.to_string()),
+    )
+    .unwrap();
+    let (status, body) = status_body(
+        app.clone()
+            .oneshot(post_json(
+                "/api/auth/sessions/sign-out",
+                "{}",
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        crate::home_key_custody::HomeKeyVault::is_unlocked(&root),
+        "the guest session in the launch auth dir must keep the wallet open"
+    );
+    let (status, body) = status_body(
+        app.oneshot(post_json(
+            "/api/auth/sessions/sign-out",
+            "{}",
+            Some(&guest.home_token),
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
 }
 
 struct LockedWalletRestore;

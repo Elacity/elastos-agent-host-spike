@@ -79,6 +79,8 @@ pub(crate) async fn open_home_wallet(
     let key = match load_or_create_wallet_storage_key(dir) {
         Ok(key) => key,
         Err(err) => {
+            // A previous unlock can still have a key in the running provider.
+            let _ = stop_provider(dir, registry).await;
             HomeKeyVault::lock(dir);
             return Err(err);
         }
@@ -496,8 +498,8 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
         None => send_remembered(dir, &request).await,
     };
     if sent.is_ok() {
-        bridges().remove(&home_key(dir));
-        drop(held);
+        // Lock clears the key but leaves this provider running. Keep its
+        // weak handle for later locks and shutdown without a registry.
         return Ok(());
     }
     let stopped = shutdown_remembered(dir).await;

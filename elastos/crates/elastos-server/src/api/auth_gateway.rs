@@ -1279,7 +1279,9 @@ pub(in crate::api) async fn lock_wallet_when_no_human_remains(
     state: &GatewayState,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if !crate::wallet_key_custody::human_sessions_remain(&state.data_dir) {
+    if !crate::wallet_key_custody::human_sessions_remain(
+        &super::gateway::home_launch_auth_data_dir(&state.data_dir),
+    ) {
         crate::lock_home_wallet(&state.data_dir, state.provider_registry.as_deref()).await?;
     }
     // The non-Unix body has no provider lock to await. Yield so this function
