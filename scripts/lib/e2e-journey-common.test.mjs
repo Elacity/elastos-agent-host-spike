@@ -111,6 +111,12 @@ test("assertPlainUserSurface accepts everyday first-run copy", () => {
   ));
 });
 
+test("assertPlainUserSurface refuses empty or missing text", () => {
+  for (const text of ["", "   ", "\n\t", undefined, null]) {
+    assert.throws(() => assertPlainUserSurface(text), /plain user surface text required/);
+  }
+});
+
 test("assertViewportFit refuses horizontal overflow beyond a 2px slack", () => {
   assert.throws(
     () => assertViewportFit({ scrollWidth: 400, innerWidth: 390 }),
@@ -279,6 +285,16 @@ test("captureDesktopAndPhone captures desktop and phone, measures the inner surf
     });
     assert.equal(page.events.includes("outer-measure"), false);
     assert.equal(page.events.filter((event) => event === "inner-measure").length, 2);
+    const waits = [];
+    const measures = [];
+    page.events.forEach((event, index) => {
+      if (event === "wait:#desktop") waits.push(index);
+      if (event === "inner-measure") measures.push(index);
+    });
+    assert.equal(waits.length, 2);
+    assert.equal(measures.length, 2);
+    assert.ok(waits[0] < measures[0]);
+    assert.ok(waits[1] < measures[1]);
     assert.ok(page.events.includes("set:1440x900"));
     assert.ok(page.events.includes("set:390x844"));
     assert.equal(page.events.at(-1), "set:1440x900");
@@ -842,6 +858,69 @@ test("writeRedactedE2eReceipt keeps short snake_case parts and redacts long toke
     for (const leak of leaked) {
       assert.equal(body.includes(leak), false, leak);
     }
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt keeps home_authority, token_cap, and signature_verified", () => {
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      home_authority: "signed",
+      homeAuthority: "signed",
+      token_cap: 2000,
+      signature_verified: true,
+      author: "Maya",
+      tokenizer: "plain",
+      session_count: 3,
+      password: "maya-password",
+      session: "abc-session",
+      home_token: "<redacted>",
+    });
+    const saved = JSON.parse(readFileSync(receipt.path, "utf8"));
+    assert.equal(saved.home_authority, "signed");
+    assert.equal(saved.homeAuthority, "signed");
+    assert.equal(saved.token_cap, 2000);
+    assert.equal(saved.signature_verified, true);
+    assert.equal(saved.author, "Maya");
+    assert.equal(saved.tokenizer, "plain");
+    assert.equal(saved.session_count, 3);
+    assert.equal(saved.password, "<redacted>");
+    assert.equal(saved.session, "<redacted>");
+    assert.equal(saved.home_token, "<redacted>");
+    assert.equal(readFileSync(receipt.path, "utf8").includes("maya-password"), false);
+    assert.equal(readFileSync(receipt.path, "utf8").includes("abc-session"), false);
+  } finally {
+    receipt.cleanup();
+  }
+});
+
+test("writeRedactedE2eReceipt keeps distinct values when redacted keys collide", () => {
+  const receipt = tempReceipt();
+  try {
+    writeRedactedE2eReceipt(receipt.path, {
+      files: {
+        "/Users/Jane/a.md": "A",
+        "/Users/Jane/b.md": "B",
+        "/Users/Jane/c.md": "C",
+      },
+      peers: {
+        "did:key:z6MkPeerA": "peer-a",
+        "did:key:z6MkPeerB": "peer-b",
+      },
+    });
+    const body = readFileSync(receipt.path, "utf8");
+    const saved = JSON.parse(body);
+    assert.equal(body.includes("Jane"), false);
+    assert.equal(body.includes("z6MkPeerA"), false);
+    assert.equal(body.includes("z6MkPeerB"), false);
+    assert.deepEqual(Object.values(saved.files).sort(), ["A", "B", "C"]);
+    assert.equal(Object.keys(saved.files).length, 3);
+    assert.deepEqual(Object.values(saved.peers).sort(), ["peer-a", "peer-b"]);
+    assert.equal(Object.keys(saved.peers).length, 2);
+    assert.equal(saved.files["<path>"], "A");
+    assert.equal(saved.peers["did:key:<redacted>"], "peer-a");
   } finally {
     receipt.cleanup();
   }

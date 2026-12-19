@@ -23,9 +23,12 @@ const RAW_HEX_ACCOUNT = /\b0x[0-9a-f]{40}\b/i;
 const RAW_Z_IDENTITY = /\bz[1-9A-HJ-NP-Za-km-z]{40,}\b/;
 
 // Same secret, path, and URL-userinfo rules as scripts/ci-installed-journeys.py.
-const SECRET_NAME = "[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passphrase|"
-  + "api[_-]?key|private[_-]?key|credential|cookie|session|signature|auth)"
-  + "[A-Za-z0-9_.-]*";
+// A secret name is a whole word, so authority, author, and tokenizer stay
+// readable. token, password, session, and home_token still scrub.
+const SECRET_WORDS = new Set([
+  "token", "secret", "password", "passwd", "passphrase", "apikey",
+  "privatekey", "credential", "cookie", "session", "signature", "auth",
+]);
 const PATH_TAIL = "(?:[^\\r\\n'\"`,;()\\[\\]{}<>|\\s:]"
   + "|:(?!\\s|$)"
   + "|[ \\t]+(?=[^\\r\\n'\"`,;()\\[\\]{}<>|\\s:]|:(?!\\s|$)))*";
@@ -54,13 +57,30 @@ const GIT_OR_SHA256 = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const CID_VALUE = /^(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,128})$/;
 const SCREENSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.png$/;
 
-function secretKeyPattern() {
-  return new RegExp(`^${SECRET_NAME}$`, "i");
+function nameParts(name) {
+  return String(name).toLowerCase().split(/[^a-z0-9]+/).filter((part) => part.length > 0);
+}
+
+function isSecretName(name) {
+  if (typeof name !== "string" || name.length === 0) return false;
+  const parts = nameParts(name);
+  for (let index = 0; index < parts.length; index += 1) {
+    if (SECRET_WORDS.has(parts[index])) return true;
+    if (parts[index] === "api" && parts[index + 1] === "key") return true;
+    if (parts[index] === "private" && parts[index + 1] === "key") return true;
+  }
+  return false;
+}
+
+function isSecretFieldName(name) {
+  // A receipt field is an identifier. An assignment used as a key, such as
+  // password=..., still scrubs in the key text; its value is not a secret.
+  return typeof name === "string" && /^[A-Za-z0-9_.-]+$/.test(name) && isSecretName(name);
 }
 
 function secretValuePattern() {
   return new RegExp(
-    String.raw`\b(${SECRET_NAME})(\\*["']?\s*[=:]\s*)`
+    String.raw`\b([A-Za-z0-9_.-]+)(\\*["']?\s*[=:]\s*)`
       + String.raw`(?:(\\*["'])(?:.*?(?<!\\)\3|.*)|(?!(?:Bearer|Basic|Token)\s)[^\s'"\`,;}\]]+)`,
     "gi",
   );
@@ -115,7 +135,8 @@ function redactText(text, options = {}) {
   const paths = new RegExp(`(?:${PATH_START})${PATH_TAIL}`, "g");
   value = value.replace(paths, (found) => redactedPath(found));
   value = value.replace(/\b(Bearer|Basic|Token)\s+(?![=:])[^\s'",;]+/gi, "$1 <redacted>");
-  value = value.replace(secretValuePattern(), (_match, key, sep, quote) => {
+  value = value.replace(secretValuePattern(), (match, key, sep, quote) => {
+    if (!isSecretName(key)) return match;
     const q = quote || "";
     return `${key}${sep}${q}<redacted>${q}`;
   });
@@ -129,8 +150,19 @@ function redactText(text, options = {}) {
 
 function safeReceiptField(key) {
   if (!SAFE_RECEIPT_FIELD.test(key)) return false;
-  if (secretKeyPattern().test(key)) return false;
+  if (isSecretFieldName(key)) return false;
   return key.split("_").every((part) => part.length > 0 && part.length < SAFE_RECEIPT_PART_LIMIT);
+}
+
+function unusedObjectKey(out, key) {
+  if (!Object.hasOwn(out, key)) return key;
+  let index = 2;
+  let candidate = `${key}_${index}`;
+  while (Object.hasOwn(out, candidate)) {
+    index += 1;
+    candidate = `${key}_${index}`;
+  }
+  return candidate;
 }
 
 function redactObjectKey(key) {
@@ -148,7 +180,13 @@ function preservedField(key, value) {
 }
 
 function redactValue(value, key) {
-  if (typeof key === "string" && secretKeyPattern().test(key)) return "<redacted>";
+  if (typeof key === "string" && isSecretFieldName(key)) {
+    // Numbers and flags under a secret-looking name are evidence, not secrets.
+    // A string, object, or list under that name still scrubs.
+    if (typeof value === "string") return "<redacted>";
+    if (value !== null && typeof value === "object") return "<redacted>";
+    return value;
+  }
   if (typeof value === "string") {
     const kept = preservedField(key, value);
     return kept === null ? redactText(value) : kept;
@@ -169,7 +207,7 @@ function redactValue(value, key) {
   if (value && typeof value === "object") {
     const out = {};
     for (const [child, entry] of Object.entries(value)) {
-      out[redactObjectKey(child)] = redactValue(entry, child);
+      out[unusedObjectKey(out, redactObjectKey(child))] = redactValue(entry, child);
     }
     return out;
   }
@@ -247,7 +285,10 @@ export async function attachVirtualPasskey(context, page) {
 }
 
 export function assertPlainUserSurface(text, { allowCopyId = false } = {}) {
-  const value = String(text ?? "");
+  if (typeof text !== "string" || text.trim() === "") {
+    throw new Error("plain user surface text required");
+  }
+  const value = text;
   if (BANNED_PUBLIC_COPY.test(value)) {
     throw new Error("plain user surface contains internal jargon");
   }
