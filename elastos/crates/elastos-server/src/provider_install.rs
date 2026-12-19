@@ -333,7 +333,15 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
 }
 
 #[rustfmt::skip]
-pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn stage_provider<T>(
+    data: &Path,
+    cid: &str,
+    publisher: &str,
+    surface: &BundleAuthoritySurface,
+    name: Option<&str>,
+    kind: crate::bundle_admission::BundleKind,
+    persist: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
@@ -342,9 +350,14 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
         }
         let prior = name.and_then(|name| {
             store.grants.iter().find_map(|(old_cid, grant)| {
-                if grant.request.publisher_did != publisher { return None; }
+                if grant.request.publisher_did != publisher {
+                    return None;
+                }
                 let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                (bundle.manifest.name == name).then(|| (old_cid.clone(), grant.clone(), bundle.surface))
+                if bundle.manifest.name != name || bundle.kind != kind {
+                    return None;
+                }
+                Some((old_cid.clone(), grant.clone(), bundle.surface))
             })
         });
         if let Some((old, mut grant, previous_surface)) = prior {
@@ -397,7 +410,15 @@ pub(crate) fn record_staged_provider(
     publisher: &str,
     surface: &BundleAuthoritySurface,
 ) -> anyhow::Result<()> {
-    stage_provider(data, cid, publisher, surface, None, || Ok(()))
+    stage_provider(
+        data,
+        cid,
+        publisher,
+        surface,
+        None,
+        crate::bundle_admission::BundleKind::Provider,
+        || Ok(()),
+    )
 }
 #[cfg(test)]
 #[rustfmt::skip]
@@ -549,6 +570,7 @@ mod tests {
             "did:key:publisher",
             &surface(),
             None,
+            crate::bundle_admission::BundleKind::Provider,
             || -> anyhow::Result<()> {
                 panic!("an unapprovable provider reached bundle persistence")
             },
@@ -1542,6 +1564,28 @@ pub fn stored_bundle_is_provider(data_dir: &Path, cid: &str) -> bool {
     value.get("role").and_then(|role| role.as_str()) == Some("provider")
 }
 
+/// `runtime_abi` from `capsule.json` only. This is not a bundle walk.
+/// A missing or unreadable manifest is not a library provider.
+fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
+    use std::io::Read;
+    let Ok(cid) = cid.parse::<elastos_bundle_identity::LabCid>() else {
+        return false;
+    };
+    let path = crate::bundle_admission::bundle_slot(data_dir, &cid)
+        .join(elastos_bundle_identity::MANIFEST_FILE);
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("runtime_abi").and_then(|abi| abi.as_str()) == Some("elastos.carrier-library/v1")
+}
+
 /// Start a stored bundle. Non-providers take the existing one-walk path.
 /// Providers take the host lock first, then the approved confined start.
 pub async fn begin_stored_bundle(
@@ -1626,6 +1670,15 @@ async fn reconcile_providers(
                         continue;
                     }
                 };
+                // A library provider is not a stdio child. Starting it fails
+                // closed, and that failure drops an approved update grant.
+                if stored_bundle_is_carrier_library(data_dir, &cid)
+                    || old.as_ref().is_some_and(|predecessor| {
+                        stored_bundle_is_carrier_library(data_dir, predecessor)
+                    })
+                {
+                    continue;
+                }
                 let started = runtime
                     .running_bundle_providers
                     .lock()

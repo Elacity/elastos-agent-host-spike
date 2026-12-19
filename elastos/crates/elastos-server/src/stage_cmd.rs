@@ -253,7 +253,15 @@ async fn stage_bundle_observed(
     Ok(files_written)
     };
     let files_written = if let Some(provider) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &provider.surface, Some(&provider.manifest.name), persist)
+        crate::provider_install::stage_provider(
+            data_dir,
+            &cid.to_string(),
+            &accepted.signer_did,
+            &provider.surface,
+            Some(&provider.manifest.name),
+            provider.kind,
+            persist,
+        )
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;

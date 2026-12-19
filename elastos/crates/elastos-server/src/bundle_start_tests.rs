@@ -6015,8 +6015,11 @@ fn stdio_carrier_claim_refusal() -> &'static str {
 /// A signed `elastos.carrier-library/v1` bundle stages into the store and a
 /// pending install. A stdio provider that claims the same provides is refused
 /// before any write, including on a Home directory that does not exist yet.
+/// A stale signature on that squat is `bundle_signature_names_another_cid`
+/// before admission can name the claim.
 /// Falsifier: drop the CarrierLibraryV1 admit branch, drop the stdio
-/// `provides_is_carrier` guard, or restore the false "not native-provider" cause.
+/// `provides_is_carrier` guard, restore the false "not native-provider" cause,
+/// or run `admit_staged_provider` before `check_bundle_signature`.
 #[cfg(unix)]
 #[tokio::test]
 async fn carrier_library_stages_and_stdio_claim_is_refused() {
@@ -6040,8 +6043,25 @@ async fn carrier_library_stages_and_stdio_claim_is_refused() {
         let squat_cid = bundle_cid(&squat).unwrap();
         let squat_sig = home.dir.path().join("stdio.sig.json");
         fs::write(&squat_sig, signed(&squat_cid, &publisher)).unwrap();
+        let stale_sig = home
+            .dir
+            .path()
+            .join(format!("stale-squat-{index}.sig.json"));
+        fs::write(&stale_sig, signed("not-the-squat-bundle", &publisher)).unwrap();
         let data = home.dir.path().join(format!("uncreated-home-{index}"));
         assert!(!data.exists(), "{claim}");
+        let stale = stage_bundle(&home.runtime, &data, &squat, &stale_sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale.code(),
+            "bundle_signature_names_another_cid",
+            "{claim}: {stale}"
+        );
+        assert!(
+            !data.exists(),
+            "{claim}: a mismatched signature created a Home"
+        );
         let refusal = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
             .await
             .unwrap_err();
@@ -6168,6 +6188,134 @@ async fn carrier_library_kind_is_distinct_and_refused_by_stdio_start_and_capsule
     assert!(!home.data().join(format!("provider-{cid}")).exists());
     assert!(home.runtime.list_capsules().await.is_empty());
     assert!(home.calls().is_empty());
+}
+
+/// Stage one signed library. The record names these bytes, so admission
+/// accepts the folder.
+#[cfg(unix)]
+async fn stage_signed_library(
+    home: &Home,
+    publisher: &SigningKey,
+    label: &str,
+    bytes: &[u8],
+) -> String {
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(bytes),
+    );
+    let folder = write_bundle(
+        home,
+        label,
+        &carrier_library_manifest(),
+        bytes,
+        Some(&record),
+    );
+    let cid = bundle_cid(&folder).unwrap_or_else(|error| panic!("{label}: {error}"));
+    let signature = home.dir.path().join(format!("{label}.sig.json"));
+    fs::write(&signature, signed(&cid, publisher)).unwrap();
+    let staged = stage_bundle(&home.runtime, &home.data(), &folder, &signature)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    assert_eq!(staged.cid, cid);
+    cid
+}
+
+/// An approved library update stays in `grants` when Home reconciles
+/// providers. The library is not a stdio child, so the start refusal must
+/// not roll the new grant back.
+///
+/// Falsifier: delete the library skip in `reconcile_providers`. This test
+/// then sees the new grant gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_reconcile_keeps_the_approved_update_grant() {
+    use crate::provider_install as install;
+
+    let publisher = key(221);
+    let home = Home::trusting(&[&publisher]).await;
+    let first = stage_signed_library(&home, &publisher, "library-v1", b"carrier-v1").await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &first).await;
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+    let second = stage_signed_library(&home, &publisher, "library-v2", b"carrier-v2").await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.grants.contains_key(&second),
+            "a same-shape library update is approved before reconcile"
+        );
+        assert_eq!(
+            store.replacements.get(&second).map(String::as_str),
+            Some(first.as_str())
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+
+    let _host =
+        crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "library-update")
+            .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.grants.contains_key(&second),
+            "reconcile removed the approved library update: {:?}",
+            store.grants.keys().collect::<Vec<_>>()
+        );
+        assert!(store.grants.contains_key(&first));
+        assert_eq!(
+            store.replacements.get(&second).map(String::as_str),
+            Some(first.as_str())
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(registry.schemes().await.is_empty());
+    assert!(home
+        .runtime
+        .running_bundle_providers
+        .lock()
+        .await
+        .is_empty());
+    assert!(home.calls().is_empty());
+}
+
+/// A stdio provider with the same publisher and manifest name is a new
+/// install, not an update of an approved library.
+///
+/// Falsifier: match a prior grant by name alone in `stage_provider`. This
+/// test then sees a replacement.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_prior_match_requires_the_same_bundle_kind() {
+    use crate::provider_install as install;
+
+    let publisher = key(222);
+    let home = Home::trusting(&[&publisher]).await;
+    let library = stage_signed_library(&home, &publisher, "library-prior", b"carrier-prior").await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &library).await;
+
+    let mut stdio = provider_manifest();
+    stdio["name"] = "carrier".into();
+    let source = home.bundle(
+        "stdio-same-name",
+        &stdio.to_string(),
+        b"stdio-not-a-library",
+    );
+    let stdio_cid = home.stage(&source, &publisher).await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.replacements.is_empty(),
+            "a different kind was recorded as a library update: {:?}",
+            store.replacements
+        );
+        assert!(store.grants.contains_key(&library));
+        assert!(!store.grants.contains_key(&stdio_cid));
+        assert!(store.pending.contains_key(&stdio_cid));
+        Ok(((), false))
+    })
+    .unwrap();
 }
 
 #[tokio::test]
@@ -7294,6 +7442,7 @@ int main(void) {
                 &did(&publisher.verifying_key()),
                 &admitted.surface,
                 Some(&admitted.manifest.name),
+                admitted.kind,
                 || Ok(()),
             )
             .unwrap();
