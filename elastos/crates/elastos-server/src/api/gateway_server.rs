@@ -420,15 +420,51 @@ pub(crate) fn shutdown_signal(
         // Register synchronously so TERM during startup remains queued for drain.
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
+        let mut repair = crate::update_controller::subscribe_home_repair_drain();
         crate::update_controller::arm_home_restart_signal()?;
         Ok(async move {
-            let signal = tokio::select! {
-                // A user interrupt takes priority over a queued repair TERM.
+            enum DrainCause {
+                Interrupt,
+                Terminate,
+                Repair,
+            }
+            let cause = tokio::select! {
+                // A user interrupt takes priority over a queued repair drain.
                 biased;
-                _ = interrupt.recv() => SignalKind::interrupt(),
-                _ = terminate.recv() => SignalKind::terminate(),
+                _ = interrupt.recv() => DrainCause::Interrupt,
+                _ = terminate.recv() => DrainCause::Terminate,
+                changed = repair.changed() => {
+                    if changed.is_ok() && *repair.borrow() {
+                        DrainCause::Repair
+                    } else {
+                        DrainCause::Terminate
+                    }
+                }
             };
-            crate::update_controller::home_shutdown_started(signal);
+            match cause {
+                DrainCause::Interrupt => {
+                    crate::update_controller::home_shutdown_started(SignalKind::interrupt());
+                }
+                DrainCause::Terminate => {
+                    crate::update_controller::home_shutdown_started(SignalKind::terminate());
+                }
+                DrainCause::Repair => {
+                    crate::update_controller::home_repair_drain_started();
+                }
+            }
+            // Keep OS stops live through drain and exec. Repair no longer
+            // sends SIGTERM, so a later TERM or INT is an external stop.
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = interrupt.recv() => {
+                        crate::update_controller::home_shutdown_started(SignalKind::interrupt());
+                    }
+                    _ = terminate.recv() => {
+                        crate::update_controller::home_shutdown_started(SignalKind::terminate());
+                    }
+                }
+            });
         })
     }
     #[cfg(not(unix))]

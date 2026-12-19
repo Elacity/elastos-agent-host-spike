@@ -10319,16 +10319,16 @@ async fn signed_archive_repair_queued_before_arming_signals_home() {
         source,
     )
     .unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("arming missed the queued repair restart");
     assert!(
         tokio::time::timeout(Duration::from_millis(100), terminate.recv())
             .await
-            .is_err()
+            .is_err(),
+        "queued repair drain sent SIGTERM to this process"
     );
-    arm_home_restart_signal().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), terminate.recv())
-        .await
-        .expect("arming missed the queued repair restart")
-        .unwrap();
 }
 
 #[tokio::test]
@@ -10862,6 +10862,176 @@ async fn browser_admission_does_not_wait_on_repair_when_the_cutover_gate_is_held
     );
     end_signed_archive_repair_for_test(&data);
     drop(archives);
+}
+
+/// Repair writes `capsules/` while RestartArchives still owns the cutover gate.
+/// A reader on that gate must stall the rewrite, or admission can observe a
+/// half-written folder and return 404.
+#[tokio::test]
+async fn cutover_repair_holds_the_gate_before_rewriting_capsules() {
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_REPAIR_GATE";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    let (cid, bytes) = take_home_archive(&data);
+    let served = std::collections::HashMap::from([(cid, bytes)]);
+    crate::setup::release_closure_tests::transport::set_process_fixture_files(served.clone());
+    let archives = crate::setup::release_closure_tests::transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&data),
+        )
+        .await
+        .expect("restart archives cover the missing home archive");
+    let gate = crate::release_closure::RestartArchives::cutover_gate(&data)
+        .expect("prepare holds the cutover gate");
+    let reader = gate.clone().read_owned().await;
+    let sources = load_trusted_sources(&data).unwrap();
+    let source = sources.default_source().unwrap().clone();
+    let binary = PathBuf::from(&source.install_path);
+    let repair_data = data.clone();
+    let repair = tokio::spawn(async move {
+        repair_signed_archives_after_cutover(&repair_data, &binary, &source).await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !repair.is_finished(),
+        "repair rewrote capsules while a reader held the cutover gate"
+    );
+    let admit = tokio::spawn({
+        let data = data.clone();
+        async move { crate::setup::admit_browser_capsule_folder(&data, "home").await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !admit.is_finished(),
+        "browser admission read capsules while repair waited on the cutover gate"
+    );
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(30), repair)
+        .await
+        .expect("repair finished after the reader released the gate")
+        .unwrap()
+        .expect("repair restored the signed home archive");
+    tokio::time::timeout(Duration::from_secs(5), admit)
+        .await
+        .expect("admission finished after repair released the gate")
+        .unwrap()
+        .expect("home document is readable after gated repair");
+    crate::setup::release_closure_tests::transport::clear_process_fixture_files();
+    drop(archives);
+}
+
+/// Archive repair asks the gateway to drain without signalling this process.
+/// A self-SIGTERM trips the process-group fuse in the real Home binary.
+#[tokio::test]
+async fn repair_drain_notifies_the_gateway_without_sigterm() {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    const CHILD: &str = "ELASTOS_TEST_REPAIR_DRAIN_NO_TERM";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let sources = load_trusted_sources(&fixture.data).unwrap();
+    let source = sources.default_source().unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+    request_home_restart_after_archive_repair(
+        &fixture.data,
+        Path::new(&source.install_path),
+        source,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), &mut shutdown)
+        .await
+        .expect("repair drain did not reach the gateway");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), terminate.recv())
+            .await
+            .is_err(),
+        "repair drain sent SIGTERM to this process"
+    );
+    assert!(
+        home_restart().restart.is_some(),
+        "repair drain dropped the restart plan"
+    );
+}
+
+/// After repair starts the drain, an external stop still owns Home. The
+/// restart plan must clear so the process does not exec a fresh Home.
+#[tokio::test]
+async fn external_sigterm_during_repair_drain_clears_restart() {
+    const CHILD: &str = "ELASTOS_TEST_REPAIR_DRAIN_STOP";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let sources = load_trusted_sources(&fixture.data).unwrap();
+    let source = sources.default_source().unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+    request_home_restart_after_archive_repair(
+        &fixture.data,
+        Path::new(&source.install_path),
+        source,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), &mut shutdown)
+        .await
+        .expect("repair drain did not reach the gateway");
+    assert!(home_restart().restart.is_some());
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while home_restart().restart.is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        home_restart().restart.is_none(),
+        "an external stop during repair drain kept the restart plan"
+    );
+    restart_home_after_signed_archive_repair().unwrap();
 }
 
 async fn controller_home_serves_while_the_journal_is_pending() {

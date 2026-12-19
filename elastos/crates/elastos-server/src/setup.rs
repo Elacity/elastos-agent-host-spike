@@ -7280,8 +7280,9 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 /// Admit the folder shared by the page, scripts and declared asset routes.
 /// A request waits while signed-archive repair is writing folders and no
 /// restart-archive gate already covers that write, then reads the repaired
-/// folder. While the controller still holds the update journal, the request
-/// is admitted immediately so Home can become ready.
+/// folder. After the journal clears, repair holds the cutover write lock, so
+/// this read waits for that rewrite. While the controller still holds the
+/// update journal, the request is admitted immediately so Home can become ready.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
 /// A hit checks metadata and content digests without repeating signed admission.

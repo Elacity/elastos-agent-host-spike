@@ -514,13 +514,12 @@
       </div>
     </form>
   </dialog>
-  <script src="./system-tabs.js?v=download-progress-20261112"></script>
   <!-- The update restart can refuse this document's modules once. Retry until the signed files load. -->
   <script type="module" data-system-cutover-retry>
 if (!window.__elastosSystemCutover) {
   window.__elastosSystemCutover = true;
   const cutoverLoader = "./system-load.mjs?v=update-hop-1";
-  const cutoverAttempts = 12;
+  const cutoverAttempts = 2;
   const cutoverReloadLimit = 2;
   let cutoverFailure;
   for (let attempt = 0; attempt < cutoverAttempts; attempt += 1) {
@@ -543,18 +542,16 @@ if (!window.__elastosSystemCutover) {
   }
   if (cutoverFailure) {
     const page = new URL(location.href);
-    const reloads = Number(page.searchParams.get("cutover") || "0");
-    let replaced = false;
+    const named = /^elastos-cutover:(\d+)$/.exec(window.name || "");
+    const reloads = Number(page.searchParams.get("cutover") || (named ? named[1] : "0"));
     if (reloads < cutoverReloadLimit) {
-      page.searchParams.set("cutover", String(reloads + 1));
+      const next = String(reloads + 1);
+      window.name = `elastos-cutover:${next}`;
+      page.searchParams.set("cutover", next);
       try {
         history.replaceState(null, "", page.href);
-        replaced = true;
       } catch {
-        replaced = false;
       }
-    }
-    if (replaced) {
       location.reload();
     } else {
       const node = document.querySelector(".system-error");

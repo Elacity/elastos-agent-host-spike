@@ -1,11 +1,14 @@
 // System's document can arrive before its signed modules. An update restart
 // refuses those fetches once; the same signed files load on the next try.
 export const SYSTEM_MODULE_SPECIFIERS = Object.freeze([
+  "./system-tabs.js?v=download-progress-20261112",
   "./model-management.js?v=download-progress-20261112",
   "./system.js?v=wallet-signin-2",
 ]);
 
-const MODULE_ATTEMPTS = 4;
+export const MODULE_ATTEMPTS = 4;
+export const SYSTEM_CUTOVER_ATTEMPTS = 2;
+export const SYSTEM_CUTOVER_RELOAD_LIMIT = 2;
 
 export function moduleRetryDelayMs(attempt) {
   return Math.min(500 * (attempt + 1), 5000);

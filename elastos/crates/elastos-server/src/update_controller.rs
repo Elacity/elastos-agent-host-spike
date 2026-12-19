@@ -1127,6 +1127,10 @@ struct HomeRestart {
     signal: RestartSignal,
     boot: Option<CutoverBoot>,
     restart: Option<SignedArchiveRepairRestart>,
+    /// In-process drain request. Repair must not send SIGTERM: the Home
+    /// binary treats that signal as an external stop and arms a 15 s kill.
+    #[cfg(unix)]
+    repair_drain: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
@@ -1135,6 +1139,8 @@ static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
         signal: RestartSignal::WaitingForGateway,
         boot: None,
         restart: None,
+        #[cfg(unix)]
+        repair_drain: None,
     });
 
 fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
@@ -1180,10 +1186,11 @@ pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
 /// update journal, and no restart-archive gate covers the write.
 ///
 /// A scheduled repair stores its runtime. While that runtime's journal remains,
-/// repair is polling and Home must answer GET /home/. A restart-archive gate
-/// already lets readers share the write, so admission takes that read lock
-/// instead of this wait. The gate is read once, when the wait starts. A wait
-/// that has started still runs until the repair boot clears.
+/// repair is polling and Home must answer GET /home/. After the journal clears,
+/// repair takes the cutover write lock before it rewrites `capsules/`, so
+/// admission takes that read lock instead of this wait. The gate is read once,
+/// when the wait starts. A wait that has started still runs until the repair
+/// boot clears.
 #[cfg(unix)]
 pub(crate) fn signed_archive_repair_blocks_browser_admission(data: &Path) -> bool {
     let Ok(data) = fs::canonicalize(data) else {
@@ -1237,11 +1244,11 @@ pub(crate) fn end_signed_archive_repair_for_test(data: &Path) {
 
 #[cfg(unix)]
 impl HomeRestart {
-    // Signal once when both the gateway and the repaired Home are ready.
+    // Ask the gateway to drain once both it and the repaired Home are ready.
     fn signal_if_ready(&mut self) -> Result<()> {
         if self.signal == RestartSignal::Armed && self.restart.is_some() {
-            if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
+            if let Some(drain) = self.repair_drain.as_ref() {
+                let _ = drain.send(true);
             }
             self.signal = RestartSignal::Sent;
         }
@@ -1249,7 +1256,7 @@ impl HomeRestart {
     }
 }
 
-/// The gateway has registered its SIGTERM handler. Repair may ask it to stop.
+/// The gateway is waiting for drain. Repair may ask it to stop in process.
 #[cfg(unix)]
 pub(crate) fn arm_home_restart_signal() -> Result<()> {
     let mut state = home_restart();
@@ -1259,14 +1266,28 @@ pub(crate) fn arm_home_restart_signal() -> Result<()> {
     state.signal_if_ready()
 }
 
-/// Only the repair's own TERM authorizes exec after the gateway drains.
+/// Subscribe before arming so a repair queued during startup is not lost.
 #[cfg(unix)]
-pub(crate) fn home_shutdown_started(signal: tokio::signal::unix::SignalKind) {
+pub(crate) fn subscribe_home_repair_drain() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    home_restart().repair_drain = Some(tx);
+    rx
+}
+
+/// Repair asked the gateway to drain. The restart plan stays until exec,
+/// unless an external stop clears it while the gateway is still draining.
+#[cfg(unix)]
+pub(crate) fn home_repair_drain_started() {
     let mut state = home_restart();
-    if signal == tokio::signal::unix::SignalKind::terminate() && state.signal == RestartSignal::Sent
-    {
-        return;
+    if state.signal == RestartSignal::Stopping {
+        state.restart = None;
     }
+}
+
+/// An OS stop owns Home. Repair must not exec after this drain.
+#[cfg(unix)]
+pub(crate) fn home_shutdown_started(_signal: tokio::signal::unix::SignalKind) {
+    let mut state = home_restart();
     state.signal = RestartSignal::Stopping;
     state.restart = None;
 }
@@ -1294,6 +1315,20 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
         return Err(SignedArchiveJournalPending.into());
     }
+    // Lock order: cutover_gate write, then InstallationGuard inside
+    // repair_installed_support. RestartArchives::publish_once uses the same
+    // order. Browser admission takes the gate for read. Hold the write guard
+    // across the support rewrite so a reader cannot observe a half-written
+    // capsules tree. The gate wait lasts until the current holder finishes;
+    // the installation lock wait is the flock inside repair_installed_support.
+    #[cfg(unix)]
+    let _cutover_write = {
+        let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
+        match crate::release_closure::RestartArchives::cutover_gate(&canonical) {
+            Some(gate) => Some(gate.write_owned().await),
+            None => None,
+        }
+    };
     let repaired = repair_installed_support(data, binary, source).await?;
     let boot = home_restart().boot.take_if(|boot| boot.data == data);
     Ok(repaired || boot.is_some_and(|boot| boot.native_refused))
@@ -1440,7 +1475,7 @@ fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Resu
     Err(error).context("Home could not restart after signed archive repair")
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Result<()> {
     let _ = (binary, checksum);
     Err(unsupported_windows(
@@ -3399,7 +3434,7 @@ fn open_private_log(_path: &Path) -> Result<File> {
     Err(unsupported_windows("update controller private log"))
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn unsupported_windows(operation: &'static str) -> anyhow::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -3811,5 +3846,21 @@ fn cutover_boot_binary_is_unix_only() {
     assert!(
         production.contains("        #[cfg(unix)]\n        binary: Some(binary.clone()),"),
         "scheduled repair stores the runtime only on Unix"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn restart_home_host_after_archive_repair_covers_non_unix() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    assert!(
+        production.contains(
+            "#[cfg(not(unix))]\nfn restart_home_host_after_archive_repair(binary: &Path, checksum: &str)"
+        ),
+        "Home restart after archive repair needs a non-Unix refusal"
     );
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  SYSTEM_CUTOVER_ATTEMPTS,
   SYSTEM_MODULE_SPECIFIERS,
   loadSystemModules,
   moduleAttemptSpecifier,
@@ -15,7 +16,7 @@ test("a refused system module loads once the signed files are served", async () 
   let systemRefusals = 2;
   await loadSystemModules(async (specifier) => {
     seen.push(specifier);
-    if (specifier.startsWith(SYSTEM_MODULE_SPECIFIERS[1]) && systemRefusals > 0) {
+    if (specifier.startsWith(SYSTEM_MODULE_SPECIFIERS[2]) && systemRefusals > 0) {
       systemRefusals -= 1;
       throw new Error("capsule 'system' closure cannot be verified");
     }
@@ -24,8 +25,9 @@ test("a refused system module loads once the signed files are served", async () 
   assert.deepEqual(seen, [
     SYSTEM_MODULE_SPECIFIERS[0],
     SYSTEM_MODULE_SPECIFIERS[1],
-    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[1], 0, 1),
-    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[1], 0, 2),
+    SYSTEM_MODULE_SPECIFIERS[2],
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[2], 0, 1),
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[2], 0, 2),
   ]);
 });
 
@@ -37,6 +39,7 @@ test("a later try does not reuse the refused module url", async () => {
   assert.deepEqual(seen, [
     moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[0], 2, 0),
     moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[1], 2, 0),
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[2], 2, 0),
   ]);
   assert.notEqual(seen[0], SYSTEM_MODULE_SPECIFIERS[0]);
 });
@@ -61,9 +64,39 @@ test("the system document retries its loader instead of a one-shot module tag", 
   assert.match(page, /location\.reload/);
   assert.match(page, /searchParams\.set\("cutover"/);
   assert.match(page, /__elastosSystemCutover/);
-  assert.match(tabs, /__elastosSystemCutover/);
-  assert.match(tabs, /system-load\.mjs\?v=update-hop-1/);
-  assert.match(tabs, /startSystemAfterCutover/);
-  assert.match(tabs, /&retry=/);
-  assert.match(tabs, /location\.reload/);
+});
+
+test("system-tabs.js loads through the cutover module list", () => {
+  assert.equal(
+    SYSTEM_MODULE_SPECIFIERS[0],
+    "./system-tabs.js?v=download-progress-20261112",
+  );
+  assert.equal(page.includes('src="./system-tabs.js?v=download-progress-20261112"'), false);
+  assert.equal(tabs.includes("startSystemAfterCutover"), false);
+  assert.equal(tabs.includes("__elastosSystemCutover"), false);
+});
+
+test("a refused system-tabs.js retries with a fresh module url", async () => {
+  const seen = [];
+  let tabRefusals = 1;
+  await loadSystemModules(async (specifier) => {
+    seen.push(specifier);
+    if (specifier.startsWith(SYSTEM_MODULE_SPECIFIERS[0]) && tabRefusals > 0) {
+      tabRefusals -= 1;
+      throw new Error("capsule 'system' closure cannot be verified");
+    }
+  }, async () => {});
+  assert.equal(tabRefusals, 0);
+  assert.deepEqual(seen.slice(0, 2), [
+    SYSTEM_MODULE_SPECIFIERS[0],
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[0], 0, 1),
+  ]);
+});
+
+test("cutover retries stay short enough to reload after a stuck child import", () => {
+  assert.equal(SYSTEM_CUTOVER_ATTEMPTS, 2);
+  assert.equal(SYSTEM_CUTOVER_ATTEMPTS * 4 < 12 * 4, true);
+  assert.match(page, /cutoverAttempts = 2/);
+  assert.match(page, /location\.reload\(\)/);
+  assert.match(page, /window\.name/);
 });
