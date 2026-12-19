@@ -96,3 +96,21 @@ fn bytes_that_do_not_parse_are_refused() {
         "malformed"
     );
 }
+
+#[test]
+fn a_modules_import_is_admitted() {
+    assert!(
+        V2_INTERFACES.contains(&"modules"),
+        "product-capsule-v2 admits the modules interface"
+    );
+    let bytes = common::fixture("modules-import.wat");
+    let imports = check_imports(&bytes).expect("elastos:bus/modules@2.0.0 is a world interface");
+    assert!(
+        imports
+            .iter()
+            .any(|name| name == "elastos:bus/modules@2.0.0"),
+        "{imports:?}"
+    );
+    let engine = bus2_host::engine().unwrap();
+    admit(&engine, &bytes).expect("a modules import compiles");
+}

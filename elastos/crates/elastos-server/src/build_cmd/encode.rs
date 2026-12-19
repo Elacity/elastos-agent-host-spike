@@ -16,6 +16,7 @@ const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
 ];
 
 /// The one interface a product-capsule-v2 capsule must export.
