@@ -4,14 +4,18 @@
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[path = "load.rs"]
 mod load;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use elastos_compute::providers::run_v1;
 
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn main() -> std::io::Result<()> {
+pub fn main() -> std::io::Result<()> {
     use std::io::{Read, Write};
     let mut input = std::io::stdin().lock();
     let mut verified = [0; 25];
@@ -51,6 +55,6 @@ fn main() -> std::io::Result<()> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))
 ))]
-fn main() {
+pub fn main() {
     std::process::exit(1);
 }

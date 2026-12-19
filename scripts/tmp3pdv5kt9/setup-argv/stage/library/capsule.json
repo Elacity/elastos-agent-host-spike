@@ -1,0 +1,1 @@
+{"schema": "elastos.capsule/v1", "name": "library", "entrypoint": "browser/index.html", "execution": "web-projection"}

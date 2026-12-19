@@ -662,11 +662,18 @@ for binary in "$localhost" "$object" "$chain"; do
   fi
 done
 
+# Compile under the remaining wall clock, then bound the start. `send_raw`
+# waits forever when a helper never answers. Nested deadlines, inner first:
+# the host-test runner is 180s with --kill-after=5s; the start timeout is
+# 600s with --kill-after=20s; both sit inside the 39m step wall clock.
+# `timeout` signals the cargo process group, and a deadline here also kills
+# the command's whole session, so a wedged test cannot outlive this bound.
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 limit=180s
 status=0
 (
+  set -euo pipefail
   cd "$root/elastos"
   export ELASTOS_MUSL_HELPER_FENCE=1 ELASTOS_MUSL_LOCALHOST="$localhost"
   export ELASTOS_MUSL_OBJECT="$object" ELASTOS_MUSL_CHAIN="$chain"
@@ -675,10 +682,17 @@ status=0
   host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
   export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
   echo "musl helper fence: building host test ($limit execution limit)"
+  run_with_budget 39m "host test compile for $target" \
+    cargo test --locked -p elastos-server --lib --no-run
+  echo "musl helper fence: bounding the start at 600s" >&2
   run_with_budget 39m "host test compile and run for $target" \
+    timeout --kill-after=20s 600 \
     cargo test --locked -p elastos-server --lib -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
 ) >"$log" 2>&1 || status=$?
 # A regular file, not a pipe: a rustc or helper left behind by a killed cargo
 # cannot hold this step open after its deadline. Show what was written.
 cat "$log"
+if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+  echo "musl helper fence: the start exceeded 600s and was killed" >&2
+fi
 host_test_result "$status" "$log" "$limit" "$target"

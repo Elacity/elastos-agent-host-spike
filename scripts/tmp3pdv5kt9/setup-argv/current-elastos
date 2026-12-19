@@ -1,0 +1,25 @@
+#!/bin/bash
+set -eu
+case $1 in
+setup)
+echo "$*" > /Users/elacitymaster/code/wt-core3-s2a/scripts/tmp3pdv5kt9/setup-argv/setup-argv
+while [ $# -gt 0 ]; do
+  if [ "$1" = --with ]; then
+    IFS=, read -ra names <<< "$2"
+    for name in "${names[@]}"; do
+      optional=/Users/elacitymaster/code/wt-core3-s2a/scripts/tmp3pdv5kt9/setup-argv/optional/bin/"$name"
+      if [ -f "$optional" ]; then
+        mkdir -p "$HOME"/'Library/Application Support/elastos'/bin
+        cp "$optional" "$HOME"/'Library/Application Support/elastos'/bin/
+      fi
+    done
+    shift 2
+  else shift; fi
+done
+exit ;;
+update) [ "$2 $3 $4" = '--rollback-to QmPj3GXuF6AJTXv6indqrA6mNVucrndhviFqufNbteNcST --yes' ] ;;
+*) exit 1 ;;
+esac
+cp -R /Users/elacitymaster/code/wt-core3-s2a/scripts/tmp3pdv5kt9/setup-argv/installed/. "$HOME"/'Library/Application Support/elastos'/
+cp /Users/elacitymaster/code/wt-core3-s2a/scripts/tmp3pdv5kt9/setup-argv/pinned-elastos "$HOME/.local/bin/elastos.new"
+mv -f "$HOME/.local/bin/elastos.new" "$HOME/.local/bin/elastos"

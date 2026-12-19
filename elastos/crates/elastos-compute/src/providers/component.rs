@@ -43,6 +43,8 @@ bindgen!({
     world: "product-capsule-v1",
 });
 
+pub(super) mod worker;
+
 mod v2 {
     wasmtime::component::bindgen!({
         path: "../../wit-bus-v2",
@@ -1304,9 +1306,18 @@ impl ComponentProvider {
                 let ticker = engine.clone();
                 std::thread::Builder::new()
                     .name("component-deadline-tick".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(DEADLINE_TICK);
-                        ticker.increment_epoch();
+                    .spawn(move || {
+                        // Linux workers admit timed futex waits. Keep waiting
+                        // through spurious wakes so each tick lasts a full interval.
+                        let timer = Condvar::new();
+                        let lock = Mutex::new(());
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            (guard, _) = timer
+                                .wait_timeout_while(guard, DEADLINE_TICK, |_| true)
+                                .unwrap();
+                            ticker.increment_epoch();
+                        }
                     })
                     .map_err(|err| format!("deadline ticker: {err}"))?;
                 Ok(engine)
@@ -1443,15 +1454,7 @@ impl ComponentProvider {
                 if let Some(gate) = worker_gate {
                     gate.hold();
                 }
-                let engine = if is_v2 {
-                    Self::v2_engine()?
-                } else {
-                    Self::engine()?
-                };
-                let component = Component::from_binary(&engine, &bytes).map_err(|err| {
-                    ElastosError::Compute(format!("Failed to compile component capsule: {err}"))
-                })?;
-                Ok((engine, component))
+                Self::compile_component(&bytes, is_v2)
             })
             .await
             .map_err(|err| {
@@ -1926,11 +1929,41 @@ impl ComponentProvider {
         manifest.runtime_abi.as_ref() == Some(&CapsuleRuntimeAbi::ElastosComponentV1)
     }
 
+    fn compile_component(bytes: &[u8], is_v2: bool) -> Result<(Engine, Component)> {
+        let engine = if is_v2 {
+            Self::v2_engine()?
+        } else {
+            Self::engine()?
+        };
+        let component = Component::from_binary(&engine, bytes).map_err(|err| {
+            ElastosError::Compute(format!("Failed to compile component capsule: {err}"))
+        })?;
+        Ok((engine, component))
+    }
+
     fn instantiate_component(
         engine: &Engine,
         component: &Component,
-        mut state: ComponentState,
+        state: ComponentState,
         started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> std::result::Result<(), ActivationOutcome> {
+        let mut linker = Linker::new(engine);
+        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
+            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
+        )?;
+        Self::run_linked(engine, component, state, linker, || {
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+        })
+    }
+
+    fn run_linked(
+        engine: &Engine,
+        component: &Component,
+        mut state: ComponentState,
+        linker: Linker<ComponentState>,
+        ready: impl FnOnce(),
     ) -> std::result::Result<(), ActivationOutcome> {
         // The deadline is armed before instantiation: a start function is guest code.
         state.run_started = Instant::now();
@@ -1944,10 +1977,6 @@ impl ComponentProvider {
             ActivationOutcome::Trapped(format!("Failed to set component fuel: {err}"))
         })?;
 
-        let mut linker = Linker::new(engine);
-        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
-            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
-        )?;
         let bindings =
             ProductCapsuleV1::instantiate(&mut store, component, &linker).map_err(|err| {
                 activation_trap(
@@ -1956,9 +1985,7 @@ impl ComponentProvider {
                     store.data().ended_by_stop,
                 )
             })?;
-        if let Some(started) = started {
-            let _ = started.send(());
-        }
+        ready();
         bindings
             .elastos_bus_lifecycle()
             .call_run(&mut store)

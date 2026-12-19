@@ -1,0 +1,1 @@
+{"schema": "elastos.capsule/v1", "name": "localhost-provider", "role": "provider", "entrypoint": "rootfs.ext4", "icon": "icons"}
