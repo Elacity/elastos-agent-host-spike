@@ -1460,6 +1460,7 @@ async fn test_documents_component_refuses_viewer_library_route() {
     for path in [
         "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsers%2Fself%2Fnote.md",
         "/api/viewers/documents/library",
+        "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsers%2Fself%2Fnote.md&raw=true",
     ] {
         let response = app
             .clone()
@@ -1473,6 +1474,8 @@ async fn test_documents_component_refuses_viewer_library_route() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, "viewer capsule not found", "{path}");
     }
 }
 
