@@ -2,6 +2,7 @@
 
 pub mod key;
 pub mod store;
+pub mod wipe;
 pub use key::{EnclaveKey, EnclaveKeyId, ENCLAVE_KEY_BYTES};
 pub use store::{EnclaveRelPath, EnclaveStore};
 
@@ -36,6 +37,7 @@ pub enum EnclaveError {
     InvalidEnclaveId,
     InvalidPath,
     UnsupportedPlatform,
+    WipeVerificationFailed,
     MemoryLockFailed { detail: String },
     KeyEntropyInvalid,
     UnsafeSlot(&'static str),
@@ -50,6 +52,7 @@ impl fmt::Display for EnclaveError {
             Self::InvalidEnclaveId => f.write_str("enclave id refused: must be 1..=64 [a-z0-9_-]"),
             Self::InvalidPath => f.write_str("enclave path refused: invalid relative path"),
             Self::UnsupportedPlatform => f.write_str("enclave refused: unsupported OS"),
+            Self::WipeVerificationFailed => f.write_str("enclave wipe failed verification"),
             Self::MemoryLockFailed { detail } => write!(
                 f,
                 "enclave key is refused: mlock failed ({detail}); raise the process memory-lock limit (RLIMIT_MEMLOCK / ulimit -l / LimitMEMLOCK)"
