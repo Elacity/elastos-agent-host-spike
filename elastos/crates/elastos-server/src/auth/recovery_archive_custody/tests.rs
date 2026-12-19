@@ -257,6 +257,35 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn recovery_kit_open_refuses_without_creating_plaintext_key() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let mut protection = store_test_principal_root_protection(source.path(), "person:local:owner");
+    let archive = protection.protectors[0].archive.take().unwrap();
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    std::fs::create_dir_all(plain.parent().unwrap())?;
+    assert!(!plain.exists());
+    let error = recovery_kit_from_archive(dir, &archive).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(OBJECT_HELPER_RECOVERY_KEY_REFUSAL)
+            || error.to_string().contains("recovery"),
+        "{error}"
+    );
+    assert!(
+        !plain.exists(),
+        "opening a recovery kit must not create recovery-archive.key"
+    );
+    let created = load_or_create_recovery_archive_key(dir)?;
+    assert!(plain.exists());
+    assert_eq!(load_existing_recovery_archive_key(dir)?, created);
+    Ok(())
+}
+
 #[cfg(feature = "passphrase-unlock")]
 #[test]
 fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {

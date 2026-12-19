@@ -590,6 +590,9 @@ async fn spawn_allow_listed_provider(
         config,
     )
     .await?;
+    if component_key == "object-provider" {
+        elastos_server::library::bind_object_bridge(confined.bridge(), data_dir)?;
+    }
     Ok(Arc::clone(confined.bridge()))
 }
 

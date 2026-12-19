@@ -13339,9 +13339,8 @@ pub(crate) mod tests {
             .contains("local runtime data directory"));
     }
 
-    /// Raw object requests go to the object-provider process unchanged, exactly
-    /// as `capsules/object-provider` forwards them to
-    /// `library::handle_object_provider_raw_request`.
+    /// Record the caller's request, then run Runtime admission and the
+    /// object helper's raw handler in this process.
     #[cfg(unix)]
     struct ObjectRawProvider {
         data_dir: std::path::PathBuf,
@@ -13380,10 +13379,7 @@ pub(crate) mod tests {
             request: &serde_json::Value,
         ) -> Result<serde_json::Value, ProviderError> {
             self.requests.lock().await.push(request.clone());
-            Ok(crate::library::handle_object_provider_raw_request(
-                &self.data_dir,
-                request,
-            ))
+            Ok(crate::library::test_object_request(&self.data_dir, request))
         }
     }
 
