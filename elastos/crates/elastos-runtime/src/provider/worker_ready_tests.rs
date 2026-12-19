@@ -353,7 +353,8 @@ int main(void) {
         let checked = CheckedExecutable::for_test(&binary);
         let prepared = os_entry::prepare_executable(&checked).await.unwrap();
         let launched =
-            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio, None)
+                .unwrap();
         let pid = launched.pid;
         let mut bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         bridge.tail.worker = true;
@@ -610,7 +611,8 @@ int main(void) {
         let checked = CheckedExecutable::for_test(&binary);
         let prepared = os_entry::prepare_executable(&checked).await.unwrap();
         let launched =
-            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio, None)
+                .unwrap();
         let pid = launched.pid;
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         #[cfg(target_os = "macos")]
@@ -755,7 +757,8 @@ int main(void) {
         let checked = CheckedExecutable::for_test(&binary);
         let prepared = os_entry::prepare_executable(&checked).await.unwrap();
         let launched =
-            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio, None)
+                .unwrap();
         let mut bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         bridge.tail.worker = true;
         let mut booted = [0];
@@ -857,7 +860,8 @@ int main(void) {
         let checked = CheckedExecutable::for_test(&binary);
         let prepared = os_entry::prepare_executable(&checked).await.unwrap();
         let launched =
-            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
+            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio, None)
+                .unwrap();
         let pid = launched.pid;
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         #[cfg(target_os = "macos")]

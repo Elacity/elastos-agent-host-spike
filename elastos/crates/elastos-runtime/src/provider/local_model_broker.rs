@@ -355,7 +355,7 @@ fn request_body_length(headers: &[u8], route: &[u8]) -> io::Result<usize> {
     Ok(length)
 }
 
-fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+pub(super) fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     #[cfg(target_os = "macos")]
     {
         let mut pid: libc::pid_t = 0;
@@ -369,8 +369,11 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
                 &mut size,
             )
         };
-        if status != 0 || size as usize != size_of::<libc::pid_t>() || pid <= 1 {
+        if status != 0 || size as usize != size_of::<libc::pid_t>() {
             return Err(io::Error::last_os_error());
+        }
+        if pid <= 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(pid as u32)
     }

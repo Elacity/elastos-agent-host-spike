@@ -315,4 +315,8 @@
 # #2123: Home toggle and select handling stays outside elastos-runtime. scripts/core-size.py measured 18197 + 0 = 18197.
 # WEB-1A A1 checks chain routes on every Init and keeps accepted replacements across refreshes. scripts/core-size.py measured 18197 -> 18288 (+91).
 # WEB-1A slice A1 (chain routes)
-18288
+# WEB-1A A2 connects the private Chain socket before confinement. scripts/core-size.py measured 18288 -> 18457 (+169).
+# WEB-1A A2 round c: a setgid temporary directory is tightened to 0700 on the
+# opened descriptor, and each www-chain socket refusal names the check that
+# failed. scripts/core-size.py measured 18457 -> 18533 (+76).
+18533
