@@ -820,6 +820,64 @@ fn managed_marker_survives_interrupted_startup() {
 }
 
 #[test]
+fn managed_retry_reports_pending_update_after_identity_repair() {
+    use crate::localhost_file_migration::{
+        localhost_marker_record, LOCALHOST_FILES_PENDING_UPDATE,
+    };
+    use elastos_server::{host_lock::active_host_process, local_apps::local_apps_refusal};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let foreign = localhost_marker_record(&[7; 32]);
+    fs::write(root.join(MARKER), &foreign).unwrap();
+    let (startup, _home) = request_startup(root, &did);
+    let key = root.join("identity/device.key");
+    let saved = root.join("saved.key");
+    fs::rename(&key, &saved).unwrap();
+    let err = startup.prepare("fixture").err().unwrap();
+    let reason = "Runtime cannot read the installed identity. Restore it and restart.";
+    assert_eq!(err.to_string(), reason);
+    assert_eq!(local_apps_refusal(root).as_deref(), Some(reason));
+    assert!(active_host_process(root).unwrap().is_none());
+    assert_unmade(root);
+
+    fs::rename(saved, key).unwrap();
+    let lease = rollback(root);
+    let (next, _home) = request_startup(root, &did);
+    let prepared = next.prepare("fixture").unwrap();
+    let pending = Some(LOCALHOST_FILES_PENDING_UPDATE);
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    let (_host, roots) = prepared.serve_identity().unwrap();
+    assert!(matches!(roots, LocalRoots::Deferred));
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    assert_eq!(fs::read(root.join(MARKER)).unwrap(), foreign);
+    drop(lease);
+    assert_unmade(root);
+}
+
+#[test]
+fn managed_recheck_preserves_this_starts_pending_update() {
+    use crate::localhost_file_migration::{MarkerPlan, LOCALHOST_FILES_PENDING_UPDATE};
+    use elastos_server::local_apps::local_apps_refusal;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let _lease = rollback(root);
+    let (startup, _home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    let pending = Some(LOCALHOST_FILES_PENDING_UPDATE);
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    // With an existing root the recheck leaves migration to provider bringup.
+    fs::create_dir(root.join("Local")).unwrap();
+    let (_host, roots) = prepared.serve_identity().unwrap();
+    assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Write)));
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    assert!(!root.join(MARKER).try_exists().unwrap());
+}
+
+#[test]
 fn managed_folder_failure_retries_without_a_matching_marker() {
     use crate::localhost_file_migration::{localhost_marker_record, MarkerPlan};
     use elastos_server::{host_lock::active_host_process, local_apps::local_apps_refusal};
@@ -860,6 +918,7 @@ fn managed_folder_failure_retries_without_a_matching_marker() {
         let (next, _home) = request_startup(root, &did);
         let (_host, roots) = next.prepare("fixture").unwrap().serve_identity().unwrap();
         assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Write)));
+        assert_eq!(local_apps_refusal(root), None);
         assert!(root.join("UsersAI").is_dir());
         assert!(root.join("ElastOS/System/Auth").is_dir());
         // With existing roots, normal provider bringup finishes the walk.

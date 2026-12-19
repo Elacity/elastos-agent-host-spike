@@ -13,6 +13,11 @@ pub(in crate::server_infra) enum LocalRoots {
 
 impl ManagedStartup {
     pub(super) fn checked_marker(&self, first: Option<&StartupMarker>) -> Result<StartupMarker> {
+        // The host lock protects both checks. Only the first starts a new
+        // generation. The recheck can still need this generation's refusal.
+        if first.is_none() {
+            local_apps::set_local_apps_refusal(&self.root, None);
+        }
         self.prepare_localhost(first).inspect_err(|err| {
             local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()));
         })
