@@ -183,6 +183,14 @@ pub(crate) fn validate_component_imports_for_manifest(
     bytes: &[u8],
     manifest: &CapsuleManifest,
 ) -> std::result::Result<(), String> {
+    // Unit 3 replaces this refusal with the modular import check.
+    // Test: modular_manifest_is_refused_before_bus_v1_import_fallback
+    if manifest.is_modular_bus() {
+        return Err(
+            "modular component capsules cannot start: this Runtime does not yet check wit_interfaces imports"
+                .to_string(),
+        );
+    }
     let contract = manifest
         .bus_contract
         .as_deref()
@@ -1893,5 +1901,42 @@ mod tests {
 
         let err = validate_component_imports(&component.finish()).unwrap_err();
         assert!(err.contains("must be an interface instance import"));
+    }
+
+    /// A validated modular manifest must not fall through to the Bus v1
+    /// import table. Deleting the `is_modular_bus` guard lets this v1
+    /// fixture pass.
+    #[test]
+    fn modular_manifest_is_refused_before_bus_v1_import_fallback() {
+        let core = elastos_common::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        let raw = format!(
+            r#"{{
+            "schema": "elastos.capsule/v1",
+            "version": "0.1.0",
+            "name": "modular-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "execution": "component",
+            "entrypoint": "main.component.wasm",
+            "wit_interfaces": {{ "elastos:core@0.1": "{core}" }}
+        }}"#
+        );
+        let manifest: CapsuleManifest = serde_json::from_str(&raw).unwrap();
+        manifest.validate().unwrap();
+        assert!(manifest.is_modular_bus());
+        let bytes = include_bytes!(
+            "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
+        );
+        let err = validate_component_imports_for_manifest(bytes, &manifest).unwrap_err();
+        assert_eq!(
+            err,
+            "modular component capsules cannot start: this Runtime does not yet check wit_interfaces imports"
+        );
+
+        let v1_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/components/bus-v1/capsule.json");
+        let v1: CapsuleManifest = serde_json::from_slice(&std::fs::read(v1_path).unwrap()).unwrap();
+        validate_component_imports_for_manifest(bytes, &v1).unwrap();
     }
 }

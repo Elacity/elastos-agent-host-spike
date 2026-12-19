@@ -1900,6 +1900,14 @@ impl ComponentProvider {
                 "ComponentProvider only accepts elastos.component/v1 manifests".into(),
             ));
         }
+        // Unit 5 replaces this refusal with modular linking.
+        // Test: provider_refuses_modular_manifest_before_v1_load
+        if manifest.is_modular_bus() {
+            return Err(ElastosError::InvalidManifest(
+                "modular component capsules cannot load: this Runtime does not yet link wit_interfaces"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -4874,6 +4882,50 @@ mod tests {
         ));
         drop(instances);
         provider.stop(&handle).await.unwrap();
+        assert!(provider.instances.read().await.is_empty());
+    }
+
+    /// Direct provider loads skip the server import check. A modular
+    /// manifest with a Bus v1 binary must fail closed here, not run as v1.
+    #[tokio::test]
+    async fn provider_refuses_modular_manifest_before_v1_load() {
+        let provider = ComponentProvider::new();
+        let (path, mut manifest) = component_fixture();
+        let core = elastos_common::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        manifest.bus_contract = None;
+        manifest.wit_world_sha256 = None;
+        manifest
+            .wit_interfaces
+            .insert("elastos:core@0.1".into(), core);
+        manifest.validate().unwrap();
+        assert!(manifest.is_modular_bus());
+        let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
+        let expected =
+            "modular component capsules cannot load: this Runtime does not yet link wit_interfaces";
+
+        let err = provider
+            .load_admitted(bytes.clone(), manifest.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ElastosError::InvalidManifest(ref message) if message == expected),
+            "{err}"
+        );
+
+        let err = provider
+            .load_admitted_sealed(bytes, manifest.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ElastosError::InvalidManifest(ref message) if message == expected),
+            "{err}"
+        );
+
+        let err = provider.load(&path, manifest).await.unwrap_err();
+        assert!(
+            matches!(err, ElastosError::InvalidManifest(ref message) if message == expected),
+            "{err}"
+        );
         assert!(provider.instances.read().await.is_empty());
     }
 
