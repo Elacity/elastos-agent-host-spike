@@ -589,15 +589,21 @@ async function openAccountMenu(frame) {
 export async function checkAddressCopy(page, frame, denied, progress) {
   const button = "#wallet-account-card-copy .wallet-copy-icon", label = denied ? "denied address copy" : "address copy";
   progress(label); await page.__waitForWalletIdle();
-  const before = await page.evaluate(fail => { window.__walletFixture.clipboardShouldFail = fail; return window.__walletFixture.clipboardRequests.length; }, denied);
-  const feedback = await observeCopiedFeedback(frame, denied ? "#wallet-status" : button, denied && defaultGenericError);
+  let feedback;
   try {
+    const before = await page.evaluate(fail => { window.__walletFixture.clipboardShouldFail = fail; return window.__walletFixture.clipboardRequests.length; }, denied);
+    feedback = await observeCopiedFeedback(frame, denied ? "#wallet-status" : button, denied && defaultGenericError);
     await frame.locator(button).click(); progress(label + " feedback");
     await waitForBrowserState(label + " feedback", () => feedback.wait());
     const requests = (await fixtureState(page)).clipboardRequests;
     strictEqual(requests.length, before + 1, label + " sends one request");
     strictEqual(requests.at(-1).purpose, "wallet.address", "Copy uses Home Clipboard for the address");
-  } finally { await feedback.close(); }
+  } finally {
+    try { await feedback?.close(); }
+    finally {
+      if (denied) await page.evaluate(() => { window.__walletFixture.clipboardShouldFail = false; });
+    }
+  }
 }
 export async function layoutBrowser(engine, server) {
   const browser=await ({chromium,webkit}[engine]).launch({...engine==='chromium'?productSmokeLaunchOptions():{},headless:true});

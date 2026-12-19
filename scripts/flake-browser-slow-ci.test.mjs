@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {EventEmitter} from "node:events";
 import {Server} from "node:http";
+import {readFileSync} from "node:fs";
 import {STATE_WAIT_MS} from "./lib/browser-state-fixture.mjs";
 import {requireProductSmokePlaywright} from "./product-smoke-browser.mjs";
 import {checkAddressCopy, layoutBrowser} from "./wallet-product-layout-smoke.mjs";
@@ -35,7 +36,18 @@ test("Wallet catches a visible denied copy even after the eight-second error exp
     }}),
     waitForFunction(fn,arg,{timeout}){assert.equal(timeout,STATE_WAIT_MS);assert.equal(fn(arg),true);},
   },true,phase=>log.push(phase));
+  assert.equal(fixture.clipboardShouldFail,false,"restore clipboard after a denied copy");
   assert.deepEqual(log,Array(2).fill(["denied address copy","idle","click","denied address copy feedback","dispose"]).flat());
+  const failed = Error("observer setup failed");
+  await assert.rejects(checkAddressCopy(page, {evaluateHandle() { throw failed; }}, true, () => {}), e => e === failed);
+  assert.equal(fixture.clipboardShouldFail, false, "restore clipboard if observation fails");
+  const cleanup = Error("observer cleanup failed");
+  await assert.rejects(checkAddressCopy(page, {
+    evaluateHandle: () => ({ evaluate() {}, dispose() { throw cleanup; } }),
+    locator: () => ({ click() { fixture.clipboardRequests.push({purpose:"wallet.address"}); } }),
+    waitForFunction() {},
+  }, true, () => {}), e => e === cleanup);
+  assert.equal(fixture.clipboardShouldFail, false, "restore clipboard if disposal fails");
 });
 for(const engine of ["chromium","webkit"]) test(`${engine} waits for Wallet idle before goto, reload and close`, async t=>{
   const events=[],page=Object.assign(new EventEmitter(),{goto:url=>events.push(url),reload:()=>events.push("reload"),
@@ -60,4 +72,19 @@ test("Wallet layout CLI starts without import.meta.main", async t=>{
   const started=Error("fixture started"),old=process.argv[1];t.after(()=>{process.argv[1]=old;});
   t.mock.method(Server.prototype,"listen",()=>{throw started;});process.argv[1]=import.meta.dirname+"/wallet-product-layout-smoke.mjs";
   await assert.rejects(import("./wallet-product-layout-smoke.mjs?cli"),e=>e===started);
+});
+
+test("Wallet layout run awaits idle helpers for all three pages and every rail navigation", () => {
+  const source = readFileSync(new URL("./wallet-product-layout-smoke.mjs", import.meta.url), "utf8");
+  const run = source.slice(source.indexOf("async function run("));
+  const calls = /\bawait\s+(closePage|navigate)\(\s*(locked|page|rail)\b/g;
+  const check = text => assert.deepEqual([...text.matchAll(calls)].map(([, fn, page]) => [fn, page]), [
+    ["closePage", "locked"], ["closePage", "page"], ["navigate", "rail"],
+    ["navigate", "rail"], ["navigate", "rail"], ["closePage", "rail"],
+  ]);
+  check(run);
+  for (const {index} of run.matchAll(calls)) {
+    const bypass = run.slice(0, index) + run.slice(index).replace("await", "void");
+    assert.throws(() => check(bypass), {code: "ERR_ASSERTION"});
+  }
 });

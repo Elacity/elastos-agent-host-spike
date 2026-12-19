@@ -59,7 +59,7 @@ for(const width of [1280,390])test(`round3 title identity status and text focus 
   }
  }finally{await browser.close();}
 });
-for(const width of [1280,390])test(`round3 Home bounds content size hints and can shrink connector windows at ${width}`,async()=>{
+for(const width of [1280,390])test(`round3 Home bounds content size hints and can shrink connector windows at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});
  try{
   await page.goto(f.origin+'/apps/home-gui/');
@@ -145,7 +145,7 @@ for(const width of [1280,390])test(`round3 Wallet shows account access plainly a
 });
 
 import {browserFixture} from './lib/wallet-connection-browser-fixture.mjs';
-for(const width of [1280,390])for(const [window,stage] of [['metamask','transaction-extension'],['walletconnect','transaction-phone']])test(`round5 payment wait keeps two safety sentences in ${window} at ${width}`,async()=>{
+for(const width of [1280,390])for(const [window,stage] of [['metamask','transaction-extension'],['walletconnect','transaction-phone']])test(`round5 payment wait keeps two safety sentences in ${window} at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const f=await browserFixture('chromium',{width,height:900});
  try{
   const args=fixtureArguments(states.find(row=>row.window===window&&row.stage===stage));
@@ -158,7 +158,7 @@ for(const width of [1280,390])for(const [window,stage] of [['metamask','transact
  }finally{await f.close();}
 });
 
-for(const width of [1280,390])test(`round5 stopped connection screens keep two sentences at ${width}`,async()=>{
+for(const width of [1280,390])test(`round5 stopped connection screens keep two sentences at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const f=await browserFixture('chromium',{width,height:900});
  try{for(const [window,stage] of [['metamask','extension-cancelled'],['metamask','link-cancelled'],['unisat','extension-cancelled'],['unisat','link-cancelled'],['walletconnect','link-cancelled'],['walletconnect','add-link-cancelled']]){
   const args=fixtureArguments(states.find(row=>row.window===window&&row.stage===stage));
