@@ -3619,4 +3619,174 @@ mod tests {
 
         runtime_task.abort();
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_launch_forwards_a_component_selector_and_refuses_an_invalid_query() {
+        use axum::body::Body;
+        use axum::extract::Json as ExtractJson;
+        use axum::http::Request;
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
+
+        let people_dir = data_dir.join("capsules/people");
+        std::fs::create_dir_all(&people_dir).unwrap();
+        std::fs::write(
+            people_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "elastos.capsule/v1",
+                "name": "people",
+                "version": "0.1.0",
+                "description": "People selector fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
+                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "execution": "component",
+                "entrypoint": "people.wasm"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(people_dir.join("people.wasm"), b"\0asm").unwrap();
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec_pretty(&json!({
+                "external": {
+                    "people": { "install_path": "capsules/people", "platforms": {} }
+                },
+                "capsules": {},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let context = bind_device_session_grant(data_dir, &[HOME_CAPSULE_ID]).unwrap();
+        let home_token =
+            issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, &context).unwrap();
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: data_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        };
+        let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
+
+        let seen = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let captured = seen.clone();
+        let fake_runtime = Router::new()
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({ "version": env!("ELASTOS_VERSION") })) }),
+            )
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(json!({ "token": "shell-people-selector" })) }),
+            )
+            .route(
+                "/api/capsules",
+                post(move |ExtractJson(body): ExtractJson<serde_json::Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        *captured.lock().unwrap() = Some(body);
+                        Json(json!({
+                            "id": "wasm-people-instance",
+                            "name": "people",
+                            "status": "running"
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let runtime_task = tokio::spawn(async move {
+            axum::serve(listener, fake_runtime).await.unwrap();
+        });
+        let coords_path = crate::runtime_control::home_runtime_coord_path(data_dir);
+        std::fs::write(
+            &coords_path,
+            serde_json::to_vec_pretty(&json!({
+                "api_url": api_url,
+                "attach_secret": "people-selector-secret",
+                "pid": std::process::id(),
+                "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
+                "binary_sha256": "",
+                "policy_sha256": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let launch = |query: serde_json::Value| {
+            let app = app.clone();
+            let home_token = home_token.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/apps/home/launch")
+                            .header("host", "localhost:61180")
+                            .header("origin", "http://localhost:61180")
+                            .header("sec-fetch-site", "same-origin")
+                            .header("referer", "http://localhost:61180/home/")
+                            .header("x-elastos-home-token", home_token)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                json!({ "target": "people", "query": query }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body)
+            }
+        };
+
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[7; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let (status, launched) = launch(json!({
+            "home_origin": "http://localhost:61180",
+            "did": did
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{launched}");
+        assert_eq!(launched["attach_kind"], "component");
+        assert_eq!(launched["launch_status"], "launched");
+        let forwarded = seen.lock().unwrap().clone().expect("runtime launch");
+        assert_eq!(forwarded["launch_selector"], json!({ "did": did }));
+
+        let (status, extra) = launch(json!({
+            "home_origin": "http://localhost:61180",
+            "did": did,
+            "zoom": "1"
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
+        assert_eq!(extra["error"], "invalid launch selector");
+
+        runtime_task.abort();
+    }
 }
