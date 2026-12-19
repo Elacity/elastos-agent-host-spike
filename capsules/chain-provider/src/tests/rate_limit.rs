@@ -67,9 +67,23 @@ fn retry_wait_returns_and_does_not_use_an_absolute_deadline() {
         body.contains("FUTEX_WAIT"),
         "Linux retry wait is a relative futex"
     );
+    // The span above includes both wait_for_retry arms. The other arm's clamp
+    // must not keep this green when the Linux arm stops clamping.
+    let non_linux = body.find("#[cfg(not(").expect("non-linux wait_for_retry");
+    let linux_arm = &body[..non_linux];
+    let clamp = linux_arm
+        .find("delay.min(MAX_RETRY_WAIT)")
+        .expect("the Linux retry wait must clamp delay");
+    let timespec = linux_arm
+        .find("FutexTimespec")
+        .expect("Linux futex timeout");
     assert!(
-        body.contains("MAX_RETRY_WAIT"),
-        "the retry wait has a bound"
+        clamp < timespec,
+        "the Linux retry wait must clamp delay before it builds the futex timeout"
+    );
+    assert!(
+        body[non_linux..].contains("delay.min(MAX_RETRY_WAIT)"),
+        "the non-Linux retry wait must clamp delay"
     );
     let provider = provider_with_rpc("http://127.0.0.1:8545".into());
     let delay = Duration::from_millis(20);
@@ -83,6 +97,26 @@ fn retry_wait_returns_and_does_not_use_an_absolute_deadline() {
             "retry wait did not return: {elapsed:?}"
         );
     }
+}
+
+#[test]
+fn retry_wait_clamps_a_long_delay() {
+    // The arm this process runs. A five-second input that skips the clamp
+    // blocks for five seconds. The Linux arm is locked by the source check
+    // in retry_wait_returns_and_does_not_use_an_absolute_deadline, which
+    // fails on every host when only that arm's clamp is removed.
+    let provider = provider_with_rpc("http://127.0.0.1:8545".into());
+    let started = Instant::now();
+    (provider.sleep)(Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1_900),
+        "retry wait returned before the two-second cap: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "retry wait did not clamp a five-second input: {elapsed:?}"
+    );
 }
 
 #[test]

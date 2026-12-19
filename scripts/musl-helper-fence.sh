@@ -10,42 +10,237 @@
 #
 # There is no outer timeout re-exec. The wall clock is MUSL_FENCE_LIMIT
 # (default 39m, under the 40m step). Each command gets min(its cap, remaining
-# wall clock). A deadline kills the command's whole process group, and output
-# goes to a file rather than a pipe: a stalled rustc or build script cannot
-# outlive cargo and hold the step's output open.
+# wall clock). A deadline signals the command's whole session: the leader's
+# process group plus every process whose session id is the leader's pid, so a
+# child that called setpgid cannot survive. Output goes to a file rather than
+# a pipe: a stalled rustc or build script cannot outlive cargo and hold the
+# step's output open.
 set -euo pipefail
 
 # Python exits 124, like GNU `timeout`, after SIGTERM and then SIGKILL reach
 # the command's whole session. The message names the command. Cargo does not
-# use exit 124, so that code means the deadline fired.
+# use exit 124, so that code means the deadline fired. MUSL_FENCE_GRACE_SECS
+# shortens the SIGTERM grace for the self-test only; CI uses 15.
 run_bounded() {
   local limit="$1"
   local what="$2"
   shift 2
   local status=0
   python3 - "$limit" "$@" << 'PY' || status=$?
-import os, signal, subprocess, sys
+import os, signal, subprocess, sys, time
 limit = sys.argv[1]
 scale = {"s": 1, "m": 60, "h": 3600}
 if not limit[:-1].isdigit() or limit[-1:] not in scale:
     sys.stderr.write("musl helper fence: bad deadline %s\n" % limit)
     raise SystemExit(2)
 seconds = int(limit[:-1]) * scale[limit[-1]]
+try:
+    grace = float(os.environ.get("MUSL_FENCE_GRACE_SECS", "15"))
+except ValueError:
+    sys.stderr.write("musl helper fence: bad grace %s\n" % os.environ["MUSL_FENCE_GRACE_SECS"])
+    raise SystemExit(2)
+if grace < 0:
+    sys.stderr.write("musl helper fence: bad grace %s\n" % grace)
+    raise SystemExit(2)
 proc = subprocess.Popen(sys.argv[2:], start_new_session=True, stdin=subprocess.DEVNULL)
-def stop(sig):
+# macOS ps reports sess 0, so a setpgid child cannot be found by session id
+# after its parent exits. Remember descendants, and the start time, before
+# signalling. Linux reads session id from /proc (field after comm: state,
+# ppid, pgrp, session).
+known = set()
+stamps = {}
+
+def read_proc_stat(pid_text):
+    try:
+        with open("/proc/%s/stat" % pid_text, "rb") as stat_file:
+            data = stat_file.read()
+    except OSError:
+        return None
+    end = data.rfind(b")")
+    if end < 0:
+        return None
+    fields = data[end + 2:].split()
+    if len(fields) < 4:
+        return None
+    return fields
+
+def check_session_parser():
+    if not os.path.isdir("/proc"):
+        return
+    fields = read_proc_stat("self")
+    if fields is None:
+        sys.stderr.write("musl helper fence: cannot read /proc/self/stat\n")
+        raise SystemExit(2)
+    try:
+        sid = os.getsid(0)
+    except AttributeError:
+        return
+    if int(fields[3]) != sid:
+        sys.stderr.write(
+            "musl helper fence: session field %s is not sid %s\n" % (fields[3], sid)
+        )
+        raise SystemExit(2)
+
+def proc_session_pids():
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    leader = str(proc.pid).encode()
+    found = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fields = read_proc_stat(entry)
+        if fields is not None and fields[3] == leader:
+            found.append(int(entry))
+    return found
+
+def start_stamp(pid):
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    stamp = out.strip()
+    return stamp or None
+
+def remember(pid):
+    known.add(pid)
+    if pid not in stamps:
+        stamp = start_stamp(pid)
+        if stamp is not None:
+            stamps[pid] = stamp
+
+def parent_children():
+    children = {}
+    try:
+        out = subprocess.check_output(
+            ["ps", "-ax", "-o", "pid=,ppid="],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return children
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    return children
+
+def remembered_pids():
+    remember(proc.pid)
+    children = parent_children()
+    stack = list(known)
+    seen = set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pid <= 1:
+            continue
+        seen.add(pid)
+        for child in children.get(pid, ()):
+            remember(child)
+            stack.append(child)
+    return list(known)
+
+def session_pids():
+    found = proc_session_pids()
+    if found is not None:
+        return found
+    return remembered_pids()
+
+def still_same_process(pid):
+    # Re-read the session. A pid recycled after the snapshot belongs to a
+    # different session and must not be signalled.
+    if os.path.isdir("/proc"):
+        fields = read_proc_stat(str(pid))
+        if fields is None:
+            return False
+        return fields[3] == str(proc.pid).encode()
+    recorded = stamps.get(pid)
+    if recorded is None:
+        return True
+    return start_stamp(pid) == recorded
+
+def is_zombie(pid):
+    if os.path.isdir("/proc"):
+        fields = read_proc_stat(str(pid))
+        return fields is not None and fields[0] == b"Z"
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "state="],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    state = out.strip()
+    return state[:1] in (b"Z", b"z")
+
+def survivors():
+    alive = []
+    leader_done = proc.poll() is not None
+    for pid in session_pids():
+        if pid <= 1 or pid == os.getpid():
+            continue
+        if pid == proc.pid and leader_done:
+            continue
+        if not still_same_process(pid):
+            continue
+        if is_zombie(pid):
+            continue
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            continue
+        alive.append(pid)
+    return alive
+
+def signal_session(sig):
+    # Snapshot first. killpg makes the leader exit, and a setpgid child is
+    # then reparented; macOS cannot find it by session id after that.
+    pids = list(session_pids())
     try:
         os.killpg(proc.pid, sig)
     except OSError:
         pass
+    me = os.getpid()
+    for pid in pids:
+        if pid <= 1 or pid == me:
+            continue
+        if not still_same_process(pid):
+            continue
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+def settle(deadline):
+    while time.monotonic() < deadline:
+        if not survivors():
+            return True
+        time.sleep(0.05)
+    return not survivors()
+
+check_session_parser()
 try:
     code = proc.wait(seconds)
 except subprocess.TimeoutExpired:
-    stop(signal.SIGTERM)
-    try:
-        proc.wait(15)
-    except subprocess.TimeoutExpired:
-        stop(signal.SIGKILL)
-        proc.wait()
+    signal_session(signal.SIGTERM)
+    if not settle(time.monotonic() + grace):
+        signal_session(signal.SIGKILL)
+        settle(time.monotonic() + 5)
+    if proc.poll() is None:
+        try:
+            proc.wait(1)
+        except subprocess.TimeoutExpired:
+            pass
     raise SystemExit(124)
 raise SystemExit(code)
 PY
@@ -58,8 +253,8 @@ PY
 
 limit_to_seconds() {
   local limit="$1"
-  local unit="${limit: -1}"
   local value="${limit%?}"
+  local unit="${limit#"$value"}"
   if [[ ! "$value" =~ ^[0-9]+$ ]]; then
     echo "musl helper fence: bad deadline $limit" >&2
     return 2
@@ -104,18 +299,85 @@ build_one() {
   local name="$3"
   local base="${CARGO_TARGET_DIR:-$manifest_dir/target}"
   local status=0
+  local out
+  out="$(mktemp)"
   (
     cd "$manifest_dir"
     run_with_budget 35m "release build of $name for $target" \
       cargo build --locked --release --target "$target" -p "$package" --bin "$name"
-  ) >&2 || status=$?
+  ) >"$out" 2>&1 || status=$?
+  # A regular file, not the runner's pipe: a rustc or build script that
+  # outlives cargo cannot hold the step open after the deadline.
+  cat "$out" >&2
+  rm -f "$out"
   if [[ "$status" -ne 0 ]]; then
     return "$status"
   fi
   echo "$base/$target/release/$name"
 }
 
+# 123 is this fence's deadline. The runner's timeout is a non-zero cargo
+# status plus GNU timeout's "timeout: sending signal" line. A zero status
+# that only mentions that line is a passing run.
+host_test_result() {
+  local status="$1"
+  local log="$2"
+  local limit="$3"
+  local target_name="$4"
+  if [[ "$status" -eq 123 ]]; then
+    return 123
+  fi
+  if [[ "$status" -ne 0 ]] && grep -q "timeout: sending signal" "$log"; then
+    echo "musl helper fence: $target_name test timed out after $limit" >&2
+    return 124
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    return "$status"
+  fi
+  grep -q "musl helper fence: started" "$log"
+}
+
 if [[ "${1:-}" == "--self-test" ]]; then
+  # Bash 3.2 rejects a negative substring offset. The removal form is what
+  # both that bash and a current bash accept.
+  parser="$(awk '/^limit_to_seconds\(\)/,/^}/' "$0")"
+  # A pipe into grep -q exits early. Under pipefail that fails the self-test
+  # when the function is clean. Match the text in the shell instead.
+  case "$parser" in
+    *': -'*)
+      echo "musl helper fence: self-test limit parser uses a negative substring" >&2
+      exit 1
+      ;;
+  esac
+  got="$(limit_to_seconds 39m)" || exit 1
+  if [[ "$got" -ne 2340 ]]; then
+    echo "musl helper fence: self-test 39m was ${got}s" >&2
+    exit 1
+  fi
+  got="$(limit_to_seconds 180s)" || exit 1
+  if [[ "$got" -ne 180 ]]; then
+    echo "musl helper fence: self-test 180s was ${got}s" >&2
+    exit 1
+  fi
+  got="$(limit_to_seconds 2h)" || exit 1
+  if [[ "$got" -ne 7200 ]]; then
+    echo "musl helper fence: self-test 2h was ${got}s" >&2
+    exit 1
+  fi
+  log="$(mktemp)"
+  if limit_to_seconds 39 >"$log" 2>&1; then
+    echo "musl helper fence: self-test accepted a deadline with no unit" >&2
+    cat "$log" >&2
+    rm -f "$log"
+    exit 1
+  fi
+  if ! grep -q "musl helper fence: bad deadline 39" "$log"; then
+    echo "musl helper fence: self-test hid a bad deadline" >&2
+    cat "$log" >&2
+    rm -f "$log"
+    exit 1
+  fi
+  rm -f "$log"
   FENCE_LIMIT=5s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
   SECONDS=0
@@ -171,6 +433,91 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   rm -f "$log"
+  # The leader exits on SIGTERM. One child ignores SIGTERM in the leader's
+  # group; one calls setpgid and ignores SIGTERM. Both must be dead when the
+  # deadline returns. A kill of the leader's group alone leaves them alive.
+  survivor_dir="$(mktemp -d)"
+  cat > "$survivor_dir/child.py" << 'PY'
+import os, signal, sys, time
+root = sys.argv[1]
+signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
+pids = []
+for kind in ("ignore", "setpgid"):
+    pid = os.fork()
+    if pid == 0:
+        if kind == "setpgid":
+            os.setpgid(0, 0)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        ready = open(os.path.join(root, kind + ".ready"), "w")
+        ready.write("1\n")
+        ready.close()
+        time.sleep(120)
+        os._exit(0)
+    pids.append(pid)
+for kind in ("ignore", "setpgid"):
+    ready = os.path.join(root, kind + ".ready")
+    deadline = time.time() + 2
+    while not os.path.exists(ready):
+        if time.time() > deadline:
+            os._exit(1)
+        time.sleep(0.01)
+listed = open(os.path.join(root, "pids"), "w")
+for pid in pids:
+    listed.write("%s\n" % pid)
+listed.close()
+while True:
+    time.sleep(120)
+PY
+  log="$(mktemp)"
+  status=0
+  FENCE_LIMIT=2s
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=0
+  export MUSL_FENCE_GRACE_SECS=1
+  run_with_budget 30s "self-test survivors" \
+    python3 "$survivor_dir/child.py" "$survivor_dir" >"$log" 2>&1 || status=$?
+  unset MUSL_FENCE_GRACE_SECS
+  elapsed=$SECONDS
+  alive=1
+  rounds=0
+  while [[ "$rounds" -lt 10 ]]; do
+    alive=0
+    if [[ -f "$survivor_dir/pids" ]]; then
+      while IFS= read -r pid; do
+        # A zombie is dead for this check. macOS keeps `kill -0` true until
+        # the reaper collects it, which is not this fence's process.
+        state="$(ps -p "$pid" -o state= 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ -n "$pid" && "$state" != Z* ]] && kill -0 "$pid" 2>/dev/null; then
+          alive=1
+        fi
+      done < "$survivor_dir/pids"
+    else
+      alive=1
+    fi
+    if [[ "$alive" -eq 0 ]]; then
+      break
+    fi
+    rounds=$((rounds + 1))
+    sleep 0.2
+  done
+  count=0
+  if [[ -f "$survivor_dir/pids" ]]; then
+    while IFS= read -r pid; do
+      if [[ -n "$pid" ]]; then
+        count=$((count + 1))
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+    done < "$survivor_dir/pids"
+  fi
+  if [[ "$status" -ne 123 || "$alive" -ne 0 || "$count" -ne 2 || "$elapsed" -ge 20 ]]; then
+    echo "musl helper fence: self-test survivors failed (status $status alive $alive count $count elapsed ${elapsed}s)" >&2
+    cat "$log" >&2
+    rm -rf "$survivor_dir"
+    rm -f "$log"
+    exit 1
+  fi
+  rm -rf "$survivor_dir"
+  rm -f "$log"
   # A cargo that exits must fail the build capture. The sleep case above does
   # not cover that path.
   fail_dir="$(mktemp -d)"
@@ -187,8 +534,112 @@ if [[ "${1:-}" == "--self-test" ]]; then
     echo "musl helper fence: self-test swallowed a failed build (status $status out $out)" >&2
     exit 1
   fi
+  # build_one must not leave cargo's stdout on the caller's stderr. A child
+  # that calls setsid survives the session kill; if it inherited the pipe, the
+  # reader never sees EOF while that child is alive.
+  hold_dir="$(mktemp -d)"
+  cat > "$hold_dir/hold.py" << 'PY'
+import os, signal, sys, time
+pidfile = sys.argv[1]
+child = os.fork()
+if child == 0:
+    os.setsid()
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    handle = open(pidfile, "w")
+    handle.write("%s\n" % os.getpid())
+    handle.close()
+    while True:
+        for fd in (1, 2):
+            try:
+                os.write(fd, b"x\n")
+            except OSError:
+                pass
+        time.sleep(0.05)
+deadline = time.time() + 2
+while time.time() < deadline:
+    if os.path.isfile(pidfile) and os.path.getsize(pidfile) > 0:
+        os._exit(0)
+    time.sleep(0.01)
+os._exit(1)
+PY
+  cat > "$hold_dir/cargo" << EOF
+#!/bin/sh
+exec python3 "$hold_dir/hold.py" "$hold_dir/writer"
+EOF
+  chmod +x "$hold_dir/cargo"
+  mkfifo "$hold_dir/err"
+  (
+    cat "$hold_dir/err" >/dev/null
+    echo closed > "$hold_dir/closed"
+  ) &
+  reader=$!
+  status=0
+  FENCE_LIMIT=35m
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  SECONDS=0
+  out="$(PATH="$hold_dir:$PATH" build_one "$hold_dir" pkg name 2>"$hold_dir/err")" || status=$?
+  closed=0
+  rounds=0
+  while [[ "$rounds" -lt 10 ]]; do
+    if [[ -f "$hold_dir/closed" ]]; then
+      closed=1
+      break
+    fi
+    rounds=$((rounds + 1))
+    sleep 0.2
+  done
+  writer=""
+  if [[ -f "$hold_dir/writer" ]]; then
+    writer="$(tr -d '[:space:]' < "$hold_dir/writer")"
+  fi
+  if [[ -n "$writer" ]]; then
+    kill -9 "$writer" 2>/dev/null || true
+  fi
+  if [[ "$closed" -ne 1 ]]; then
+    kill "$reader" 2>/dev/null || true
+  fi
+  wait "$reader" 2>/dev/null || true
+  if [[ "$status" -ne 0 || "$closed" -ne 1 ]]; then
+    echo "musl helper fence: self-test build output stayed on the caller pipe (status $status closed $closed)" >&2
+    rm -rf "$hold_dir"
+    exit 1
+  fi
+  rm -rf "$hold_dir"
+  log="$(mktemp)"
+  printf '%s\n' "timeout: sending signal" "musl helper fence: started" > "$log"
+  status=0
+  host_test_result 0 "$log" 180s self-test || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    echo "musl helper fence: self-test treated a passing log as a runner timeout (status $status)" >&2
+    rm -f "$log"
+    exit 1
+  fi
+  note="$(mktemp)"
+  status=0
+  host_test_result 101 "$log" 180s self-test >"$note" 2>&1 || status=$?
+  if [[ "$status" -ne 124 ]] ||
+    ! grep -q "musl helper fence: self-test test timed out after 180s" "$note"; then
+    echo "musl helper fence: self-test missed a runner timeout (status $status)" >&2
+    cat "$note" >&2
+    rm -f "$log" "$note"
+    exit 1
+  fi
+  rm -f "$note"
+  printf '%s\n' "boom" > "$log"
+  status=0
+  host_test_result 9 "$log" 180s self-test || status=$?
+  if [[ "$status" -ne 9 ]]; then
+    echo "musl helper fence: self-test changed a cargo failure (status $status)" >&2
+    rm -f "$log"
+    exit 1
+  fi
+  rm -f "$log"
   exit 0
 fi
+
+# The self-test may export a shorter grace. The real fence keeps 15 seconds.
+unset MUSL_FENCE_GRACE_SECS
 
 target="${1:?usage: musl-helper-fence.sh <target>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -230,16 +681,4 @@ status=0
 # A regular file, not a pipe: a rustc or helper left behind by a killed cargo
 # cannot hold this step open after its deadline. Show what was written.
 cat "$log"
-# 123 is a cargo deadline above. The runner's own timeout is cargo exit 101,
-# and its verbose line is what distinguishes that from a test failure.
-if [[ "$status" -eq 123 ]]; then
-  exit 123
-fi
-if grep -q "timeout: sending signal" "$log"; then
-  echo "musl helper fence: $target test timed out after $limit" >&2
-  exit 124
-fi
-if [[ "$status" -ne 0 ]]; then
-  exit "$status"
-fi
-grep -q "musl helper fence: started" "$log"
+host_test_result "$status" "$log" "$limit" "$target"
