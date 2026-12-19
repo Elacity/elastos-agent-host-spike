@@ -11864,6 +11864,30 @@ fn install_shell_open_interfaces(data: &std::path::Path) {
 }
 
 #[cfg(unix)]
+fn shell_capsule_open_token(
+    data: &std::path::Path,
+    owner: &TestPasskeyAuthority,
+    shell: &str,
+) -> String {
+    app_token_for_authority_apps(data, shell, owner, &[shell, HOME_CAPSULE_ID])
+}
+
+#[cfg(unix)]
+async fn invoke_shell_open_with_token(
+    app: &axum::Router,
+    token: &str,
+    shell: &str,
+    iface: &str,
+    target: &str,
+) -> (StatusCode, Value) {
+    let req = json!({
+        "request_id": format!("open-{target}-{shell}"), "capsule": shell,
+        "interface": iface, "method": "capsule.open", "input": {"target": target}
+    });
+    home_test_post_json(app, "/api/capsules/interfaces/invoke", token, "null", req).await
+}
+
+#[cfg(unix)]
 async fn invoke_shell_open(
     app: &axum::Router,
     data: &std::path::Path,
@@ -11872,12 +11896,8 @@ async fn invoke_shell_open(
     iface: &str,
     target: &str,
 ) -> (StatusCode, Value) {
-    let token = app_token_for_authority_apps(data, shell, owner, &[shell, HOME_CAPSULE_ID]);
-    let req = json!({
-        "request_id": format!("open-{target}-{shell}"), "capsule": shell,
-        "interface": iface, "method": "capsule.open", "input": {"target": target}
-    });
-    home_test_post_json(app, "/api/capsules/interfaces/invoke", &token, "null", req).await
+    let token = shell_capsule_open_token(data, owner, shell);
+    invoke_shell_open_with_token(app, &token, shell, iface, target).await
 }
 
 #[tokio::test]
@@ -11948,7 +11968,7 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
         let rt = Arc::new(crate::runtime::Runtime::with_providers_and_component(
             Arc::new(store.unwrap()),
             Vec::new(),
-            Some(comp),
+            Some(comp.clone()),
         ));
         rt.configure_capsule_admission(data, &[], true)
             .await
@@ -11970,7 +11990,70 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
         assert_eq!(started["name"], "bus-viewer");
         assert_eq!(started["status"], "starting");
         let id = started["id"].as_str().unwrap();
+        let guests = rt.component_guests().expect("component provider");
+        assert_eq!(
+            guests
+                .launch_document(&elastos_common::CapsuleId(id.to_string()))
+                .await
+                .as_deref(),
+            Some("sample-note"),
+            "Runtime must deliver the selected bound content to the viewer"
+        );
         rt.stop_capsule_with_reason(id, "user").await.unwrap();
+        let launch_context = grant.context.clone();
+        let viewer_dir = data.join("capsules/bus-viewer");
+        for bad in [
+            "Sample-Note",
+            "sampleNote",
+            "sample-notes",
+            "sample-note?x",
+            "sample-note#x",
+            ".",
+            "..",
+            "sample-note/../bus-viewer",
+            "gba-ucity",
+            "::1",
+            "",
+            " ",
+        ] {
+            let issued = issue_home_projection_launch_token_with_context(
+                data,
+                bad,
+                "bus-viewer",
+                &launch_context,
+            );
+            let bad_grant = match issued {
+                Ok(grant) => grant,
+                Err(err) => {
+                    let err = err.to_string();
+                    assert!(
+                        err.contains("invalid Runtime launch context"),
+                        "{bad:?} {err}"
+                    );
+                    continue;
+                }
+            };
+            let bad_req: crate::api::routes::LaunchRequest = serde_json::from_value(json!({
+                "path": viewer_dir,
+                "launch_grant": bad_grant,
+            }))
+            .unwrap();
+            let refused = crate::api::routes::launch_capsule(
+                axum::Extension(rt.clone()),
+                axum::Extension(Arc::new(elastos_runtime::primitives::audit::AuditLog::new())),
+                axum::Extension(Some(data.to_path_buf())),
+                None,
+                AxumJson(bad_req),
+            )
+            .await;
+            let Err(refused) = refused else {
+                panic!("{bad} launched");
+            };
+            assert!(
+                refused.1.contains("bound_content_launch_mismatch"),
+                "{bad} {refused:?}"
+            );
+        }
 
         // capsule.open from both shells withholds the page token on components.
         let shells = [
@@ -11979,8 +12062,10 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
         ];
         for (shell, iface) in shells {
             for target in [HOME_GUI_SHELL_ID, "bus-viewer", "sample-note"] {
+                let token = shell_capsule_open_token(data, &owner, shell);
                 let before = sigs(data);
-                let (st, res) = invoke_shell_open(&app, data, &owner, shell, iface, target).await;
+                let (st, res) =
+                    invoke_shell_open_with_token(&app, &token, shell, iface, target).await;
                 assert_eq!(st, StatusCode::OK, "{shell} {target} {res}");
                 assert_eq!(res["output"]["attach_kind"], "component");
                 assert_eq!(res["output"]["route"], "");
@@ -12032,7 +12117,7 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
 #[tokio::test]
 async fn bus_v2_discovery_and_viewer_admission_gates() {
     use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
-    use crate::api::browser_capsules::resolve_viewer_bound_capsule;
+    use crate::api::browser_capsules::{list_viewer_bound_capsules, resolve_viewer_bound_capsule};
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
@@ -12071,6 +12156,26 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
             json!({"active": HOME_GUI_SHELL_ID}),
         )
     };
+    let refuse_gui = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", origin)
+                    .method("POST")
+                    .uri(shell_uri)
+                    .header("x-elastos-home-token", &owner.home_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"active": HOME_GUI_SHELL_ID}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
     let (st, summary) = home_test_get_json(&app, shell_uri, &owner.home_token, origin).await;
     assert_eq!(st, StatusCode::OK);
     assert!(!summary["candidates"]
@@ -12078,7 +12183,9 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
         .unwrap()
         .iter()
         .any(|c| c["name"] == HOME_GUI_SHELL_ID && c["launchable"] == true));
-    assert_eq!(select_gui().await.0, StatusCode::BAD_REQUEST);
+    let (st, refused) = refuse_gui().await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused.contains("not a launchable shell"), "{refused}");
 
     // Signed content with an unadmitted Bus v2 viewer is refused before signing
     // or contacting Runtime through both launch interfaces.
@@ -12087,6 +12194,8 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
     let runtime = start_fake_runtime(data, bus, "bus-v2-admission").await;
     let target = "sample-note";
     assert!(home_launch_target(data, target).is_none());
+    assert!(list_viewer_bound_capsules(data, "bus-viewer").is_empty());
+    assert!(resolve_viewer_bound_capsule(data, target, "bus-viewer").is_none());
     let refusal =
         home_launch_refusal_before_token(state.clone(), target, StatusCode::FORBIDDEN).await;
     assert_eq!(refusal["code"], "capsule_admission_refused");
@@ -12101,8 +12210,9 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
         (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
     ];
     for (shell, iface) in shells {
+        let token = shell_capsule_open_token(data, &owner, shell);
         let before = sigs(data);
-        let (st, denied) = invoke_shell_open(&app, data, &owner, shell, iface, target).await;
+        let (st, denied) = invoke_shell_open_with_token(&app, &token, shell, iface, target).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {denied}");
         assert_eq!(denied["code"], "capsule_admission_refused");
         assert!(denied["message"]
@@ -12117,6 +12227,10 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
     // hidden from discovery and refused on launch.
     sign(&[HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID, "bus-viewer", target]);
     assert!(home_launch_target(data, target).is_some());
+    assert!(resolve_viewer_bound_capsule(data, target, "bus-viewer").is_some());
+    assert!(list_viewer_bound_capsules(data, "bus-viewer")
+        .iter()
+        .any(|capsule| capsule.name == target));
     let unsigned = "unsigned-note";
     assert!(home_launch_target(data, unsigned).is_none());
     assert!(resolve_viewer_bound_capsule(data, unsigned, "bus-viewer").is_none());
@@ -12132,8 +12246,9 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
     assert_eq!(st, StatusCode::OK, "{saved}");
     assert_eq!(saved["active"], HOME_GUI_SHELL_ID);
     for (shell, iface) in shells {
+        let token = shell_capsule_open_token(data, &owner, shell);
         let before = sigs(data);
-        let (st, denied) = invoke_shell_open(&app, data, &owner, shell, iface, unsigned).await;
+        let (st, denied) = invoke_shell_open_with_token(&app, &token, shell, iface, unsigned).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {denied}");
         assert_eq!(denied["code"], "capsule_admission_refused");
         assert!(denied["message"]
@@ -12144,7 +12259,113 @@ async fn bus_v2_discovery_and_viewer_admission_gates() {
         assert!(runtime.launch_requests.lock().await.is_empty());
     }
     std::fs::remove_file(data.join("capsules/home-gui/home-gui.wasm")).unwrap();
-    assert_eq!(select_gui().await.0, StatusCode::BAD_REQUEST);
+    let (st, refused) = refuse_gui().await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused.contains("not a launchable shell"), "{refused}");
+}
+
+#[cfg(unix)]
+fn signed_capsule_transport_files(
+    data: &std::path::Path,
+) -> std::collections::HashMap<String, Vec<u8>> {
+    let components: Value =
+        serde_json::from_slice(&std::fs::read(data.join("components.json")).unwrap()).unwrap();
+    let mut served = std::collections::HashMap::new();
+    for component in components["external"].as_object().unwrap().values() {
+        let Some(platforms) = component["platforms"].as_object() else {
+            continue;
+        };
+        for info in platforms.values() {
+            let (Some(cid), Some(checksum)) = (info["cid"].as_str(), info["checksum"].as_str())
+            else {
+                continue;
+            };
+            let Some(digest) = checksum.strip_prefix("sha256:") else {
+                continue;
+            };
+            let archive = data.join("capsules/.archives").join(digest);
+            if archive.is_file() {
+                served.insert(cid.to_string(), std::fs::read(archive).unwrap());
+            }
+        }
+    }
+    served
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_open() {
+    use crate::setup::release_closure_tests::transport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, "bus-viewer", "viewer", Some(b"\0asm"));
+    write_test_viewer_capsule(data, "sample-note", "bus-viewer", "note.md", "Sample note");
+    install_shell_open_interfaces(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[
+            HOME_GUI_SHELL_ID,
+            HOME_CLI_SHELL_ID,
+            "bus-viewer",
+            "sample-note",
+        ],
+    );
+    let served = signed_capsule_transport_files(data);
+    std::fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
+    assert!(home_launch_target(data, "sample-note").is_none());
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+    let token = granted_home_app_token(data);
+    let origin = "http://localhost:61180";
+    let (st, body) = transport::FILES
+        .scope(
+            served.clone(),
+            home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &token,
+                origin,
+                json!({"target": "sample-note"}),
+            ),
+        )
+        .await;
+    // A missing signed viewer installs, then discovery must see it. The old
+    // empty summary returned 404 Home target not found.
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["viewer"], "bus-viewer");
+    assert_eq!(body["attach_kind"], "component");
+    assert_eq!(body["route"], "");
+    assert!(data.join("capsules/bus-viewer/capsule.json").is_file());
+    assert!(home_launch_target(data, "sample-note").is_some());
+    std::fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
+    assert!(home_launch_target(data, "sample-note").is_none());
+    let (st, opened) = transport::FILES
+        .scope(
+            served,
+            invoke_shell_open(
+                &app,
+                data,
+                &owner,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                "sample-note",
+            ),
+        )
+        .await;
+    assert_ne!(st, StatusCode::NOT_FOUND, "{opened}");
+    assert_ne!(st, StatusCode::FORBIDDEN, "{opened}");
+    assert_ne!(opened["code"], "target_not_found", "{opened}");
+    assert_ne!(opened["code"], "target_not_launchable", "{opened}");
+    if st == StatusCode::OK {
+        assert_eq!(opened["output"]["attach_kind"], "component");
+        assert_eq!(opened["output"]["route"], "");
+    }
+    assert!(data.join("capsules/bus-viewer/capsule.json").is_file());
+    assert!(home_launch_target(data, "sample-note").is_some());
 }
 
 #[cfg(unix)]
@@ -19183,14 +19404,16 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // Only Chat opens shared files; another app's source-less request is refused.
-    let documents_token = projection_launch_token_for_authority_context(
+    // Library stays a Home launch target after Bus v2 viewer admission, so its
+    // token reaches the Chat-only check instead of failing as an unknown actor.
+    let library_token = projection_launch_token_for_authority_context(
         alice_dir.path(),
-        DOCUMENTS_CAPSULE_ID,
+        LIBRARY_CAPSULE_ID,
         &alice.authority,
     );
     let mut own_file = check(&cid, &shared);
     own_file.as_object_mut().unwrap().remove("source");
-    own_file["app_token"] = json!(documents_token);
+    own_file["app_token"] = json!(library_token);
     let (status, body) = home_shared_content_post(&app, &home_token, CHECK, own_file).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body, "this app cannot open shared files");

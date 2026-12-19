@@ -12,7 +12,9 @@ use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
 use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
-use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
+use elastos_common::{
+    AuthorityBound, CapsuleManifest, CapsuleRole, CapsuleType, ElastosError, Result,
+};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
     ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
@@ -4757,14 +4759,50 @@ impl Runtime {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
-        if document_uri.is_some()
-            && (manifest.name != "documents"
-                || manifest.bus_contract.as_deref()
-                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
-        {
-            return Err(ElastosError::InvalidManifest(
-                "document launch requires the Documents Bus v2 capsule".into(),
-            ));
+        if let Some(selection) = document_uri.as_deref() {
+            let documents_v2 = manifest.name == "documents"
+                && manifest.bus_contract.as_deref()
+                    == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+            let bound_viewer = manifest.role == CapsuleRole::Viewer
+                && manifest.is_component_capsule()
+                && manifest.name != "documents"
+                && !selection.contains("://");
+            if documents_v2 {
+                if !selection.contains("://") {
+                    return Err(ElastosError::InvalidManifest(
+                        DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into(),
+                    ));
+                }
+            } else if bound_viewer {
+                let data_dir = match &*self.unsigned_capsules.read().await {
+                    UnsignedCapsules::Allowed(dir) | UnsignedCapsules::InstalledRelease(dir) => {
+                        Some(dir.clone())
+                    }
+                    UnsignedCapsules::Refused(dir) => dir.clone(),
+                }
+                .or_else(|| path.parent().and_then(Path::parent).map(Path::to_path_buf));
+                let admitted = data_dir.as_deref().is_some_and(|data_dir| {
+                    crate::api::browser_capsules::is_component_content_viewer(
+                        data_dir,
+                        &manifest.name,
+                    ) && crate::api::browser_capsules::viewer_launch_content_name(
+                        data_dir,
+                        &manifest.name,
+                        selection,
+                    )
+                    .as_deref()
+                        == Some(selection)
+                });
+                if !admitted {
+                    return Err(ElastosError::InvalidManifest(
+                        "bound_content_launch_mismatch".into(),
+                    ));
+                }
+            } else {
+                return Err(ElastosError::InvalidManifest(
+                    "document launch requires the Documents Bus v2 capsule".into(),
+                ));
+            }
         }
         if document_uri.is_none()
             && manifest.name == "documents"

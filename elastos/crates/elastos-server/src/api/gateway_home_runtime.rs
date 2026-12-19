@@ -169,6 +169,15 @@ pub(super) async fn home_launch(
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
             .map_err(home_target_package_error)?;
+        if target_summary.is_none() {
+            let data = state.data_dir.clone();
+            let target = target.to_string();
+            let platform = platform.to_string();
+            target_summary = blocking_capsule_inventory(move || {
+                home_launch_target_for_platform(&data, &target, &platform)
+            })
+            .await;
+        }
     }
     let Some(target_summary) = target_summary else {
         return Err((

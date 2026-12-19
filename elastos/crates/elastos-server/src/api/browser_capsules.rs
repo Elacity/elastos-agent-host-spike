@@ -695,6 +695,30 @@ pub(crate) fn resolve_viewer_bound_capsule(
     viewer_bound_capsule(data_dir, &candidate, manifest, viewer, &viewer_manifest)
 }
 
+/// True when `name` is an installed Bus v2 component viewer that opens bound
+/// content capsules. Documents stays on library URIs.
+pub(crate) fn is_component_content_viewer(data_dir: &Path, name: &str) -> bool {
+    if name == "documents" {
+        return false;
+    }
+    let Some(dir) = installed_active_capsule_dir(data_dir, name) else {
+        return false;
+    };
+    load_capsule_manifest(&dir, name).is_some_and(|manifest| {
+        manifest.role == CapsuleRole::Viewer && manifest.is_component_capsule()
+    })
+}
+
+/// The bound content capsule a component viewer launch may receive, if the
+/// signed grant names one that discovery still admits for that viewer.
+pub(crate) fn viewer_launch_content_name(
+    data_dir: &Path,
+    viewer: &str,
+    selected: &str,
+) -> Option<String> {
+    resolve_viewer_bound_capsule(data_dir, selected, viewer).map(|capsule| capsule.name)
+}
+
 pub(crate) fn is_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
     viewer != HOME_CAPSULE_ID && is_launchable_viewer_capsule(data_dir, viewer)
 }

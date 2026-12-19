@@ -1175,10 +1175,22 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
 ) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, Option<String>)> {
     internal_shell_launch_grant_principal(data_dir, headers, allowed_apps, |required| {
         let selected = &required.launch_context.selected_resource;
+        let actor = required.launch_context.executable_actor.as_str();
         if !selected.contains("://") {
+            // Web-projection viewers keep the content name on the page route.
+            // A Bus v2 component viewer receives that name as launch content.
+            if selected != actor
+                && crate::api::browser_capsules::is_component_content_viewer(data_dir, actor)
+            {
+                let content = crate::api::browser_capsules::viewer_launch_content_name(
+                    data_dir, actor, selected,
+                )
+                .ok_or_else(|| anyhow::anyhow!("bound_content_launch_mismatch"))?;
+                return Ok(Some(content));
+            }
             return Ok(None);
         }
-        if required.launch_context.executable_actor != "documents" {
+        if actor != "documents" {
             anyhow::bail!("document_launch_actor_mismatch");
         }
         // The guest receives the readable object after the owner check.

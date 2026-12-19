@@ -790,18 +790,7 @@ async fn dispatch_capsule_launch_affordance(
         ));
     }
 
-    let catalog = capsule_catalog_summary_async(&state.data_dir).await;
-    let catalog_target = catalog
-        .capsules
-        .iter()
-        .find(|capsule| capsule.name == target || capsule.launch_target.as_deref() == Some(target))
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "target_not_found",
-                "launch target not found".to_string(),
-            )
-        })?;
+    let mut catalog = capsule_catalog_summary_async(&state.data_dir).await;
     let admit_package = |package: &str| {
         let data = state.data_dir.clone();
         let package = package.to_string();
@@ -818,23 +807,45 @@ async fn dispatch_capsule_launch_affordance(
                 })
         }
     };
-    if !catalog_target.launchable {
-        let bound_content =
-            catalog_target.role == CapsuleRole::Content && catalog_target.viewer.is_some();
-        if catalog_target.installed && (catalog_target.role.is_shell_launchable() || bound_content)
+    let find_target = |catalog: &CapsuleCatalogResponse| {
+        catalog
+            .capsules
+            .iter()
+            .position(|capsule| {
+                capsule.name == target || capsule.launch_target.as_deref() == Some(target)
+            })
+            .ok_or((
+                StatusCode::NOT_FOUND,
+                "target_not_found",
+                "launch target not found".to_string(),
+            ))
+    };
+    let mut target_index = find_target(&catalog)?;
+    if !catalog.capsules[target_index].launchable {
+        let bound_content = catalog.capsules[target_index].role == CapsuleRole::Content
+            && catalog.capsules[target_index].viewer.is_some();
+        if catalog.capsules[target_index].installed
+            && (catalog.capsules[target_index].role.is_shell_launchable() || bound_content)
         {
-            for package in std::iter::once(catalog_target.name.as_str())
-                .chain(catalog_target.viewer.as_deref())
-            {
+            let packages: Vec<String> =
+                std::iter::once(catalog.capsules[target_index].name.clone())
+                    .chain(catalog.capsules[target_index].viewer.clone())
+                    .collect();
+            for package in &packages {
                 admit_package(package).await?;
             }
+            catalog = capsule_catalog_summary_async(&state.data_dir).await;
+            target_index = find_target(&catalog)?;
         }
-        return Err((
-            StatusCode::FORBIDDEN,
-            "target_not_launchable",
-            "target is not installed and launchable".to_string(),
-        ));
+        if !catalog.capsules[target_index].launchable {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "target_not_launchable",
+                "target is not installed and launchable".to_string(),
+            ));
+        }
     }
+    let catalog_target = &catalog.capsules[target_index];
 
     let target_name = catalog_target
         .launch_target

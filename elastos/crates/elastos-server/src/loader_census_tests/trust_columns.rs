@@ -367,6 +367,17 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/api/viewer_gateway.rs",
+            function: "admit_viewer_storage_content",
+            call: "browser capsule admission",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature or explicit source Home dev mode",
+            verified_when: "at-every-read",
+            evidence: "admit_browser_capsule_folder(data_dir, content)".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/build_cmd.rs",
             function: "cargo",
             call: "command",
@@ -2404,15 +2415,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 143);
+    assert_eq!(columns.len(), 144);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
-        Some(&2)
+        Some(&3)
     );
-    assert_eq!(times.get("at-every-read"), Some(&2));
+    assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&70));
+    assert_eq!(classes.get("n/a"), Some(&71));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
