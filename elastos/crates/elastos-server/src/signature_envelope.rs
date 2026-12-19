@@ -292,3 +292,27 @@ mod tests {
         assert!(verify_envelope(&bytes, DOMAIN, &empty).is_err());
     }
 }
+
+#[test]
+fn audit_requires_closed_headings() {
+    use crate::audit_record::tests::{check, setup};
+    let (dir, record) = setup();
+    let path = dir.path().join("SECURITY.md");
+    let verify = || check(dir.path(), &record);
+    for title in [
+        "Capability state and key rotation are not restart safe",
+        "I/O bridge line reads are not bounded while reading",
+        "Whole-object Carrier fetch replies are held in memory",
+    ] {
+        let open = "## Open Findings\n### Other finding\n";
+        let resolved = "## Resolved Findings\n";
+        std::fs::write(&path, format!("{open}### {title}\n{resolved}")).unwrap();
+        assert_eq!(verify().unwrap_err().0, "A required fix is still open");
+        std::fs::write(&path, format!("{open}{resolved}### {title}\n")).unwrap();
+        verify().unwrap();
+    }
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(verify().unwrap_err().0, "Missing Open Findings section");
+    std::fs::write(&path, [255]).unwrap();
+    assert_eq!(verify().unwrap_err().0, "Invalid SECURITY.md text");
+}
