@@ -251,10 +251,13 @@ pub(super) use gateway_home_token::issue_home_launch_token_with_context;
 #[cfg(unix)]
 #[cfg(test)]
 pub(super) use gateway_home_token::launch_principal_root;
+pub(super) use gateway_home_token::retire_device_launch_grant;
+pub(super) use gateway_home_token::retire_device_launch_grant as remove_device_launch_grant;
 #[cfg(test)]
 pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
 #[cfg(all(test, unix))]
 pub(super) use gateway_home_token::sign_direct_launch_for_test;
+pub(super) use gateway_home_token::verify_frame_principal;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
 pub(crate) use gateway_home_token::RuntimeWalletAuthority;
 pub(crate) use gateway_home_token::VerifiedLaunchGrant;
@@ -275,7 +278,6 @@ pub(super) use gateway_home_token::{
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
     HomeLaunchContext, RequiredHomeLaunchToken,
 };
-pub(super) use gateway_home_token::{retire_device_launch_grant, verify_frame_principal};
 use gateway_home_update::*;
 
 #[cfg(test)]

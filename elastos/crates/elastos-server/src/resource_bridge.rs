@@ -14150,6 +14150,7 @@ fn after() {
         // principal check fences the carried Home token the same way.
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
+            // Runtime also checks the carried frame credential.
             expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );

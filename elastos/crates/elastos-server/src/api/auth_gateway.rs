@@ -468,11 +468,10 @@ pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
         wallet_signin_connectors,
         wallet_signin_relay_notice: walletconnect_signin_available
             .then_some(crate::auth::wallet_signin::RELAY_NOTICE),
-        owner_setup_pending: !setup_completed
-            && match crate::auth::owner_setup_pending(&state.data_dir) {
-                Ok(pending) => pending,
-                Err(err) => return auth_error_response(err),
-            },
+        owner_setup_pending: match crate::auth::owner_setup_pending(&state.data_dir) {
+            Ok(pending) => pending,
+            Err(err) => return auth_error_response(err),
+        },
         guest_registration_enabled: crate::auth::guest_registration_enabled(&state.data_dir)
             .unwrap_or(false),
     })
@@ -4998,30 +4997,15 @@ pub(in crate::api) fn prepare_owner_claim(
     Ok(())
 }
 
-fn clear_owner_claim_cookie(headers: &HeaderMap, response: &mut Response) {
+pub(in crate::api) fn clear_owner_claim_cookie(headers: &HeaderMap, response: &mut Response) {
     let cookies = response.headers_mut();
-    cookies.append(
-        SET_COOKIE,
-        HeaderValue::from_static(
-            "elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/api/auth",
-        ),
-    );
-    // Begin sets Path=/, which is also required for a __Host- cookie.
-    cookies.append(
-        SET_COOKIE,
-        HeaderValue::from_static(
-            "elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/",
-        ),
-    );
+    let mut clear = |value| cookies.append(SET_COOKIE, HeaderValue::from_static(value));
+    clear("elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/api/auth");
+    clear("elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/");
     if super::handlers::identity::derive_rp(headers)
         .is_ok_and(|rp| rp.origin.starts_with("https://"))
     {
-        cookies.append(
-            SET_COOKIE,
-            HeaderValue::from_static(
-                "__Host-elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/; Secure",
-            ),
-        );
+        clear("__Host-elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/; Secure");
     }
 }
 
@@ -6418,6 +6402,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn assert_setup_status(dir: &std::path::Path, completed: bool) {
+        let response = passkey_status(State(test_gateway_state(dir))).await;
+        use axum::body::to_bytes;
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["setup_completed"], completed);
+        let armed = status.get("owner_enrollment_armed");
+        assert_eq!(armed, completed.then_some(&Value::Bool(false)));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn owner_enrollment_initial_profile_resumes_without_export() {
         use super::super::handlers::identity::{self, IdentityState};
@@ -6447,6 +6442,19 @@ mod tests {
                 let secret = public.then(|| {
                     crate::auth::arm_owner_enrollment(root.path(), origin, rp, 300).unwrap()
                 });
+                use super::super::gateway::{
+                    issue_local_runtime_home_launch_token as mint,
+                    require_carried_home_launch_token as verify,
+                };
+                let dir = root.path();
+                let token = mint(dir, HOME_CAPSULE_ID).unwrap();
+                let path = elastos_common::localhost::rooted_localhost_fs_path(
+                    dir,
+                    "ElastOS/System/device-launch-grant.json",
+                )
+                .unwrap();
+                let stale = std::fs::read(&path).unwrap();
+                assert_setup_status(dir, false).await;
                 let registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
                 let session = registry.create_session(SessionType::Shell, None).await;
                 let bearer = session.token.clone();
@@ -6654,6 +6662,20 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(first.status(), StatusCode::OK);
+                let cookies = first.headers().get_all(SET_COOKIE);
+                let has = |value: &str| cookies.iter().any(|c| c == value);
+                let clear = "elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/";
+                assert!(has(clear) && has(&format!("{clear}api/auth")));
+                assert_eq!(has(&format!("__Host-{clear}; Secure")), public);
+                assert_setup_status(dir, true).await;
+                assert!(!path.exists());
+                for app in [HOME_CAPSULE_ID, "home-cli"] {
+                    let error = mint(dir, app).unwrap_err();
+                    assert!(error.to_string().contains("--cli-launch-token"));
+                }
+                assert!(!path.exists());
+                std::fs::write(&path, &stale).unwrap();
+                assert!(verify(dir, &token, &[HOME_CAPSULE_ID]).is_err());
                 let first: serde_json::Value =
                     serde_json::from_slice(&to_bytes(first.into_body(), 65536).await.unwrap())
                         .unwrap();
@@ -7000,18 +7022,12 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        assert!(
-            response
-                .headers()
-                .get_all(SET_COOKIE)
-                .iter()
-                .filter(|cookie| !cookie
-                    .to_str()
-                    .unwrap()
-                    .starts_with("elastos-owner-claim=; Max-Age=0;"))
-                .count()
-                <= 1
-        );
+        let expired = b"elastos-owner-claim=; Max-Age=0;";
+        let cookies = response.headers().get_all(SET_COOKIE);
+        let active = cookies
+            .iter()
+            .filter(|c| !c.as_bytes().starts_with(expired));
+        assert!(active.count() <= 1);
         let cookie = response
             .headers()
             .get(axum::http::header::SET_COOKIE)
@@ -7423,56 +7439,73 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn attach_secret_refuses_enrolled_owner_and_owned_person() {
-        use crate::api::handlers::attach::{attach, AttachState};
+        use crate::api::server;
         use crate::runtime_control::{write_runtime_coords, RuntimeCoords};
-        use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
         let root = local_profile_fixture_root();
-        let _auth = super::super::gateway::set_test_home_launch_auth_data_dir(root.path());
-        let (_, owner) = local_profile_owner_grant(root.path());
-        let path = root.path().join("runtime-coords.json");
+        let dir = root.path();
+        let (_, owner) = local_profile_owner_grant(dir);
+        let token = issue_home_launch_token_for_auth_grant(dir, HOME_CAPSULE_ID, &owner).unwrap();
+        let path = dir.join("runtime-coords.json");
         let coords: RuntimeCoords = serde_json::from_value(json!({
             "pid":std::process::id(), "api_url":"http://localhost:61180",
             "attach_secret":crate::auth::random_secret_hex()
         }))
         .unwrap();
         write_runtime_coords(&path, &coords).unwrap();
-        let app = axum::Router::new()
-            .route("/api/auth/attach", axum::routing::post(attach))
-            .with_state(AttachState {
-                data_dir: Some(root.path().into()),
-                session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
-                secret: coords.attach_secret,
-                shells: Default::default(),
-            });
         let saved: RuntimeCoords = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let id = owner.principal_id.as_str();
-        let token =
-            issue_home_launch_token_for_auth_grant(root.path(), HOME_CAPSULE_ID, &owner).unwrap();
-        let request = |principal: &str, proof: Option<&str>| {
-            guided_owner_http(
-                &app,
-                "/api/auth/attach",
-                "",
-                json!({
-                    "secret": saved.attach_secret,
-                    "scope": "shell",
-                    "principal": principal,
-                    "home_token": proof,
-                }),
-            )
-        };
-        for name in [id, "person:other", "device:did:x", "agent:v2:x", "other"] {
-            assert_eq!(request(name, None).await.0, StatusCode::FORBIDDEN);
-            assert_eq!(request(name, Some(&token)).await.0, StatusCode::FORBIDDEN);
+        for agents_only in [false, true] {
+            let mut config = server::tests::server_config(&root).await;
+            config.data_dir = Some(dir.into());
+            config.attach_secret = Some(coords.attach_secret.clone());
+            config.agents_only = agents_only;
+            let app = server::build_router(config).unwrap();
+            let request = |principal: &str, proof: Option<&str>| {
+                guided_owner_http(
+                    &app,
+                    "/api/auth/attach",
+                    "",
+                    json!({
+                        "secret": saved.attach_secret,
+                        "scope": "shell",
+                        "principal": principal,
+                        "home_token": proof,
+                    }),
+                )
+            };
+            for name in [id, "person:other", "device:did:x", "agent:v2:x", "other"] {
+                assert_eq!(request(name, None).await.0, StatusCode::FORBIDDEN);
+                assert_eq!(request(name, Some(&token)).await.0, StatusCode::FORBIDDEN);
+            }
+            assert_eq!(request("", None).await.0, StatusCode::OK);
+            assert_eq!(request("", Some("invalid")).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(request("", Some(&token)).await.0, StatusCode::OK);
+            if agents_only {
+                crate::auth::revoke_session_grant(dir, &owner.session_id, crate::auth::now_ts())
+                    .unwrap();
+                assert_eq!(request("", Some(&token)).await.0, StatusCode::FORBIDDEN);
+            }
         }
-        assert_eq!(request("", None).await.0, StatusCode::OK);
-        assert_eq!(request("", Some("invalid")).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(request("", Some(&token)).await.0, StatusCode::OK);
         // An enrolled human can also have a legacy ID outside the person namespace.
+        let mut config = server::tests::server_config(&root).await;
+        config.data_dir = Some(dir.into());
+        config.attach_secret = Some(coords.attach_secret.clone());
+        let app = server::build_router(config).unwrap();
         let fresh = local_profile_fixture_root();
         let _fresh_auth = super::super::gateway::set_test_home_launch_auth_data_dir(fresh.path());
         let guest = crate::auth::store_test_human_principal(fresh.path(), "legacy:guest");
-        let (status, _, _) = request(guest.principal_id.as_str(), None).await;
+        let (status, _, _) = guided_owner_http(
+            &app,
+            "/api/auth/attach",
+            "",
+            json!({
+                "secret": saved.attach_secret,
+                "scope": "shell",
+                "principal": guest.principal_id,
+                "home_token": serde_json::Value::Null,
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 

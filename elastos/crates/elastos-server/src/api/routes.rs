@@ -144,10 +144,13 @@ pub(crate) struct ResidentFrameQuery {
 /// stored when it was minted. The query principal is ignored.
 ///
 /// Attach refuses a posted principal. The gateway mint posts only the attach
-/// secret, shell scope, and verified Home launch token. Attach reads the
-/// principal from that token and binds the shell to it. A presenter of the
-/// resulting shell token reads that stored principal's frame. A guest
-/// session, a Home app session, and no session are refused by name.
+/// secret, shell scope, and verified Home launch token. Runtime verifies
+/// that token before binding a signed-in person to a frame shell. Attach
+/// reads the principal from that token and binds the shell to it. The shell
+/// keeps that principal for each read and press. A presenter of the
+/// resulting shell token reads that stored principal's frame. An ordinary
+/// device shell has no frame principal. A guest session, a Home app
+/// session, and no session are refused by name.
 pub(crate) async fn resident_frame(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
@@ -930,16 +933,12 @@ fn prepare_launch_principal(
             ))
         }
     };
-    // A grantless start refuses a pin before the launch entry.
-    if launch_grant.is_none() {
-        if let Err(err) =
-            serde_json::from_slice::<elastos_common::CapsuleManifest>(walked.manifest_bytes())
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("launch_name_not_walked: parse the launching capsule's manifest: {err}"),
-            ));
-        }
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(walked.manifest_bytes())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
     }
     let capsule_name = walked.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
@@ -963,6 +962,13 @@ fn archive_launch_principal(
                 format!("launch_name_not_walked: {error:#}"),
             )
         })?;
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(&verified.manifest_bytes)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
+    }
     let capsule_name = verified.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
     Ok((principal, Some(capsule_name), document))
@@ -2243,8 +2249,7 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected =
-            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
+        let expected = "launch_name_not_walked: pinned requirements need a launch grant";
         assert!(message.starts_with(expected), "{message}");
         assert!(audit_log.recent_events(2).is_empty());
     }
@@ -8745,7 +8750,8 @@ pub(crate) mod tests {
         // The real strict parser accepts the older shape.
         crate::agents::parse_strict(&bytes)
             .expect("an older record parses as this Runtime writes it");
-        let loaded = crate::agents::stored_agent(&home.data_dir, &home.owner, &agent)
+        let owner = home.owner.clone();
+        let loaded = crate::agents::stored_agent(&home.data_dir, &owner, &agent)
             .expect("the older record still loads");
         assert!(loaded
             .record

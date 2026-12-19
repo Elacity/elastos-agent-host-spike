@@ -35,6 +35,7 @@
     "elastos/crates/elastos-bundle-identity/src/windows_walk.rs",
     "elastos/crates/elastos-bundle-identity-windows-handle/src/lib.rs",
     "elastos/crates/elastos-common/src/manifest.rs",
+    "elastos/crates/elastos-common/src/wit_pins.rs",
     "elastos/crates/elastos-common/src/pinned_manifest.rs",
     "elastos/crates/elastos-common/src/cid_form.rs",
     "elastos/crates/elastos-common/src/elf_needed.rs",

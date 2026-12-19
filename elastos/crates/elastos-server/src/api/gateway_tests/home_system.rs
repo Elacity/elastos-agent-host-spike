@@ -1818,6 +1818,18 @@ async fn guest_reads_and_presses_their_own_documents_frame() {
         !guest_body.contains("owner note"),
         "the guest does not see the owner's document, got {guest_body}"
     );
+    let request = test_browser_request("localhost:61180", "http://localhost:61180");
+    let name = home_session_cookie_name(request.headers_ref().unwrap()).unwrap();
+    let request = request
+        .uri("/api/apps/home/frame?app=documents")
+        .header(COOKIE, format!("{name}={}", owner.home_token))
+        .body(Body::empty())
+        .unwrap();
+    let reply = app.clone().oneshot(request).await.unwrap();
+    let body = reply.into_body();
+    let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("owner note"));
+    gateway_home_system::drop_frame_shells_for(&owner.principal_id).await;
     let (owner_status, owner_body) = frame_body(&app, &owner.home_token, "app=documents").await;
     assert_eq!(owner_status, StatusCode::OK, "{owner_body}");
     assert!(owner_body.contains("owner note"), "{owner_body}");
@@ -11066,7 +11078,11 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
+    // An active System grant with wallet sign-in reaches the admin passkey check.
+    // The device grant is refused as well. Index 0 stays the wallet token.
+    let wallet = ai_provider_wallet_grant(dir.path(), &authority);
     let mut denied_tokens = vec![
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &wallet).unwrap(),
         local_token,
         projection_launch_token_for_authority_context(dir.path(), PEOPLE_CAPSULE_ID, &authority),
     ];
@@ -11079,7 +11095,7 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
         );
         denied_tokens.push(guest.system_token);
     }
-    for token in denied_tokens {
+    for (index, token) in denied_tokens.into_iter().enumerate() {
         let response = app
             .clone()
             .oneshot(
@@ -11094,6 +11110,12 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        if index == 0 {
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(body, "admin passkey required");
+        }
         assert!(port.community_membership().joined());
         assert!(!marker.exists());
     }
@@ -18049,13 +18071,15 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
         "wrong-app",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let app = gateway_router(test_state(dir.path()));
-        // Only an unowned Home issues a proofless device grant.
+        // Only an unowned Home issues a proofless device grant. Sign that
+        // same context before owner setup. issue_home_launch_token binds a
+        // test proof for any app but Home, which is not this host token.
         #[cfg(unix)]
         let local_token = (kind == "local").then(|| {
             let context = local_home_launch_token_context(dir.path()).unwrap();
             sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &context)
         });
+        let app = gateway_router(test_state(dir.path()));
         let authority = passkey_authority(dir.path());
         let token = match kind {
             #[cfg(not(unix))]

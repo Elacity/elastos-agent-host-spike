@@ -482,7 +482,8 @@ fn with_device_grant_lock<T>(
 }
 
 /// Setup has committed. Verification checks the permanent setup marker
-/// independently of whether the retired file could be removed.
+/// independently of whether the retired file could be removed. The setup
+/// marker also closes verification if unlink fails.
 pub(in crate::api) fn retire_device_launch_grant(data_dir: &std::path::Path) {
     let result = with_device_grant_lock(data_dir, |dir| {
         match std::fs::remove_file(device_launch_grant_path(dir)?) {
@@ -501,33 +502,38 @@ fn load_or_create_device_launch_grant(
     principal_id: &str,
     now: u64,
 ) -> anyhow::Result<SessionGrant> {
-    with_device_grant_lock(dir, |auth_dir| {
-        if crate::api::auth_gateway::owner_setup_completed(auth_dir)? {
-            anyhow::bail!("This Home has an owner. Run `elastos home --cli-launch-token` and approve the request with your passkey.");
+    let _held = DEVICE_LAUNCH_GRANT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let auth_dir = home_launch_auth_data_dir(dir);
+    // The mutex separates threads in this process. The file lock separates processes.
+    #[cfg(unix)]
+    let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
+    if crate::api::auth_gateway::owner_setup_completed(&auth_dir)? {
+        anyhow::bail!("This Home has an owner. Run `elastos home --cli-launch-token` and approve the request with your passkey.");
+    }
+    if let Some(stored) = read_device_launch_grant(&auth_dir)? {
+        if !device_grant_is_for(&stored, principal_id) {
+            return Err(device_grant_reason("foreign"));
         }
-        if let Some(stored) = read_device_launch_grant(auth_dir)? {
-            if !device_grant_is_for(&stored, principal_id) {
-                return Err(device_grant_reason("foreign"));
-            }
-            if stored.expires_at > now {
-                return Ok(stored);
-            }
+        if stored.expires_at > now {
+            return Ok(stored);
         }
-        #[cfg(test)]
-        tests::pause_before_device_grant_create();
-        let grant = SessionGrant {
-            schema: SessionGrant::SCHEMA.to_string(),
-            grant_id: format!("grant:local:{}", uuid_like_token()),
-            session_id: format!("local:{}", uuid_like_token()),
-            principal_id: principal_id.to_string(),
-            proof_binding_id: String::new(),
-            issued_at: now,
-            expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
-            apps: vec![HOME_CAPSULE_ID.to_string(), HOME_CLI_SHELL_ID.to_string()],
-        };
-        write_device_launch_grant(auth_dir, &grant)?;
-        Ok(grant)
-    })
+    }
+    #[cfg(test)]
+    tests::pause_before_device_grant_create();
+    let grant = SessionGrant {
+        schema: SessionGrant::SCHEMA.to_string(),
+        grant_id: format!("grant:local:{}", uuid_like_token()),
+        session_id: format!("local:{}", uuid_like_token()),
+        principal_id: principal_id.to_string(),
+        proof_binding_id: String::new(),
+        issued_at: now,
+        expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
+        apps: vec![HOME_CAPSULE_ID.to_string(), HOME_CLI_SHELL_ID.to_string()],
+    };
+    write_device_launch_grant(&auth_dir, &grant)?;
+    Ok(grant)
 }
 
 fn local_device_root(
@@ -984,9 +990,7 @@ pub(super) fn grant_bound_expiry(
     let now = now_ts();
     let auth_dir = home_launch_auth_data_dir(data_dir);
     let (proof_matches, grant) = if proof_binding_id.is_none() {
-        if crate::api::auth_gateway::owner_setup_completed(&auth_dir)
-            .map_err(|_| GrantLookup::NotActive)?
-        {
+        if crate::api::auth_gateway::owner_setup_completed(&auth_dir).unwrap_or(true) {
             return Err(GrantLookup::NotActive);
         }
         let grant = match read_device_launch_grant(&auth_dir) {
@@ -1355,7 +1359,8 @@ pub(crate) fn require_home_token(
     require_home_token_context(data_dir, headers).map(|_| ())
 }
 
-/// Runtime reads the principal from the carried Home credential.
+/// Runtime reads the principal from the carried Home credential and checks
+/// that credential against its own trusted Home.
 pub(in crate::api) fn verify_frame_principal(
     data_dir: &std::path::Path,
     token: &str,
@@ -1370,6 +1375,8 @@ pub(in crate::api) fn verify_frame_principal(
 
 /// Forward only the Home token selected by browser admission. If both
 /// credentials are present, admission verifies both and prefers the cookie.
+/// After that admission the cookie wins over an older header from the same
+/// session.
 pub(super) fn require_frame_launch(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
