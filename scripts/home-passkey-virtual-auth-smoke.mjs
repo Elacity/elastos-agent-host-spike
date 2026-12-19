@@ -778,6 +778,7 @@ async function assertSignedOutShell(page, state) {
     null,
     { timeout, polling: 100 },
   ));
+  if (process.env.NODE_TEST_CONTEXT) console.log(`Signed-out Home cleared the frame (${state.activeShellFrameSrc || "empty source"})`);
 }
 
 async function waitForSignedHome(page, timeoutMs = 30_000) {

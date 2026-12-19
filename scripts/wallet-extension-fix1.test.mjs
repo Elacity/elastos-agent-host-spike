@@ -1,20 +1,19 @@
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
-import test from 'node:test';
+import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { requireProductSmokePlaywright } from './product-smoke-browser.mjs';
 import { fixture as baseFixture, waitForWindowState } from './lib/wallet-extension-window-fixture.mjs';
 import { BROWSER_TEST_MS, STATE_WAIT_MS } from './lib/browser-state-fixture.mjs';
 
-// A focus event during a read joins the old read. Dispatch it once, in the
-// same turn that observes an idle window after the first read.
+// Dispatch focus only after the old read can no longer absorb it.
 function focusAfterRead() {
   if (!window.__windowReadsFinished || window.__windowReadPending()) return false;
   dispatchEvent(new Event('focus'));
   return true;
 }
 
-test('a new request gets one focus event after the previous read finishes', () => {
+nodeTest('a new request gets one focus event after the previous read finishes', () => {
   const events = [], window = {};
   const poll = runInNewContext(`(${focusAfterRead})`, { window, Event, dispatchEvent: e => events.push(e.type) });
   assert.equal(poll(), false);
@@ -27,17 +26,14 @@ test('a new request gets one focus event after the previous read finishes', () =
   assert.deepEqual(events, ['focus']);
 });
 
-test('a missing request-waiting window fails with its visible state and deadline', async () => {
-  const frame = { locator(selector) {
+nodeTest('a missing request-waiting window fails with its visible state and deadline', async () => {
+  const frame = { locator: selector => ({ waitFor(options) {
     assert.equal(selector, 'main[data-state="request-waiting"]');
-    return { waitFor(options) {
-      assert.deepEqual(options, { state: 'visible', timeout: STATE_WAIT_MS });
-      throw Object.assign(new Error('still account-unavailable'), { name: 'TimeoutError' });
-    } };
-  } };
+    assert.deepEqual(options, { state: 'visible', timeout: STATE_WAIT_MS });
+    throw Object.assign(new Error('still account-unavailable'), { name: 'TimeoutError' });
+  } }) };
   await assert.rejects(waitForWindowState(frame, 'request-waiting'), {
-    code: 'ERR_ASSERTION',
-    message: `Timeout waiting for main[data-state="request-waiting"] after ${STATE_WAIT_MS} ms: still account-unavailable`,
+    code: 'ERR_ASSERTION', message: `Timeout waiting for main[data-state="request-waiting"] after ${STATE_WAIT_MS} ms: still account-unavailable`,
   });
   const closed = new Error('frame closed');
   frame.locator = () => ({ waitFor() { throw closed; } });
@@ -68,6 +64,7 @@ const fixture = (browser,kind,options={}) => baseFixture(browser,kind,{...option
   const mutate=breaks[process.env.EXTENSION_WINDOW_BREAK];assert(mutate,'known break');const broken=mutate(source);assert.notEqual(broken,source,'break applies');return broken;
 }:options.mutate});
 const playwright = requireProductSmokePlaywright();
+const test = (name, options, run) => nodeTest(name, { timeout: BROWSER_TEST_MS, ...options }, run);
 const engineSkip = engine => windowTestOptions(engine).skip;
 const other = kind => kind === 'metamask' ? '0x'+'2'.repeat(40) : 'bc1q'+'b'.repeat(38);
 
@@ -112,7 +109,7 @@ async function unisatIdentity(f, saved) {
   assert.equal(await f.frame.locator('.connection-account-header').count(),0,'the entry keeps address and network without a second title');
 }
 
-for (const engine of ['chromium', 'webkit']) for (const saved of [true, false]) test(`${engine} UniSat: identity waits for fresh Home discovery (Y11, ${saved ? 'saved link' : 'fresh window'})`, { timeout: BROWSER_TEST_MS, skip: engineSkip(engine) }, async t => {
+for (const engine of ['chromium', 'webkit']) for (const saved of [true, false]) test(`${engine} UniSat: identity waits for fresh Home discovery (Y11, ${saved ? 'saved link' : 'fresh window'})`, { skip: engineSkip(engine) }, async t => {
   const browser = await playwright[engine].launch({ headless: true });
   try {
     const good = await fixture(browser, 'unisat', {saved,mutate:observeDiscovery});
@@ -141,7 +138,7 @@ async function neutralMetaMaskIdentity(f) {
   assert.equal(await visibleBrandMarkCount(f.frame, 'metamask'), 0, 'availability alone does not identify MetaMask');
   assert.equal(await f.frame.locator('img').count(), 0, 'the unidentified provider has no account mark');
 }
-for (const engine of ['chromium','webkit']) test(`${engine} MetaMask window: availability alone shows no account mark`, {timeout:BROWSER_TEST_MS,skip:engineSkip(engine)}, async t => {
+for (const engine of ['chromium','webkit']) test(`${engine} MetaMask window: availability alone shows no account mark`, {skip:engineSkip(engine)}, async t => {
   const browser=await playwright[engine].launch({headless:true});
   try {
     const good=await fixture(browser,'metamask',{saved:true});
@@ -213,7 +210,7 @@ async function keepSecondCopy(f,kind) {
 
 for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat']) {
   for(const [type,fault] of (kind==='metamask' ? [[true,'account'],['typed','account'],['transaction','account'],['transaction','switch']] : [[true,'account'],[true,'network']])) {
-    test(`${engine} ${kind}: first Send ${type}/${fault} retains the consumed cause and accepts a new request`,{timeout:BROWSER_TEST_MS,skip:engineSkip(engine)},async()=>{
+    test(`${engine} ${kind}: first Send ${type}/${fault} retains the consumed cause and accepts a new request`,{skip:engineSkip(engine)},async()=>{
       const browser=await playwright[engine].launch({headless:true});
       try { const f=await fixture(browser,kind,{saved:true,requests:type});try{await preflight(f,kind,fault,type);}finally{await f.close();} }finally{await browser.close();}
     });
@@ -324,7 +321,7 @@ async function rejectBadEvent(f,kind,foreign) {
   },{kind,foreign,value:foreign?[]:Array(9).fill(other(kind))}));
   assert.equal(await f.frame.locator('main').getAttribute('data-state'),'linked');
 }
-for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: suite catches escaped review breaks and fix regressions`,{timeout:180000,skip:engineSkip(engine)},async()=>{
+for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: suite catches escaped review breaks and fix regressions`,{timeout:3*BROWSER_TEST_MS,skip:engineSkip(engine)},async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try {
     const cases=[
@@ -366,17 +363,14 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
     ];
     for(const [id,options,oracle] of cases) {
       const good=await baseFixture(browser,kind,options);try{await oracle(good);}finally{await good.close();}
-      // Only the deliberately broken copy expects unreachable states. Keep
-      // its original bound so these negative checks fit the 180 s suite.
       const bad=await baseFixture(browser,kind,{...options,stateTimeout:3000,mutate:source=>{const broken=breaks[id](source);assert.notEqual(broken,source,id+' applies');return broken;}});
       try {await assert.rejects(oracle(bad),e=>e.code==='ERR_ASSERTION'||/(?:locator.waitFor|page.waitForFunction): Timeout/.test(e.message),id+' must fail its live oracle');}finally{await bad.close();}
-      // Report each case during the 180 s suite, before the 120 s idle guard.
       console.log(id+': clean oracle passed; deliberate break failed');
     }
   }finally{await browser.close();}
 });
 
-for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: r5 provider identity, absence and rejected/dismissed summaries`,{timeout:BROWSER_TEST_MS,skip:engineSkip(engine)},async()=>{
+for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: r5 provider identity, absence and rejected/dismissed summaries`,{skip:engineSkip(engine)},async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try {
     const f=await fixture(browser,kind,{saved:true,requests:true});try{
@@ -400,7 +394,7 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
   }finally{await browser.close();}
 });
 
-for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: an already queued request cannot erase the consumed cause`,{timeout:BROWSER_TEST_MS,skip:engineSkip(engine)},async()=>{
+for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: an already queued request cannot erase the consumed cause`,{skip:engineSkip(engine)},async()=>{
   const browser=await playwright[engine].launch({headless:true});try{const f=await fixture(browser,kind,{saved:true,requests:'multiple'});try{
     await f.state('request-list');await f.frame.locator('[data-focus-key="select-request:approval-1"]').click();await f.state('request-multiple');
     await f.top.evaluate(value=>testState.accountDuringHandoff=value,other(kind));await f.action('send-request').click();await f.state('request-consumed');

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
+import { STATE_WAIT_MS } from "./lib/browser-state-fixture.mjs";
 import { runInNewContext } from "node:vm";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions, playwrightCoreDir } from "./product-smoke-browser.mjs";
 
@@ -26,14 +27,7 @@ const hooks = registerHooks({
       + "\nexport { homeState, assertSignedOutShell };\n" };
   },
 });
-const { homeState, assertSignedOutShell: checkShell } = await import(smokeURL);
-
-// The supervisor sees stdout immediately. Report each completed 30 s check
-// during the 240 s test so a slow series stays within its 120 s idle limit.
-async function assertSignedOutShell(page, state) {
-  await checkShell(page, state);
-  console.log(`Signed-out Home cleared the frame (${state.activeShellFrameSrc || "empty source"})`);
-}
+const { homeState, assertSignedOutShell } = await import(smokeURL);
 hooks.deregister();
 if (previousProfile === undefined) delete process.env.HOME_VIRTUAL_AUTH_PROFILE;
 else process.env.HOME_VIRTUAL_AUTH_PROFILE = previousProfile;
@@ -41,34 +35,27 @@ else process.env.HOME_VIRTUAL_AUTH_PROFILE = previousProfile;
 test("a hidden signed-out frame can clear after five seconds without a paint", async t => {
   const progress = t.mock.method(console, "log", () => {});
   const document = { URL: "about:blank", head: { childNodes: [] }, body: { childNodes: ["mounted"] } };
-  const frame = {
-    waitForFunction(predicate, _, { timeout, polling }) {
-      const empty = runInNewContext(predicate.toString(), { document });
-      assert.equal(empty(), false);
-      // Simulate navigation completing just beyond the old deadline. Hidden
-      // frames need not receive animation frames while the host is dormant.
-      assert.ok(timeout >= 5_001, "the frame must still be checked at 5001 ms");
-      assert.ok(Number.isFinite(polling) && polling > 0, "poll without a paint");
-      document.body.childNodes = [];
-      assert.equal(empty(), true);
-    },
-  };
+  const frame = { waitForFunction(predicate, _, { timeout, polling }) {
+    const empty = runInNewContext(predicate.toString(), { document });
+    assert.equal(empty(), false);
+    assert.ok(timeout >= 5_001, "the frame must still be checked at 5001 ms");
+    assert.ok(Number.isFinite(polling) && polling > 0, "poll without a paint");
+    document.body.childNodes = [];
+    assert.equal(empty(), true);
+  } };
   const page = { locator: () => ({ elementHandle: () => ({ contentFrame: () => frame }) }) };
-  const state = {
-    authority: "unsigned", shell: "resolving", gui: "dormant",
-    activeShellRootHidden: true, activeShellFrameHidden: true, activeShellFrameSrc: "about:blank",
-  };
+  const state = { authority: "unsigned", shell: "resolving", gui: "dormant",
+    activeShellRootHidden: true, activeShellFrameHidden: true, activeShellFrameSrc: "about:blank" };
   await assertSignedOutShell(page, state);
   assert.deepEqual(document.body.childNodes, []);
   assert.deepEqual(progress.mock.calls.map(c => c.arguments), [["Signed-out Home cleared the frame (about:blank)"]]);
   frame.waitForFunction = () => { throw Object.assign(new Error("still mounted"), { name: "TimeoutError" }); };
   await assert.rejects(assertSignedOutShell(page, state), {
-    code: "ERR_ASSERTION", message: "Timeout waiting for an empty #active-shell-frame after 30000 ms: still mounted",
+    code: "ERR_ASSERTION", message: `Timeout waiting for an empty #active-shell-frame after ${STATE_WAIT_MS} ms: still mounted`,
   });
 });
 
-// 30 s per state, including the deliberately mounted document. Allow 240 s
-// for startup, host readiness, the five frame checks and cleanup.
+// Report each 30 s check during the 240 s test before 120 s of inactivity.
 test("passkey smoke accepts empty signed-out documents and rejects a mounted shell in Chromium", { timeout: 240_000 }, async () => {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   try {

@@ -1,54 +1,70 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import { STATE_WAIT_MS } from "./lib/browser-state-fixture.mjs";
+import { STATE_WAIT_MS as wait } from "./lib/browser-state-fixture.mjs";
+import { fixture } from "./lib/wallet-extension-window-fixture.mjs";
+export { after } from "node:test";
+import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
-// Collect actual node:test registrations without launching a browser.
+// Capture real node:test registrations, including the runner's 60 s default.
 const cases = new Map();
 export default function register(name, options, run) {
-  cases.set(name, { timeout: options.timeout ?? 60_000, run: run ?? options }); // CI default in run-node-tests.mjs
+  cases.set(name, { timeout: options.timeout ?? 60_000, run: run ?? options });
 }
-
 async function collect(suite) {
   cases.clear();
   const url = new URL(`./wallet-${suite}.test.mjs`, import.meta.url).href;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      if (specifier === "node:test" && context.parentURL === url) return { url: import.meta.url, shortCircuit: true };
+      if (context.parentURL === url && specifier === "node:test") return { url: import.meta.url, shortCircuit: true };
       return next(specifier, context);
     },
   });
   try { await import(url); } finally { hooks.deregister(); }
-  assert.ok(cases.size, suite);
 }
 
 test("Wallet fixture budgets outlast the state wait in every engine", async () => {
-  const short = [];
-  for (const suite of ["extension-fix1", "extension-window", "extension-handoff-contract"]) {
+  for (const suite of ["extension-fix1", "extension-fix2", "extension-window", "extension-handoff-contract",
+    "compatible-browser-window", "linked-shared-view", "round3-browser", "round6"]) {
     await collect(suite);
-    for (const [name, { timeout }] of cases) if (!(timeout > STATE_WAIT_MS)) short.push([name, timeout]);
-  }
-  // The other round6 cases use independent fixtures.
-  await collect("round6");
-  for (const engine of ["chromium", "webkit"]) {
-    for (const name of [
-      `round6 metamask refusal records a bound wallet outcome in ${engine}`,
-      `round6 unisat refusal records a bound wallet outcome in ${engine}`,
-      `round6 MetaMask adds then selects a network before one zero-value payment in ${engine}`,
-    ]) {
-      const timeout = cases.get(name)?.timeout;
-      if (!(timeout > STATE_WAIT_MS)) short.push([name, timeout]);
+    let checked = 0;
+    for (const [name, { timeout }] of cases) {
+      if (suite === "round6" && !/refusal records|adds then selects/.test(name)) continue;
+      if (suite === "round3-browser" && !/title identity|locked UniSat|refusal names|locked first-use/.test(name)) continue;
+      if (/^a (new request|missing request|stalled replay)|^slow recordings|^both extension packages/.test(name)) continue;
+      checked++;
+      const units = /recorded decline/.test(name) ? 34 : /suite catches|typed data and transaction|each passive event|regression oracle|local picker|another connected account|forged brands/.test(name) ? 36 :
+        /live shared window|wallet silence|passive events|wallet events preserve|title identity/.test(name) || suite === "extension-handoff-contract" ? 24 : 12;
+      assert.ok(timeout >= units * wait && timeout < 1_200_000, `${name} only has ${timeout} ms`);
     }
+    assert.ok(checked >= ({round6: 6, "round3-browser": 16}[suite] ?? 1), suite);
   }
-  assert.deepEqual(short, []);
 });
 
-test("Wallet card suite covers six bounded status and layout checks", async () => {
+test("Wallet mutations keep the full mount deadline and the short state deadline", async t => {
+  const progress = t.mock.method(console, "log", () => {}), waits = [];
+  const frame = { waitForSelector: (s, o) => waits.push([s, o.timeout]), evaluate: () => ({width:480,height:522}),
+    locator: s => ({waitFor: o => waits.push([s, o.timeout])}) };
+  const page = { on() {}, clock: { install() {} }, goto() {}, frames: () => [frame], mainFrame() {} };
+  const browser = { newContext: () => ({ addInitScript() {}, route() {}, newPage: () => page }) };
+  const f = await fixture(browser, "metamask", { stateTimeout: 3000, pictures: false });
+  await f.state("linked");
+  assert.deepEqual(waits, [["main[data-state]", wait], ['main[data-state="linked"]', 3000]]);
+  assert.deepEqual(progress.mock.calls.map(c => c.arguments[0]), ["metamask mounted", "metamask linked"]);
+});
+
+test("Wallet card suite covers six bounded status and layout checks", async t => {
   await collect("runtime-lane");
   const cards = cases.get("n3_reject_dismiss_acknowledgement: Wallet cards");
-  const children = [];
-  await cards.run({ test(name, options) { children.push(options.timeout); } });
+  const children = [], opened = new Error("checked card page");
+  const page = { setDefaultTimeout(ms) { assert.equal(ms, wait, "Wallet status and Activity"); throw opened; } };
+  const context = { route() {}, newPage: () => page };
+  t.mock.method(requireProductSmokePlaywright().chromium, "launch", () => ({ newContext: () => context }));
+  await cards.run({ async test(name, options, run) {
+    children.push(options.timeout);
+    await assert.rejects(run({}), error => error === opened);
+  } });
   assert.equal(children.length, 6);
-  for (const ms of children) assert.ok(ms > 2 * STATE_WAIT_MS && ms < 120_000, "status, layout and cleanup before inactivity");
-  assert.ok(cards.timeout > children.reduce((a, b) => a + b), "parent covers all six cases and cleanup");
+  for (const ms of children) assert.ok(ms >= 6 * wait, "status, box, refresh, Activity, setup and cleanup");
+  assert.ok(cards.timeout > children.reduce((a, b) => a + b) && cards.timeout < 1_200_000);
 });

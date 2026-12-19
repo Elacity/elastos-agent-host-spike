@@ -187,17 +187,14 @@ export function renderConnection(document,view) {
     if (path.endsWith('/extension-window.mjs')) {
       const source=body.toString(),marker='finally { refreshing = null; }';
       assert(source.includes(marker),'whole-module read completion probe applies');
-      body=Buffer.from(source.replace(marker,`finally {
-        refreshing = null;
-        window.__windowReadsFinished = (window.__windowReadsFinished || 0) + 1;
-        window.__windowReadPending = () => Boolean(refreshing);
-      }`));
+      body=Buffer.from(source.replace(marker,'finally { refreshing = null; window.__windowReadsFinished = (window.__windowReadsFinished || 0) + 1; window.__windowReadPending = () => Boolean(refreshing); }'));
     }
     return route.fulfill({ body, contentType: ({ '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.woff2': 'font/woff2' })[extname(path)] || 'application/octet-stream' });
   });
   await top.goto('https://extensions.test/');
   const frame = top.frames().find(f => f !== top.mainFrame());
-  await frame.waitForSelector(oldWindow ? '#wallet-connect' : 'main[data-state]', { timeout: stateTimeout });
+  await frame.waitForSelector(oldWindow ? '#wallet-connect' : 'main[data-state]', { timeout: STATE_WAIT_MS });
+  if (process.env.NODE_TEST_CONTEXT) console.log(kind + ' mounted');
   // Home opens a 480 by 560 window with a 38px title bar (design's -window PNGs).
   assert.deepEqual(await frame.evaluate(() => ({width:innerWidth,height:innerHeight})), {width:480,height:522});
   if (recording) await top.evaluate(() => __walletReplay.advance(1000));
@@ -205,6 +202,7 @@ export function renderConnection(document,view) {
   const state = async expected => {
     try {
       await waitForWindowState(frame, expected, stateTimeout);
+      if (process.env.NODE_TEST_CONTEXT) console.log(kind + ' ' + expected);
     } catch (error) {
       error.message += JSON.stringify(await frame.evaluate(() => document.body?.innerText))
         + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})));

@@ -1,4 +1,5 @@
 import { historicalTestSource } from './lib/historical-test-source.mjs';
+import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
@@ -30,7 +31,7 @@ for(const width of [1280,390])test(`round3 pointer Choose survives a focus refre
   await system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).waitFor();assert.equal(f.state.methods.length,1);await shot(page,`added-${width}`);
  }finally{await context.close();await browser.close();await f.close();}
 });
-for(const width of [1280,390])test(`round3 title identity status and text focus at ${width}`,async()=>{
+for(const width of [1280,390])test(`round3 title identity status and text focus at ${width}`,{timeout:2*BROWSER_TEST_MS},async()=>{
  const browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
  try{
   for(const stage of ['request-extension','request-done','request-cancelled']){
@@ -83,12 +84,12 @@ for(const width of [1280,390])for(const mount of ['connection-root','wallet-wind
 });
 
 import {fixture as extensionFixture} from './lib/wallet-extension-window-fixture.mjs';
-for(const engine of ['chromium','webkit'])test(`round3 locked UniSat request keeps its consumed action in ${engine}`,windowTestOptions(engine,30000),async()=>{
+for(const engine of ['chromium','webkit'])test(`round3 locked UniSat request keeps its consumed action in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});const f=await extensionFixture(browser,'unisat',{stateTimeout:15000,saved:true,requests:true,pictures:false});
  try{await f.state('request-waiting');await f.top.evaluate(()=>testState.requestError={method:'signMessage',message:'Wallet is locked'});await f.action('send-request').click();await f.state('request-wallet-error');assert.equal(await f.action('connect').count(),0);assert.equal(await f.action('send-request').count(),0);assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'approved');assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);await f.assertShared();}
  finally{await f.close();await browser.close();}
 });
-for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(const kind of ['metamask','unisat'])test(`round3 ${kind} refusal names the wallet decision at ${width} in ${engine}`,windowTestOptions(engine,30000),async()=>{
+for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(const kind of ['metamask','unisat'])test(`round3 ${kind} refusal names the wallet decision at ${width} in ${engine}`,windowTestOptions(engine,BROWSER_TEST_MS),async()=>{
  const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
  const f=await extensionFixture(browser,kind,{stateTimeout:15000,saved:true,requests:true,pictures:false,...(process.env.WALLET_ROUND3_BASELINE?{hostSource:historicalTestSource('61ed90494:capsules/home/browser/home-wallet-connector-host.js')}:{})});
  try{await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('request-waiting');
@@ -101,7 +102,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
   await f.state('request-declined');assert.match(await f.frame.locator('main').innerText(),/declined|did not approve/);await shot(f.top,`${kind}-declined-${width}`);}
  finally{await f.close();await browser.close();}
 });
-for(const width of [1280,390])for(const method of ['requestAccounts','signMessage'])test(`round3 locked first-use UniSat at ${method} offers unlock and a working retry at ${width}`,{timeout:30000},async()=>{
+for(const width of [1280,390])for(const method of ['requestAccounts','signMessage'])test(`round3 locked first-use UniSat at ${method} offers unlock and a working retry at ${width}`,{timeout:BROWSER_TEST_MS},async()=>{
  const browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
  const f=await extensionFixture(browser,'unisat',{pictures:false,stateTimeout:15000});
  try{

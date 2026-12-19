@@ -1,5 +1,5 @@
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
-import test from 'node:test';
+import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {requireProductSmokePlaywright} from './product-smoke-browser.mjs';
@@ -8,6 +8,8 @@ const playwright=requireProductSmokePlaywright();
 const recordings=JSON.parse(await readFile(new URL('./fixtures/wallet-extension-replay.json',import.meta.url),'utf8'));
 const recordedReject=recordings.cases.find(c=>c.id==='MM-7-known-reject').snapshots.find(s=>s.call?.error).call.error;
 assert.equal(recordedReject.code,4001);assert.equal(recordedReject.constructor,'Object');
+import { BROWSER_TEST_MS } from './lib/browser-state-fixture.mjs';
+const test = (name, options, run) => nodeTest(name, { timeout: BROWSER_TEST_MS, ...options }, run);
 const skip=engine=>windowTestOptions(engine).skip;
 for(const engine of ['chromium','webkit']) {
   test(`${engine} MetaMask: recorded plain-object switch rejection is declined before broadcast`,{skip:skip(engine)},async()=>{
