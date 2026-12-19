@@ -36,7 +36,7 @@ mod trust_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use security_cmd::{EmergencyCommand, TlsCommand};
+use security_cmd::{EmergencyCommand, SecurityCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -74,6 +74,15 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // removed by the next run.
     if argv.first().is_some_and(|arg| arg == "setup") {
         return std::io::stdout().is_terminal();
+    }
+    // The passphrase prompt owns terminal signals even with redirected output.
+    if argv.first().is_some_and(|arg| arg == "security")
+        && matches!(
+            argv.get(1).map(String::as_str),
+            Some("unlock" | "wrap-keys")
+        )
+    {
+        return std::io::stdin().is_terminal();
     }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return false;
@@ -396,6 +405,10 @@ enum Commands {
     /// Emergency operations (key compromise response)
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
+
+    /// Lock, unlock, and wrap this Home's key vault
+    #[command(subcommand)]
+    Security(SecurityCommand),
 
     /// Initialize a new capsule project
     Init {
@@ -1604,6 +1617,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Emergency(cmd) => {
             security_cmd::run_emergency(cmd)?;
+        }
+        Commands::Security(cmd) => {
+            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Config(cmd) => {
