@@ -3202,7 +3202,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn an_absent_peering_file_and_peer_store_yield_no_peering() {
@@ -3654,7 +3654,7 @@ pub(crate) mod tests {
             !grants.exists(),
             "the fresh Home already stored a provider grant"
         );
-        let (stdout, log) = run_grant_free_runtime_probe(&scratch, &home, &xdg, &data);
+        let (stdout, log) = grant_free_home::run_probe(&scratch, &home, &xdg, &data);
         let facts = probe_facts(&stdout, &log);
         assert_eq!(facts["grant_file_before"], false, "{facts}");
         assert_eq!(facts["grant_file_after"], false, "{facts}");
@@ -3696,43 +3696,6 @@ pub(crate) mod tests {
             }
         }
         (scratch, home, xdg, data)
-    }
-
-    fn run_grant_free_runtime_probe(
-        scratch: &TempDir,
-        home: &Path,
-        xdg: &Path,
-        data: &Path,
-    ) -> (String, String) {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "--nocapture",
-                "server_infra::tests::grant_free_home_approved_provider_runtime_probe",
-            ])
-            .env("HOME", home)
-            .env("XDG_DATA_HOME", xdg)
-            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
-            .env("XDG_STATE_HOME", scratch.path().join("state"))
-            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-            .env("TMPDIR", scratch.path())
-            .env("RUST_LOG", "elastos=warn")
-            .env("ELASTOS_FENCE_HOME_ROOT", data)
-            .env("ELASTOS_GRANT_FREE_RUNTIME_PROBE", "1")
-            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
-            .env_remove("ELASTOS_UPDATE_RESTART")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let log = format!("{stderr}\n{stdout}");
-        assert!(
-            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
-            "home probe failed ({}): {log}",
-            output.status
-        );
-        (stdout, log)
     }
 
     #[tokio::test]
@@ -17248,6 +17211,66 @@ fn main() {
         .await;
         assert_eq!(peer_id, None, "an empty peer id is not an identity");
     }
+}
+
+// The signed fixtures in server_infra::tests are shared with publish.rs.
+// Scope the probe separately so it can use the private test module header
+// that main.rs requires when checking production restart marker uses.
+#[cfg(all(test, unix))]
+macro_rules! test_fixture {
+    ($name:ident, $helper:ident, $module:item) => {
+        mod $name {
+            $module
+            pub(super) use tests::$helper;
+        }
+    };
+}
+
+#[cfg(all(test, unix))]
+test_fixture! { grant_free_home, run_probe,
+#[cfg(test)]
+mod tests {
+    use super::super::tests::ENV_LOCK;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    pub(in super::super) fn run_probe(
+        scratch: &TempDir,
+        home: &Path,
+        xdg: &Path,
+        data: &Path,
+    ) -> (String, String) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "server_infra::tests::grant_free_home_approved_provider_runtime_probe",
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("XDG_STATE_HOME", scratch.path().join("state"))
+            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+            .env("TMPDIR", scratch.path())
+            .env("RUST_LOG", "elastos=warn")
+            .env("ELASTOS_FENCE_HOME_ROOT", data)
+            .env("ELASTOS_GRANT_FREE_RUNTIME_PROBE", "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .env_remove("ELASTOS_UPDATE_RESTART")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let log = format!("{stderr}\n{stdout}");
+        assert!(
+            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
+            "home probe failed ({}): {log}",
+            output.status
+        );
+        (stdout, log)
+    }
+}
 }
 
 #[cfg(all(test, unix))]
