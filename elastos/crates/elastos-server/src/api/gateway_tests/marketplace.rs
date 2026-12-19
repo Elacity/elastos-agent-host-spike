@@ -294,8 +294,15 @@ mod component_bridge {
         let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
         let data_dir = dir.path().join("home");
         crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        let mut state = test_state(&data_dir);
         std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
-        let mut ctx = bridge(&data_dir, "person:marketplace-buyer");
+        crate::api::capsule_inventory::tests::write_model_catalog_fixture(
+            &data_dir,
+            &crate::api::capsule_inventory::tests::model_catalog_fixture(),
+        );
+        let authority = passkey_authority(&data_dir);
+        let token = app_token_for_authority(&data_dir, MARKETPLACE_CAPSULE_ID, &authority);
+        let mut ctx = bridge(&data_dir, &authority.principal_id);
         ctx.provider_registry
             .register_sub_provider(
                 "content",
@@ -309,16 +316,57 @@ mod component_bridge {
             .register_sub_provider("chain", Arc::new(KidBinding))
             .await
             .expect("chain fixture");
+        state.provider_registry = Some(ctx.provider_registry.clone());
+        let app = gateway_router(state);
+
+        let home_catalog = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/capsules/catalog")
+                    .header("x-elastos-home-token", token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(home_catalog.status(), StatusCode::OK);
+        let expected_catalog: Value = serde_json::from_slice(
+            &axum::body::to_bytes(home_catalog.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            expected_catalog["capsules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "model-fixture" && row.get("model_runtime").is_some()),
+            "seeded model row with runtime projection must appear in Home catalog: {expected_catalog}"
+        );
 
         let catalog = invoke(&ctx, CATALOG_LIST, "list", json!({}), Action::Read).await;
         assert_eq!(catalog["type"], "resource_result", "{catalog}");
-        let expected_catalog = component_bridge_capsule_catalog(
-            &data_dir,
-            Some(ctx.provider_registry.as_ref()),
-            "person:marketplace-buyer",
-        )
-        .await;
         assert_eq!(catalog["result"]["data"], expected_catalog);
+
+        let home_interfaces = app
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/capsules/interfaces")
+                    .header("x-elastos-home-token", token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(home_interfaces.status(), StatusCode::OK);
+        let expected_interfaces: Value = serde_json::from_slice(
+            &axum::body::to_bytes(home_interfaces.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
 
         let interfaces = invoke(
             &ctx,
@@ -328,9 +376,7 @@ mod component_bridge {
             Action::Read,
         )
         .await;
-        let expected_interfaces =
-            component_bridge_interface_registry(&data_dir, Some(ctx.provider_registry.as_ref()))
-                .await;
+        assert_eq!(interfaces["type"], "resource_result", "{interfaces}");
         assert_eq!(interfaces["result"]["data"], expected_interfaces);
 
         let audit = invoke(
@@ -495,6 +541,28 @@ mod component_bridge {
             .await;
             assert_eq!(refused["code"], "asset_mismatch", "{asset_uri}: {refused}");
         }
+
+        // An invalid chain namespace or mismatched network matches Home's
+        // `buy_offer` and refuses as `asset_mismatch`, not `unavailable`.
+        for (field, bad_value) in [("chain_namespace", "not-a-chain"), ("network", "wrong-net")] {
+            let mut bad_item = buy_item();
+            bad_item[field] = json!(bad_value);
+            let refused = invoke(
+                &ctx,
+                MARKET_BUY,
+                "buy",
+                json!({
+                    "asset_uri": format!("elastos://{FIXTURE_FOLDER}"),
+                    "item": bad_item,
+                }),
+                Action::Write,
+            )
+            .await;
+            assert_eq!(
+                refused["code"], "asset_mismatch",
+                "{field}={bad_value}: {refused}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -527,9 +595,12 @@ mod component_bridge {
             Action::Write,
         )
         .await;
-        let off = crate::api::gateway::ComponentBridgeBuyRefusal::ContentOff;
-        assert_eq!(refused["code"], off.code(), "{refused}");
-        assert_eq!(refused["message"], off.to_string(), "{refused}");
+        assert_eq!(refused["code"], "unavailable", "{refused}");
+        assert_eq!(
+            refused["message"],
+            "Protected content is turned off on this Home. Turn it on in Home settings to buy protected items.",
+            "{refused}"
+        );
         assert_ne!(
             refused["code"], "custody_elsewhere",
             "content off is not a custody verdict: {refused}"

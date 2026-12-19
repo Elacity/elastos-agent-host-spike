@@ -3136,11 +3136,19 @@ mod tests {
             assert_eq!(output.status, "denied", "{resource} {action}");
             assert!(output.request_id.is_none(), "{resource} {action}");
             assert!(output.token.is_none(), "{resource} {action}");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some(
+                    "This app can only request access to read the catalog or interfaces, or to start a marketplace purchase."
+                ),
+                "{resource} {action}: {:?}",
+                output.reason
+            );
             assert!(
                 output
                     .reason
                     .as_deref()
-                    .is_some_and(|reason| reason.contains("elastos://catalog/list")),
+                    .is_some_and(|reason| !reason.contains("elastos://")),
                 "{resource} {action}: {:?}",
                 output.reason
             );

@@ -225,12 +225,11 @@ pub(crate) struct RuntimeMarketBuyItemClaim {
 }
 
 impl RuntimeMarketBuyItemClaim {
+    /// Shared shape validation for both Home `buy_offer` and the component
+    /// bridge. Chain/network binding against the chain's own answer happens in
+    /// `verify_runtime_market_buy_item_claim`.
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         validate_runtime_market_text(&self.chain_namespace)?;
-        self.chain_namespace
-            .strip_prefix("eip155:")
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| anyhow::anyhow!(RUNTIME_MARKET_ITEM_INVALID_MESSAGE))?;
         validate_runtime_market_text(&self.network)?;
         validate_runtime_custody_evm_address(&self.ledger)
             .map_err(|_| anyhow::anyhow!(RUNTIME_MARKET_ITEM_INVALID_MESSAGE))?;

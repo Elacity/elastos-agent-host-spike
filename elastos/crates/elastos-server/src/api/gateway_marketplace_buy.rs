@@ -594,17 +594,7 @@ fn runtime_market_terms_changed(
 fn validate_runtime_market_buy_request(
     input: &crate::protected_content_market::RuntimeMarketBuyInput,
 ) -> anyhow::Result<crate::protected_content_market::RuntimeMarketOffer> {
-    let item = &input.item;
-    let text_ok = |value: &str| {
-        !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
-    };
-    if !text_ok(&item.chain_namespace) || !text_ok(&item.network) {
-        return Err(purchase_denied_missing!()());
-    }
-    crate::protected_content_runtime::validate_runtime_custody_evm_address(&item.ledger)
-        .map_err(purchase_denied!())?;
-    crate::protected_content_runtime::validate_runtime_custody_canonical_quantity(&item.token_id)
-        .map_err(purchase_denied!())?;
+    input.item.validate().map_err(purchase_denied!())?;
     // `item.kid` gates nothing (R46): the purchase rests on the chain's terms
     // alone, and a KID is proven only by adoption, after payment.
     let agreed = crate::protected_content_market::RuntimeMarketOffer {
@@ -621,48 +611,51 @@ fn validate_runtime_market_buy_request(
     Ok(agreed)
 }
 
-/// Step 2: re-derive the item from the chain alone (R46) -- the market
-/// source's chain, `(ledger, token_id)`'s non-zero operative and the asset
-/// folder its own `tokenURI` names -- and refuse anything the request
-/// asserted that this does not re-derive. Neither the KID binding nor any
-/// document is read, and a KID the page sent is not a precondition: a
-/// purchase rests on the chain's terms, never on content availability or a
-/// proof that its key can be recovered. Returns the verified item, its KID
-/// unknown, and its asset URI -- the only item identity the rest of the
-/// purchase uses.
-async fn verify_runtime_market_buy_item(
+/// Step 2 (shared by Home `buy_offer` and the component bridge): re-derive the
+/// item from the chain alone (R46) -- the market source's chain,
+/// `(ledger, token_id)`'s non-zero operative and the asset folder its own
+/// `tokenURI` names -- and refuse anything the request asserted that this does
+/// not re-derive. Neither the KID binding nor any document is read, and a KID
+/// the page sent is not a precondition: a purchase rests on the chain's terms,
+/// never on content availability or a proof that its key can be recovered.
+/// Returns the verified item, its folder CID, and its asset URI.
+pub(super) async fn verify_runtime_market_buy_item_claim(
     state: &GatewayState,
-    input: &crate::protected_content_market::RuntimeMarketBuyInput,
-) -> anyhow::Result<(crate::protected_content_market::RuntimeMarketItem, String)> {
-    let verified =
-        match verify_market_item_on_chain(state, &input.item.ledger, &input.item.token_id).await {
-            Ok(verified) => verified,
-            Err(MarketListingRefusal::AssetMismatch | MarketListingRefusal::LegacyListing) => {
-                return Err(runtime_market_buy_refused(
-                    RuntimeMarketBuyRefusal::AssetMismatch,
-                    line!(),
-                ))
-            }
-            Err(MarketListingRefusal::Unbound) => {
-                tracing::warn!("market purchase target unbound on chain");
-                anyhow::bail!(
-                    crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNBOUND_MESSAGE
-                );
-            }
-            Err(MarketListingRefusal::Unavailable(reason)) => {
-                return Err(purchase_unavailable!()(reason))
-            }
-            // The chain alone reads no folder; named for completeness.
-            Err(refusal @ (MarketListingRefusal::NoHolder | MarketListingRefusal::NotAListing)) => {
-                return Err(purchase_unavailable!()(refusal))
-            }
-        };
+    item: &crate::protected_content_market::RuntimeMarketBuyItemClaim,
+    claimed_asset_uri: Option<&str>,
+) -> anyhow::Result<(
+    crate::protected_content_market::RuntimeMarketItem,
+    String,
+    String,
+)> {
+    let verified = match verify_market_item_on_chain(state, &item.ledger, &item.token_id).await {
+        Ok(verified) => verified,
+        Err(MarketListingRefusal::AssetMismatch | MarketListingRefusal::LegacyListing) => {
+            return Err(runtime_market_buy_refused(
+                RuntimeMarketBuyRefusal::AssetMismatch,
+                line!(),
+            ))
+        }
+        Err(MarketListingRefusal::Unbound) => {
+            tracing::warn!("market purchase target unbound on chain");
+            anyhow::bail!(
+                crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNBOUND_MESSAGE
+            );
+        }
+        Err(MarketListingRefusal::Unavailable(reason)) => {
+            return Err(purchase_unavailable!()(reason))
+        }
+        // The chain alone reads no folder; named for completeness.
+        Err(refusal @ (MarketListingRefusal::NoHolder | MarketListingRefusal::NotAListing)) => {
+            return Err(purchase_unavailable!()(refusal))
+        }
+    };
     let asset_uri = format!("elastos://{}", verified.folder_cid);
     // The operative is never a claim (R20): it is the one the chain names.
-    let mismatch = if input.asset_uri != asset_uri {
+    let mismatch = if claimed_asset_uri != Some(asset_uri.as_str()) {
         Some("asset_uri")
-    } else if input.item.chain_namespace != verified.item.chain_namespace
-        || input.item.network != verified.item.network
+    } else if item.chain_namespace != verified.item.chain_namespace
+        || item.network != verified.item.network
     {
         Some("chain")
     } else {
@@ -678,7 +671,17 @@ async fn verify_runtime_market_buy_item(
             line!(),
         ));
     }
-    Ok((verified.item, asset_uri))
+    Ok((verified.item, verified.folder_cid, asset_uri))
+}
+
+async fn verify_runtime_market_buy_item(
+    state: &GatewayState,
+    input: &crate::protected_content_market::RuntimeMarketBuyInput,
+) -> anyhow::Result<(crate::protected_content_market::RuntimeMarketItem, String)> {
+    let (item, _folder_cid, asset_uri) =
+        verify_runtime_market_buy_item_claim(state, &input.item, Some(input.asset_uri.as_str()))
+            .await?;
+    Ok((item, asset_uri))
 }
 
 /// Whether this person already holds `item` -- a listing of theirs that says

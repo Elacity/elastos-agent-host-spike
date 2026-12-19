@@ -595,7 +595,7 @@ impl ComponentBridgeBuyRefusal {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Market(refusal) => refusal.code(),
-            Self::ContentOff => "protected_content_off",
+            Self::ContentOff => "unavailable",
         }
     }
 }
@@ -604,7 +604,9 @@ impl std::fmt::Display for ComponentBridgeBuyRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Market(refusal) => refusal.fmt(formatter),
-            Self::ContentOff => formatter.write_str("protected content is off"),
+            Self::ContentOff => formatter.write_str(
+                "Protected content is turned off on this Home. Turn it on in Home settings to buy protected items.",
+            ),
         }
     }
 }
@@ -641,34 +643,29 @@ pub(crate) async fn component_bridge_market_buy_custody(
         data_dir: data_dir.to_path_buf(),
     };
     // Nested deadlines: MARKET_LISTING_FETCH_TIMEOUT (20 s) <
-    // MARKET_LISTING_DEADLINE (30 s, here) < V2_JSON_INVOKE_DEADLINE (35 s,
+    // MARKET_LISTING_DEADLINE (30 s, here) < V2_CATALOG_HOST_DEADLINE (35 s,
     // outer Bus v2 hostcall in component.rs). No locks are held across awaits.
     let deadline = tokio::time::Instant::now() + MARKET_LISTING_DEADLINE;
     let fence = DispatchFence::current()
         .unwrap_or_else(|| DispatchFence::new(|| Ok(())))
         .with_deadline(deadline);
     let check = async {
-        let verified = match verify_market_item_on_chain(&state, &item.ledger, &item.token_id).await
-        {
-            Ok(verified) => verified,
-            Err(MarketListingRefusal::AssetMismatch | MarketListingRefusal::LegacyListing) => {
-                return Err(ComponentBridgeBuyRefusal::Market(
-                    RuntimeMarketBuyRefusal::AssetMismatch,
-                ));
-            }
-            Err(_) => return Ok(MarketItemCustody::Unknown),
-        };
-        let asset_uri = format!("elastos://{}", verified.folder_cid);
         let claimed = body.get("asset_uri").and_then(serde_json::Value::as_str);
-        if claimed != Some(asset_uri.as_str())
-            || item.chain_namespace != verified.item.chain_namespace
-            || item.network != verified.item.network
-        {
-            return Err(ComponentBridgeBuyRefusal::Market(
-                RuntimeMarketBuyRefusal::AssetMismatch,
-            ));
-        }
-        Ok(runtime_market_buy_item_custody(&state, &verified.item, &verified.folder_cid).await)
+        let (verified_item, folder_cid, _asset_uri) =
+            match verify_runtime_market_buy_item_claim(&state, &item, claimed).await {
+                Ok(verified) => verified,
+                Err(error) => {
+                    if let Some(RuntimeMarketBuyRefusal::AssetMismatch) =
+                        error.downcast_ref::<RuntimeMarketBuyRefusal>()
+                    {
+                        return Err(ComponentBridgeBuyRefusal::Market(
+                            RuntimeMarketBuyRefusal::AssetMismatch,
+                        ));
+                    }
+                    return Ok(MarketItemCustody::Unknown);
+                }
+            };
+        Ok(runtime_market_buy_item_custody(&state, &verified_item, &folder_cid).await)
     };
     tokio::time::timeout_at(deadline, fence.scope(check))
         .await

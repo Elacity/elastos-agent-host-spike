@@ -458,14 +458,26 @@ fn object_operation_action(op: &str) -> Option<Action> {
         | "list_runtime_custody"
         | "open_viewer"
         | "read_viewer"
-        | "close_viewer" => Some(Action::Read),
+        | "close_viewer"
+        | "archive_entries"
+        | "archive_preview_entry" => Some(Action::Read),
         "import_runtime_custody" => Some(Action::Write),
         // Rebuilding an owned copy writes a file and spends nothing. What
         // makes it safe is the chain read at its door, not the authority it
         // asks for here.
         "download_owned_copy" => Some(Action::Write),
-        "write" | "mkdir" | "rename" | "move" | "copy" | "trash" | "restore" | "publish"
-        | "unpublish" | "repair" | "share" => Some(Action::Write),
+        "write"
+        | "mkdir"
+        | "rename"
+        | "move"
+        | "copy"
+        | "trash"
+        | "restore"
+        | "publish"
+        | "unpublish"
+        | "repair"
+        | "share"
+        | "archive_extract_entries" => Some(Action::Write),
         // Keep the previous Stable's object authority contract until a Stable
         // updater accepts the Buy declaration. Wallet approval and exact
         // purchase settlement remain separate requirements in the coordinator.
@@ -725,6 +737,9 @@ fn object_resource(op: &str) -> Result<String, String> {
             "open_viewer",
             "read_viewer",
             "close_viewer",
+            "archive_entries",
+            "archive_preview_entry",
+            "archive_extract_entries",
         ],
     )
 }
@@ -850,7 +865,7 @@ pub fn ensure_catalog_or_marketplace_capability(
         }
     }
     Err(
-        "catalog and marketplace capabilities are limited to read on elastos://catalog/list or elastos://catalog/interfaces, and write on elastos://marketplace/buy"
+        "This app can only request access to read the catalog or interfaces, or to start a marketplace purchase."
             .to_string(),
     )
 }
@@ -2462,6 +2477,37 @@ mod tests {
     }
 
     #[test]
+    fn object_archive_operations_map_to_least_privilege_actions() {
+        let empty = serde_json::json!({});
+        for (op, action) in [
+            ("archive_entries", Action::Read),
+            ("archive_preview_entry", Action::Read),
+            ("archive_extract_entries", Action::Write),
+        ] {
+            assert_eq!(
+                build_capability_resource("object", op, &empty).unwrap(),
+                format!("elastos://object/{op}"),
+                "{op}"
+            );
+            assert_eq!(
+                provider_operation_action("object", op),
+                Some(action),
+                "{op}"
+            );
+        }
+        assert!(
+            build_capability_resource("object", "extract_archive", &empty).is_err(),
+            "legacy extract_archive stays off the capsule map"
+        );
+        assert!(
+            build_capability_resource("object", "compress_archive", &empty).is_err(),
+            "legacy compress_archive stays off the capsule map"
+        );
+        assert!(provider_operation_action("object", "extract_archive").is_none());
+        assert!(provider_operation_action("object", "compress_archive").is_none());
+    }
+
+    #[test]
     fn catalog_and_marketplace_capabilities_allow_only_mapped_resources_and_actions() {
         for (resource, action) in [
             ("elastos://catalog/list", Action::Read),
@@ -2493,9 +2539,12 @@ mod tests {
             ("elastos://marketplace/buy", Action::Buy),
             ("elastos://marketplace/buy", Action::Execute),
         ] {
+            let Err(err) = ensure_catalog_or_marketplace_capability(resource, action) else {
+                panic!("{resource} {action} must be refused");
+            };
             assert!(
-                ensure_catalog_or_marketplace_capability(resource, action).is_err(),
-                "{resource} {action}"
+                !err.contains("elastos://"),
+                "refusal should not expose capability URIs: {err}"
             );
         }
         // Unmapped names, wildcards, mixed case, plural/camelCase, query/fragment,
@@ -2533,9 +2582,12 @@ mod tests {
             ("elastos://marketplace/./buy", Action::Write),
             ("elastos://marketplace/../marketplace/buy", Action::Write),
         ] {
+            let Err(err) = ensure_catalog_or_marketplace_capability(resource, action) else {
+                panic!("{resource} {action} must be refused");
+            };
             assert!(
-                ensure_catalog_or_marketplace_capability(resource, action).is_err(),
-                "{resource} {action}"
+                !err.contains("elastos://"),
+                "refusal should not expose capability URIs: {err}"
             );
         }
     }

@@ -15,7 +15,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use wasmtime::component::{
-    bindgen, Component, Destination, HasSelf, Linker, StreamProducer, StreamReader, StreamResult,
+    bindgen, Component, Destination, HasSelf, Linker, Source, StreamConsumer, StreamProducer,
+    StreamReader, StreamResult,
 };
 use wasmtime::{
     Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline,
@@ -89,17 +90,23 @@ const V2_STOP_GRACE: Duration = Duration::from_millis(20);
 /// this too. Host code that blocks cannot be cut, the same limit
 /// `COMPONENT_RUN_DEADLINE` carries: the timeout lands on the next yield.
 const V2_HOST_DEADLINE: Duration = Duration::from_secs(2);
-/// Non-read JSON invokes can cross chain RPC and Carrier reads whose inner
-/// server deadline is 30 s (`MARKET_LISTING_DEADLINE`, wrapping the 20 s
-/// folder fetch). The outer host wait is 35 s so the server answers cleanly
-/// before the host cuts it, and guest stop cancels the wait immediately.
-const V2_JSON_INVOKE_DEADLINE: Duration = Duration::from_secs(35);
 /// How long the frame route's client waits. A frame read that cannot check
 /// the book in this time answers empty, never the stored frame.
 pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 /// A person's approval. The bridge polls the shell for 30 s; this is that
 /// same limit, so an answer inside it still reaches the guest.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
+/// One plan park is 30 s and starts after the audit, so this wait is longer.
+const V2_PLAN_PARK_SECS: u64 = 30;
+const V2_PLAN_HOST_DEADLINE: Duration = Duration::from_secs(V2_PLAN_PARK_SECS + 5);
+/// Catalog and marketplace buy wait on Home listing work. Nested deadlines:
+/// folder fetch 20 s < `MARKET_LISTING_DEADLINE` 30 s < this 35 s host wait.
+const V2_CATALOG_HOST_DEADLINE: Duration = Duration::from_secs(35);
+/// The bridge frame is 1 MiB (`MAX_RESOURCE_FRAME_BYTES` in the resource
+/// bridge). A body at this size does not fit once the envelope wraps it.
+/// A 192 KiB journal of JSON numbers does fit.
+const V2_INVOKE_BODY_MAX: usize = 1_048_576;
+const V2_BRIDGE_FRAME_MAX: usize = V2_INVOKE_BODY_MAX;
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
 #[cfg(test)]
@@ -108,11 +115,14 @@ const V2_TEST_EPOCH_TICKS: u64 = 30;
 const ENDING_EPOCH_DEADLINE: &str = "epoch-deadline";
 /// The named ending of a run whose spent fuel added up to the tick budget.
 const ENDING_EXECUTION_BOUND: &str = "execution-bound";
-/// How many v2 guests may run at once. The refusal names this cap.
-#[cfg(test)]
-const V2_RESIDENT_CAP: usize = 2;
-#[cfg(not(test))]
-const V2_RESIDENT_CAP: usize = 8;
+/// How many v2 guests may run at once. One shell plus migrated apps used to
+/// fill 8. Sixteen covers that set and leaves headroom. The refusal names
+/// this cap. A test that needs a smaller ceiling sets it on the provider.
+const V2_RESIDENT_CAP_PRODUCTION: usize = 16;
+
+fn v2_resident_start_refused(running: usize, cap: usize) -> bool {
+    running >= cap
+}
 /// The named ending of a run that used up its fuel.
 const ENDING_FUEL_EXHAUSTED: &str = "fuel-exhausted";
 /// The named ending of a run that a stop request ended.
@@ -213,7 +223,7 @@ struct ComponentActivation {
     starting: bool,
     /// How long a stop waits for that join before it answers "still running".
     join_bound: Duration,
-    /// Wakes one clock sleep. Stop and cancel store the flag, then notify.
+    /// Wakes every clock sleep and bridge wait. Stop stores the flag, then notifies.
     wake: Arc<tokio::sync::Notify>,
     /// Set for the wait inside `sleep-until`. A test reads it.
     #[cfg(test)]
@@ -570,17 +580,28 @@ impl HostState {
         caller: Option<&str>,
         id: &str,
     ) -> Option<crate::providers::bus2_ui::Frame> {
-        let book = self.book(&CapsuleId::new(id))?;
+        self.try_read_v2_frame(caller, id).ok()
+    }
+
+    /// Keep the refusal cause for input to components without a Runtime registry entry.
+    pub fn try_read_v2_frame(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+    ) -> std::result::Result<Frame, &'static str> {
+        let book = self
+            .book(&CapsuleId::new(id))
+            .ok_or("the app was not found")?;
         // Book, then frames: the same order as stop, forget, and the exit task.
         let book = book.lock().expect("grant book");
         if book.closed {
-            return None;
+            return Err("the app is not running");
         }
         let stored = {
             let frames = self.frames.lock().expect("frames");
-            let stored = frames.get(id)?;
+            let stored = frames.get(id).ok_or("the app has no frame")?;
             if stored.principal.as_deref() != caller {
-                return None;
+                return Err("the frame belongs to another principal");
             }
             stored.frame.clone()
         };
@@ -597,7 +618,7 @@ impl HostState {
                 crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
-        Some(frame)
+        Ok(frame)
     }
 
     /// The grant behind the picture of `resource` that `app` shows `caller`
@@ -641,6 +662,8 @@ pub struct ComponentProvider {
     revoke_gate: Mutex<Option<Arc<TestGate>>>,
     bridge_principals: Arc<RwLock<HashMap<CapsuleId, Option<String>>>>,
     host_state: Arc<HostState>,
+    /// How many v2 guests may run at once. `new` uses the production ceiling.
+    v2_resident_cap: usize,
     /// Test only: a frame read waits this long instead of the route deadline.
     #[cfg(test)]
     frame_read_bound: Mutex<Option<Duration>>,
@@ -691,6 +714,7 @@ impl ComponentProvider {
             revoke_gate: Mutex::new(None),
             bridge_principals: Arc::new(RwLock::new(HashMap::new())),
             host_state,
+            v2_resident_cap: V2_RESIDENT_CAP_PRODUCTION,
             #[cfg(test)]
             frame_read_bound: Mutex::new(None),
             read_budget: super::bus2_stream::ReadBudget::new(),
@@ -704,6 +728,13 @@ impl ComponentProvider {
             #[cfg(test)]
             threads_live: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// A test ceiling. Production `new` stays on [`V2_RESIDENT_CAP_PRODUCTION`].
+    #[cfg(test)]
+    fn with_resident_cap(mut self, cap: usize) -> Self {
+        self.v2_resident_cap = cap;
+        self
     }
 
     pub fn set_bus_hostcall(&self, hostcall: BridgeHostcall) {
@@ -1524,10 +1555,9 @@ impl ComponentProvider {
         let frames = self.host_state.frames.clone();
         let mut entries = self.instances.write().await;
         let running = entries.values().filter(|item| v2_slot(item)).count();
-        if running >= V2_RESIDENT_CAP {
-            return Err(ElastosError::Compute(format!(
-                "v2 resident cap {V2_RESIDENT_CAP}"
-            )));
+        let cap = self.v2_resident_cap;
+        if v2_resident_start_refused(running, cap) {
+            return Err(ElastosError::Compute(format!("v2 resident cap {cap}")));
         }
         let instance = entries
             .get_mut(&handle.id)
@@ -2070,33 +2100,42 @@ impl ComponentProvider {
             .fuel_bucket
             .as_ref()
             .and_then(|bucket| bucket.lock().expect("fuel").fault);
-        ran.map_err(|err| {
-            control
-                .runtime_limit
-                .store(fault.is_some() || engine_limit(&err), Ordering::Release);
-            if let Some(name) = fault {
-                return ElastosError::Compute(format!("V2 lifecycle run failed: (ending: {name})"));
-            }
-            if out_of_fuel(&err) {
-                ElastosError::Compute(format!(
-                    "V2 lifecycle run failed: (ending: {ENDING_EXECUTION_BOUND})"
-                ))
-            } else {
+        let guest = ran
+            .map_err(|err| {
+                control
+                    .runtime_limit
+                    .store(fault.is_some() || engine_limit(&err), Ordering::Release);
+                if let Some(name) = fault {
+                    return ElastosError::Compute(format!(
+                        "V2 lifecycle run failed: (ending: {name})"
+                    ));
+                }
+                if out_of_fuel(&err) {
+                    ElastosError::Compute(format!(
+                        "V2 lifecycle run failed: (ending: {ENDING_EXECUTION_BOUND})"
+                    ))
+                } else {
+                    run_error("V2 lifecycle run failed", err)
+                }
+            })?
+            .map_err(|err| {
+                control
+                    .runtime_limit
+                    .store(engine_limit(&err), Ordering::Release);
                 run_error("V2 lifecycle run failed", err)
-            }
-        })?
-        .map_err(|err| {
-            control
-                .runtime_limit
-                .store(engine_limit(&err), Ordering::Release);
-            run_error("V2 lifecycle run failed", err)
-        })?
-        .map_err(|err| ElastosError::Compute(format!("V2 lifecycle denied: {err:?}")))?;
-        Ok(if control.stop_requested.load(Ordering::Acquire) {
-            ENDING_STOPPED
-        } else {
-            "returned"
-        })
+            })?;
+        // A stop wakes the parked bridge before the Runtime records the stop.
+        // The guest then returns the closed book as Denied. That is a stop,
+        // not a failed run. Any other denial stays a failure.
+        let stopped = control.stop_requested.load(Ordering::Acquire);
+        match guest {
+            Err(V2BusError::Denied(_)) if stopped => Ok(ENDING_STOPPED),
+            Err(err) => Err(ElastosError::Compute(format!(
+                "V2 lifecycle denied: {err:?}"
+            ))),
+            Ok(()) if stopped => Ok(ENDING_STOPPED),
+            Ok(()) => Ok("returned"),
+        }
     }
 }
 
@@ -2453,10 +2492,22 @@ impl V2Join {
     }
 }
 
-/// Stores a stop or cancel flag and wakes every waiting sleep or host call.
+/// Stores a stop or cancel flag and wakes every clock sleep and bridge wait.
 fn raise_flag(flag: &AtomicBool, wake: &tokio::sync::Notify) {
     flag.store(true, Ordering::Release);
     wake.notify_waiters();
+}
+
+async fn wait_for_flag(stop: &AtomicBool, cancel: &AtomicBool, wake: &tokio::sync::Notify) {
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 /// Moves this guest's worker into the one join, or returns the join a stop
@@ -2699,14 +2750,41 @@ async fn await_bridges(bridges: &[OpenBridge], deadline: std::time::Instant, spe
     raws
 }
 
+async fn await_bridge_stop(bridge: &OpenBridge) {
+    let (Some(stop_requested), Some(cancel_requested), Some(wake)) = (
+        bridge.stop_requested.as_ref(),
+        bridge.cancel_requested.as_ref(),
+        bridge.wake.as_ref(),
+    ) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    wait_for_flag(stop_requested, cancel_requested, wake).await;
+}
+
 async fn await_v2_bridge(bridge: &OpenBridge, deadline: Duration) -> HostAnswer {
+    let stopped = |flag: &Option<Arc<AtomicBool>>| {
+        flag.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
+    if stopped(&bridge.stop_requested) || stopped(&bridge.cancel_requested) {
+        return Err("stopped".into());
+    }
     let line = bridge.line.as_str();
     let capsule_id = bridge.capsule_id.as_str();
     let principal = bridge.principal.as_deref();
     if let Some(call) = &bridge.async_host {
-        return match tokio::time::timeout(deadline, call(line, capsule_id, principal)).await {
-            Ok(result) => result,
-            Err(_) => Err("timeout".into()),
+        let call = call(line, capsule_id, principal);
+        tokio::pin!(call);
+        let halt = await_bridge_stop(bridge);
+        tokio::pin!(halt);
+        return tokio::select! {
+            biased;
+            _ = &mut halt => Err("stopped".into()),
+            result = tokio::time::timeout(deadline, &mut call) => match result {
+                Ok(answer) => answer,
+                Err(_) => Err("timeout".into()),
+            },
         };
     }
     let Some(call) = &bridge.sync_host else {
@@ -2717,45 +2795,6 @@ async fn await_v2_bridge(bridge: &OpenBridge, deadline: Duration) -> HostAnswer 
     })) {
         Ok(result) => result,
         Err(_) => Err("panicked".into()),
-    }
-}
-
-/// Awaits one v2 bridge call up to `deadline`, cancelling immediately when
-/// `stop_requested` or `cancel_requested` is raised via `wake`.
-async fn await_v2_bridge_cancellable(
-    bridge: &OpenBridge,
-    deadline: Duration,
-    stop_requested: &AtomicBool,
-    cancel_requested: &AtomicBool,
-    wake: &tokio::sync::Notify,
-) -> HostAnswer {
-    let stopped =
-        || stop_requested.load(Ordering::Acquire) || cancel_requested.load(Ordering::Acquire);
-    if stopped() {
-        return Err(BOOK_CLOSED.into());
-    }
-    let notified = wake.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if stopped() {
-        return Err(BOOK_CLOSED.into());
-    }
-    tokio::select! {
-        biased;
-        _ = async {
-            loop {
-                notified.as_mut().await;
-                if stopped() {
-                    break;
-                }
-                notified.set(wake.notified());
-                notified.as_mut().enable();
-                if stopped() {
-                    break;
-                }
-            }
-        } => Err(BOOK_CLOSED.into()),
-        answer = await_v2_bridge(bridge, deadline) => answer,
     }
 }
 
@@ -2772,6 +2811,9 @@ async fn test_bridge(
             sync_host,
             capsule_id: "capsule".into(),
             principal: None,
+            stop_requested: None,
+            cancel_requested: None,
+            wake: None,
         },
         deadline,
     )
@@ -3239,9 +3281,7 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         | "hosted_agent_run_refused" => elastos::bus::types::BusError::Denied(message),
         "not_found" => elastos::bus::types::BusError::NotFound(message),
         "timeout" => elastos::bus::types::BusError::Timeout(message),
-        "unavailable" | "protected_content_off" => {
-            elastos::bus::types::BusError::Unavailable(message)
-        }
+        "unavailable" => elastos::bus::types::BusError::Unavailable(message),
         // The bridge refuses these before storage, so nothing was written: the
         // guest may treat them as a refusal, not an unknown result.
         "invalid"
@@ -3254,11 +3294,7 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         | "invalid_localhost_path"
         | "append_not_allowed"
         | "operation_not_allowed"
-        | "invalid_content"
-        | "asset_mismatch" => elastos::bus::types::BusError::Invalid(message),
-        "custody_elsewhere" | "manifest_capability_denied" => {
-            elastos::bus::types::BusError::Denied(message)
-        }
+        | "invalid_content" => elastos::bus::types::BusError::Invalid(message),
         _ => elastos::bus::types::BusError::Internal(message),
     }
 }
@@ -3284,25 +3320,6 @@ fn json_body(
     })
 }
 
-fn json_invoke_params(params: &[u8]) -> V2Result<serde_json::Value> {
-    if params.len() > JSON_INVOKE_MAX {
-        return Err(V2BusError::Invalid(format!(
-            "JSON invoke params are over {JSON_INVOKE_MAX} bytes"
-        )));
-    }
-    if params.is_empty() {
-        return Ok(serde_json::json!({}));
-    }
-    let value: serde_json::Value = serde_json::from_slice(params)
-        .map_err(|err| V2BusError::Invalid(format!("JSON invoke params must be JSON: {err}")))?;
-    if !value.is_object() {
-        return Err(V2BusError::Invalid(
-            "JSON invoke params must be an object".into(),
-        ));
-    }
-    Ok(value)
-}
-
 /// One v2 host call that has not run yet. The guest awaits it, then checks
 /// the grant again. Dropping it drops the call.
 #[derive(Clone)]
@@ -3312,19 +3329,33 @@ struct OpenBridge {
     sync_host: Option<BridgeHostcall>,
     capsule_id: String,
     principal: Option<String>,
+    stop_requested: Option<Arc<AtomicBool>>,
+    cancel_requested: Option<Arc<AtomicBool>>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct PendingRead {
     ranged: bool,
-    json: bool,
     bridge: OpenBridge,
     cap: usize,
     grant: String,
     hold: super::bus2_stream::ReadHold,
 }
 
-/// JSON invoke params and result bytes share the bridge frame cap.
-const JSON_INVOKE_MAX: usize = 1_048_576;
+struct PendingInvoke {
+    bridge: OpenBridge,
+    grant: String,
+    /// The bridge line, the host's copy of that line, and the caller's
+    /// `params`, until the result replaces them.
+    hold: super::bus2_stream::ReadHold,
+}
+
+struct PreparedInvoke {
+    bytes: Vec<u8>,
+    audit: Option<String>,
+    status: String,
+    hold: super::bus2_stream::ReadHold,
+}
 
 struct PendingGrant {
     bridge: OpenBridge,
@@ -3497,78 +3528,8 @@ impl ComponentState {
         .map_err(|err| V2BusError::Internal(err.to_string()))?;
         Ok(PendingRead {
             ranged,
-            json: false,
             bridge: self.open_bridge(line),
             cap,
-            grant,
-            hold,
-        })
-    }
-
-    /// Non-read Bus v2 invoke: params are a JSON object, the body stream is
-    /// refused, and the bridge result JSON is the stream. Deleting this
-    /// leaves catalog and marketplace on `providers are not available in
-    /// this slice`.
-    fn begin_json_invoke(
-        &self,
-        request: &v2::elastos::bus::types::InvokeRequest,
-        had_body: bool,
-    ) -> V2Result<PendingRead> {
-        if self.sealed {
-            return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
-        }
-        if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
-            return Err(V2BusError::Denied("Runtime owns this backend".into()));
-        }
-        if request
-            .resource
-            .strip_prefix("elastos://")
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-            == Some("peer")
-        {
-            return Err(V2BusError::Unavailable(
-                "Carrier-by-DID is not yet available".into(),
-            ));
-        }
-        if had_body {
-            return Err(V2BusError::Invalid("a JSON invoke takes no body".into()));
-        }
-        let body = json_invoke_params(&request.params)?;
-        let grant = request
-            .grant
-            .clone()
-            .filter(|grant| !grant.is_empty())
-            .ok_or_else(|| {
-                V2BusError::Denied("resource invoke requires a capability grant".into())
-            })?;
-        {
-            let book = self.grants.lock().expect("grant book");
-            if book.blocks_read(&grant) {
-                let why = if book.blocks_presented_image(&grant) {
-                    "closed"
-                } else {
-                    "spent"
-                };
-                return Err(V2BusError::Denied(format!("the grant is {why}")));
-            }
-        }
-        let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, JSON_INVOKE_MAX)
-            .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
-        let line = guest_bus::bridge_envelope_json(
-            1,
-            guest_bus::invoke_request(guest_bus::InvokeRequest {
-                resource: request.resource.clone(),
-                operation: request.operation.clone(),
-                body,
-                grant: Some(grant.clone()),
-            }),
-        )
-        .map_err(|err| V2BusError::Internal(err.to_string()))?;
-        Ok(PendingRead {
-            ranged: false,
-            json: true,
-            bridge: self.open_bridge(line),
-            cap: JSON_INVOKE_MAX,
             grant,
             hold,
         })
@@ -3580,9 +3541,6 @@ impl ComponentState {
         mut pending: PendingRead,
         raw: std::result::Result<String, String>,
     ) -> V2Result<super::bus2_stream::PreparedRead> {
-        if pending.json {
-            return self.finish_json_invoke(pending, raw);
-        }
         if self.book_closed() {
             return Err(V2BusError::Denied(BOOK_CLOSED.into()));
         }
@@ -3651,72 +3609,6 @@ impl ComponentState {
         finished
     }
 
-    fn finish_json_invoke(
-        &mut self,
-        mut pending: PendingRead,
-        raw: std::result::Result<String, String>,
-    ) -> V2Result<super::bus2_stream::PreparedRead> {
-        if self.book_closed() {
-            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
-        }
-        let book = Arc::clone(&self.grants);
-        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
-        let grant = pending.grant.clone();
-        let finished = (move || {
-            let raw = raw.map_err(|err| v2_error(bridge_failure(err)))?;
-            let envelope: ResponseEnvelope =
-                serde_json::from_str(&raw).map_err(|err| V2BusError::Internal(err.to_string()))?;
-            let (result, audit) = match envelope.response {
-                RuntimeResponse::ResourceResult { result, audit } => (result, audit),
-                RuntimeResponse::Error { code, message }
-                    if code == "principal_context_required" =>
-                {
-                    return Err(V2BusError::Denied(message));
-                }
-                other => return Err(v2_error(response_error(&other))),
-            };
-            if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
-                let code = result
-                    .get("code")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("invalid");
-                let message = result
-                    .get("message")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("invoke failed");
-                if code == "principal_context_required" {
-                    return Err(V2BusError::Denied(message.to_string()));
-                }
-                return Err(v2_error(bus_error(code, message)));
-            }
-            if book.lock().expect("grant book").blocks_read(&pending.grant) {
-                return Err(V2BusError::Denied("the grant is closed".into()));
-            }
-            let bytes = serde_json::to_vec(&result).map_err(|err| {
-                V2BusError::Internal(format!("failed to encode provider result: {err}"))
-            })?;
-            if bytes.len() > pending.cap {
-                return Err(V2BusError::Invalid(format!(
-                    "JSON invoke result is {} bytes, over the cap of {}",
-                    bytes.len(),
-                    pending.cap
-                )));
-            }
-            pending.hold.shrink(bytes.len());
-            book.lock().expect("grant book").spend(&pending.grant);
-            Ok(super::bus2_stream::PreparedRead {
-                bytes,
-                audit,
-                revision: None,
-                hold: pending.hold,
-            })
-        })();
-        if spent && finished.is_err() {
-            self.grants.lock().expect("grant book").spend(&grant);
-        }
-        finished
-    }
-
     /// A v2 read on this thread. Tests use it. The guest awaits [`Self::begin_read`].
     #[cfg(test)]
     fn windowed_read(
@@ -3724,17 +3616,23 @@ impl ComponentState {
         request: &v2::elastos::bus::types::InvokeRequest,
         had_body: bool,
     ) -> V2Result<super::bus2_stream::PreparedRead> {
-        let pending = if request.operation == "read" {
-            self.begin_read(request, had_body)?
-        } else {
-            self.begin_json_invoke(request, had_body)?
-        };
+        let pending = self.begin_read(request, had_body)?;
         let raw = sync_bridge(&pending.bridge);
         self.finish_read(pending, raw)
     }
 
     fn book_closed(&self) -> bool {
         self.stop_requested.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire)
+    }
+
+    /// A stop or cancel during present is the closed book. The bridge's own
+    /// error stays when the book is still open.
+    fn closed_book_or(&self, err: V2BusError) -> V2BusError {
+        if self.book_closed() {
+            V2BusError::Denied(BOOK_CLOSED.into())
+        } else {
+            err
+        }
     }
 
     fn present_parts(&self, blocks: Vec<Block>) -> V2Result<(Frame, Vec<OpenBridge>)> {
@@ -3760,7 +3658,9 @@ impl ComponentState {
 
     fn store_present(&mut self, frame: Frame, raws: &[HostAnswer], checks: usize) -> V2Result<()> {
         for raw in &raws[..checks] {
-            grant_counted(raw, false)?;
+            if let Err(err) = grant_counted(raw, false) {
+                return Err(self.closed_book_or(err));
+            }
         }
         // The guest book follows the Runtime: every answer that says
         // `use_spent` is spent here, even after an earlier refusal.
@@ -3782,7 +3682,7 @@ impl ComponentState {
             for id in &counted {
                 book.spend(id);
             }
-            return Err(err);
+            return Err(self.closed_book_or(err));
         }
         let mut book = self.grants.lock().expect("grant book");
         #[cfg(test)]
@@ -3852,8 +3752,143 @@ impl ComponentState {
             sync_host: self.hostcall.clone(),
             capsule_id: self.capsule_id.clone(),
             principal: self.principal_id.clone(),
+            stop_requested: Some(self.stop_requested.clone()),
+            cancel_requested: Some(self.cancel_requested.clone()),
+            wake: Some(self.wake.clone()),
         }
     }
+
+    fn provider_invoke_grant(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+    ) -> V2Result<String> {
+        if self.sealed {
+            return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
+        }
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
+            return Err(V2BusError::Denied("Runtime owns this backend".into()));
+        }
+        if elastos_backend(&request.resource) == Some("peer") {
+            return Err(V2BusError::Unavailable(
+                "peer calls are not available".into(),
+            ));
+        }
+        let Some(grant) = request.grant.clone().filter(|grant| !grant.is_empty()) else {
+            return Err(V2BusError::Denied(
+                "resource invoke requires a capability grant".into(),
+            ));
+        };
+        let book = self.grants.lock().expect("grant book");
+        if book.blocks_read(&grant) {
+            let why = if book.blocks_presented_image(&grant) {
+                "closed"
+            } else {
+                "spent"
+            };
+            return Err(V2BusError::Denied(format!("the grant is {why}")));
+        }
+        Ok(grant)
+    }
+
+    fn begin_provider_invoke(
+        &self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+        body: serde_json::Value,
+    ) -> V2Result<PendingInvoke> {
+        let grant = self.provider_invoke_grant(request)?;
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::invoke_request(guest_bus::InvokeRequest {
+                resource: request.resource.clone(),
+                operation: request.operation.clone(),
+                body,
+                grant: Some(grant.clone()),
+            }),
+        )
+        .map_err(|_| V2BusError::Internal("provider invoke was not encoded".into()))?;
+        if line.len() > V2_BRIDGE_FRAME_MAX {
+            return Err(V2BusError::Invalid(
+                "provider invoke is over the bridge frame".into(),
+            ));
+        }
+        let hold = super::bus2_stream::ReadHold::try_reserve(
+            &self.reads,
+            provider_invoke_reservation(line.len(), request.params.len()),
+        )
+        .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
+        Ok(PendingInvoke {
+            bridge: self.open_bridge(line),
+            grant,
+            hold,
+        })
+    }
+
+    fn finish_provider_invoke(
+        &mut self,
+        pending: PendingInvoke,
+        raw: HostAnswer,
+    ) -> V2Result<PreparedInvoke> {
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        let PendingInvoke { grant, hold, .. } = pending;
+        let finished = (|| {
+            if self.book_closed() {
+                return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+            }
+            if let Some(refusal) = provider_principal_context_refusal(&raw) {
+                return Err(refusal);
+            }
+            let response = decode_bridge(raw).map_err(v2_error)?;
+            let (result, audit) = match response {
+                RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                other => return Err(v2_error(response_error(&other))),
+            };
+            if self.grants.lock().expect("grant book").blocks_read(&grant) {
+                return Err(V2BusError::Denied("the grant is closed".into()));
+            }
+            let bytes = serde_json::to_vec(&result)
+                .map_err(|_| V2BusError::Internal("provider result is not JSON".into()))?;
+            let hold = settle_invoke_hold(&self.reads, hold, bytes.len())?;
+            let found = result
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let status = if found.is_empty() { "ok" } else { found }.to_string();
+            Ok(PreparedInvoke {
+                bytes,
+                audit,
+                status,
+                hold,
+            })
+        })();
+        if spent {
+            self.grants.lock().expect("grant book").spend(&grant);
+        }
+        finished
+    }
+}
+
+/// The open call keeps the bridge line, and the host copies that line again
+/// before it returns. `params` stays beside both for the whole call.
+fn provider_invoke_reservation(line_len: usize, params_len: usize) -> usize {
+    line_len.saturating_mul(2).saturating_add(params_len)
+}
+
+/// The parked frame hold becomes the result. A hold that was already released
+/// is replaced by a new one on `budget`.
+fn settle_invoke_hold(
+    budget: &std::sync::Arc<super::bus2_stream::ReadBudget>,
+    mut hold: super::bus2_stream::ReadHold,
+    bytes: usize,
+) -> V2Result<super::bus2_stream::ReadHold> {
+    if hold.resize(bytes) {
+        return Ok(hold);
+    }
+    drop(hold);
+    super::bus2_stream::ReadHold::try_reserve(budget, bytes)
+        .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))
 }
 
 #[cfg(test)]
@@ -4219,23 +4254,19 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         // Cancel, drop, or a wait inside one tick does not park.
         // A positive wait is at least [`V2_SLEEP_FLOOR`], so a 1 ms loop yields.
         let host_wait = wait.max(V2_SLEEP_FLOOR);
-        let notified = wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
         #[cfg(test)]
         let _sleeping = accessor.with(|mut access| {
             let flag = access.get().in_clock_sleep.clone();
             flag.store(true, Ordering::Release);
             SleepFlagGuard(flag)
         });
-        let mut finished = false;
-        if !cancel.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-            finished = tokio::select! {
-                biased;
-                _ = &mut notified => false,
-                _ = tokio::time::sleep(host_wait) => true,
-            };
-        }
+        let halt = wait_for_flag(&stop, &cancel, &wake);
+        tokio::pin!(halt);
+        let finished = tokio::select! {
+            biased;
+            _ = &mut halt => false,
+            _ = tokio::time::sleep(host_wait) => true,
+        };
         #[cfg(test)]
         drop(_sleeping);
         #[cfg(test)]
@@ -4352,37 +4383,383 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
     }
 }
 
+fn elastos_backend(resource: &str) -> Option<&str> {
+    let rest = resource.strip_prefix("elastos://")?;
+    let name = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!name.is_empty()).then_some(name)
+}
+
+fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
+    request.operation != "read"
+        || matches!(
+            elastos_backend(&request.resource),
+            Some("object" | "model" | "inspect")
+        )
+}
+
+fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
+    if operation == "submit_agent_plan" && resource == "elastos://inspect/submit_agent_plan" {
+        return V2_PLAN_HOST_DEADLINE;
+    }
+    if operation == "runs_get" {
+        if let Some(rest) = resource.strip_prefix("elastos://model/runs/sha256/") {
+            if !rest.is_empty() && !rest.contains(['/', '?', '#']) {
+                return V2_APPROVAL_DEADLINE;
+            }
+        }
+    }
+    if matches!(
+        (resource, operation),
+        ("elastos://catalog/list", "list")
+            | ("elastos://catalog/interfaces", "interfaces")
+            | ("elastos://marketplace/buy", "buy")
+    ) {
+        return V2_CATALOG_HOST_DEADLINE;
+    }
+    V2_HOST_DEADLINE
+}
+
+/// A missing launch principal is a denial. The v1 read path still keeps
+/// `principal_context_required` as Internal.
+fn provider_principal_context_refusal(raw: &HostAnswer) -> Option<V2BusError> {
+    let text = raw.as_ref().ok()?;
+    let envelope: ResponseEnvelope = serde_json::from_str(text).ok()?;
+    match envelope.response {
+        RuntimeResponse::Error { code, message } if code == "principal_context_required" => {
+            Some(V2BusError::Denied(message))
+        }
+        _ => None,
+    }
+}
+
+fn invoke_body_object(bytes: &[u8]) -> V2Result<serde_json::Value> {
+    if bytes.len() > V2_INVOKE_BODY_MAX {
+        return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+    }
+    if bytes.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    super::bus2_stream::reject_guest_json_with(
+        bytes,
+        super::bus2_stream::PROVIDER_JSON_DEPTH,
+        true,
+    )
+    .map_err(|reason| {
+        V2BusError::Invalid(format!("provider invoke body must be JSON: {reason}"))
+    })?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| V2BusError::Invalid(format!("provider invoke body must be JSON: {err}")))?;
+    if !value.is_object() {
+        return Err(V2BusError::Invalid(
+            "invoke body must be a JSON object".into(),
+        ));
+    }
+    Ok(value)
+}
+
+#[derive(Default)]
+struct InvokeBodySlot {
+    buf: Vec<u8>,
+    done: bool,
+    too_large: bool,
+}
+
+/// Copies `incoming` when the whole chunk fits. A chunk past the room is
+/// refused before it is copied: the buffer is cleared, `too_large` is set,
+/// and the capacity stays where it was. `false` means the stream is dropped.
+fn store_invoke_body(slot: &mut InvokeBodySlot, incoming: &[u8]) -> bool {
+    if slot.done || slot.too_large {
+        return false;
+    }
+    if incoming.is_empty() {
+        return true;
+    }
+    let room = V2_INVOKE_BODY_MAX.saturating_sub(slot.buf.len());
+    if incoming.len() > room {
+        slot.too_large = true;
+        slot.buf.clear();
+        return false;
+    }
+    reserve_invoke_body(&mut slot.buf, incoming.len());
+    slot.buf.extend_from_slice(incoming);
+    true
+}
+
+/// Grows `buf` so `extra` more bytes fit. Each step doubles. The allocator
+/// is asked only for a size at or under [`V2_INVOKE_BODY_MAX`].
+fn reserve_invoke_body(buf: &mut Vec<u8>, extra: usize) {
+    let Some(need) = buf.len().checked_add(extra) else {
+        return;
+    };
+    if need <= buf.capacity() {
+        return;
+    }
+    let mut next = buf.capacity().max(1);
+    while next < need {
+        if next > V2_INVOKE_BODY_MAX / 2 {
+            next = V2_INVOKE_BODY_MAX;
+            break;
+        }
+        next *= 2;
+    }
+    if next < need || next <= buf.len() {
+        return;
+    }
+    buf.reserve_exact(next - buf.len());
+}
+
+struct InvokeBodySink {
+    shared: Arc<Mutex<InvokeBodySlot>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+/// The body buffer is released when the drain ends, including a timeout.
+struct InvokeBodyClose {
+    shared: Arc<Mutex<InvokeBodySlot>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InvokeBodyClose {
+    fn drop(&mut self) {
+        let mut slot = self.shared.lock().expect("invoke body");
+        slot.done = true;
+        slot.buf.clear();
+        slot.buf.shrink_to_fit();
+        drop(slot);
+        self.notify.notify_one();
+    }
+}
+
+impl InvokeBodySink {
+    fn complete(&self) {
+        let mut slot = self.shared.lock().expect("invoke body");
+        slot.done = true;
+        drop(slot);
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for InvokeBodySink {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
+impl StreamConsumer<ComponentState> for InvokeBodySink {
+    type Item = u8;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: wasmtime::StoreContextMut<ComponentState>,
+        source: Source<u8>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let sink = self.get_mut();
+        let mut direct = source.as_direct(store);
+        let (outcome, take, wake) = {
+            let mut slot = sink.shared.lock().expect("invoke body");
+            let incoming = direct.remaining();
+            if slot.done {
+                (StreamResult::Dropped, 0, false)
+            } else if incoming.is_empty() {
+                // A zero-length write is complete. Pending here would not arm the waker.
+                (StreamResult::Completed, 0, false)
+            } else {
+                let kept = store_invoke_body(&mut slot, incoming);
+                let outcome = if kept {
+                    StreamResult::Completed
+                } else {
+                    StreamResult::Dropped
+                };
+                // A refused chunk stays in the guest buffer. The write count is
+                // the bytes this call kept.
+                let take = if kept { incoming.len() } else { 0 };
+                (outcome, take, !kept)
+            }
+        };
+        if take > 0 {
+            direct.mark_read(take);
+        }
+        if wake {
+            sink.complete();
+        }
+        Poll::Ready(Ok(outcome))
+    }
+}
+
+async fn drain_invoke_body(
+    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    mut body: StreamReader<u8>,
+) -> V2Result<(serde_json::Value, super::bus2_stream::ReadHold)> {
+    let hold = accessor.with(|mut access| {
+        super::bus2_stream::ReadHold::try_reserve(&access.get().reads, V2_INVOKE_BODY_MAX)
+    });
+    let Some(mut hold) = hold else {
+        let _ = accessor.with(|mut access| body.close(&mut access));
+        return Err(V2BusError::Unavailable(
+            "the host read cap is already in use".into(),
+        ));
+    };
+    let shared = Arc::new(Mutex::new(InvokeBodySlot::default()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let _close = InvokeBodyClose {
+        shared: shared.clone(),
+        notify: notify.clone(),
+    };
+    let opened = accessor.with(|mut access| {
+        body.pipe(
+            &mut access,
+            InvokeBodySink {
+                shared: shared.clone(),
+                notify: notify.clone(),
+            },
+        )
+    });
+    if opened.is_err() {
+        return Err(V2BusError::Internal("invoke body was not opened".into()));
+    }
+    if !shared.lock().expect("invoke body").done {
+        tokio::time::timeout(V2_HOST_DEADLINE, notify.notified())
+            .await
+            .map_err(|_| V2BusError::Invalid("invoke body was not finished".into()))?;
+    }
+    let (bytes, too_large) = {
+        let mut slot = shared.lock().expect("invoke body");
+        (std::mem::take(&mut slot.buf), slot.too_large)
+    };
+    if too_large {
+        return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+    }
+    hold.shrink(bytes.len());
+    let value = invoke_body_object(&bytes)?;
+    Ok((value, hold))
+}
+
+type ProviderInvokeOut = (
+    v2::elastos::bus::types::InvokeStatus,
+    StreamReader<u8>,
+    wasmtime::component::FutureReader<std::result::Result<(), V2BusError>>,
+);
+
+/// The request is already on the host while a body stream can stay open for
+/// the drain deadline. A name or a params buffer past the frame cap is refused
+/// first, and the error drops those bytes before that wait.
+fn refuse_unbounded_invoke_request(
+    request: &v2::elastos::bus::types::InvokeRequest,
+) -> V2Result<()> {
+    let names = request
+        .resource
+        .len()
+        .saturating_add(request.operation.len());
+    if names > V2_BRIDGE_FRAME_MAX {
+        return Err(V2BusError::Invalid(
+            "provider invoke is over the bridge frame".into(),
+        ));
+    }
+    if request.params.len() > V2_INVOKE_BODY_MAX {
+        return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+    }
+    Ok(())
+}
+
+async fn invoke_provider(
+    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    request: v2::elastos::bus::types::InvokeRequest,
+    body: Option<StreamReader<u8>>,
+) -> V2Result<ProviderInvokeOut> {
+    let (opened, bucket, grant) = accessor.with(|mut access| {
+        let opened = charge_access(&mut access);
+        let bucket = access.get().fuel_bucket.clone();
+        let grant = access.get().provider_invoke_grant(&request);
+        (opened, bucket, grant)
+    });
+    let _guard = arm_host_wait(opened, &bucket);
+    let admitted = grant.and_then(|_| refuse_unbounded_invoke_request(&request));
+    if let Err(err) = admitted {
+        if let Some(mut body) = body {
+            let _ = accessor.with(|mut access| body.close(&mut access));
+        }
+        return Err(err);
+    }
+    let pending = match body {
+        Some(body) => {
+            let (value, body_hold) = drain_invoke_body(accessor, body).await?;
+            let pending =
+                accessor.with(|mut access| access.get().begin_provider_invoke(&request, value))?;
+            drop(body_hold);
+            pending
+        }
+        None => accessor.with(|mut access| {
+            let state = access.get();
+            let params_hold =
+                super::bus2_stream::ReadHold::try_reserve(&state.reads, request.params.len())
+                    .ok_or_else(|| {
+                        V2BusError::Unavailable("the host read cap is already in use".into())
+                    })?;
+            let value = invoke_body_object(&request.params)?;
+            let pending = state.begin_provider_invoke(&request, value)?;
+            drop(params_hold);
+            Ok(pending)
+        })?,
+    };
+    let grant_id = pending.grant.clone();
+    let deadline = provider_host_deadline(&request.resource, &request.operation);
+    let raw = await_v2_bridge(&pending.bridge, deadline).await;
+    let (prepared, stop_requested, cancel_requested, grants) = accessor.with(|mut access| {
+        release_access(&mut access);
+        let stop_requested = access.get().stop_requested.clone();
+        let cancel_requested = access.get().cancel_requested.clone();
+        let grants = access.get().grants.clone();
+        let prepared = access.get().finish_provider_invoke(pending, raw);
+        (prepared, stop_requested, cancel_requested, grants)
+    });
+    let prepared = prepared?;
+    let status = v2::elastos::bus::types::InvokeStatus {
+        status: prepared.status,
+        audit: prepared.audit,
+    };
+    accessor
+        .with(|mut access| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let stop = Arc::new(move || {
+                v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
+            });
+            let stream = StreamReader::new(
+                &mut access,
+                super::bus2_stream::WindowRead::new(prepared.bytes, tx, prepared.hold)
+                    .stop_when(stop),
+            )?;
+            let trailer = wasmtime::component::FutureReader::new(&mut access, async move {
+                Ok::<_, wasmtime::Error>(await_read_trailer(rx).await.map_err(V2BusError::Invalid))
+            })?;
+            Ok((status, stream, trailer))
+        })
+        .map_err(|_err: wasmtime::Error| V2BusError::Internal("could not open the result".into()))
+}
+
 impl v2::elastos::bus::providers::Host for ComponentState {}
 impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn invoke(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         request: v2::elastos::bus::types::InvokeRequest,
         body: Option<StreamReader<u8>>,
-    ) -> std::result::Result<
-        (
-            v2::elastos::bus::types::InvokeStatus,
-            StreamReader<u8>,
-            wasmtime::component::FutureReader<std::result::Result<(), V2BusError>>,
-        ),
-        V2BusError,
-    > {
+    ) -> std::result::Result<ProviderInvokeOut, V2BusError> {
+        if uses_provider_invoke(&request) {
+            return invoke_provider(accessor, request, body).await;
+        }
         let had_body = body.is_some();
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
-        let (opened, bucket, pending, grants, stop_requested, cancel_requested, wake) = accessor
-            .with(|mut access| {
+        let (opened, bucket, pending, grants, stop_requested, cancel_requested) =
+            accessor.with(|mut access| {
                 let opened = charge_access(&mut access);
                 let bucket = access.get().fuel_bucket.clone();
                 let grants = access.get().grants.clone();
                 let stop_requested = access.get().stop_requested.clone();
                 let cancel_requested = access.get().cancel_requested.clone();
-                let wake = access.get().wake.clone();
-                let pending = if request.operation == "read" {
-                    access.get().begin_read(&request, had_body)
-                } else {
-                    access.get().begin_json_invoke(&request, had_body)
-                };
+                let pending = access.get().begin_read(&request, had_body);
                 (
                     opened,
                     bucket,
@@ -4390,28 +4767,12 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                     grants,
                     stop_requested,
                     cancel_requested,
-                    wake,
                 )
             });
         let _guard = arm_host_wait(opened, &bucket);
         let pending = pending?;
         let grant_id = pending.grant.clone();
-        // Local reads stay on V2_HOST_DEADLINE (2 s). Non-read JSON invokes
-        // use V2_JSON_INVOKE_DEADLINE (35 s > 30 s MARKET_LISTING_DEADLINE >
-        // 20 s MARKET_LISTING_FETCH_TIMEOUT) and cancel at once on stop.
-        let deadline = if pending.json {
-            V2_JSON_INVOKE_DEADLINE
-        } else {
-            V2_HOST_DEADLINE
-        };
-        let raw = await_v2_bridge_cancellable(
-            &pending.bridge,
-            deadline,
-            &stop_requested,
-            &cancel_requested,
-            &wake,
-        )
-        .await;
+        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
         let read = accessor.with(|mut access| {
             release_access(&mut access);
             access.get().finish_read(pending, raw)
@@ -5514,10 +5875,56 @@ mod tests {
         }
     }
 
+    /// A new provider uses the production ceiling. Changing that ceiling, or
+    /// selecting another value in `new`, fails this test.
+    #[test]
+    fn v2_resident_production_cap_is_the_provider_default() {
+        let provider = ComponentProvider::new();
+        assert_eq!(provider.v2_resident_cap, 16);
+        assert_eq!(provider.v2_resident_cap, V2_RESIDENT_CAP_PRODUCTION);
+    }
+
+    /// Sixteen residents is the production ceiling: more than the old cap of
+    /// eight, with headroom, and a start at that ceiling is refused.
+    #[test]
+    fn v2_resident_production_cap_covers_headroom_and_refuses_overflow() {
+        let cap = V2_RESIDENT_CAP_PRODUCTION;
+        assert_eq!(cap, 16);
+        assert!(cap > 8);
+        assert!(!v2_resident_start_refused(8, cap));
+        assert!(!v2_resident_start_refused(cap - 1, cap));
+        assert!(v2_resident_start_refused(cap, cap));
+        assert!(v2_resident_start_refused(cap + 1, cap));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_default_provider_runs_nine_residents() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let mut guests = Vec::new();
+        for _ in 0..9 {
+            let guest = load_v2_fixture(&provider, bytes.clone()).await;
+            provider.start(&guest).await.unwrap();
+            guests.push(guest);
+        }
+        for guest in &guests {
+            assert_eq!(
+                provider.status(guest).await.unwrap(),
+                CapsuleStatus::Running
+            );
+        }
+        for guest in guests {
+            provider.stop(&guest).await.unwrap();
+        }
+    }
+
     /// Two residents may run. The next start is refused, and the refusal names the cap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_resident_cap_is_refused_by_name() {
-        let provider = ComponentProvider::new();
+        let provider = ComponentProvider::new().with_resident_cap(2);
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
@@ -5542,7 +5949,7 @@ mod tests {
     /// while the first guest is still inside its host wait.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_a_stopping_guest_still_occupies_the_cap() {
-        let provider = Arc::new(ComponentProvider::new());
+        let provider = Arc::new(ComponentProvider::new().with_resident_cap(2));
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
@@ -7884,8 +8291,150 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    fn provider_invoke_ok() -> String {
+        concat!(
+            r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"},"#,
+            r#""audit":"w1","use_spent":true}}"#
+        )
+        .to_string()
+    }
+
+    fn provider_invoke_source(resource: &str, operation: &str) -> String {
+        let len = format!("i32.const {} ;; resource length", resource.len());
+        let mut source =
+            include_str!("../../../../tests/fixtures/components/v2-provider-invoke.wat")
+                .replacen("elastos://object/stat", resource, 1)
+                .replacen("i32.const 21 ;; resource length", &len, 1);
+        if operation != "write" {
+            let anchor = "(data (i32.const 224) \"{\\\"n\\\":1}\")";
+            assert!(source.contains(anchor), "operation anchor missing");
+            let planted = format!("{anchor}\n    (data (i32.const 320) \"{operation}\")");
+            source = source.replacen(anchor, &planted, 1).replacen(
+                "i32.const 72 i32.const 200 i32.store",
+                "i32.const 72 i32.const 320 i32.store",
+                1,
+            );
+            source = source.replacen(
+                "i32.const 76 i32.const 5 i32.store",
+                &format!("i32.const 76 i32.const {} i32.store", operation.len()),
+                1,
+            );
+        }
+        source
+    }
+
+    fn provider_invoke_guest(resource: &str, operation: &str) -> Vec<u8> {
+        wat::parse_str(provider_invoke_source(resource, operation)).expect("provider invoke guest")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_provider_invoke_delivers_json_body_and_honors_stop_during_parked_wait() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let handle = load_v2_fixture(
+            &provider,
+            provider_invoke_guest("elastos://object/stat", "write"),
+        )
+        .await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+        let line = calls.lock().expect("calls").pop().expect("bridge line");
+        assert!(line.contains("\"operation\":\"write\""), "{line}");
+        assert!(line.contains("\"n\":1"), "{line}");
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |line, _capsule, _principal| {
+            let seen = seen.clone();
+            let entered = entered.clone();
+            let line = line.to_string();
+            Box::pin(async move {
+                seen.lock().expect("calls").push(line);
+                entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(provider_invoke_ok())
+            })
+        }));
+        let resource = "elastos://inspect/submit_agent_plan";
+        let handle = load_v2_fixture(
+            &provider,
+            provider_invoke_guest(resource, "submit_agent_plan"),
+        )
+        .await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", resource, "submit_agent_plan")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let started = Instant::now();
+        let reached = tokio::time::timeout(Duration::from_secs(2), parked.notified()).await;
+        assert!(reached.is_ok(), "the parked call must reach the bridge");
+        tokio::time::timeout(Duration::from_secs(2), provider.stop(&handle))
+            .await
+            .expect("stop during a parked wait")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "stopped", "{ending}");
+        let line = calls.lock().expect("calls").pop().expect("bridge line");
+        assert!(
+            line.contains("\"operation\":\"submit_agent_plan\""),
+            "{line}"
+        );
+        assert!(line.contains("\"n\":1"), "{line}");
+    }
+
+    #[test]
+    fn provider_host_deadline_keeps_a_plan_park_inside_the_wait() {
+        let plan = "elastos://inspect/submit_agent_plan";
+        assert_eq!(
+            provider_host_deadline(plan, "submit_agent_plan"),
+            V2_PLAN_HOST_DEADLINE
+        );
+        assert!(V2_PLAN_HOST_DEADLINE > Duration::from_secs(V2_PLAN_PARK_SECS));
+        assert_eq!(provider_host_deadline(plan, "write"), V2_HOST_DEADLINE);
+        assert_eq!(
+            provider_host_deadline("elastos://object/stat", "submit_agent_plan"),
+            V2_HOST_DEADLINE
+        );
+        let runs = provider_host_deadline("elastos://model/runs/sha256/ab", "runs_get");
+        assert_eq!(runs, V2_APPROVAL_DEADLINE);
+        assert_eq!(
+            provider_host_deadline("elastos://model/other", "runs_get"),
+            V2_HOST_DEADLINE
+        );
+        assert_eq!(
+            provider_host_deadline("elastos://catalog/list", "list"),
+            V2_CATALOG_HOST_DEADLINE
+        );
+        assert_eq!(
+            provider_host_deadline("elastos://marketplace/buy", "buy"),
+            V2_CATALOG_HOST_DEADLINE
+        );
+        assert_eq!(
+            provider_host_deadline("elastos://catalog/interfaces", "interfaces"),
+            V2_CATALOG_HOST_DEADLINE
+        );
+        assert!(V2_CATALOG_HOST_DEADLINE > Duration::from_secs(30));
+        assert_eq!(
+            provider_host_deadline("elastos://catalog/list", "interfaces"),
+            V2_HOST_DEADLINE
+        );
+    }
+
     /// A live Bus v2 guest invokes `elastos://catalog/list`. The host must
-    /// forward that non-read operation to the bridge. Deleting the JSON
+    /// forward that non-read operation to the bridge. Deleting the provider
     /// invoke path leaves the guest on `providers are not available in this
     /// slice` and this test fails.
     #[tokio::test]
@@ -7985,253 +8534,84 @@ mod tests {
         state
     }
 
-    /// Deleting the body refusal lets a JSON invoke carry a stream.
-    #[test]
-    fn v2_json_invoke_refuses_a_body() {
-        let mut state = catalog_list_state();
-        let err = state
-            .windowed_read(&catalog_list_request(), true)
-            .expect_err("a JSON invoke takes no body");
-        assert!(
-            matches!(err, V2BusError::Invalid(ref message) if message == "a JSON invoke takes no body"),
-            "{err:?}"
-        );
+    fn finish_catalog_invoke(
+        state: &mut ComponentState,
+        request: &v2::elastos::bus::types::InvokeRequest,
+    ) -> V2Result<PreparedInvoke> {
+        let value = invoke_body_object(&request.params)?;
+        let pending = state.begin_provider_invoke(request, value)?;
+        let raw = sync_bridge(&pending.bridge);
+        state.finish_provider_invoke(pending, raw)
     }
 
-    /// Deleting the grant check lets a JSON invoke run with no grant.
+    /// Deleting duplicate-key validation lets repeated or escaped keys overwrite
+    /// earlier fields. Ordinary nested objects and emoji must still pass.
     #[test]
-    fn v2_json_invoke_without_a_grant_is_denied() {
+    fn v2_json_invoke_refuses_duplicate_keys_and_excessive_depth() {
+        for payload in [
+            br#"{"a":1,"a":2}"#.as_slice(),
+            br#"{"a":1,"\u0061":2}"#.as_slice(),
+            br#"{"outer":{"k":1,"k":2}}"#.as_slice(),
+        ] {
+            let err = invoke_body_object(payload).expect_err("duplicate key must be refused");
+            let text = format!("{err:?}");
+            assert!(text.contains("duplicate key"), "{text}");
+        }
+        let mut deep = String::new();
+        for _ in 0..=crate::providers::bus2_stream::PROVIDER_JSON_DEPTH {
+            deep.push_str(r#"{"a":"#);
+        }
+        deep.push('1');
+        for _ in 0..=crate::providers::bus2_stream::PROVIDER_JSON_DEPTH {
+            deep.push('}');
+        }
+        let err =
+            invoke_body_object(deep.as_bytes()).expect_err("overly deep params must be refused");
+        let text = format!("{err:?}");
+        assert!(text.contains("depth cap 32"), "{text}");
+
+        let mut nested = String::new();
+        for _ in 0..12 {
+            nested.push_str(r#"{"layer":"#);
+        }
+        nested.push_str(r#"{"title":"a name: with spaces 🎉","escaped":"\uD83D\uDE00"}"#);
+        for _ in 0..12 {
+            nested.push('}');
+        }
+        let value = invoke_body_object(nested.as_bytes()).expect("valid nested params with emoji");
+        assert_eq!(
+            value["layer"]["layer"]["layer"]["layer"]["layer"]["layer"]["layer"]["layer"]["layer"]
+                ["layer"]["layer"]["layer"]["title"],
+            "a name: with spaces 🎉"
+        );
+
         let mut state = catalog_list_state();
         let mut request = catalog_list_request();
-        request.grant = None;
-        let err = state
-            .windowed_read(&request, false)
-            .expect_err("grant required");
-        assert!(
-            matches!(err, V2BusError::Denied(ref message) if message == "resource invoke requires a capability grant"),
-            "{err:?}"
-        );
+        request.params = nested.into_bytes();
+        let prepared = finish_catalog_invoke(&mut state, &request)
+            .expect("catalog list accepts nested params with emoji");
+        let result: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
+        assert_eq!(result["status"], "ok");
     }
 
-    /// Deleting the params cap lets a guest send one byte over 1 MiB.
-    #[test]
-    fn v2_json_invoke_refuses_params_over_the_cap() {
-        let mut state = catalog_list_state();
-        let mut request = catalog_list_request();
-        request.params = vec![b'x'; JSON_INVOKE_MAX + 1];
-        let err = state
-            .windowed_read(&request, false)
-            .expect_err("params over the cap");
-        assert!(
-            matches!(err, V2BusError::Invalid(ref message) if message.contains("JSON invoke params are over")),
-            "{err:?}"
-        );
-        request.params = vec![b'{'; JSON_INVOKE_MAX];
-        let err = state
-            .windowed_read(&request, false)
-            .expect_err("cap-sized params that are not an object still refuse");
-        assert!(matches!(err, V2BusError::Invalid(_)), "{err:?}");
-    }
-
-    /// Deleting the object check lets a JSON invoke send an array or a
-    /// non-JSON blob.
-    #[test]
-    fn v2_json_invoke_refuses_params_that_are_not_an_object() {
-        let mut state = catalog_list_state();
-        let mut request = catalog_list_request();
-        request.params = b"[]".to_vec();
-        let err = state
-            .windowed_read(&request, false)
-            .expect_err("array params");
-        assert!(
-            matches!(err, V2BusError::Invalid(ref message) if message == "JSON invoke params must be an object"),
-            "{err:?}"
-        );
-        request.params = b"not-json".to_vec();
-        let err = state
-            .windowed_read(&request, false)
-            .expect_err("non-JSON params");
-        assert!(
-            matches!(err, V2BusError::Invalid(ref message) if message.starts_with("JSON invoke params must be JSON:")),
-            "{err:?}"
-        );
-    }
-
-    /// Empty params are the empty object, so a catalog list with no body
-    /// still reaches the bridge.
     #[test]
     fn v2_json_invoke_empty_params_are_an_empty_object() {
         let mut state = catalog_list_state();
         let mut request = catalog_list_request();
         request.params = Vec::new();
-        let prepared = state
-            .windowed_read(&request, false)
-            .expect("empty params catalog list");
+        let prepared =
+            finish_catalog_invoke(&mut state, &request).expect("empty params catalog list");
         let value: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
         assert_eq!(value["status"], "ok");
         request.params = br#"{ "note": "a name: with spaces" }"#.to_vec();
-        let prepared = state
-            .windowed_read(&request, false)
+        let prepared = finish_catalog_invoke(&mut state, &request)
             .expect("object params with spaces and a colon");
         let value: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
         assert_eq!(value["data"]["schema"], "elastos.capsules.catalog/v1");
     }
 
-    /// Deleting the result cap lets a bridge answer larger than 1 MiB.
     #[test]
-    fn v2_json_invoke_refuses_a_result_over_the_cap() {
-        let mut state = ComponentState::new(
-            Some(Arc::new(|_, _, _| {
-                let blob = "x".repeat(JSON_INVOKE_MAX);
-                Ok(serde_json::json!({
-                    "id": 1,
-                    "response": {
-                        "type": "resource_result",
-                        "result": { "status": "ok", "data": blob }
-                    }
-                })
-                .to_string())
-            })),
-            "capsule".into(),
-            None,
-        );
-        state.grants.lock().expect("grant book").hold(
-            "grant-token",
-            "elastos://catalog/list",
-            "read",
-        );
-        let err = state
-            .windowed_read(&catalog_list_request(), false)
-            .expect_err("result over the cap");
-        assert!(
-            matches!(err, V2BusError::Invalid(ref message) if message.contains("JSON invoke result is")),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn v2_json_invoke_returns_catalog_json_bytes() {
-        let mut state = catalog_list_state();
-        let prepared = state
-            .windowed_read(&catalog_list_request(), false)
-            .expect("catalog list JSON invoke");
-        let value: serde_json::Value = serde_json::from_slice(&prepared.bytes).unwrap();
-        assert_eq!(value["status"], "ok");
-        assert_eq!(value["data"]["schema"], "elastos.capsules.catalog/v1");
-    }
-
-    #[test]
-    fn v2_json_invoke_failed_one_use_grant_marks_book_spent() {
-        let calls = Arc::new(AtomicU64::new(0));
-        let seen = calls.clone();
-        let mut state = ComponentState::new(
-            Some(Arc::new(move |line, _, _| {
-                seen.fetch_add(1, Ordering::Relaxed);
-                let value: serde_json::Value = serde_json::from_str(line).unwrap();
-                match value["request"]["token"].as_str() {
-                    Some("once-custody") => Ok(serde_json::json!({
-                        "id": 1,
-                        "response": {
-                            "type": "error",
-                            "code": "custody_elsewhere",
-                            "message": "Add the pool in Custody.",
-                            "use_spent": true
-                        }
-                    })
-                    .to_string()),
-                    Some("once-oversized") => Ok(serde_json::json!({
-                        "id": 1,
-                        "response": {
-                            "type": "resource_result",
-                            "result": { "status": "ok", "data": "x".repeat(JSON_INVOKE_MAX) },
-                            "use_spent": true
-                        }
-                    })
-                    .to_string()),
-                    _ => Ok(serde_json::json!({
-                        "id": 1,
-                        "response": {
-                            "type": "error",
-                            "code": "manifest_capability_denied",
-                            "message": "capsule manifest does not declare authority"
-                        }
-                    })
-                    .to_string()),
-                }
-            })),
-            "capsule".into(),
-            Some("person:local:test".into()),
-        );
-        let hold_once = |state: &mut ComponentState, token: &str| {
-            let pending = state
-                .begin_grant(elastos::bus::types::CapabilityRequest {
-                    resource: "elastos://marketplace/buy".into(),
-                    actions: vec!["write".into()],
-                    reason: "buy".into(),
-                })
-                .unwrap();
-            state
-                .finish_grant(
-                    pending,
-                    Ok(serde_json::json!({
-                        "id": 1,
-                        "response": {
-                            "type": "capability_token",
-                            "token": token,
-                            "max_uses": 1
-                        }
-                    })
-                    .to_string()),
-                )
-                .unwrap();
-        };
-        hold_once(&mut state, "once-custody");
-        hold_once(&mut state, "once-oversized");
-        hold_once(&mut state, "once-unspent");
-
-        let mut req = v2::elastos::bus::types::InvokeRequest {
-            resource: "elastos://marketplace/buy".into(),
-            operation: "buy".into(),
-            grant: Some("once-custody".into()),
-            params: b"{}".to_vec(),
-        };
-        let err = state.windowed_read(&req, false).unwrap_err();
-        assert!(
-            matches!(err, V2BusError::Denied(ref m) if m.contains("Custody")),
-            "{err:?}"
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let retry = state.windowed_read(&req, false).unwrap_err();
-        assert!(
-            matches!(retry, V2BusError::Denied(ref m) if m == "the grant is spent"),
-            "retry must fail locally without hitting the bridge: {retry:?}"
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        req.grant = Some("once-oversized".into());
-        let err = state.windowed_read(&req, false).unwrap_err();
-        assert!(matches!(err, V2BusError::Invalid(_)), "{err:?}");
-        let retry = state.windowed_read(&req, false).unwrap_err();
-        assert!(
-            matches!(retry, V2BusError::Denied(ref m) if m == "the grant is spent"),
-            "oversized result after runtime spend must mark book spent: {retry:?}"
-        );
-
-        req.grant = Some("once-unspent".into());
-        let before = calls.load(Ordering::Relaxed);
-        let err = state.windowed_read(&req, false).unwrap_err();
-        assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
-        assert_eq!(calls.load(Ordering::Relaxed), before + 1);
-        let retry = state.windowed_read(&req, false).unwrap_err();
-        assert!(
-            matches!(retry, V2BusError::Denied(ref m) if m != "the grant is spent"),
-            "pre-spend refusal without use_spent must keep the grant unspent: {retry:?}"
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
-    }
-
-    #[test]
-    fn v2_json_invoke_maps_protected_content_off_and_principal_context_required() {
+    fn v2_json_invoke_maps_unavailable_and_principal_context_required() {
         let invoke_code = |code: &'static str, message: &'static str| {
             let mut state = ComponentState::new(
                 Some(Arc::new(move |_, _, _| {
@@ -8249,28 +8629,28 @@ mod tests {
                 "elastos://catalog/list",
                 "read",
             );
-            state
-                .windowed_read(&catalog_list_request(), false)
-                .unwrap_err()
+            match finish_catalog_invoke(&mut state, &catalog_list_request()) {
+                Ok(_) => panic!("catalog invoke must refuse {code}"),
+                Err(err) => err,
+            }
         };
         const PRINCIPAL_MSG: &str = "Open this app from your Home to use catalog and marketplace.";
         assert!(matches!(
-            invoke_code("protected_content_off", "protected content is off"),
-            V2BusError::Unavailable(ref m) if m == "protected content is off"
+            invoke_code("unavailable", "feature is turned off"),
+            V2BusError::Unavailable(ref m) if m == "feature is turned off"
         ));
         assert!(matches!(
             invoke_code("principal_context_required", PRINCIPAL_MSG),
             V2BusError::Denied(ref m) if m == PRINCIPAL_MSG
         ));
         assert!(matches!(
-            invoke_code("manifest_capability_denied", "denied by manifest"),
+            invoke_code("capability_denied", "denied by manifest"),
             V2BusError::Denied(ref m) if m == "denied by manifest"
         ));
     }
 
     #[tokio::test]
     async fn v2_json_invoke_survives_past_host_deadline_and_cancels_on_stop() {
-        // 1. A slow JSON invoke (> V2_HOST_DEADLINE) succeeds on V2_JSON_INVOKE_DEADLINE.
         let slow_provider = ComponentProvider::new();
         slow_provider.set_bus_hostcall_async(Arc::new(|line, _, _| {
             let line = line.to_string();
@@ -8315,10 +8695,9 @@ mod tests {
         let mut activation = slow_provider.start_resident(&handle).await.unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(6), activation.ended())
             .await
-            .expect("slow JSON invoke finishes past V2_HOST_DEADLINE");
+            .expect("slow catalog invoke finishes past V2_HOST_DEADLINE");
         assert_eq!(outcome, ActivationOutcome::Returned);
 
-        // 2. Guest stop cancels an in-flight 35 s JSON invoke immediately and drops its future.
         let stop_provider = ComponentProvider::new();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
@@ -8362,11 +8741,11 @@ mod tests {
         let _activation = stop_provider.start_resident(&handle).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), entered_rx)
             .await
-            .expect("guest reached async JSON invoke")
+            .expect("guest reached async catalog invoke")
             .expect("entered");
         tokio::time::timeout(Duration::from_secs(1), stop_provider.stop_resident(&handle))
             .await
-            .expect("stop cancels a 35 s JSON invoke well under 1 s")
+            .expect("stop cancels a catalog invoke well under 1 s")
             .expect("stop succeeds");
         assert!(
             bridge_dropped.load(Ordering::Acquire),
@@ -8374,28 +8753,959 @@ mod tests {
         );
         assert!(stop_provider.instances.read().await.is_empty());
         assert_eq!(stop_provider.threads_live.load(Ordering::Acquire), 0);
+    }
 
-        // 3. Cancellable bridge still enforces its timeout when not stopped.
-        let slow: BridgeHostcallAsync = Arc::new(|_, _, _| {
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                Ok("late".into())
-            })
+    fn req(resource: &str, grant: Option<&str>) -> v2::elastos::bus::types::InvokeRequest {
+        v2::elastos::bus::types::InvokeRequest {
+            resource: resource.into(),
+            operation: "write".into(),
+            grant: grant.map(str::to_string),
+            params: b"{}".to_vec(),
+        }
+    }
+
+    fn saw(state: &ComponentState, resource: &str, grant: Option<&str>) -> String {
+        let err = state
+            .provider_invoke_grant(&req(resource, grant))
+            .unwrap_err();
+        format!("{err:?}")
+    }
+
+    #[test]
+    fn provider_invoke_grant_refuses_before_the_bridge() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state.sealed = true;
+        let sealed = saw(&state, "elastos://object/stat", Some("g"));
+        state.sealed = false;
+        state.stop_requested.store(true, Ordering::Release);
+        let closed = saw(&state, "elastos://object/stat", Some("g"));
+        state.stop_requested.store(false, Ordering::Release);
+        let system = saw(&state, "elastos://exit:01", Some("g"));
+        let peer = saw(&state, "elastos://peer/x", Some("g"));
+        let missing = saw(&state, "elastos://object/stat", None);
+        state.grants.lock().expect("grant book").hold_limited(
+            "g",
+            "elastos://object/stat",
+            "write",
+            Some(0),
+            None,
+        );
+        let spent = saw(&state, "elastos://object/stat", Some("g"));
+        assert!(sealed.contains(SEALED_BRIDGE) && closed.contains(BOOK_CLOSED));
+        assert!(system.contains("owns this backend") && peer.contains("peer calls"));
+        assert!(missing.contains("capability grant") && spent.contains("spent"));
+    }
+
+    fn object_of_len(len: usize) -> Vec<u8> {
+        assert!(len >= 8, "a JSON object needs a key and quotes");
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(br#"{"j":""#);
+        bytes.extend(std::iter::repeat_n(b'a', len - 8));
+        bytes.extend_from_slice(br#""}"#);
+        assert_eq!(bytes.len(), len);
+        bytes
+    }
+
+    fn journal_numbers(count: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(count.saturating_mul(4).saturating_add(16));
+        bytes.extend_from_slice(br#"{"journal":["#);
+        for index in 0..count {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            bytes.extend_from_slice(b"255");
+        }
+        bytes.extend_from_slice(br#"]}"#);
+        bytes
+    }
+
+    fn granted_invoke(resource: &str) -> (ComponentState, v2::elastos::bus::types::InvokeRequest) {
+        let state = ComponentState::new(None, "capsule".into(), None);
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .hold("grant-token", resource, "write");
+        (state, req(resource, Some("grant-token")))
+    }
+
+    #[test]
+    fn invoke_body_rejects_a_bad_object_and_accepts_a_journal_under_the_frame() {
+        assert_eq!(V2_INVOKE_BODY_MAX, V2_BRIDGE_FRAME_MAX);
+        assert_eq!(V2_INVOKE_BODY_MAX, 1_048_576);
+        let dup = invoke_body_object(br#"{"a":1,"a":2}"#).unwrap_err();
+        let dup_text = format!("{dup:?}");
+        assert!(dup_text.contains("JSON"), "{dup_text}");
+        assert!(dup_text.contains("duplicate key"), "{dup_text}");
+        let list = invoke_body_object(b"[]").unwrap_err();
+        assert!(format!("{list:?}").contains("object"));
+
+        let journal = journal_numbers(192 * 1024);
+        assert!(journal.len() > 192 * 1024, "{}", journal.len());
+        assert!(journal.len() < V2_INVOKE_BODY_MAX, "{}", journal.len());
+        let value = invoke_body_object(&journal).expect("a 192 KiB journal is one object");
+        assert_eq!(
+            value["journal"].as_array().expect("numbers").len(),
+            192 * 1024
+        );
+        let (state, request) = granted_invoke("elastos://object/stat");
+        let pending = state
+            .begin_provider_invoke(&request, value)
+            .expect("the journal fits in one bridge frame");
+        assert!(pending.bridge.line.len() <= V2_BRIDGE_FRAME_MAX);
+        assert!(pending.bridge.line.contains("\"journal\""));
+    }
+
+    #[test]
+    fn a_body_near_the_cap_is_an_invalid_frame_not_an_internal_error() {
+        let (state, request) = granted_invoke("elastos://object/stat");
+        let near = object_of_len(1_048_500);
+        let value = invoke_body_object(&near).expect("1,048,500 bytes is under the body cap");
+        match state.begin_provider_invoke(&request, value) {
+            Err(V2BusError::Invalid(message)) => {
+                assert!(message.contains("frame"), "{message}");
+            }
+            Ok(pending) => {
+                assert!(
+                    pending.bridge.line.len() <= V2_BRIDGE_FRAME_MAX,
+                    "a near-cap body left an oversized frame"
+                );
+            }
+            Err(other) => panic!("near-cap body must be ok or invalid, got {other:?}"),
+        }
+        let full = object_of_len(V2_INVOKE_BODY_MAX);
+        let value = invoke_body_object(&full).expect("the body cap allows one MiB");
+        match state.begin_provider_invoke(&request, value) {
+            Err(V2BusError::Invalid(message)) => {
+                assert!(message.contains("frame"), "{message}");
+            }
+            Ok(_) => panic!("a full body plus its envelope must be invalid"),
+            Err(other) => {
+                panic!("a full body plus its envelope must be invalid, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn an_oversize_streamed_invoke_body_stays_inside_the_read_cap() {
+        let mut exact = InvokeBodySlot::default();
+        let full = vec![b'a'; V2_INVOKE_BODY_MAX];
+        assert!(store_invoke_body(&mut exact, &full));
+        assert!(!exact.too_large);
+        assert_eq!(exact.buf.len(), V2_INVOKE_BODY_MAX);
+        assert!(exact.buf.capacity() <= V2_INVOKE_BODY_MAX);
+        assert!(!store_invoke_body(&mut exact, b"b"));
+        assert!(exact.too_large);
+        assert!(exact.buf.is_empty());
+        assert!(
+            exact.buf.capacity() <= V2_INVOKE_BODY_MAX,
+            "one extra byte grew the body to {}",
+            exact.buf.capacity()
+        );
+
+        let mut streamed = InvokeBodySlot::default();
+        let mut over = vec![b'x'; V2_INVOKE_BODY_MAX + 1];
+        over[0] = b'{';
+        assert!(!store_invoke_body(&mut streamed, &over));
+        assert!(streamed.too_large);
+        assert!(streamed.buf.is_empty());
+        assert!(streamed.buf.capacity() <= V2_INVOKE_BODY_MAX);
+
+        let err = invoke_body_object(&over).unwrap_err();
+        assert!(format!("{err:?}").contains("over the cap"), "{err:?}");
+    }
+
+    /// One chunk past the room must not be copied in and then thrown away.
+    /// The bytes that fit stay at the capacity they already had.
+    #[test]
+    fn an_oversize_invoke_chunk_is_refused_before_the_body_grows() {
+        let mut slot = InvokeBodySlot::default();
+        let first = vec![b'a'; V2_INVOKE_BODY_MAX - 32];
+        assert!(store_invoke_body(&mut slot, &first));
+        let before = slot.buf.capacity();
+        assert!(before <= V2_INVOKE_BODY_MAX);
+        let extra = vec![b'b'; 64];
+        assert!(!store_invoke_body(&mut slot, &extra));
+        assert!(slot.too_large);
+        assert!(slot.buf.is_empty());
+        assert_eq!(
+            slot.buf.capacity(),
+            before,
+            "an oversize chunk grew the body from {before} to {}",
+            slot.buf.capacity()
+        );
+    }
+
+    /// One-byte writes double the buffer instead of copying the whole body
+    /// on every chunk. The cap still stops the growth.
+    #[test]
+    fn tiny_invoke_chunks_grow_the_body_by_doubling() {
+        let mut slot = InvokeBodySlot::default();
+        assert!(store_invoke_body(&mut slot, b"a"));
+        assert!(store_invoke_body(&mut slot, b"b"));
+        assert!(store_invoke_body(&mut slot, b"c"));
+        assert_eq!(slot.buf, b"abc");
+        assert!(
+            slot.buf.capacity() >= 4,
+            "three one-byte chunks left capacity {}",
+            slot.buf.capacity()
+        );
+        assert!(slot.buf.capacity() <= V2_INVOKE_BODY_MAX);
+    }
+
+    const INVOKE_BUFFER: usize = 65_536;
+    const SHORT_RESOURCE: &str = "elastos://object/stat";
+    const SHORT_OPERATION: &str = "write";
+
+    fn invoke_grow_pages(fill: usize) -> usize {
+        if fill == 0 {
+            return 0;
+        }
+        (INVOKE_BUFFER + fill).div_ceil(65_536).saturating_sub(1)
+    }
+
+    fn provider_invoke_component(guest: &str) -> String {
+        let source = include_str!("../../../../tests/fixtures/components/v2-provider-invoke.wat");
+        let start = source.find("(core module $guest\n").expect("guest module");
+        let end = source
+            .find("(core instance $guest-i ")
+            .expect("guest instance");
+        let mut component = String::with_capacity(source.len() + guest.len());
+        component.push_str(&source[..start]);
+        component.push_str("(core module $guest\n");
+        component.push_str(guest);
+        component.push_str("\n  )\n  ");
+        component.push_str(&source[end..]);
+        component
+    }
+
+    fn invoke_guest_prefix() -> &'static str {
+        r#"
+    (import "host" "invoke" (func $invoke (param i32 i32) (result i32)))
+    (import "host" "new-stream" (func $new-stream (result i64)))
+    (import "host" "write" (func $write (param i32 i32 i32) (result i32)))
+    (import "host" "dropw" (func $dropw (param i32)))
+    (import "host" "done" (func $done (param i32 i32 i32 i32)))
+    (import "host" "new-set" (func $new-set (result i32)))
+    (import "host" "join" (func $join (param i32 i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 128) "elastos://object/stat")
+    (data (i32.const 200) "write")
+    (data (i32.const 208) "grant-token")
+    (data (i32.const 400) "kept bytes")
+    (global $heap (mut i32) (i32.const 1024))
+    (global $set (mut i32) (i32.const 0))
+    (global $writer (mut i32) (i32.const 0))
+    (global $wait (mut i32) (i32.const 0))
+    (global $phase (mut i32) (i32.const 0))
+    (global $bad (mut i32) (i32.const 0))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32) (local $mask i32) (local $end i32) (local $have i32)
+      local.get 2 i32.const 1 i32.sub local.set $mask
+      global.get $heap local.get $mask i32.add
+      local.get $mask i32.const -1 i32.xor i32.and local.set $ptr
+      local.get $ptr local.get 3 i32.add local.set $end
+      memory.size i32.const 16 i32.shl local.set $have
+      local.get $end local.get $have i32.gt_u
+      if
+        local.get $end local.get $have i32.sub
+        i32.const 65535 i32.add
+        i32.const 16 i32.shr_u
+        memory.grow drop
+      end
+      local.get $end global.set $heap
+      local.get $ptr)
+    (func $park (param $handle i32) (result i32)
+      local.get $handle global.get $set call $join
+      global.get $set i32.const 4 i32.shl i32.const 2 i32.or)
+    (func $ret-err (result i32)
+      i32.const 256 i32.load i32.const 260 i32.load
+      i32.const 264 i32.load i32.const 268 i32.load call $done
+      i32.const 0)
+"#
+    }
+
+    struct OpenInvoke {
+        resource_ptr: usize,
+        resource_len: usize,
+        operation_ptr: usize,
+        operation_len: usize,
+        params_ptr: usize,
+        params_len: usize,
+    }
+
+    fn open_invoke_guest(fields: OpenInvoke) -> Vec<u8> {
+        let OpenInvoke {
+            resource_ptr,
+            resource_len,
+            operation_ptr,
+            operation_len,
+            params_ptr,
+            params_len,
+        } = fields;
+        if resource_ptr == 128 {
+            assert_eq!(resource_len, SHORT_RESOURCE.len());
+        }
+        if operation_ptr == 200 {
+            assert_eq!(operation_len, SHORT_OPERATION.len());
+        }
+        let fill = [resource_ptr, operation_ptr, params_ptr]
+            .into_iter()
+            .zip([resource_len, operation_len, params_len])
+            .find_map(|(ptr, len)| (ptr == INVOKE_BUFFER).then_some(len))
+            .expect("one field occupies the body buffer");
+        let grow = invoke_grow_pages(fill);
+        let body = format!(
+            r#"
+    (func $finish (result i32)
+      global.get $writer call $dropw
+      call $ret-err)
+    (func (export "run") (param $events i32) (result i32)
+      (local $pair i64) (local $code i32)
+      i32.const {grow} memory.grow drop
+      i32.const {INVOKE_BUFFER} i32.const 97 i32.const {fill} memory.fill
+      call $new-set global.set $set
+      call $new-stream local.tee $pair
+      i64.const 32 i64.shr_u i32.wrap_i64 global.set $writer
+      i32.const 64 i32.const {resource_ptr} i32.store
+      i32.const 68 i32.const {resource_len} i32.store
+      i32.const 72 i32.const {operation_ptr} i32.store
+      i32.const 76 i32.const {operation_len} i32.store
+      i32.const 80 i32.const 1 i32.store
+      i32.const 84 i32.const 208 i32.store
+      i32.const 88 i32.const 11 i32.store
+      i32.const 92 i32.const {params_ptr} i32.store
+      i32.const 96 i32.const {params_len} i32.store
+      i32.const 100 i32.const 1 i32.store
+      i32.const 104 local.get $pair i32.wrap_i64 i32.store
+      i32.const 64 i32.const 256 call $invoke local.set $code
+      local.get $code i32.const 15 i32.and i32.const 2 i32.eq
+      if call $finish return end
+      local.get $code i32.const 4 i32.shr_u call $park)
+    (func (export "callback") (param $event i32) (param $handle i32) (param $result i32) (result i32)
+      local.get $event i32.const 1 i32.ne if unreachable end
+      local.get $result i32.const 2 i32.ne if unreachable end
+      call $finish)
+"#
+        );
+        let source = provider_invoke_component(&format!("{}{body}", invoke_guest_prefix()));
+        wat::parse_str(&source).unwrap_or_else(|err| panic!("open invoke guest: {err}"))
+    }
+
+    fn oversize_body_guest(len: usize) -> Vec<u8> {
+        let grow = invoke_grow_pages(len);
+        let body = format!(
+            r#"
+    (func $note (param $code i32)
+      local.get $code i32.const 15 i32.and i32.const 1 i32.ne
+      if i32.const 1 global.set $bad end
+      local.get $code i32.const 4 i32.shr_u
+      if i32.const 1 global.set $bad end)
+    (func $finish (result i32)
+      global.get $writer call $dropw
+      global.get $bad
+      if
+        i32.const 1 i32.const 0 i32.const 400 i32.const 10 call $done
+        i32.const 0 return
+      end
+      call $ret-err)
+    (func $after-write (result i32)
+      i32.const 1 global.set $phase
+      global.get $wait call $park)
+    (func $on-write (param $code i32) (result i32)
+      local.get $code call $note
+      call $after-write)
+    (func $start-write (result i32)
+      (local $code i32)
+      global.get $writer i32.const {INVOKE_BUFFER} i32.const {len} call $write local.tee $code
+      i32.const -1 i32.eq
+      if
+        global.get $writer call $park
+        return
+      end
+      local.get $code call $on-write)
+    (func (export "run") (param $events i32) (result i32)
+      (local $pair i64) (local $code i32)
+      i32.const {grow} memory.grow drop
+      i32.const {INVOKE_BUFFER} i32.const 120 i32.const {len} memory.fill
+      call $new-set global.set $set
+      call $new-stream local.tee $pair
+      i64.const 32 i64.shr_u i32.wrap_i64 global.set $writer
+      i32.const 64 i32.const 128 i32.store
+      i32.const 68 i32.const 21 i32.store
+      i32.const 72 i32.const 200 i32.store
+      i32.const 76 i32.const 5 i32.store
+      i32.const 80 i32.const 1 i32.store
+      i32.const 84 i32.const 208 i32.store
+      i32.const 88 i32.const 11 i32.store
+      i32.const 92 i32.const 0 i32.store
+      i32.const 96 i32.const 0 i32.store
+      i32.const 100 i32.const 1 i32.store
+      i32.const 104 local.get $pair i32.wrap_i64 i32.store
+      i32.const 64 i32.const 256 call $invoke local.set $code
+      local.get $code i32.const 15 i32.and i32.const 2 i32.eq
+      if
+        i32.const 1 global.set $bad
+        call $finish
+        return
+      end
+      local.get $code i32.const 4 i32.shr_u global.set $wait
+      call $start-write)
+    (func (export "callback") (param $event i32) (param $handle i32) (param $result i32) (result i32)
+      global.get $phase i32.const 1 i32.eq
+      if
+        local.get $event i32.const 1 i32.ne if unreachable end
+        local.get $result i32.const 2 i32.ne if unreachable end
+        call $finish
+        return
+      end
+      local.get $event i32.const 3 i32.ne if unreachable end
+      local.get $result call $on-write)
+"#
+        );
+        let source = provider_invoke_component(&format!("{}{body}", invoke_guest_prefix()));
+        wat::parse_str(&source).unwrap_or_else(|err| panic!("oversize body guest: {err}"))
+    }
+
+    async fn invoke_ending(provider: &ComponentProvider, handle: &CapsuleHandle) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("v2 task must end within the test bound")
+    }
+
+    async fn assert_invoke_refused_before_the_body_drains(bytes: Vec<u8>, needle: &str) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", SHORT_RESOURCE, SHORT_OPERATION)
+            .await;
+        let started = Instant::now();
+        provider.start(&handle).await.unwrap();
+        let ending = invoke_ending(&provider, &handle).await;
+        assert!(
+            ending.contains(needle),
+            "after {:?}: {ending}",
+            started.elapsed()
+        );
+        let bridge = calls.lock().expect("calls").clone();
+        assert!(
+            bridge.is_empty(),
+            "an oversize invoke reached the bridge: {bridge:?}"
+        );
+    }
+
+    /// Params one byte over the body cap fail while the body stream is still open.
+    /// The bridge stays idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_invoke_params_buffer_is_refused_before_its_body_drains() {
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: 128,
+            resource_len: SHORT_RESOURCE.len(),
+            operation_ptr: 200,
+            operation_len: SHORT_OPERATION.len(),
+            params_ptr: INVOKE_BUFFER,
+            params_len: V2_INVOKE_BODY_MAX + 1,
         });
-        let bridge = OpenBridge {
-            line: String::new(),
-            async_host: Some(slow),
-            sync_host: None,
-            capsule_id: "capsule".into(),
-            principal: None,
-        };
-        let stop = AtomicBool::new(false);
-        let cancel = AtomicBool::new(false);
-        let wake = tokio::sync::Notify::new();
-        let timed_out =
-            await_v2_bridge_cancellable(&bridge, Duration::from_millis(20), &stop, &cancel, &wake)
-                .await;
-        assert_eq!(timed_out.unwrap_err(), "timeout");
+        assert_invoke_refused_before_the_body_drains(
+            bytes,
+            "Invalid(\"invoke body is over the cap\")",
+        )
+        .await;
+    }
+
+    /// The operation alone fits in the frame. Added to the resource, it is one
+    /// byte over. The host refuses before it reads the body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_invoke_operation_is_refused_before_its_body_drains() {
+        let operation_len = V2_BRIDGE_FRAME_MAX - SHORT_RESOURCE.len() + 1;
+        assert!(operation_len <= V2_BRIDGE_FRAME_MAX);
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: 128,
+            resource_len: SHORT_RESOURCE.len(),
+            operation_ptr: INVOKE_BUFFER,
+            operation_len,
+            params_ptr: 0,
+            params_len: 0,
+        });
+        assert_invoke_refused_before_the_body_drains(
+            bytes,
+            "Invalid(\"provider invoke is over the bridge frame\")",
+        )
+        .await;
+    }
+
+    /// The resource alone fits in the frame. Added to the operation, it is one
+    /// byte over. The host refuses before it reads the body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_invoke_resource_is_refused_before_its_body_drains() {
+        let resource_len = V2_BRIDGE_FRAME_MAX - SHORT_OPERATION.len() + 1;
+        assert!(resource_len <= V2_BRIDGE_FRAME_MAX);
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: INVOKE_BUFFER,
+            resource_len,
+            operation_ptr: 200,
+            operation_len: SHORT_OPERATION.len(),
+            params_ptr: 0,
+            params_len: 0,
+        });
+        assert_invoke_refused_before_the_body_drains(
+            bytes,
+            "Invalid(\"provider invoke is over the bridge frame\")",
+        )
+        .await;
+    }
+
+    /// One write of the body cap plus one byte is a dropped write of zero bytes.
+    /// The run ends with the cap error. A counted write ends with "kept bytes".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_streamed_invoke_body_keeps_no_bytes_and_names_the_cap() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let bytes = oversize_body_guest(V2_INVOKE_BODY_MAX + 1);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", SHORT_RESOURCE, SHORT_OPERATION)
+            .await;
+        provider.start(&handle).await.unwrap();
+        let ending = invoke_ending(&provider, &handle).await;
+        assert!(
+            ending.contains("Invalid(\"invoke body is over the cap\")"),
+            "{ending}"
+        );
+        let bridge = calls.lock().expect("calls").clone();
+        assert!(
+            bridge.is_empty(),
+            "an oversize body reached the bridge: {bridge:?}"
+        );
+    }
+
+    fn nested_object(levels: usize) -> Vec<u8> {
+        let mut value = serde_json::Value::String("leaf".into());
+        for _ in 0..levels {
+            value = serde_json::json!({ "n": value });
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    #[test]
+    fn a_provider_body_keeps_a_surrogate_pair_and_names_a_deep_refusal() {
+        let emoji = invoke_body_object(br#"{"emoji":"\uD83D\uDE00"}"#).expect("pair");
+        assert_eq!(emoji["emoji"].as_str(), Some("\u{1F600}"));
+        let lone = invoke_body_object(br#"{"emoji":"\uD83D"}"#).unwrap_err();
+        let lone_text = format!("{lone:?}");
+        assert!(lone_text.contains("JSON"), "{lone_text}");
+        assert!(lone_text.contains("surrogate"), "{lone_text}");
+        let deep = invoke_body_object(&nested_object(9)).expect("depth 9");
+        assert_eq!(deep["n"]["n"]["n"]["n"]["n"]["n"]["n"]["n"]["n"], "leaf");
+        let too_deep = invoke_body_object(&nested_object(32)).unwrap_err();
+        let deep_text = format!("{too_deep:?}");
+        assert!(deep_text.contains("depth cap 32"), "{deep_text}");
+        assert!(deep_text.contains("JSON"), "{deep_text}");
+    }
+
+    fn invoke_request(resource: &str, operation: &str) -> v2::elastos::bus::types::InvokeRequest {
+        v2::elastos::bus::types::InvokeRequest {
+            resource: resource.into(),
+            operation: operation.into(),
+            grant: Some("g".into()),
+            params: b"{}".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_read_of_object_model_or_inspect_uses_provider_invoke() {
+        assert!(uses_provider_invoke(&invoke_request(
+            "elastos://object/read",
+            "read"
+        )));
+        assert!(uses_provider_invoke(&invoke_request(
+            "elastos://model/runs/sha256/ab",
+            "read"
+        )));
+        assert!(uses_provider_invoke(&invoke_request(
+            "elastos://inspect/submit_agent_plan",
+            "read"
+        )));
+        assert!(!uses_provider_invoke(&invoke_request(
+            "localhost://Users/self/Documents/note.bin",
+            "read"
+        )));
+        assert!(!uses_provider_invoke(&invoke_request(
+            "elastos://peer/x",
+            "read"
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_of_an_elastos_object_reaches_provider_invoke() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let resource = "elastos://object/read";
+        let handle = load_v2_fixture(&provider, provider_invoke_guest(resource, "read")).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", resource, "read")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+        let line = calls.lock().expect("calls").pop().expect("bridge line");
+        assert!(line.contains("\"operation\":\"read\""), "{line}");
+        assert!(line.contains("elastos://object/read"), "{line}");
+        assert!(line.contains("\"n\":1"), "{line}");
+        assert!(!line.contains("\"path\""), "{line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_invoke_uses_params_when_the_body_is_absent() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            Ok(provider_invoke_ok())
+        }));
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-provider-params.wat"
+        ))
+        .expect("params guest");
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+        let line = calls.lock().expect("calls").pop().expect("bridge line");
+        assert!(line.contains("\"from\":\"params\""), "{line}");
+        assert!(line.contains("\"operation\":\"write\""), "{line}");
+    }
+
+    #[test]
+    fn the_params_guest_has_no_stream_writer() {
+        let source = include_str!("../../../../tests/fixtures/components/v2-provider-params.wat");
+        assert!(
+            !source.contains("stream.write"),
+            "the params guest still lowers a stream writer"
+        );
+        assert!(!source.contains("stream.new"));
+        assert!(!source.contains("drop-writable"));
+        assert!(!source.contains("$write-body"));
+    }
+
+    async fn assert_parked_invoke_holds_its_frame(
+        bytes: Vec<u8>,
+        params_len: usize,
+        body_mark: &str,
+    ) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |line, _capsule, _principal| {
+            let seen = seen.clone();
+            let entered = entered.clone();
+            let gate = gate.clone();
+            let line = line.to_string();
+            Box::pin(async move {
+                seen.lock().expect("lines").push(line);
+                entered.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), gate.notified()).await;
+                Ok(provider_invoke_ok())
+            })
+        }));
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
+            .await;
+        provider.start(&handle).await.unwrap();
+        let reached = tokio::time::timeout(Duration::from_secs(2), parked.notified()).await;
+        assert!(reached.is_ok(), "the invoke must reach the bridge");
+        let stored = lines.lock().expect("lines").clone();
+        let line = stored.last().expect("one bridge line");
+        assert!(line.contains(body_mark), "{line}");
+        let charged = line.len().saturating_mul(2).saturating_add(params_len);
+        let budget = &provider.read_budget;
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        let over = crate::providers::bus2_stream::ReadHold::try_reserve(budget, host - charged + 1);
+        let over_refused = over.is_none();
+        drop(over);
+        let exact = crate::providers::bus2_stream::ReadHold::try_reserve(budget, host - charged);
+        let exact_held = exact.is_some();
+        drop(exact);
+        release.notify_one();
+        assert!(
+            over_refused,
+            "a parked invoke of {charged} bytes left the read budget open"
+        );
+        assert!(
+            exact_held,
+            "a parked invoke held more than its frame of {charged} bytes"
+        );
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_params_invoke_keeps_its_read_hold_until_the_bridge_returns() {
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-provider-params.wat"
+        ))
+        .expect("params guest");
+        // `{"from":"params"}` is 17 bytes and stays live for the whole call.
+        assert_parked_invoke_holds_its_frame(bytes, 17, "\"from\":\"params\"").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_body_invoke_keeps_its_read_hold_until_the_bridge_returns() {
+        let bytes = provider_invoke_guest("elastos://object/stat", "write");
+        assert_parked_invoke_holds_its_frame(bytes, 0, "\"n\":1").await;
+    }
+
+    fn resource_result(result: serde_json::Value) -> String {
+        serde_json::json!({
+            "id": 1,
+            "response": {
+                "type": "resource_result",
+                "result": result,
+                "audit": "w1"
+            }
+        })
+        .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_provider_invoke_guest_drains_the_result_and_stops_when_revoked() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = release.clone();
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-provider-drain.wat"
+        ))
+        .expect("drain guest");
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        provider
+            .testing_hold_grant(&handle.id, "grant-token", "elastos://object/stat", "write")
+            .await;
+        let short = resource_result(serde_json::json!({"status": "ok"}));
+        // The bridge map sorts keys. `tail` sorts after `status`, so the
+        // stream still begins with {"status".
+        let long = resource_result(serde_json::json!({
+            "status": "ok",
+            "tail": "x".repeat(48)
+        }));
+        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
+            seen.lock().expect("calls").push(line.to_string());
+            if line.contains("\"phase\":\"hold\"") {
+                entered.notify_one();
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().expect("release");
+                while !*open {
+                    open = cv.wait(open).expect("release");
+                }
+                book.lock().expect("grant book").revoke("grant-token");
+                return Ok(short.clone());
+            }
+            if line.contains("\"phase\":\"long\"") {
+                return Ok(long.clone());
+            }
+            Ok(short.clone())
+        }));
+        provider.start(&handle).await.unwrap();
+        let reached = tokio::time::timeout(Duration::from_secs(2), parked.notified()).await;
+        if reached.is_err() {
+            let lines = calls.lock().expect("calls").clone();
+            let ending = provider.endings.read().await.get(&handle.id).cloned();
+            panic!("the guest parks after the first chunk: lines={lines:?} ending={ending:?}");
+        }
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().expect("release") = true;
+            cv.notify_all();
+        }
+        let ending = v2_ending(&provider, &handle).await;
+        assert_eq!(ending, "returned", "{ending}");
+        let lines = calls.lock().expect("calls").clone();
+        assert!(
+            lines.iter().any(|line| line.contains("\"n\":1")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("\"phase\":\"long\"")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("\"phase\":\"hold\"")),
+            "{lines:?}"
+        );
+    }
+
+    fn pending_invoke(grant: &str) -> PendingInvoke {
+        PendingInvoke {
+            bridge: OpenBridge {
+                line: String::new(),
+                async_host: None,
+                sync_host: None,
+                capsule_id: "capsule".into(),
+                principal: None,
+                stop_requested: None,
+                cancel_requested: None,
+                wake: None,
+            },
+            grant: grant.into(),
+            hold: crate::providers::bus2_stream::ReadHold::empty(),
+        }
+    }
+
+    #[test]
+    fn finish_provider_invoke_rechecks_the_grant_and_spends_an_error() {
+        let spent = concat!(
+            r#"{"id":1,"response":{"type":"error","code":"failed","message":"no","#,
+            r#""use_spent":true}}"#,
+        );
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state.grants.lock().expect("grant book").hold_limited(
+            "g",
+            "elastos://object/stat",
+            "write",
+            Some(1),
+            None,
+        );
+        let err = state.finish_provider_invoke(pending_invoke("g"), Ok(spent.into()));
+        assert!(err.is_err());
+        assert!(state.grants.lock().expect("grant book").blocks_read("g"));
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .hold("g", "elastos://object/stat", "write");
+        state.grants.lock().expect("grant book").revoke("g");
+        match state.finish_provider_invoke(pending_invoke("g"), Ok(provider_invoke_ok())) {
+            Err(err) => assert!(format!("{err:?}").contains("closed")),
+            Ok(_) => panic!("grant stayed open"),
+        }
+    }
+
+    fn invoke_frame_charge(line_len: usize, params_len: usize) -> usize {
+        line_len.saturating_mul(2).saturating_add(params_len)
+    }
+
+    fn read_room(budget: &Arc<crate::providers::bus2_stream::ReadBudget>, bytes: usize) -> bool {
+        crate::providers::bus2_stream::ReadHold::try_reserve(budget, bytes).is_some()
+    }
+
+    #[test]
+    fn a_provider_invoke_frame_stays_on_the_read_budget_until_the_result_replaces_it() {
+        let (mut state, mut request) = granted_invoke("elastos://object/stat");
+        request.params = object_of_len(4096);
+        let value = invoke_body_object(&request.params).expect("params object");
+        let pending = state
+            .begin_provider_invoke(&request, value)
+            .expect("the frame fits");
+        let charged = invoke_frame_charge(pending.bridge.line.len(), request.params.len());
+        assert!(charged >= pending.bridge.line.len());
+        assert!(charged >= request.params.len());
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        let budget = state.reads.clone();
+        assert!(
+            !read_room(&budget, host - charged + 1),
+            "the parked frame of {charged} bytes was not on the read budget"
+        );
+        assert!(
+            read_room(&budget, host - charged),
+            "the parked frame held more than {charged} bytes"
+        );
+        let prepared = state
+            .finish_provider_invoke(pending, Ok(provider_invoke_ok()))
+            .expect("the result replaces the frame");
+        let result_len = prepared.bytes.len();
+        assert!(
+            charged > result_len,
+            "the frame must be larger than the result"
+        );
+        assert!(
+            read_room(&budget, host - result_len),
+            "the frame hold was not replaced by the {result_len}-byte result"
+        );
+        assert!(!read_room(&budget, host - result_len + 1));
+        drop(prepared);
+        assert!(read_room(&budget, host));
+    }
+
+    #[test]
+    fn finish_provider_invoke_replaces_the_frame_hold_when_the_result_is_larger() {
+        let (mut state, mut request) = granted_invoke("elastos://object/stat");
+        // The frame reservation is about 4 MiB. A 13 MiB result does not fit
+        // beside it, and it does fit once the frame hold moves onto the result.
+        request.params = vec![b'p'; 4 * 1024 * 1024];
+        let pending = state
+            .begin_provider_invoke(&request, serde_json::json!({}))
+            .expect("a small body still reserves the params");
+        let blob = "x".repeat(13 * 1024 * 1024);
+        let raw = resource_result(serde_json::json!({"status": "ok", "blob": blob}));
+        let prepared = state
+            .finish_provider_invoke(pending, Ok(raw))
+            .expect("the result replaces the frame hold");
+        let result_len = prepared.bytes.len();
+        assert!(result_len > 13 * 1024 * 1024, "{result_len}");
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        assert!(result_len <= host);
+        assert!(
+            read_room(&state.reads, host - result_len),
+            "the result hold is not {result_len} bytes"
+        );
+        assert!(!read_room(&state.reads, host - result_len + 1));
+    }
+
+    #[tokio::test]
+    async fn a_stop_wakes_every_parked_provider_wait() {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop2, cancel2, wake2) = (stop.clone(), cancel.clone(), wake.clone());
+        let first = tokio::spawn(async move { wait_for_flag(&stop2, &cancel2, &wake2).await });
+        let stop_b = stop.clone();
+        let wake_b = wake.clone();
+        let second = tokio::spawn(async move { wait_for_flag(&stop_b, &cancel, &wake_b).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        raise_flag(&stop, &wake);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            first.await.expect("join");
+            second.await.expect("join");
+        })
+        .await
+        .expect("stop wakes both parked waits");
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
@@ -8860,7 +10170,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_read_params_are_invalid() {
+    fn empty_read_params_are_invalid_and_other_operations_stay_unavailable() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut state = state_for(vec![1], calls);
         let mut request = read_request(4);
@@ -8870,23 +10180,9 @@ mod tests {
             matches!(err, V2BusError::Invalid(ref message) if message.contains("not JSON")),
             "{err:?}"
         );
-    }
-
-    /// `begin_read` still refuses a non-read. The guest path sends that
-    /// operation through JSON invoke instead.
-    #[test]
-    fn begin_read_still_refuses_a_non_read_operation() {
-        let state = ComponentState::new(None, "capsule".into(), None);
-        let mut request = read_request(4);
         request.operation = "write".into();
-        let err = match state.begin_read(&request, false) {
-            Ok(_) => panic!("not a read"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(err, V2BusError::Unavailable(ref message) if message == "providers are not available in this slice"),
-            "{err:?}"
-        );
+        let err = state.windowed_read(&request, false).unwrap_err();
+        assert!(matches!(err, V2BusError::Unavailable(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -9535,6 +10831,110 @@ mod tests {
         assert_eq!(answered.len(), 1, "the list stops at the first refusal");
         assert_eq!(spends(&lines, "g5"), 0);
         assert!(held(&state, "g5"));
+    }
+
+    fn counted_grant_ok() -> String {
+        serde_json::json!({
+            "id": 1,
+            "response": {
+                "type": "resource_result",
+                "result": {"status": "ok"},
+                "use_spent": true
+            }
+        })
+        .to_string()
+    }
+
+    fn one_image_grant(state: &mut ComponentState, id: &str) -> String {
+        let pending = one_read_grant(state);
+        let grant = state
+            .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
+            .expect("image grant")
+            .id;
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes(&grant, b"\x89PNG\r\n\x1a\n");
+        grant
+    }
+
+    fn image_doc(ids: &[&str]) -> String {
+        let nodes: Vec<_> = ids
+            .iter()
+            .map(|id| format!(r#"{{"image":{{"grant":"{id}"}}}}"#))
+            .collect();
+        format!(r#"{{"frame":[{}]}}"#, nodes.join(","))
+    }
+
+    /// A stop while `ui::present` is checking an image grant is the closed
+    /// book. The same stop after a counted use still records that use.
+    /// A bridge error while the book is open stays that error.
+    #[test]
+    fn a_stop_during_an_image_grant_check_returns_the_closed_book() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let flag = state.stop_requested.clone();
+        let grant = one_image_grant(&mut state, "pic");
+        state.hostcall = Some(Arc::new(move |_line, _, _| {
+            flag.store(true, Ordering::Release);
+            Err("stopped".into())
+        }));
+        let err = state
+            .present_document(typed_doc(&image_doc(&[&grant])))
+            .expect_err("a stop during the image check denies present");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == BOOK_CLOSED),
+            "{err:?}"
+        );
+        assert!(state.frames.lock().expect("frames").is_empty());
+        assert!(
+            !state.grants.lock().expect("grant book").blocks_read(&grant),
+            "the check never counted the grant"
+        );
+
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let flag = state.stop_requested.clone();
+        let first = one_image_grant(&mut state, "pic1");
+        let second = one_image_grant(&mut state, "pic2");
+        let stop_at = second.clone();
+        state.hostcall = Some(Arc::new(move |line, _, _| {
+            let value: serde_json::Value =
+                serde_json::from_str(line).map_err(|err| err.to_string())?;
+            let spend = value["request"]["body"]["use_grant"].as_bool() == Some(true);
+            let token = value["request"]["token"].as_str().unwrap_or("");
+            if spend && token == stop_at {
+                flag.store(true, Ordering::Release);
+                return Err("stopped".into());
+            }
+            Ok(counted_grant_ok())
+        }));
+        let err = state
+            .present_document(typed_doc(&image_doc(&[&first, &second])))
+            .expect_err("a stop during the count denies present");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == BOOK_CLOSED),
+            "{err:?}"
+        );
+        assert!(state.frames.lock().expect("frames").is_empty());
+        let book = state.grants.lock().expect("grant book");
+        assert!(
+            book.blocks_read(&first),
+            "the use the runtime counted is spent"
+        );
+        assert!(!book.blocks_read(&second), "the stopped count is not spent");
+        drop(book);
+
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let grant = one_image_grant(&mut state, "pic");
+        state.hostcall = Some(Arc::new(|_line, _, _| Err("bridge down".into())));
+        let err = state
+            .present_document(typed_doc(&image_doc(&[&grant])))
+            .expect_err("an open book keeps the bridge error");
+        assert!(
+            matches!(err, V2BusError::Internal(ref message) if message == "bridge down"),
+            "{err:?}"
+        );
+        assert!(state.frames.lock().expect("frames").is_empty());
     }
 
     #[test]
@@ -10895,26 +12295,12 @@ mod tests {
             "append_not_allowed",
             "operation_not_allowed",
             "invalid_content",
-            "asset_mismatch",
         ] {
             assert!(
                 matches!(invoke_with(code), elastos::bus::types::BusError::Invalid(_)),
                 "{code}"
             );
         }
-        for code in ["custody_elsewhere", "manifest_capability_denied"] {
-            assert!(
-                matches!(invoke_with(code), elastos::bus::types::BusError::Denied(_)),
-                "{code}"
-            );
-        }
-        assert!(
-            matches!(
-                invoke_with("protected_content_off"),
-                elastos::bus::types::BusError::Unavailable(_)
-            ),
-            "protected_content_off"
-        );
         // A failure that may come after storage stays Internal, and a token
         // refusal stays Denied.
         for code in [
@@ -12285,7 +13671,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_held_at_the_gate_counts_toward_the_cap() {
-        let provider = Arc::new(ComponentProvider::new());
+        let provider = Arc::new(ComponentProvider::new().with_resident_cap(2));
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))

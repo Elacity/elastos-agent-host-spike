@@ -333,6 +333,7 @@ async fn buy_offer_refuses_an_item_claim_that_does_not_bind() {
             json!(format!("elastos://{LISTING_COPY_FOLDER}")),
         ),
         wrong("/item/network", json!("esc-mainnet")),
+        wrong("/item/chain_namespace", json!("not-a-chain")),
     ] {
         let (status, answer) = env.buy_offer(body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{answer}");

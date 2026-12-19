@@ -402,7 +402,7 @@ class CheckTest(unittest.TestCase):
         os.environ["CORE_BUDGET_MODE"] = "advisory"
         for lines, budget, verdict in ((12, 10, "FAIL: core code is 12 lines, above the budget of 10"),
                                        (10, 61, "FAIL: core code is 10 lines, 51 below the budget of 61:"
-                                                " lower elastos/CORE-BUDGET to 10")):
+                                                " lower the budget to 10 in this change")):
             self.write(lines, budget)
             status, output = self.run_check()
             self.assertEqual(status, 0)
@@ -437,33 +437,12 @@ class CheckTest(unittest.TestCase):
                 self.assertEqual(self.run_check()[0], 2, mode)
             self.assertIn("refused: elastos/crates/elastos-runtime/src/lib.rs:2: cfg_attr", errors.getvalue())
 
-    def test_recorded_delta_raises_the_allowance_without_changing_the_base(self):
-        self.write(12, budget=10)
-        self.assertEqual(self.run_check()[0], 1)
-        recorded = self.root / core_size.DELTAS
-        recorded.mkdir()
-        (recorded / "growth.toml").write_text('delta = 2\nreason = "A named core change."\n')
-        status, output = self.run_check()
-        self.assertEqual(status, 0, output)
-        self.assertIn("plus recorded delta 2", output)
-        self.assertEqual((self.root / core_size.BUDGET).read_text().splitlines()[-1], "10")
-        (recorded / "growth.toml").write_text('delta = 0\nreason = "no growth"\n')
-        errors = io.StringIO()
-        with contextlib.redirect_stderr(errors):
-            self.assertEqual(self.run_check()[0], 2)
-        self.assertIn("delta must be a positive integer", errors.getvalue())
-        (recorded / "growth.toml").write_text('delta = 2\nreason = "   "\n')
-        errors = io.StringIO()
-        with contextlib.redirect_stderr(errors):
-            self.assertEqual(self.run_check()[0], 2)
-        self.assertIn("reason must be non-empty", errors.getvalue())
-
     def test_ratchet_fails_when_more_than_50_below(self):
         self.write(10, budget=61)
         status, output = self.run_check()
         self.assertEqual(status, 1)
-        self.assertIn("FAIL: core code is 10 lines, 51 below the budget of 61: lower elastos/CORE-BUDGET to 10",
-                      output)
+        self.assertIn("FAIL: core code is 10 lines, 51 below the budget of 61", output)
+        self.assertIn("negative delta and a reason, or a lower elastos/CORE-BUDGET", output)
         self.write(10, budget=60)
         status, output = self.run_check()
         self.assertEqual(status, 0)
@@ -478,13 +457,167 @@ class CheckTest(unittest.TestCase):
         self.commit("main moves on")
         self.git("checkout", "-q", "grow")
         status, output = self.run_check("--base", "main")
-        self.assertEqual(status, 0)
+        self.assertEqual(status, 1)
         self.assertIn("core code +3 lines (10 -> 13).", output)
         self.assertIn("elastos/CORE-BUDGET: changed 10 -> 13 (+3).", output)
+        self.assertIn("elastos/CORE-BUDGET rose from 10 to 13.", output)
         self.write(13, budget=10)
         status, output = self.run_check("--base", "main")
         self.assertEqual(status, 1)
         self.assertIn("elastos/CORE-BUDGET: unchanged.", output)
+
+    def write_delta(self, name, text):
+        directory = self.root / core_size.DELTA_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text(text)
+
+    def test_delta_files_sum_and_a_reason_is_required(self):
+        self.write(16, budget=10)
+        self.write_delta("alpha.toml", 'delta = +3\nreason = "alpha growth"\n')
+        self.write_delta("beta.toml", 'delta = +3\nreason = "beta growth"\n')
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        self.assertIn("within the budget of 16 in elastos/CORE-BUDGET + elastos/core-budget.d", output)
+        self.write(17, budget=10)
+        status, output = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertIn("above the budget of 16", output)
+        refused = (
+            ("bad.toml", "delta = 1\n", "needs delta and reason"),
+            ("empty.toml", 'delta = 1\nreason = ""\n', "needs a reason"),
+            ("blank.toml", 'delta = 1\nreason = "   "\n', "needs a reason"),
+            ("extra.toml", 'delta = 1\nreason = "because"\nnote = "no"\n', "holds only delta and reason"),
+            ("notes.txt", 'delta = 1\nreason = "because"\n', "delta file names"),
+        )
+        for name, text, needle in refused:
+            path = self.root / core_size.DELTA_DIR / name
+            path.write_text(text)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(self.run_check()[0], 2, name)
+            self.assertIn(needle, errors.getvalue(), name)
+            path.unlink()
+        self.write(10, budget=20)
+        for name in ("alpha.toml", "beta.toml"):
+            (self.root / core_size.DELTA_DIR / name).unlink()
+        self.write_delta("shrink.toml", 'delta = -10\nreason = "return freed lines"\n')
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        self.assertIn("within the budget of 10", output)
+
+    def test_base_reports_a_delta_file_as_budget_growth(self):
+        self.git("checkout", "-q", "-b", "grow")
+        self.write(13, budget=10)
+        self.write_delta("grow.toml", 'delta = +3\nreason = "grow the core"\n')
+        self.commit("grow by delta")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 0, output)
+        self.assertIn("core code +3 lines (10 -> 13).", output)
+        self.assertIn("elastos/CORE-BUDGET: changed 10 -> 13 (+3).", output)
+        self.assertIn("elastos/core-budget.d: +3 from delta files (0 -> 3).", output)
+
+    def test_base_already_holding_a_delta_is_included(self):
+        self.write(11, budget=10)
+        self.write_delta("base.toml", 'delta = +1\nreason = "already on the base"\n')
+        self.commit("base delta")
+        self.git("checkout", "-q", "-b", "side")
+        self.write(12, budget=10)
+        self.write_delta("side.toml", 'delta = +1\nreason = "side growth"\n')
+        self.commit("side delta")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 0, output)
+        self.assertIn("core code +1 lines (11 -> 12).", output)
+        self.assertIn("elastos/core-budget.d: +1 from delta files (1 -> 2).", output)
+
+    def _growth(self, budget, before, after):
+        directory = self.root / core_size.DELTA_DIR
+
+        def place(files, lines):
+            if directory.is_dir():
+                for child in list(directory.iterdir()):
+                    child.unlink()
+            self.write(lines, budget=budget)
+            for name, text in files.items():
+                self.write_delta(name, text)
+        place(before, 10)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "base state")
+        self.git("checkout", "-q", "-b", "grow")
+        place(after, 11)
+        self.commit("growth")
+        result = self.run_check("--base", "main")
+        self.git("checkout", "-q", "main")
+        self.git("branch", "-D", "grow")
+        return result
+
+    def test_old_slack_and_old_deltas_do_not_cover_growth(self):
+        original = 'delta = +1\nreason = "present"\n'
+        rewritten = 'delta = +1\nreason = "rewritten"\n'
+        larger = 'delta = +2\nreason = "rewritten"\n'
+        zero = 'delta = +0\nreason = "present"\n'
+        held = 'delta = -1\nreason = "held slack"\n'
+        refused = (
+            (10, {"old.toml": zero}, {"old.toml": original}),
+            (11, {"cut.toml": held}, {}),
+            (16, {}, {}),
+            (10, {"old.toml": original}, {"renamed.toml": original}),
+            (10, {"old.toml": original}, {"renamed.toml": rewritten}),
+            (10, {"old.toml": original}, {"renamed.toml": larger}),
+            (10, {"old.toml": original, "cut.toml": held}, {"renamed.toml": original}),
+        )
+        for budget, before, after in refused:
+            status, output = self._growth(budget, before, after)
+            self.assertEqual(status, 1, (budget, before, after, output))
+            self.assertIn("grew by 1 lines", output)
+            self.assertIn("without a new", output)
+        status, output = self._growth(16, {}, {"grow.toml": 'delta = +1\nreason = "one line"\n'})
+        self.assertEqual(status, 0, output)
+
+    def test_worktree_deltas_counts_each_path_once(self):
+        self.write_delta("one.toml", 'delta = +1\nreason = "one"\n')
+        self.commit("delta")
+        path = f"{core_size.DELTA_DIR}/one.toml"
+        with mock.patch.object(core_size, "git", return_value=f"{path}\0{path}\0"):
+            self.assertEqual(len(core_size.worktree_deltas(self.root)), 1)
+
+    def test_a_gitignored_store_file_is_not_a_delta(self):
+        (self.root / ".gitignore").write_text(".DS_Store\n")
+        self.write_delta(".DS_Store", "junk\n")
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        (self.root / ".gitignore").unlink()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("delta file names", errors.getvalue())
+
+    def test_a_broken_delta_directory_symlink_is_refused(self):
+        parent = self.root / "elastos"
+        parent.mkdir(parents=True, exist_ok=True)
+        link = parent / "core-budget.d"
+        real = parent / "real-deltas"
+        real.mkdir()
+        for target in ("missing-delta-dir", real):
+            link.symlink_to(target, target_is_directory=target is real)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(self.run_check()[0], 2, target)
+            self.assertIn("must be a directory of delta files", errors.getvalue())
+            link.unlink()
+
+    def test_read_delta_when_tomllib_is_absent(self):
+        with mock.patch.object(core_size, "tomllib", None):
+            self.assertEqual(
+                core_size.read_delta('delta = +4\nreason = "because"\n', "elastos/core-budget.d/a.toml"),
+                4,
+            )
+            with self.assertRaises(core_size.Refusal) as raised:
+                core_size.read_delta('delta = 4\nreason = "   "\n', "elastos/core-budget.d/a.toml")
+            self.assertIn("needs a reason", str(raised.exception))
+            for text in ('delta = 01\nreason = "because"\n', 'delta = +01\nreason = "because"\n'):
+                with self.assertRaises(core_size.Refusal) as raised:
+                    core_size.read_delta(text, "elastos/core-budget.d/a.toml")
+                self.assertIn("holds only delta and reason", str(raised.exception))
 
     def test_fmt_skip_planted_extra_fails_and_excludes_target(self):
         other = self.root / "elastos/crates/other/src/lib.rs"

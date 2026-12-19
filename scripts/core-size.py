@@ -9,15 +9,17 @@ lines hold only comments or lie inside a block comment. Blank lines are blank.
 
   core-size.py                   a short table
   core-size.py --json            {"total", "tests", "comments", "blank", "code"}
-  core-size.py --check           fail (exit 1) when code is above elastos/CORE-BUDGET plus elastos/core-budget.d, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
+  core-size.py --check           fail (exit 1) when code is above the budget, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
   core-size.py --report          print those verdicts without failing on them
   --base R                       with either, also show the change since the merge base of R and HEAD
+The budget is elastos/CORE-BUDGET plus every elastos/core-budget.d/<slug>.toml (`delta` and a reason).
 CORE_BUDGET_MODE=advisory turns a failed --check verdict into a ::warning:: annotation and a line in
 $GITHUB_STEP_SUMMARY, exiting 0; enforce (the default) exits 1. A construct the counter will not
 guess at, a missing base or an unknown CORE_BUDGET_MODE exits 2 in every mode.
 """
 import argparse
 import bisect
+from collections import Counter
 import json
 import os
 import posixpath
@@ -33,8 +35,11 @@ except ImportError:  # before Python 3.11 the strict reader alone decides
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE, BUDGET = "elastos/crates/elastos-runtime", "elastos/CORE-BUDGET"
-DELTAS = "elastos/core-budget.d"
+DELTA_DIR = "elastos/core-budget.d"
 ELASTOS, FMT_SKIP_BUDGET = "elastos", "elastos/FMT-SKIP-BUDGET"
+DELTA_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.toml\Z")
+DELTA_LINE = re.compile(r"^delta\s*=\s*([+-]?(?:0|[1-9]\d*))\s*(?:#.*)?$")
+REASON_LINE = re.compile(r'^reason\s*=\s*"([^"\\\n]*)"\s*(?:#.*)?$')
 SLACK = 50  # the budget may sit at most this far above the code; further, the check fails
 MODES = ("enforce", "advisory")  # CORE_BUDGET_MODE: whether a failed budget verdict fails --check
 READ_NAMES = {"include", "mod", "cfg", "cfg_attr", "path", "test", "all", "any", "not", "macro_rules"}
@@ -493,52 +498,99 @@ def ref_files(root, ref):
             for path in filter(None, listed.split("\0"))}
 
 
-def read_deltas(root):
-    """Sum of positive deltas in elastos/core-budget.d. A missing directory adds nothing.
-
-    Each file is two fields, `delta` and `reason`. The reader accepts that form
-    on the Python that runs this check, including when tomllib is absent.
-    """
-    directory = root / DELTAS
-    if not directory.is_dir():
-        return 0
-    total = 0
-    for path in sorted(directory.glob("*.toml")):
-        total += parse_delta_file(path.read_text(encoding="utf-8"), path.relative_to(root).as_posix())
-    return total
-
-
-def parse_delta_file(text, name):
-    fields = {}
-    for number, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            raise Refusal(f"{name}:{number}: expected key = value")
-        key, value = (part.strip() for part in line.split("=", 1))
-        if key in fields or key not in {"delta", "reason"}:
-            raise Refusal(f"{name}:{number}: unexpected field")
-        fields[key] = (number, value)
-    if set(fields) != {"delta", "reason"}:
-        raise Refusal(f"{name}: delta and reason are required")
-    _, raw_delta = fields["delta"]
-    if not raw_delta.isdigit() or int(raw_delta) < 1:
-        raise Refusal(f"{name}: delta must be a positive integer")
-    _, raw_reason = fields["reason"]
-    if len(raw_reason) < 2 or raw_reason[0] != '"' or raw_reason[-1] != '"':
-        raise Refusal(f"{name}: reason must be a quoted string")
-    reason = raw_reason[1:-1]
-    if not reason.strip():
-        raise Refusal(f"{name}: reason must be non-empty")
-    return int(raw_delta)
-
-
 def read_budget(text, path=BUDGET):
     values = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if len(values) != 1 or not values[0].isdigit():
         raise Refusal(f"{path} must hold exactly one integer line besides # comments")
     return int(values[0])
+
+
+def delta_name(path):
+    prefix = DELTA_DIR + "/"
+    if not str(path).startswith(prefix) or "/" in str(path)[len(prefix):]:
+        raise Refusal(f"{path}: a core budget delta is one file in {DELTA_DIR}")
+    name = str(path)[len(prefix):]
+    if not DELTA_SLUG.fullmatch(name):
+        raise Refusal(f"{path}: delta file names are <slug>.toml")
+    return name
+
+
+def read_delta(text, path):
+    delta = reason = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        delta_match, reason_match = DELTA_LINE.fullmatch(line), REASON_LINE.fullmatch(line)
+        if delta_match and delta is None:
+            delta = int(delta_match.group(1))
+        elif reason_match and reason is None:
+            reason = reason_match.group(1)
+        elif line.startswith("reason"):
+            raise Refusal(f"{path}:{number}: reason must be a double-quoted string")
+        else:
+            raise Refusal(f"{path}:{number}: a core budget delta holds only delta and reason")
+    if delta is None or reason is None:
+        raise Refusal(f"{path}: a core budget delta needs delta and reason")
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as error:
+            raise Refusal(f"{path}: not TOML: {error}") from None
+        if set(data) != {"delta", "reason"} or data.get("delta") != delta or data.get("reason") != reason:
+            raise Refusal(f"{path}: a core budget delta needs integer delta and string reason, and nothing else")
+    if not reason.strip():
+        raise Refusal(f"{path}: a core budget delta needs a reason")
+    return delta
+
+
+def worktree_deltas(root):
+    directory = root / DELTA_DIR
+    if not directory.exists() and not directory.is_symlink():  # exists() is false for a broken symlink
+        return []
+    if directory.is_symlink() or not directory.is_dir():
+        raise Refusal(f"{DELTA_DIR} must be a directory of delta files")
+    listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", DELTA_DIR)
+    found = []
+    for path in sorted(set(filter(None, listed.split("\0")))):
+        delta_name(path)
+        full = root / path
+        if full.is_symlink() or not full.is_file():
+            raise Refusal(f"{path}: a core budget delta is one toml file")
+        found.append((path, full.read_text(encoding="utf-8", errors="replace")))
+    return found
+
+
+def ref_deltas(root, ref):
+    listed = git(root, "ls-tree", "-r", "-z", "--name-only", ref, "--", DELTA_DIR)
+    found = []
+    for path in filter(None, listed.split("\0")):
+        delta_name(path)
+        found.append((path, git(root, "show", f"{ref}:{path}")))
+    return found
+
+
+def delta_sum(entries):
+    return sum(read_delta(text, path) for path, text in entries)
+
+
+def growth_credit(old_entries, new_entries):
+    """New growth from deltas whose path and text are both absent on the base. A disappeared positive delta cancels it."""
+    old_paths = {path for path, _text in old_entries}
+    old_counts = Counter(text for _path, text in old_entries)
+    fresh = delta_sum(
+        (path, text) for path, text in new_entries if path not in old_paths and not old_counts[text]
+    )
+    gone = old_counts - Counter(text for _path, text in new_entries)
+    if any(read_delta(text, f"{DELTA_DIR}/removed") > 0 for text in gone):
+        return min(fresh, 0)
+    return fresh
+
+
+def budget_parts(root):
+    base = read_budget((root / BUDGET).read_text(encoding="utf-8", errors="replace"))
+    deltas = delta_sum(worktree_deltas(root))
+    return base, deltas, base + deltas
 
 
 def count_file_fmt_skips(text):
@@ -642,10 +694,9 @@ def table(totals):
 def check(root, totals, base):
     """Print the verdicts against the budgets and, with base, the change since base. Return the exit
     status and the failing verdict, or None when every budget passes."""
-    code, budget = totals["code"], read_budget((root / BUDGET).read_text())
-    delta = read_deltas(root)
-    limit = budget + delta
-    notes, point = [], None
+    code, delta_total, budget = totals["code"], *budget_parts(root)[1:]
+    notes, point, old_deltas = [], None, 0
+    base_rose = growth_gap = None
     if base:
         try:
             point = git(root, "merge-base", base, "HEAD").strip()
@@ -653,28 +704,51 @@ def check(root, totals, base):
             raise Refusal(f"no merge base of {base} and HEAD (fetch the base with history): {error.stderr.strip()}")
         before = count(ref_files(root, point))["code"]
         try:
-            old = read_budget(git(root, "show", f"{point}:{BUDGET}"))
+            old_file = read_budget(git(root, "show", f"{point}:{BUDGET}"))
         except subprocess.CalledProcessError:
-            old = None
+            old_file = None
+        old_deltas = delta_sum(ref_deltas(root, point)) if old_file is not None else 0
+        old = None if old_file is None else old_file + old_deltas
         notes.append(f"Change against {base} (merge base {point[:8]}): core code {code - before:+d} lines"
                      f" ({before} -> {code}).")
         notes.append(f"{BUDGET}: " + ("absent at the base" if old is None else "unchanged" if old == budget
                                       else f"changed {old} -> {budget} ({budget - old:+d})") + ".")
+        if delta_total or old_deltas:
+            notes.append(f"{DELTA_DIR}: {delta_total - old_deltas:+d} from delta files"
+                         f" ({old_deltas} -> {delta_total}).")
+        file_budget = budget - delta_total
+        if old_file is not None and file_budget > old_file:
+            base_rose = (f"FAIL: {BUDGET} rose from {old_file} to {file_budget}. "
+                         f"Record growth as {DELTA_DIR}/<slug>.toml with a delta and a reason,"
+                         " not a higher base.")
+            notes.append(base_rose)
+        if code > before:
+            growth = code - before
+            if growth_credit(ref_deltas(root, point), worktree_deltas(root)) < growth:
+                growth_gap = (
+                    f"FAIL: core code grew by {growth} lines ({before} -> {code}) without a new "
+                    f"{DELTA_DIR}/<slug>.toml covering that growth. Deleting, editing, renaming, or "
+                    "rewriting an existing delta does not record it, and slack in the old budget does not either."
+                )
+                notes.append(growth_gap)
+    where = BUDGET if delta_total == 0 else f"{BUDGET} + {DELTA_DIR}"
     failures = []
-    if code > limit:
-        extra = f" Recorded deltas add {delta}." if delta else ""
-        notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {BUDGET}.{extra} Move code out"
-                     f" of the core, or record the growth in {DELTAS} so reviewers see it.")
+    if base_rose:
+        failures.append(base_rose)
+    if growth_gap:
+        failures.append(growth_gap)
+    if code > budget:
+        notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {where}. Move code out"
+                     f" of the core, or add {DELTA_DIR}/<slug>.toml with the line delta and a reason in this"
+                     " change so reviewers see it.")
         failures.append(notes[-1])
-    elif limit - code > SLACK:  # a ratchet: room freed in the core cannot be spent again
-        notes.append(f"FAIL: core code is {code} lines, {limit - code} below the budget of {limit}:"
-                     f" lower {BUDGET} to {code} in this change.")
+    elif budget - code > SLACK:  # a ratchet: room freed in the core cannot be spent again
+        notes.append(f"FAIL: core code is {code} lines, {budget - code} below the budget of {budget}:"
+                     f" lower the budget to {code} in this change ({DELTA_DIR}/<slug>.toml with a negative"
+                     f" delta and a reason, or a lower {BUDGET}).")
         failures.append(notes[-1])
-    elif delta:
-        notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {BUDGET}"
-                     f" plus recorded delta {delta}.")
     else:
-        notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {BUDGET}.")
+        notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {where}.")
     fmt_failed, fmt_note = check_fmt_skip(root, point)
     notes.append(fmt_note)
     if fmt_failed:
