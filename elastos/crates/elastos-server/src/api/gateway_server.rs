@@ -611,7 +611,8 @@ mod trusted_gateway_tests {
             child: std::process::Command::new("sleep")
                 .arg("60")
                 .spawn()
-                .unwrap(),
+                .unwrap()
+                .into(),
             executable: None,
         };
         let helper_pid = helper.child.id();
@@ -678,7 +679,8 @@ mod trusted_gateway_tests {
             child: std::process::Command::new("sleep")
                 .arg("60")
                 .spawn()
-                .unwrap(),
+                .unwrap()
+                .into(),
             executable: None,
         };
         let helper_pid = helper.child.id();
@@ -724,7 +726,8 @@ mod trusted_gateway_tests {
                 child: std::process::Command::new("sleep")
                     .arg("60")
                     .spawn()
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 executable: None,
             };
             let response = reqwest::Client::builder()

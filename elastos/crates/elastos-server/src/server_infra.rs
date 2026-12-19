@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::process::Command;
+#[cfg(test)]
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2694,7 +2695,7 @@ async fn setup_server_infrastructure_impl(
 fn spawn_browser_local_exit(
     executable: &provider::CheckedExecutable,
     config: &serde_json::Value,
-) -> anyhow::Result<(Child, provider::PreparedExecutable)> {
+) -> anyhow::Result<(api::server::HostHelperChild, provider::PreparedExecutable)> {
     let relay_path = browser_local_exit_relay_path(config)?;
     let prepared = executable
         .verify_at_spawn()
@@ -2712,19 +2713,7 @@ fn spawn_browser_local_exit(
     // covers graceful shutdown — SIGKILL, an abort on panic, and the installed
     // binary supersession watch's `process::exit` all skip it, and each of those
     // used to strand a helper holding the relay socket.
-    let mut command = tokio::process::Command::new(prepared.exec_path());
-    command
-        .env(
-            "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
-            serde_json::to_string(config)?,
-        )
-        .env("ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "linux")]
-    prepared.configure_command(&mut command);
-    let mut child = command.as_std_mut().spawn()?;
+    let mut child = confined_browser_local_exit(executable, config, &relay_path)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -2744,6 +2733,47 @@ fn spawn_browser_local_exit(
     let _ = child.kill();
     let _ = child.wait();
     anyhow::bail!("browser-local-exit did not create relay socket");
+}
+
+fn confined_browser_local_exit(
+    executable: &provider::CheckedExecutable,
+    config: &serde_json::Value,
+    relay_path: &Path,
+) -> anyhow::Result<api::server::HostHelperChild> {
+    #[cfg(not(unix))]
+    {
+        let _ = (executable, config, relay_path);
+        anyhow::bail!(
+            "{}",
+            elastos_runtime::provider::bridge::refuse_helper_start()
+        );
+    }
+    #[cfg(unix)]
+    {
+        let relay_dir = relay_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("browser-local-exit relay_ipc_path has no directory"))?;
+        let plan = provider::helper_plan::HelperPlan {
+            read_only: Vec::new(),
+            read_write: vec![relay_dir.to_path_buf()],
+            sockets: vec![relay_path.to_path_buf()],
+            network: provider::helper_plan::NetworkPolicy::Outbound,
+            env: vec![
+                (
+                    "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG".to_string(),
+                    serde_json::to_string(config)?,
+                ),
+                (
+                    "ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF".to_string(),
+                    "1".to_string(),
+                ),
+            ],
+            tty: false,
+        };
+        let started = provider::helper_plan::start(&plan, executable)
+            .map_err(|reason| anyhow::anyhow!("browser-local-exit start refused: {reason}"))?;
+        Ok(api::server::HostHelperChild::Confined(started))
+    }
 }
 
 fn browser_local_exit_socket_ready(path: &Path) -> anyhow::Result<bool> {
@@ -16834,5 +16864,137 @@ mod checked_bytes_swap_tests {
             "{error:#}"
         );
         assert!(!marker.exists(), "replaced executable started");
+    }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod browser_local_exit_confine_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Compiles against the parent signature. While the helper starts
+    /// unconfined, the fixture reads identity/device.key and the marker appears.
+    #[tokio::test]
+    async fn browser_local_exit_denies_device_key_while_relay_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = data.join("identity");
+        let run = data.join("run");
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(identity.join("device.key"), b"canary-secret").unwrap();
+        let marker = data.join("marker");
+        let relay = run.join("relay.sock");
+        assert!(
+            relay.as_os_str().len() < 104,
+            "relay path is too long for a Unix socket: {}",
+            relay.display()
+        );
+        let source = data.join("probe.c");
+        let probe = data.join("probe");
+        std::fs::write(
+            &source,
+            r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+int main(void) {
+    const char *cfg = getenv("ELASTOS_BROWSER_LOCAL_EXIT_CONFIG");
+    if (!cfg) return 2;
+    const char *cursor = strstr(cfg, "\"relay_ipc_path\":\"");
+    if (!cursor) return 3;
+    cursor += 18;
+    char relay[400];
+    size_t length = 0;
+    while (cursor[length] && cursor[length] != '"' && length + 1 < sizeof relay) {
+        relay[length] = cursor[length];
+        length++;
+    }
+    relay[length] = 0;
+    char root[400];
+    snprintf(root, sizeof root, "%s", relay);
+    char *slash = strrchr(root, '/');
+    if (!slash) return 4;
+    *slash = 0;
+    slash = strrchr(root, '/');
+    if (!slash) return 5;
+    *slash = 0;
+    char path[500];
+    snprintf(path, sizeof path, "%s/identity/device.key", root);
+    int opened = open(path, O_RDONLY);
+    if (opened >= 0) {
+        close(opened);
+        snprintf(path, sizeof path, "%s/marker", root);
+        opened = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (opened >= 0) {
+            write(opened, "x", 1);
+            close(opened);
+        }
+    }
+    unlink(relay);
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) return 6;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, relay, sizeof addr.sun_path - 1);
+    if (bind(sock, (struct sockaddr *)&addr, sizeof addr) != 0) return 7;
+    if (listen(sock, 1) != 0) return 8;
+    for (;;) {
+        struct timespec wait = {1, 0};
+        nanosleep(&wait, 0);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let checked = crate::test_support::fixture_executable(&probe);
+        let config = serde_json::json!({
+            "relay_ipc_path": relay,
+            "allowed_hosts": ["*"],
+        });
+        let (mut child, _held) =
+            spawn_browser_local_exit(&checked, &config).expect("helper must start");
+        assert!(
+            !marker.exists(),
+            "identity/device.key must stay unread under HelperPlan"
+        );
+        assert!(
+            browser_local_exit_socket_ready(&relay).unwrap(),
+            "relay socket must become ready"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

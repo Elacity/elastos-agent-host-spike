@@ -1605,7 +1605,8 @@ mod tests {
                     .arg("60")
                     .process_group(pid as i32)
                     .spawn()
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 executable: None,
             };
             let helper_pid = helper.child.id();
@@ -1615,7 +1616,8 @@ mod tests {
                     .arg("60")
                     .process_group(0)
                     .spawn()
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 executable: None,
             };
             leader.child.kill().unwrap();

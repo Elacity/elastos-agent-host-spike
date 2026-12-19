@@ -255,6 +255,23 @@ pub(super) fn prepare_engine(
     Ok(prepared)
 }
 
+pub(super) fn prepare_helper(
+    helper: &super::super::helper_plan::AdmittedHelper,
+    executable: &std::path::Path,
+) -> Result<Prepared, String> {
+    let abi = landlock_plan::kernel_abi()?;
+    let landlock = landlock_plan::build_helper(helper, executable, abi)?;
+    let mut prepared = assemble_filter(
+        landlock,
+        seccomp_program::helper_program(helper.network, host_audit_arch()),
+        false,
+    )?;
+    if helper.network == super::super::helper_plan::NetworkPolicy::None {
+        prepared.isolate_netns = Some(super::super::engine_plan::Netns::default());
+    }
+    Ok(prepared)
+}
+
 pub(super) fn prepare_model(
     admitted: &AdmittedRights,
     inputs: &super::super::model_plan::ModelInputs,

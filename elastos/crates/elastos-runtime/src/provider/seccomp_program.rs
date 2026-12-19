@@ -32,7 +32,8 @@ const NUMBERS: &str = concat!(
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
     // `recvmsg` is musl 1.2.5 `res_msend` (UDP and its TCP fallback, flags 0).
-    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212",
+    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 ",
+    "clock_gettime:228:113 nanosleep:35:101 gettid:186:178 sched_yield:24:124 set_robust_list:273:99",
 );
 
 // An absent cell excludes that call by policy on this architecture. An absent
@@ -236,6 +237,94 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     prctl.push(stmt(6, ALLOW));
     code.push(jump(0x15, nr("prctl"), 0, prctl.len() as u32));
     code.extend(prctl);
+    code.push(stmt(6, DENY));
+    code
+}
+
+#[cfg(any(
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
+fn helper_number(name: &str, arch: AuditArch) -> Option<u32> {
+    number(name, arch).or(match (name, arch) {
+        // `brk` stays out of NUMBERS. Helpers still need it for the C heap.
+        ("brk", AuditArch::X86_64) => Some(12),
+        ("brk", AuditArch::Aarch64) => Some(214),
+        _ => None,
+    })
+}
+
+#[cfg(any(
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
+pub(super) fn helper_program(
+    network: super::helper_plan::NetworkPolicy,
+    arch: AuditArch,
+) -> Vec<Instruction> {
+    let audit = match arch {
+        AuditArch::X86_64 => 0xc000_003e,
+        AuditArch::Aarch64 => 0xc000_00b7,
+    };
+    let mut code = vec![
+        stmt(0x20, 4),
+        jump(0x15, audit, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+        jump(0x35, 0x4000_0000, 0, 1),
+        stmt(6, DENY),
+    ];
+    let mut names = String::from(
+        "execve execveat read write close openat newfstatat fstat mmap mprotect munmap futex \
+         rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group set_tid_address \
+         getcwd getrandom getpid geteuid fcntl poll ppoll unlink unlinkat clock_gettime nanosleep \
+         gettid sched_yield set_robust_list statx readlinkat writev readv lseek clone prctl \
+         arch_prctl rseq getdents64 pread64 pwrite64 pipe2 sendmmsg brk open stat lstat \
+         bind listen accept accept4 connect uname sysinfo faccessat openat2 flock \
+         epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 prlimit64 socketpair \
+         mkdir mkdirat rename renameat fsync ftruncate dup2",
+    );
+    if network != super::helper_plan::NetworkPolicy::None {
+        names.push_str(" sendto recvfrom recvmsg setsockopt getsockopt shutdown");
+    }
+    // Unix sockets stay available for the helper relay. IP sockets need a
+    // network policy other than None. AF_NETLINK is glibc address lookup.
+    if let Some(nr) = helper_number("socket", arch) {
+        if network == super::helper_plan::NetworkPolicy::None {
+            code.extend([
+                jump(0x15, nr, 0, 4),
+                stmt(0x20, 16),
+                jump(0x15, 1, 0, 1),
+                stmt(6, ALLOW),
+                stmt(6, DENY),
+            ]);
+        } else {
+            code.extend([
+                jump(0x15, nr, 0, 8),
+                stmt(0x20, 16),
+                jump(0x15, 1, 3, 0),
+                jump(0x15, 2, 2, 0),
+                jump(0x15, 10, 1, 0),
+                jump(0x15, 16, 0, 1),
+                stmt(6, ALLOW),
+                stmt(6, DENY),
+            ]);
+        }
+    }
+    for name in names.split_whitespace() {
+        if let Some(nr) = helper_number(name, arch) {
+            code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
+        }
+    }
+    code.extend(musl_open_rule(arch));
     code.push(stmt(6, DENY));
     code
 }
@@ -1349,6 +1438,26 @@ mod tests {
                 assert_eq!(interpret(&prog, unmap, [0; 6], audit), super::DENY, "{provider:?} munmap");
             }
             assert!(number("madvise", arch).is_none(), "madvise stays out of the number table");
+            assert!(number("brk", arch).is_none(), "brk stays out of the number table");
+        }
+    }
+
+    /// The helper filter must admit the post-seccomp `fexecve` pair. `brk`
+    /// stays out of NUMBERS and is allowed only on the helper program.
+    #[test]
+    fn helper_filter_allows_execveat_and_helper_brk() {
+        for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
+            let audit = match arch {
+                AuditArch::X86_64 => 0xc000_003e,
+                AuditArch::Aarch64 => 0xc000_00b7,
+            };
+            let prog = helper_program(super::super::helper_plan::NetworkPolicy::None, arch);
+            let execve = number("execve", arch).expect("execve");
+            let execveat = number("execveat", arch).expect("execveat");
+            let brk = helper_number("brk", arch).expect("helper brk");
+            assert_eq!(interpret(&prog, execve, [0; 6], audit), super::ALLOW);
+            assert_eq!(interpret(&prog, execveat, [0; 6], audit), super::ALLOW);
+            assert_eq!(interpret(&prog, brk, [0; 6], audit), super::ALLOW);
             assert!(number("brk", arch).is_none(), "brk stays out of the number table");
         }
     }

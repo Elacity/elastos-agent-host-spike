@@ -115,8 +115,10 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         .as_ref()
         .map(|helper| helper.env.clone())
         .unwrap_or_default();
+    let opened_root;
     let storage = if let Some(helper) = spec.helper.as_ref() {
         helper.confirm_pins()?;
+        opened_root = None;
         None
     } else {
         let root = spec
@@ -144,6 +146,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             .parent()
             .ok_or("child storage root has no parent")?
             .to_path_buf();
+        opened_root = Some(opened);
         Some((storage, parent))
     };
     let profile = if let Some(helper) = spec.helper.as_ref() {
@@ -220,10 +223,12 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             .map_err(|error| error.to_string())?,
     );
     if !helper_env.is_empty() {
-        command.env(
-            "ELASTOS_CHILD_WATCH_ENV",
-            serde_json::to_string(&helper_env).map_err(|error| error.to_string())?,
-        );
+        let encoded = serde_json::to_string(&helper_env).map_err(|error| error.to_string())?;
+        let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+        if arg_max <= 0 || encoded.len() > (arg_max as usize) / 2 {
+            return Err("child watcher refused: helper environment exceeds argument limit".into());
+        }
+        command.env("ELASTOS_CHILD_WATCH_ENV", encoded);
     }
     configure_test_watch(&mut command);
     let limit = i32::try_from(os_entry::macos_maxfilesperproc()?)
@@ -316,6 +321,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     }
     let pid = watcher.id() as i32;
     drop(watcher); // ForkChild alone takes waitpid after this successful handoff.
+    drop(opened_root);
     Ok(Started {
         launched: Launched {
             pid,
@@ -387,7 +393,12 @@ fn server_test_harness_path(_path: &Path) -> bool {
 fn server_test_harness_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("elastos_server-"))
+        .is_some_and(|name| {
+            name.starts_with("elastos_server-")
+                || name.strip_prefix("elastos-").is_some_and(|hash| {
+                    !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
 }
 
 #[cfg(test)]
@@ -400,6 +411,40 @@ mod r24_tests {
             cfg!(feature = "test-hooks")
         );
         assert!(!server_test_harness_path(Path::new("elastos")));
+        assert_eq!(
+            server_test_harness_path(Path::new("elastos-904b4fcf976f3d08")),
+            cfg!(feature = "test-hooks")
+        );
+        assert_eq!(
+            server_test_harness_path(Path::new("elastos-ABCD")),
+            cfg!(feature = "test-hooks")
+        );
+        assert!(!server_test_harness_path(Path::new("elastos-")));
+        assert!(!server_test_harness_path(Path::new("elastos-foo")));
+        assert!(!server_test_harness_path(Path::new(
+            "ELASTOS-904b4fcf976f3d08"
+        )));
+        assert!(!server_test_harness_path(Path::new("elastos_server")));
+    }
+    #[test]
+    fn helper_watch_env_refuses_non_unicode() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let error = helper_watch_env(Err(std::env::VarError::NotUnicode(OsString::from_vec(
+            vec![0xff],
+        ))))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "child watcher refused: helper environment is not unicode"
+        );
+        assert!(helper_watch_env(Err(std::env::VarError::NotPresent))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            helper_watch_env(Ok("[[\"HELPER_PROBE\",\"ok\"]]".into())).unwrap(),
+            vec![("HELPER_PROBE".into(), "ok".into())]
+        );
     }
     #[test]
     fn r25_descriptor_sweep_keeps_open_fds_above_lowered_soft_limit() {
@@ -600,13 +645,22 @@ fn install_watch_profile(profile: &CStr) -> Result<(), String> {
 
 extern "C" fn child_exited(_: libc::c_int) {}
 
+fn helper_watch_env(
+    value: Result<String, std::env::VarError>,
+) -> Result<Vec<(String, String)>, String> {
+    match value {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|error| error.to_string()),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("child watcher refused: helper environment is not unicode".into())
+        }
+    }
+}
+
 pub(super) fn watch() -> Result<(), String> {
     let mut command = Command::new("/usr/bin/sandbox-exec");
     let watch = std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?;
-    let helper_env: Vec<(String, String)> = match std::env::var("ELASTOS_CHILD_WATCH_ENV") {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|error| error.to_string())?,
-        Err(_) => Vec::new(),
-    };
+    let helper_env = helper_watch_env(std::env::var("ELASTOS_CHILD_WATCH_ENV"))?;
     let (report, input, output, args, profile): (i32, i32, i32, Vec<Vec<u8>>, String) =
         serde_json::from_str(&watch).map_err(|error| error.to_string())?;
     if report < 5

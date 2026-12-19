@@ -10,6 +10,10 @@ use std::sync::Arc;
 const WINDOWS_PROVIDER_REFUSAL: &str =
     "provider start is refused: no confined provider launcher on Windows";
 
+pub fn refuse_helper_start() -> String {
+    "helper start refused: no confined helper launcher on Windows".to_string()
+}
+
 fn refuse_checked(binary_path: &CheckedExecutable) -> BridgeError {
     match binary_path.verify_at_spawn() {
         Err(reason) => BridgeError::Refused(reason),

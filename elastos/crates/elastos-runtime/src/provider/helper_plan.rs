@@ -4,8 +4,11 @@ use super::{
 };
 use std::{
     os::fd::{FromRawFd, OwnedFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
+
+const UNSUPPORTED_HELPER: &str =
+    "helper start refused: this operating system has no confinement, so the helper binary does not start";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkPolicy {
@@ -36,8 +39,8 @@ pub struct HelperPlan {
     )
 ))]
 pub(super) struct AdmittedHelper {
-    grants: Vec<HeldGrant>,
-    sockets: Vec<PathBuf>,
+    pub(super) grants: Vec<HeldGrant>,
+    sockets: Vec<HeldSocket>,
     pub(super) network: NetworkPolicy,
     pub(super) env: Vec<(String, String)>,
 }
@@ -64,26 +67,62 @@ pub(super) struct AdmittedHelper;
         )
     )
 ))]
-struct HeldGrant {
+pub(super) struct HeldGrant {
+    pub(super) caller: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) write: bool,
+    pub(super) is_dir: bool,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
+    pub(super) hold: OwnedFd,
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+struct HeldSocket {
+    caller: PathBuf,
     path: PathBuf,
-    write: bool,
-    is_dir: bool,
-    dev: u64,
-    ino: u64,
-    hold: OwnedFd,
+}
+
+fn supported_helper_os() -> bool {
+    cfg!(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))
 }
 
 pub fn start(plan: &HelperPlan, executable: &CheckedExecutable) -> Result<child::Child, String> {
+    if plan.tty {
+        return Err("helper start refused: terminal stdio is not available".into());
+    }
+    if !supported_helper_os() {
+        let _ = executable;
+        return Err(UNSUPPORTED_HELPER.into());
+    }
     let admitted = admit_plan(plan, executable)?;
     child::start(child::ChildSpec {
         model: None,
         engine: None,
-        root: checked_root(plan)?,
+        root: None,
         provider: RuntimeProviderId::Worker,
         admitted: admission()?,
         executable: executable.duplicate(),
         args: Vec::new(),
-        stdio: open_stdio(plan.tty)?,
+        stdio: open_stdio()?,
         helper: Some(admitted),
     })
 }
@@ -96,38 +135,18 @@ fn admission() -> Result<super::rights::AdmittedRights, String> {
         "rights": []
     }))
     .map_err(|error| error.to_string())?;
-    // An empty Worker grant hides the unsupported-OS refusal. This Did grant
-    // only opens that gate. The helper profile comes from the plan.
     super::rights::check_rights_against_runtime_templates(
-        RuntimeProviderId::Did,
+        RuntimeProviderId::Worker,
         &authority,
         super::rights_table::RIGHTS,
     )
 }
 
-fn checked_root(plan: &HelperPlan) -> Result<Option<os_entry::CheckedDirectory<'_>>, String> {
-    use std::os::unix::fs::MetadataExt;
-    let Some(path) = plan.read_write.first().or(plan.read_only.first()) else {
-        return Ok(None);
-    };
-    let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    Ok(Some(os_entry::CheckedDirectory {
-        path,
-        dev: meta.dev(),
-        ino: meta.ino(),
-    }))
-}
-
-fn open_stdio(tty: bool) -> Result<os_entry::ChildStdio, String> {
-    let (stdin, to_child, stdout) = if tty {
-        (dup_fd(0)?, null_fd()?, dup_fd(1)?)
-    } else {
-        let (stdin, to_child) = pipe()?;
-        (stdin, to_child, null_fd()?)
-    };
+fn open_stdio() -> Result<os_entry::ChildStdio, String> {
+    let (stdin, to_child) = pipe()?;
     Ok(os_entry::ChildStdio {
         stdin,
-        stdout,
+        stdout: null_fd()?,
         to_child,
         from_child: null_fd()?,
     })
@@ -149,15 +168,6 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
         }
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) })
-}
-
-fn dup_fd(fd: i32) -> Result<OwnedFd, String> {
-    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if duped < 0 {
-        Err(std::io::Error::last_os_error().to_string())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(duped) })
-    }
 }
 
 fn null_fd() -> Result<OwnedFd, String> {
@@ -199,7 +209,49 @@ fn admit_plan(plan: &HelperPlan, executable: &CheckedExecutable) -> Result<Admit
 )))]
 fn admit_plan(plan: &HelperPlan, executable: &CheckedExecutable) -> Result<AdmittedHelper, String> {
     let _ = (plan, executable);
-    Ok(AdmittedHelper)
+    Err(UNSUPPORTED_HELPER.into())
+}
+
+impl HelperPlan {
+    pub fn check(&self, data_dir: &Path) -> Result<(), String> {
+        if self.tty {
+            return Err("helper start refused: terminal stdio is not available".into());
+        }
+        if !supported_helper_os() {
+            let _ = data_dir;
+            return Err(UNSUPPORTED_HELPER.into());
+        }
+        self.admit_checked(data_dir)
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    fn admit_checked(&self, data_dir: &Path) -> Result<(), String> {
+        self.admit(data_dir).map(|_| ())
+    }
+
+    #[cfg(not(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    )))]
+    fn admit_checked(&self, data_dir: &Path) -> Result<(), String> {
+        let _ = data_dir;
+        Err(UNSUPPORTED_HELPER.into())
+    }
 }
 
 #[cfg(all(
@@ -213,11 +265,7 @@ fn admit_plan(plan: &HelperPlan, executable: &CheckedExecutable) -> Result<Admit
     )
 ))]
 impl HelperPlan {
-    pub fn check(&self, data_dir: &std::path::Path) -> Result<(), String> {
-        self.admit(data_dir).map(|_| ())
-    }
-
-    pub(super) fn admit(&self, data_dir: &std::path::Path) -> Result<AdmittedHelper, String> {
+    pub(super) fn admit(&self, data_dir: &Path) -> Result<AdmittedHelper, String> {
         let data = std::fs::canonicalize(data_dir).map_err(|error| error.to_string())?;
         let mut grants = Vec::new();
         for path in &self.read_write {
@@ -257,11 +305,7 @@ impl HelperPlan {
         )
     )
 ))]
-fn hold_grant(
-    path: &std::path::Path,
-    data: &std::path::Path,
-    write: bool,
-) -> Result<HeldGrant, String> {
+fn hold_grant(path: &Path, data: &Path, write: bool) -> Result<HeldGrant, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -279,32 +323,41 @@ fn hold_grant(
     if super::path_allow::reaches_device_key(data, &canonical) {
         return Err("helper start refused: path reaches identity/device.key".into());
     }
+    refuse_device_key_inode(data, &meta)?;
     let is_dir = meta.is_dir();
     if write && !is_dir {
         return Err("helper start refused: path is not a directory".into());
     }
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+    if !is_dir && !meta.is_file() {
+        return Err("helper start refused: path is not a regular file".into());
+    }
+    if !is_dir && meta.nlink() > 1 && canonical.starts_with(data) {
+        return Err("helper start refused: path is a hard link inside the data directory".into());
+    }
+    let c_path = std::ffi::CString::new(canonical.as_os_str().as_bytes())
         .map_err(|_| "helper start refused: path contains NUL".to_string())?;
     let hold = if is_dir {
         super::root_pin::hold_directory(&c_path).map_err(|errno| {
             format!("helper start refused: path could not be held open (errno {errno})")
         })?
     } else {
-        #[cfg(target_os = "linux")]
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        #[cfg(not(target_os = "linux"))]
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        unsafe { OwnedFd::from_raw_fd(fd) }
+        super::landlock_plan::owned_fd_above_stdio(fd).map_err(|errno| {
+            format!("helper start refused: path could not be held open (errno {errno})")
+        })?
     };
     let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(hold.as_raw_fd(), info.as_mut_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     let info = unsafe { info.assume_init() };
+    if !is_dir && info.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("helper start refused: path is not a regular file".into());
+    }
     #[cfg(target_os = "linux")]
     let held_dev = info.st_dev;
     #[cfg(not(target_os = "linux"))]
@@ -313,6 +366,7 @@ fn hold_grant(
         return Err("helper start refused: path changed while it was checked".into());
     }
     Ok(HeldGrant {
+        caller: path.to_path_buf(),
         path: canonical,
         write,
         is_dir,
@@ -332,11 +386,32 @@ fn hold_grant(
         )
     )
 ))]
-fn require_socket(
-    socket: &std::path::Path,
-    data: &std::path::Path,
-    grants: &[HeldGrant],
-) -> Result<PathBuf, String> {
+fn refuse_device_key_inode(data: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let key = data.join("identity/device.key");
+    let Ok(key_meta) = std::fs::symlink_metadata(&key) else {
+        return Ok(());
+    };
+    if key_meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if key_meta.dev() == meta.dev() && key_meta.ino() == meta.ino() {
+        return Err("helper start refused: path reaches identity/device.key".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+fn require_socket(socket: &Path, data: &Path, grants: &[HeldGrant]) -> Result<HeldSocket, String> {
     use std::ffi::OsStr;
     if !socket.is_absolute() {
         return Err("helper start refused: socket path is not absolute".into());
@@ -368,12 +443,32 @@ fn require_socket(
     if full.as_os_str().len() >= 104 {
         return Err("helper start refused: socket path is too long".into());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&full) {
-        if meta.file_type().is_symlink() {
-            return Err("helper start refused: socket path is a symlink".into());
+    inspect_socket_path(&full)?;
+    Ok(HeldSocket {
+        caller: socket.to_path_buf(),
+        path: full,
+    })
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+fn inspect_socket_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("helper start refused: socket path is a symlink".into())
         }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("helper start refused: socket path could not be inspected".into()),
     }
-    Ok(full)
 }
 
 #[cfg(all(
@@ -389,30 +484,56 @@ fn require_socket(
 impl AdmittedHelper {
     pub(super) fn confirm_pins(&self) -> Result<(), String> {
         use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
         for grant in &self.grants {
+            let mut held = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe { libc::fstat(grant.hold.as_raw_fd(), held.as_mut_ptr()) } < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let held = unsafe { held.assume_init() };
+            #[cfg(target_os = "linux")]
+            let held_dev = held.st_dev;
+            #[cfg(not(target_os = "linux"))]
+            let held_dev = held.st_dev as u64;
+            if held_dev != grant.dev || held.st_ino != grant.ino {
+                return Err("helper start refused: granted path changed".into());
+            }
+            let c_path = std::ffi::CString::new(grant.path.as_os_str().as_bytes())
+                .map_err(|_| "helper start refused: path contains NUL".to_string())?;
+            let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            if grant.is_dir {
+                flags |= libc::O_DIRECTORY;
+            }
+            let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+            if fd < 0 {
+                return Err("helper start refused: granted path changed".into());
+            }
+            let reopened = super::landlock_plan::owned_fd_above_stdio(fd)
+                .map_err(|_| "helper start refused: granted path changed".to_string())?;
             let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
-            if unsafe { libc::fstat(grant.hold.as_raw_fd(), info.as_mut_ptr()) } < 0 {
+            if unsafe { libc::fstat(reopened.as_raw_fd(), info.as_mut_ptr()) } < 0 {
                 return Err(std::io::Error::last_os_error().to_string());
             }
             let info = unsafe { info.assume_init() };
             #[cfg(target_os = "linux")]
-            let held_dev = info.st_dev;
+            let current_dev = info.st_dev;
             #[cfg(not(target_os = "linux"))]
-            let held_dev = info.st_dev as u64;
-            if held_dev != grant.dev || info.st_ino != grant.ino {
+            let current_dev = info.st_dev as u64;
+            if current_dev != grant.dev || info.st_ino != grant.ino {
                 return Err("helper start refused: granted path changed".into());
             }
         }
-        // Keep network and env classified as live plan state for every OS arm.
-        let _ = (self.network, self.env.len(), self.sockets.len());
+        for socket in &self.sockets {
+            inspect_socket_path(&socket.path)?;
+        }
         Ok(())
     }
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
-pub(super) fn seatbelt(plan: &AdmittedHelper, binary: &std::path::Path) -> Result<String, String> {
-    use std::path::Path;
-    let binary = lit(&std::fs::canonicalize(binary).map_err(|error| error.to_string())?)?;
+pub(super) fn seatbelt(plan: &AdmittedHelper, binary: &Path) -> Result<String, String> {
+    let binary_path = std::fs::canonicalize(binary).map_err(|error| error.to_string())?;
+    let binary = lit(&binary_path)?;
     let mut lines: Vec<String> = super::macos_profile::HEAD
         .iter()
         .map(|line| (*line).to_string())
@@ -420,10 +541,9 @@ pub(super) fn seatbelt(plan: &AdmittedHelper, binary: &std::path::Path) -> Resul
     match plan.network {
         NetworkPolicy::None => {}
         NetworkPolicy::LoopbackOnly => {
-            lines.push("(allow network* (remote ip \"localhost:*\"))".to_string());
+            lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_string());
         }
         NetworkPolicy::Outbound => {
-            // Keep (deny network*) from HEAD. Outbound is the measured chain set.
             lines.push(
                 "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")) (remote ip))"
                     .to_string(),
@@ -450,18 +570,22 @@ pub(super) fn seatbelt(plan: &AdmittedHelper, binary: &std::path::Path) -> Resul
         };
         let form = if grant.is_dir { "subpath" } else { "literal" };
         lines.push(format!("(allow {rights} ({form} \"{text}\"))"));
+        push_ancestors(&grant.caller, &mut ancestors);
         push_ancestors(&grant.path, &mut ancestors);
     }
-    push_ancestors(Path::new(&binary), &mut ancestors);
+    push_ancestors(&binary_path, &mut ancestors);
     for socket in &plan.sockets {
-        let text = lit(socket)?;
+        let text = lit(&socket.path)?;
         lines.push(format!(
             "(allow network-bind network-inbound (local unix-socket (literal \"{text}\")))"
         ));
         lines.push(format!(
             "(allow network-outbound (remote unix-socket (literal \"{text}\")))"
         ));
-        if let Some(parent) = socket.parent() {
+        if let Some(parent) = socket.path.parent() {
+            push_ancestors(parent, &mut ancestors);
+        }
+        if let Some(parent) = socket.caller.parent() {
             push_ancestors(parent, &mut ancestors);
         }
     }
@@ -476,9 +600,8 @@ pub(super) fn seatbelt(plan: &AdmittedHelper, binary: &std::path::Path) -> Resul
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
-fn push_ancestors(path: &std::path::Path, ancestors: &mut Vec<PathBuf>) {
-    use std::path::Path;
-    let mut current = path.parent();
+fn push_ancestors(path: &Path, ancestors: &mut Vec<PathBuf>) {
+    let mut current = Some(path);
     while let Some(path) = current {
         if path == Path::new("/") {
             break;
@@ -491,7 +614,7 @@ fn push_ancestors(path: &std::path::Path, ancestors: &mut Vec<PathBuf>) {
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
-fn lit(path: &std::path::Path) -> Result<String, String> {
+fn lit(path: &Path) -> Result<String, String> {
     let text = path
         .to_str()
         .filter(|text| {
@@ -505,6 +628,7 @@ fn lit(path: &std::path::Path) -> Result<String, String> {
 
 #[cfg(all(
     test,
+    unix,
     not(elastos_unsupported_os_check),
     any(
         target_os = "macos",
@@ -516,13 +640,108 @@ fn lit(path: &std::path::Path) -> Result<String, String> {
 ))]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
 
     fn owned_temp() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         temp
+    }
+
+    fn empty_plan() -> HelperPlan {
+        HelperPlan {
+            read_only: Vec::new(),
+            read_write: Vec::new(),
+            sockets: Vec::new(),
+            network: NetworkPolicy::None,
+            env: Vec::new(),
+            tty: false,
+        }
+    }
+
+    fn compile_probe(dir: &Path) -> PathBuf {
+        let source = dir.join("probe.c");
+        let executable = dir.join("probe");
+        std::fs::write(
+            &source,
+            r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(void) {
+    const char *key = getenv("HELPER_KEY");
+    const char *rw = getenv("HELPER_RW");
+    const char *sock = getenv("HELPER_SOCK");
+    const char *mark = getenv("HELPER_MARK");
+    const char *probe = getenv("HELPER_PROBE");
+    if (!key || !rw || !sock || !mark) return 2;
+    if (!probe || strcmp(probe, "ok") != 0) return 3;
+    if (open(key, O_RDONLY) >= 0) return 10;
+    if (errno != EPERM && errno != EACCES) return 11;
+    char path[512];
+    snprintf(path, sizeof path, "%s/ok", rw);
+    int out = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (out < 0) return 12;
+    if (write(out, "ok", 2) != 2) return 13;
+    close(out);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 14;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock, sizeof addr.sun_path - 1);
+    unlink(sock);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) return 15;
+    if (listen(fd, 1) != 0) return 16;
+    FILE *marker = fopen(mark, "w");
+    if (!marker) return 17;
+    fputs("ok", marker);
+    fclose(marker);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    }
+
+    fn pin(path: &Path, data: &Path) -> CheckedExecutable {
+        let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+        CheckedExecutable::pinned(path, &digest)
+            .unwrap()
+            .with_home_data_dir(data)
+    }
+
+    async fn wait_exit(child: &mut child::Child) -> i32 {
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.process.status_mut(),
+        )
+        .await
+        .expect("helper stop timed out")
+        .expect("helper exit missing");
+        child.process.mark_reaped();
+        code
     }
 
     #[test]
@@ -531,16 +750,9 @@ mod tests {
         let data = temp.path().canonicalize().unwrap();
         std::fs::create_dir_all(data.join("identity")).unwrap();
         std::fs::write(data.join("identity/device.key"), b"canary-secret").unwrap();
-        let error = HelperPlan {
-            read_only: Vec::new(),
-            read_write: vec![data.clone()],
-            sockets: Vec::new(),
-            network: NetworkPolicy::None,
-            env: Vec::new(),
-            tty: false,
-        }
-        .check(&data)
-        .unwrap_err();
+        let mut plan = empty_plan();
+        plan.read_write = vec![data.clone()];
+        let error = plan.check(&data).unwrap_err();
         assert!(error.contains("identity/device.key"), "{error}");
     }
 
@@ -551,16 +763,10 @@ mod tests {
         let rw = data.join("rw");
         std::fs::create_dir_all(&rw).unwrap();
         std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let error = HelperPlan {
-            read_only: Vec::new(),
-            read_write: vec![rw.clone()],
-            sockets: vec![rw.join("..")],
-            network: NetworkPolicy::None,
-            env: Vec::new(),
-            tty: false,
-        }
-        .check(&data)
-        .unwrap_err();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw.clone()];
+        plan.sockets = vec![rw.join("..")];
+        let error = plan.check(&data).unwrap_err();
         assert!(
             error.contains("socket name is invalid") || error.contains("socket directory"),
             "{error}"
@@ -574,56 +780,213 @@ mod tests {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "fd {fd}");
         }
-        let duped = dup_fd(1).unwrap();
-        let flags = unsafe { libc::fcntl(duped.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
     }
 
     #[test]
     fn helper_empty_root_plan_is_admitted() {
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
-        HelperPlan {
-            read_only: Vec::new(),
-            read_write: Vec::new(),
-            sockets: Vec::new(),
-            network: NetworkPolicy::None,
-            env: Vec::new(),
-            tty: false,
-        }
-        .check(&data)
-        .unwrap();
-        assert!(checked_root(&HelperPlan {
-            read_only: Vec::new(),
-            read_write: Vec::new(),
-            sockets: Vec::new(),
-            network: NetworkPolicy::None,
-            env: Vec::new(),
-            tty: false,
-        })
-        .unwrap()
-        .is_none());
+        empty_plan().check(&data).unwrap();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn helper_outbound_seatbelt_keeps_deny_network_and_scopes_outbound() {
-        use std::path::Path;
+    fn helper_plan_refuses_a_fifo_read_grant() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let fifo = data.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut plan = empty_plan();
+        plan.read_only = vec![fifo];
+        let error = plan.check(&data).unwrap_err();
+        assert_eq!(error, "helper start refused: path is not a regular file");
+    }
+
+    #[test]
+    fn helper_plan_refuses_mixed_case_device_key() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(data.join("identity")).unwrap();
+        std::fs::write(data.join("identity/device.key"), b"canary-secret").unwrap();
+        let mixed = data.join("identity/DEVICE.KEY");
+        let mut plan = empty_plan();
+        plan.read_only = vec![mixed.clone()];
+        let error = plan.check(&data).unwrap_err();
+        if mixed.exists() {
+            assert!(
+                error.contains("identity/device.key") || error.contains("hard link"),
+                "{error}"
+            );
+        } else {
+            assert!(!error.is_empty(), "{error}");
+        }
+    }
+
+    #[test]
+    fn helper_plan_refuses_a_hard_link_to_the_device_key() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(data.join("identity")).unwrap();
+        let key = data.join("identity/device.key");
+        std::fs::write(&key, b"canary-secret").unwrap();
+        let alias = data.join("alias.key");
+        std::fs::hard_link(&key, &alias).unwrap();
+        let mut plan = empty_plan();
+        plan.read_only = vec![alias];
+        let error = plan.check(&data).unwrap_err();
+        assert!(
+            error.contains("identity/device.key") || error.contains("hard link"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn helper_plan_refuses_an_invalid_environment_entry() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let mut plan = empty_plan();
+        plan.env = vec![("BAD=KEY".into(), "1".into())];
+        let error = plan.check(&data).unwrap_err();
+        assert_eq!(error, "helper start refused: environment entry is invalid");
+    }
+
+    #[test]
+    fn helper_plan_refuses_terminal_stdio() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let mut plan = empty_plan();
+        plan.tty = true;
+        let error = plan.check(&data).unwrap_err();
+        assert_eq!(
+            error,
+            "helper start refused: terminal stdio is not available"
+        );
+    }
+
+    #[test]
+    fn helper_plan_refuses_a_symlink_grant() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let target = data.join("rw");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = data.join("rw-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![link];
+        let error = plan.check(&data).unwrap_err();
+        assert_eq!(error, "helper start refused: path is a symlink");
+    }
+
+    #[test]
+    fn helper_plan_refuses_socket_edge_names() {
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
         let rw = data.join("rw");
         std::fs::create_dir_all(&rw).unwrap();
         std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let admitted = HelperPlan {
-            read_only: Vec::new(),
-            read_write: vec![rw],
-            sockets: Vec::new(),
-            network: NetworkPolicy::Outbound,
-            env: Vec::new(),
-            tty: false,
+        for socket in [rw.join("."), rw.join(".."), rw.join("")] {
+            let mut plan = empty_plan();
+            plan.read_write = vec![rw.clone()];
+            plan.sockets = vec![socket];
+            let error = plan.check(&data).unwrap_err();
+            assert!(
+                error.contains("socket name is invalid")
+                    || error.contains("socket directory")
+                    || error.contains("socket path"),
+                "{error}"
+            );
         }
-        .admit(&data)
-        .unwrap();
+    }
+
+    #[test]
+    fn helper_plan_admits_question_and_hash_names() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("rw?hash#");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw];
+        plan.check(&data).unwrap();
+    }
+
+    #[test]
+    fn helper_plan_admits_a_name_with_spaces() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("read write");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw];
+        plan.check(&data).unwrap();
+    }
+
+    #[test]
+    fn helper_plan_confirm_pins_refuses_a_replaced_grant() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("rw");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw.clone()];
+        let admitted = plan.admit(&data).unwrap();
+        let moved = data.join("rw-old");
+        std::fs::rename(&rw, &moved).unwrap();
+        std::fs::create_dir(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = admitted.confirm_pins().unwrap_err();
+        assert_eq!(error, "helper start refused: granted path changed");
+    }
+
+    #[test]
+    fn helper_plan_confirm_pins_refuses_a_symlink_swap() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("rw");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw.clone()];
+        let admitted = plan.admit(&data).unwrap();
+        let moved = data.join("rw-old");
+        std::fs::rename(&rw, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &rw).unwrap();
+        let error = admitted.confirm_pins().unwrap_err();
+        assert_eq!(error, "helper start refused: granted path changed");
+    }
+
+    #[test]
+    fn helper_plan_confirm_pins_refuses_a_replaced_socket() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("rw");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = rw.join("relay.sock");
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw];
+        plan.sockets = vec![socket.clone()];
+        let admitted = plan.admit(&data).unwrap();
+        std::os::unix::fs::symlink("/tmp", &socket).unwrap();
+        let error = admitted.confirm_pins().unwrap_err();
+        assert_eq!(error, "helper start refused: socket path is a symlink");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_outbound_seatbelt_keeps_deny_network_and_scopes_outbound() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("rw");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw];
+        plan.network = NetworkPolicy::Outbound;
+        let admitted = plan.admit(&data).unwrap();
         let profile = seatbelt(&admitted, Path::new("/bin/echo")).unwrap();
         assert!(profile.contains("(deny network*)"), "{profile}");
         assert!(!profile.contains("(allow network*)"), "{profile}");
@@ -637,24 +1000,41 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn helper_loopback_seatbelt_allows_outbound_localhost_only() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let admitted = empty_plan_with_network(NetworkPolicy::LoopbackOnly)
+            .admit(&data)
+            .unwrap();
+        let profile = seatbelt(&admitted, Path::new("/bin/echo")).unwrap();
+        assert!(
+            profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"),
+            "{profile}"
+        );
+        assert!(!profile.contains("(allow network*"), "{profile}");
+        assert!(!profile.contains("network-inbound (local ip"), "{profile}");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn empty_plan_with_network(network: NetworkPolicy) -> HelperPlan {
+        let mut plan = empty_plan();
+        plan.network = network;
+        plan
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn helper_seatbelt_uses_canonical_socket_path() {
-        use std::path::Path;
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
         let rw = data.join("rw");
         std::fs::create_dir_all(&rw).unwrap();
         std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = rw.join("relay.sock");
-        let admitted = HelperPlan {
-            read_only: Vec::new(),
-            read_write: vec![rw.clone()],
-            sockets: vec![socket.clone()],
-            network: NetworkPolicy::None,
-            env: Vec::new(),
-            tty: false,
-        }
-        .admit(&data)
-        .unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw.clone()];
+        plan.sockets = vec![socket];
+        let admitted = plan.admit(&data).unwrap();
         let profile = seatbelt(&admitted, Path::new("/bin/echo")).unwrap();
         let expected = rw.canonicalize().unwrap().join("relay.sock");
         let text = lit(&expected).unwrap();
@@ -678,9 +1058,60 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn helper_seatbelt_lists_tmp_and_canonical_ancestors() {
+        let temp = owned_temp();
+        let data = temp.path().canonicalize().unwrap();
+        let rw = data.join("rw");
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw.clone()];
+        let admitted = plan.admit(&data).unwrap();
+        let profile = seatbelt(&admitted, Path::new("/bin/echo")).unwrap();
+        if let Some(parent) = rw.parent() {
+            let text = lit(parent).unwrap();
+            assert!(
+                profile.contains(&format!("(allow file-read-metadata (literal \"{text}\"))")),
+                "{profile}"
+            );
+        }
+        let canonical_parent = rw.canonicalize().unwrap();
+        if let Some(parent) = canonical_parent.parent() {
+            let text = lit(parent).unwrap();
+            assert!(
+                profile.contains(&format!("(allow file-read-metadata (literal \"{text}\"))")),
+                "{profile}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_seatbelt_lists_slash_tmp_and_private_tmp_ancestors() {
+        let data_tmp = owned_temp();
+        let data = data_tmp.path().canonicalize().unwrap();
+        let stamp = format!("elastos-helper-{}", std::process::id());
+        let caller = PathBuf::from("/tmp").join(&stamp);
+        let _ = std::fs::remove_dir_all(&caller);
+        std::fs::create_dir(&caller).unwrap();
+        std::fs::set_permissions(&caller, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write = vec![caller.clone()];
+        let admitted = plan.admit(&data).unwrap();
+        let profile = seatbelt(&admitted, Path::new("/bin/echo")).unwrap();
+        let _ = std::fs::remove_dir_all(&caller);
+        assert!(
+            profile.contains("(allow file-read-metadata (literal \"/tmp\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-read-metadata (literal \"/private/tmp\"))"),
+            "{profile}"
+        );
+    }
+
+    #[test]
     fn helper_macos_start_runs_under_seatbelt_and_denies_device_key() {
-        use sha2::{Digest, Sha256};
-        use std::path::Path;
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
         std::fs::create_dir_all(data.join("identity")).unwrap();
@@ -688,90 +1119,176 @@ mod tests {
         let rw = data.join("rw");
         std::fs::create_dir_all(&rw).unwrap();
         std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let admitted = HelperPlan {
-            read_only: Vec::new(),
-            read_write: vec![rw.clone()],
-            sockets: Vec::new(),
-            network: NetworkPolicy::None,
-            env: Vec::new(),
-            tty: false,
-        }
-        .admit(&data)
-        .unwrap();
-        let profile = seatbelt(&admitted, Path::new("/usr/bin/true")).unwrap();
-        assert!(!profile.contains("identity"), "{profile}");
-        assert!(!profile.contains("device.key"), "{profile}");
-        let digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(std::fs::read("/usr/bin/true").unwrap())
-        );
-        let executable = CheckedExecutable::pinned(Path::new("/usr/bin/true"), &digest)
-            .unwrap()
-            .with_home_data_dir(&data);
+        let probe = compile_probe(&data);
+        let socket = rw.join("relay.sock");
+        let marker = rw.join("marker");
+        let executable = pin(&probe, &data);
         let plan = HelperPlan {
             read_only: Vec::new(),
-            read_write: vec![rw],
-            sockets: Vec::new(),
+            read_write: vec![rw.clone()],
+            sockets: vec![socket.clone()],
             network: NetworkPolicy::None,
-            env: Vec::new(),
+            env: vec![
+                (
+                    "HELPER_KEY".into(),
+                    data.join("identity/device.key").display().to_string(),
+                ),
+                ("HELPER_RW".into(), rw.display().to_string()),
+                ("HELPER_SOCK".into(), socket.display().to_string()),
+                ("HELPER_MARK".into(), marker.display().to_string()),
+                ("HELPER_PROBE".into(), "ok".into()),
+            ],
             tty: false,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let mut child = runtime
-            .block_on(async { start(&plan, &executable) })
-            .unwrap();
-        child.request_stop();
-        let code = runtime
-            .block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    child.process.status_mut(),
-                )
-                .await
-            })
-            .expect("helper stop timed out")
-            .expect("helper exit missing");
-        child.process.mark_reaped();
-        assert!(code >= 0, "helper exit {code}");
+        runtime.block_on(async {
+            let mut child = start(&plan, &executable).unwrap();
+            let code = wait_exit(&mut child).await;
+            assert!(libc::WIFEXITED(code), "helper wait {code}");
+            assert_eq!(libc::WEXITSTATUS(code), 0, "helper exit {code}");
+        });
+        assert_eq!(std::fs::read_to_string(rw.join("ok")).unwrap(), "ok");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ok");
+        assert!(UnixListener::bind(&socket).is_err() || socket.exists());
+        let _ = std::fs::remove_file(&socket);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
     #[test]
-    fn helper_linux_start_refuses_until_confinement_lands() {
-        use sha2::{Digest, Sha256};
+    fn helper_loopback_only_connects_localhost_and_refuses_external() {
         let temp = owned_temp();
         let data = temp.path().canonicalize().unwrap();
         let rw = data.join("rw");
         std::fs::create_dir_all(&rw).unwrap();
         std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(std::fs::read("/bin/true").unwrap())
-        );
-        let executable = CheckedExecutable::pinned(std::path::Path::new("/bin/true"), &digest)
-            .unwrap()
-            .with_home_data_dir(&data);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let listener6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let port6 = listener6.local_addr().unwrap().port();
+        let source = data.join("loop.c");
+        let probe = data.join("loop-probe");
+        std::fs::write(
+            &source,
+            format!(
+                r#"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {{
+    int local = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons({port});
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(local, (struct sockaddr *)&addr, sizeof addr) != 0) return 20;
+    close(local);
+    int local6 = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 addr6;
+    memset(&addr6, 0, sizeof addr6);
+    addr6.sin6_family = AF_INET6;
+    addr6.sin6_port = htons({port6});
+    inet_pton(AF_INET6, "::1", &addr6.sin6_addr);
+    if (connect(local6, (struct sockaddr *)&addr6, sizeof addr6) != 0) return 25;
+    close(local6);
+    int remote = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_port = htons(443);
+    inet_pton(AF_INET, "1.1.1.1", &addr.sin_addr);
+    if (connect(remote, (struct sockaddr *)&addr, sizeof addr) == 0) return 21;
+    if (errno != EPERM && errno != EACCES) return 22;
+    int inbound = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_port = htons(0);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(inbound, (struct sockaddr *)&addr, sizeof addr) == 0) return 23;
+    if (errno != EPERM && errno != EACCES) return 24;
+    return 0;
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(compiled.status.success());
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = pin(&probe, &data);
+        let mut plan = empty_plan();
+        plan.read_write = vec![rw];
+        plan.network = NetworkPolicy::LoopbackOnly;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut child = start(&plan, &executable).unwrap();
+            let accepted = std::thread::spawn(move || listener.accept().map(|_| ()));
+            let accepted6 = std::thread::spawn(move || listener6.accept().map(|_| ()));
+            let code = wait_exit(&mut child).await;
+            accepted.join().unwrap().unwrap();
+            accepted6.join().unwrap().unwrap();
+            assert!(libc::WIFEXITED(code), "helper wait {code}");
+            assert_eq!(libc::WEXITSTATUS(code), 0, "helper exit {code}");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_linux_start_denies_device_key() {
+        helper_macos_start_runs_under_seatbelt_and_denies_device_key();
+    }
+}
+
+#[cfg(all(test, unix, elastos_unsupported_os_check))]
+mod unsupported_tests {
+    use super::*;
+
+    #[test]
+    fn helper_plan_check_refuses_unsupported_os() {
         let plan = HelperPlan {
             read_only: Vec::new(),
-            read_write: vec![rw],
+            read_write: Vec::new(),
             sockets: Vec::new(),
             network: NetworkPolicy::None,
             env: Vec::new(),
             tty: false,
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let error = runtime
-            .block_on(async { start(&plan, &executable) })
-            .unwrap_err();
-        assert!(
-            error.contains("Linux helper confinement is unavailable"),
-            "{error}"
-        );
+        let error = plan.check(Path::new("/")).unwrap_err();
+        assert_eq!(error, UNSUPPORTED_HELPER);
+    }
+
+    #[test]
+    fn helper_plan_start_refuses_unsupported_os() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("helper");
+        std::fs::write(&binary, b"helper").unwrap();
+        let digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(b"helper"))
+        };
+        let executable = super::CheckedExecutable::pinned(&binary, &digest).unwrap();
+        let plan = HelperPlan {
+            read_only: Vec::new(),
+            read_write: Vec::new(),
+            sockets: Vec::new(),
+            network: NetworkPolicy::None,
+            env: Vec::new(),
+            tty: false,
+        };
+        let error = match start(&plan, &executable) {
+            Ok(_) => panic!("unsupported helper start must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error, UNSUPPORTED_HELPER);
     }
 }

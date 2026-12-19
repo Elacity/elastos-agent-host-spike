@@ -107,11 +107,99 @@ pub struct ServerConfig {
 
 pub struct HostHelperProcess {
     pub name: &'static str,
-    pub child: Child,
+    pub child: HostHelperChild,
     /// The checked executable the helper started from. It is held until
     /// `drop` has reaped the child, so the verified bytes outlive the process
     /// (on macOS the private copy is removed only after the reap).
     pub executable: Option<elastos_runtime::provider::PreparedExecutable>,
+}
+
+pub enum HostHelperChild {
+    Std(Child),
+    #[cfg(unix)]
+    Confined(elastos_runtime::provider::child::Child),
+}
+
+impl std::fmt::Debug for HostHelperChild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Std(child) => formatter.debug_tuple("Std").field(child).finish(),
+            #[cfg(unix)]
+            Self::Confined(child) => formatter
+                .debug_struct("Confined")
+                .field("pid", &child.payload_generation.0)
+                .finish(),
+        }
+    }
+}
+
+impl From<Child> for HostHelperChild {
+    fn from(child: Child) -> Self {
+        Self::Std(child)
+    }
+}
+
+impl HostHelperChild {
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::Std(child) => child.id(),
+            #[cfg(unix)]
+            Self::Confined(child) => child.payload_generation.0,
+        }
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Std(child) => child.try_wait(),
+            #[cfg(unix)]
+            Self::Confined(child) => Ok(confined_status(child)),
+        }
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Std(child) => child.kill(),
+            #[cfg(unix)]
+            Self::Confined(child) => {
+                child.request_stop();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Std(child) => child.wait(),
+            #[cfg(unix)]
+            Self::Confined(child) => {
+                if let Some(status) = confined_status(child) {
+                    return Ok(status);
+                }
+                child.request_stop();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if let Some(status) = confined_status(child) {
+                        return Ok(status);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::other("helper did not exit"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn confined_status(
+    child: &mut elastos_runtime::provider::child::Child,
+) -> Option<std::process::ExitStatus> {
+    use std::os::unix::process::ExitStatusExt;
+    (*child.process.exit_watch().borrow()).map(|raw| {
+        child.process.mark_reaped();
+        std::process::ExitStatus::from_raw(raw)
+    })
 }
 
 impl Drop for HostHelperProcess {

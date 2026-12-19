@@ -912,27 +912,8 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // The local Exit helpers: spawn_browser_local_exit checks the signed
-        // digest (verify_at_spawn) and builds the command from the prepared
-        // executable (merge 6 keeps main's S6 command shape).
-        row(
-            "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "command",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "spawn()",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
+        // The local Exit helper starts through the confined helper plan.
+        // Its checked executable is named by the route needles below.
         row(
             "elastos-server/src/setup.rs",
             "ensure_browser_vm_image_in_context_for_platform",
@@ -1599,13 +1580,13 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         ),
         (
             "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "Command::new(prepared.exec_path())",
+            "confined_browser_local_exit",
+            "helper_plan::start",
         ),
         (
             "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "prepared.configure_command(&mut command)",
+            "confined_browser_local_exit",
+            "ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF",
         ),
         (
             "elastos-runtime/src/provider/checked_executable.rs",

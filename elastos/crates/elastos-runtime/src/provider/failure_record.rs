@@ -221,6 +221,7 @@ struct Job {
     executable: CheckedExecutable,
     args: Vec<CString>,
     env: Option<CString>,
+    helper_env: Vec<CString>,
     stdin: OwnedFd,
     stdout: OwnedFd,
     reply: std::sync::mpsc::SyncSender<Result<(libc::pid_t, PreparedExecutable), LaunchError>>,
@@ -244,15 +245,12 @@ pub(super) fn start_generic(
         stdio,
         helper,
     } = spec;
-    if let Some(helper) = helper {
-        helper.confirm_pins().map_err(LaunchError::BeforeFork)?;
+    let mut helper_env = Vec::new();
+    if helper.is_none() && checked.is_none() {
         return Err(LaunchError::BeforeFork(
-            "helper start refused: Linux helper confinement is unavailable".into(),
+            "child start refused: storage root unavailable".into(),
         ));
     }
-    let checked = checked.ok_or_else(|| {
-        LaunchError::BeforeFork("child start refused: storage root unavailable".into())
-    })?;
     let mut env = None;
     let (prepared, verified) = match engine {
         Some((authority, inputs, staged, weight_fd)) => {
@@ -302,7 +300,36 @@ pub(super) fn start_generic(
                 .map_err(LaunchError::BeforeFork)?;
                 (prepared, verified)
             }
-            None => prepare(provider, &admitted, checked, &executable, None)?,
+            None => match helper {
+                Some(helper) => {
+                    helper.confirm_pins().map_err(LaunchError::BeforeFork)?;
+                    for (key, value) in &helper.env {
+                        let mut entry = Vec::new();
+                        entry.extend_from_slice(key.as_bytes());
+                        entry.push(b'=');
+                        entry.extend_from_slice(value.as_bytes());
+                        helper_env.push(
+                            CString::new(entry)
+                                .map_err(|error| LaunchError::BeforeFork(error.to_string()))?,
+                        );
+                    }
+                    let verified = executable
+                        .verify_at_spawn()
+                        .map_err(LaunchError::BeforeFork)?;
+                    let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
+                        preexec_installer::prepare_helper(&helper, verified.exec_path())
+                    })
+                    .map_err(LaunchError::BeforeFork)?;
+                    (prepared, verified)
+                }
+                None => prepare(
+                    provider,
+                    &admitted,
+                    checked.expect("storage root"),
+                    &executable,
+                    None,
+                )?,
+            },
         },
     };
     let launcher = LAUNCHER
@@ -325,6 +352,7 @@ pub(super) fn start_generic(
             executable,
             args,
             env,
+            helper_env,
             stdin: stdio.stdin,
             stdout: stdio.stdout,
             reply,
@@ -366,6 +394,7 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
     for job in jobs {
         job.probe.observe();
         let args: Vec<_> = job.args.iter().map(CString::as_c_str).collect();
+        HELPER_ENV.with(|slot| *slot.borrow_mut() = job.helper_env);
         let result = with_launch_fd(job.verified.fd(), || {
             OWNER_DEATH.with(|armed| armed.set(true));
             let result = launch(
@@ -438,6 +467,8 @@ fn directory_identity(path: &Path) -> Result<(u64, u64, OwnedFd), String> {
 thread_local! {
     static OWNER_DEATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAUNCH_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+    static HELPER_ENV: std::cell::RefCell<Vec<CString>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn with_launch_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
@@ -573,6 +604,7 @@ fn launch(
     stdio: LaunchStdio,
     environment_entry: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
+    let helper_env = HELPER_ENV.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     prepared
         .confirm_storage_roots()
         .map_err(LaunchError::BeforeFork)?;
@@ -593,13 +625,14 @@ fn launch(
     argv.push(path.as_ptr());
     argv.extend(args.iter().map(|arg| arg.as_ptr()));
     argv.push(std::ptr::null());
-    let mut env_words = [std::ptr::null(), std::ptr::null()];
-    let envp: &[*const libc::c_char] = if let Some(value) = environment_entry {
-        env_words[0] = value.as_ptr();
-        &env_words
-    } else {
-        &env_words[1..]
-    };
+    let mut envp = Vec::with_capacity(helper_env.len() + 2);
+    for word in &helper_env {
+        envp.push(word.as_ptr());
+    }
+    if let Some(value) = environment_entry {
+        envp.push(value.as_ptr());
+    }
+    envp.push(std::ptr::null());
     // A zero-byte pipe only proves that the writer closed. Compare the live
     // child's executable with the requested file before handing out its PID.
     // Self-exec is ambiguous before exec, so fail closed in that case.
@@ -1278,6 +1311,7 @@ mod tests {
                 executable,
                 args: spec.args,
                 env: None,
+                helper_env: Vec::new(),
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1341,6 +1375,7 @@ mod tests {
                 executable,
                 args: spec.args,
                 env: None,
+                helper_env: Vec::new(),
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1446,6 +1481,7 @@ mod tests {
                 executable,
                 args: spec.args,
                 env: None,
+                helper_env: Vec::new(),
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,

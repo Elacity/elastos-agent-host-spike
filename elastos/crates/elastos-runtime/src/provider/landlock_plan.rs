@@ -1175,6 +1175,93 @@ pub(super) fn build_model(
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn build_helper(
+    helper: &super::helper_plan::AdmittedHelper,
+    executable: &Path,
+    abi: u32,
+) -> Result<Plan, String> {
+    if abi < 3 {
+        return Err("helper start refused: filesystem confinement is unavailable".into());
+    }
+    const MAKE_SOCK: u64 = 1 << 9;
+    const READ_DIR: u64 = 8;
+    const EXECUTE: u64 = 1;
+    let mut rules = Vec::new();
+    let mut held = Vec::new();
+    let mut file_pins = Vec::new();
+    for grant in &helper.grants {
+        let fd = unsafe { libc::fcntl(grant.hold.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err("helper start refused: granted path could not be held open".into());
+        }
+        let held_fd = owned_fd_above_stdio(fd)
+            .map_err(|_| "helper start refused: granted path could not be held open".to_string())?;
+        let access = if grant.write {
+            STORAGE | MAKE_SOCK
+        } else if grant.is_dir {
+            READ_FILE | READ_DIR | EXECUTE
+        } else {
+            READ_FILE
+        };
+        let name = if grant.write {
+            "HELPER_WRITE"
+        } else {
+            "HELPER_READ"
+        };
+        rules.push(PathRule(name, grant.path.clone(), access));
+        file_pins.push(grant.is_dir.then_some((grant.dev, grant.ino)));
+        held.push(Some(held_fd));
+    }
+    let fd = hold_regular_nofollow(executable)
+        .ok_or("helper start refused: executable is unavailable")?;
+    rules.push(PathRule(
+        "PROVIDER_EXECUTABLE",
+        executable.to_path_buf(),
+        BINARY,
+    ));
+    file_pins.push(None);
+    held.push(Some(fd));
+    let planned = plan_loaders(RuntimeProviderId::Worker, LoaderArch::host())?;
+    for file in planned.files {
+        file_pins.push(file.pinned.then_some((file.dev, file.ino)));
+        rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
+        held.push(file.held);
+    }
+    if helper.network != super::helper_plan::NetworkPolicy::None {
+        for path in CHAIN_RESOLVER_FILES {
+            if let Some(fd) = hold_regular_follow(Path::new(path)) {
+                rules.push(PathRule("READ_ONLY_FILE", PathBuf::from(path), READ_FILE));
+                file_pins.push(None);
+                held.push(Some(fd));
+            }
+        }
+    }
+    let (root_dev, root_ino) = rules
+        .iter()
+        .zip(&file_pins)
+        .map(|(rule, pin)| {
+            if matches!(rule.0, "HELPER_WRITE" | "HELPER_READ") {
+                pin.unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            }
+        })
+        .unzip();
+    Ok(Plan {
+        abi,
+        handled: handled_fs(abi),
+        rules,
+        storage_dev: 0,
+        storage_ino: 0,
+        root_dev,
+        root_ino,
+        file_pins,
+        omitted_libraries: planned.omitted,
+        held,
+    })
+}
+
 /// One helper directory, with the device and inode of that directory.
 pub(super) struct AllowRoot {
     pub name: &'static str,

@@ -701,7 +701,7 @@ fn macos_start(
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
-pub(super) fn macos_launch(
+fn macos_launch(
     mut command: std::process::Command,
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
@@ -908,7 +908,9 @@ pub(super) fn refuse_unsupported_os(
     stdio: ChildStdio,
     helper: bool,
 ) -> Result<Launched, String> {
-    require_grant(admitted)?;
+    if !helper {
+        require_grant(admitted)?;
+    }
     let _ = (
         provider,
         executable,
@@ -2675,8 +2677,8 @@ mod tests {
         assert_eq!(definitions, 1);
         assert_eq!(
             mentions - definitions,
-            2,
-            "only assemble and prepare_engine build a filter"
+            3,
+            "assemble, prepare_engine, and prepare_helper build a filter"
         );
     }
 

@@ -1111,31 +1111,8 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["ProviderBridge::", "spawn_confined("].concat(),
             os_path: "",
         },
-        // The local Exit helpers (provider read 2): spawn_browser_local_exit
-        // re-checks the signed digest at every start and runs the checked,
-        // held bytes; the command is built from that prepared executable.
-        TrustColumn {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "command",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "spawn()",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
+        // The local Exit helper starts through helper_plan. That path is not a
+        // Command site, so it has no command or spawn() census row.
         TrustColumn {
             file: "elastos-server/src/setup.rs",
             function: "ensure_browser_vm_image_in_context_for_platform",
@@ -1611,30 +1588,6 @@ fn handoffs() -> Vec<Handoff> {
             check: ["verify_installed_", "component_start("].concat(),
         },
         Handoff {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "command",
-            caller_file: "elastos-server/src/server_infra.rs",
-            caller_function: "setup_server_infrastructure_impl",
-            check: [
-                "checked_native_provider_",
-                "with_data_dir(&data_dir, &path)",
-            ]
-            .concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "spawn()",
-            caller_file: "elastos-server/src/server_infra.rs",
-            caller_function: "setup_server_infrastructure_impl",
-            check: [
-                "checked_native_provider_",
-                "with_data_dir(&data_dir, &path)",
-            ]
-            .concat(),
-        },
-        Handoff {
             file: "elastos-server/src/setup.rs",
             function: "probe_arm64_model_engine",
             call: "command",
@@ -2060,7 +2013,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         );
         if matches!(
             column.function,
-            "spawn_browser_local_exit" | "probe_arm64_model_engine" | "generate_with_migration"
+            "probe_arm64_model_engine" | "generate_with_migration"
         ) {
             let expression = "prepared.configure_command(&mut command)";
             assert!(
@@ -2403,8 +2356,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // on both operating systems. Length stays 139. other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
+    // The local Exit helper leaves the command and spawn() rows. It starts
+    // through the helper plan, so length, other, release-signature, and
+    // at-every-start each drop by two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 143);
+    assert_eq!(columns.len(), 141);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&2)
@@ -2414,7 +2370,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&70));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&36));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&21));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -2427,12 +2383,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&27));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("release-signature"), Some(&49));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&37));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("release-signature"), Some(&39));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2447,10 +2403,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&88));
+    assert_eq!(times.get("at-every-start"), Some(&86));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&78));
+        assert_eq!(times.get("at-every-start"), Some(&76));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
