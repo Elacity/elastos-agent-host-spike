@@ -4723,6 +4723,15 @@ impl Runtime {
                     ElastosError::InvalidManifest(format!("Failed to parse capsule.json: {}", e))
                 })?;
                 manifest.validate().map_err(ElastosError::InvalidManifest)?;
+                if source_home
+                    && !force_signed
+                    && serve_wasm.is_none()
+                    && manifest.has_pinned_requirements()
+                {
+                    return Err(ElastosError::InvalidManifest(
+                        "pinned requirements need signed bundle admission".into(),
+                    ));
+                }
                 manifest_bytes = manifest_data;
                 manifest
             }
@@ -5167,12 +5176,7 @@ impl Runtime {
         let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
             ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
         })?;
-        let manifest: CapsuleManifest = if signed_cli {
-            bundle_admission::ordinary_manifest(manifest_bytes)
-        } else {
-            serde_json::from_slice(manifest_bytes)
-        }
-        .map_err(|e| {
+        let manifest = bundle_admission::ordinary_manifest(manifest_bytes).map_err(|e| {
             ElastosError::InvalidManifest(format!("Failed to parse capsule.json: {}", e))
         })?;
         manifest.validate().map_err(ElastosError::InvalidManifest)?;
@@ -7961,9 +7965,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A manifest whose requirement carries a `cid`: a pin. Only
-    /// `PinnedManifest` reads one; every start from a folder parses the
-    /// ordinary manifest type, which refuses the key.
+    /// A manifest whose viewer pin has no corresponding store entry.
     pub(crate) const PINNED_MANIFEST: &str = r#"{"schema":"elastos.capsule/v1","name":"pinned-fixture","version":"0.1.0","role":"app","type":"microvm","entrypoint":"rootfs.ext4","requires":[{"name":"viewer","kind":"capsule","cid":"bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"}]}"#;
 
     /// The same manifest with the pin taken out: the control of each row.
@@ -7982,11 +7984,9 @@ pub(crate) mod tests {
         dir
     }
 
-    /// The launch entry stops at its own manifest parse for a pinned
-    /// manifest, before a compute provider loads anything. The same manifest
-    /// without the pin is loaded, so the pin is what stops it.
+    /// A source Home can run the unpinned control, but cannot ignore a pin.
     #[tokio::test]
-    async fn the_launch_entry_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn the_launch_entry_refuses_an_unadmitted_pinned_requirement() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             LocalFSProvider::new(temp_dir.path().join("storage"))
@@ -8006,7 +8006,7 @@ pub(crate) mod tests {
             .unwrap();
         let dir = write_fixture_capsule(temp_dir.path(), PINNED_MANIFEST);
         let error = runtime.run_local(&dir, Vec::new()).await.unwrap_err();
-        let expected = "Invalid manifest: Failed to parse capsule.json: unknown field `cid`";
+        let expected = "Invalid manifest: pinned requirements need signed bundle admission";
         assert!(error.to_string().starts_with(expected), "{error}");
         assert_eq!(loads.load(Ordering::SeqCst), 0);
 
@@ -9453,6 +9453,7 @@ pub(crate) mod tests {
         manifest.requires.push(elastos_common::CapsuleRequirement {
             name: "needed".to_string(),
             kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
         });
         elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
             .unwrap();

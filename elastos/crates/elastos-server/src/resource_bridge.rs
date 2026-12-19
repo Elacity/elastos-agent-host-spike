@@ -14147,7 +14147,8 @@ fn after() {
         // front door (`require_home_launch_token_binding`).
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
+            // Runtime also checks the carried frame credential.
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front

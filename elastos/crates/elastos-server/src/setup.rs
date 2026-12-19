@@ -7199,6 +7199,16 @@ pub(crate) async fn admit_browser_capsule_folder(
                 snapshot.bundle_cid = Some(bundle_cid);
             } else if !source_home_dev_mode(&data) {
                 return Err(missing_trusted_source_error());
+            } else if let Some(dir) =
+                crate::api::capsule_inventory::installed_active_capsule_dir(&data, &app)
+            {
+                // A source Home has no release records. An explicit pin is still
+                // a store dependency, the same check Home uses before a launch.
+                if crate::api::capsule_inventory::load_capsule_manifest(&dir, &app)
+                    .is_some_and(|manifest| manifest.has_pinned_requirements())
+                {
+                    verify_acquired_capsule_closure(&data, &dir)?;
+                }
             }
             if let Some(cid) = snapshot.bundle_cid.as_deref() {
                 anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
