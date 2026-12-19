@@ -1,0 +1,2 @@
+delta = 245
+reason = "WEB-1A A2 connects the private Chain socket before confinement and names each www-chain socket refusal"

@@ -253,6 +253,11 @@ pub enum Refusal {
         code: &'static str,
         requirement: String,
     },
+    /// A replacement ([`CheckedBundle::cid_replacing`]) would drop the
+    /// bundle's `capsule.json` or overwrite it with another file. The one
+    /// manifest check read those bytes, so a bundle without them is one the
+    /// manifest check would refuse; the replacement gets no CID.
+    ManifestReplaced,
     /// A name check, or [`LabCid`]'s parse, was given a claim that is not a
     /// lab CID: not `b` and the canonical lowercase base32 of a CIDv1 dag-pb
     /// sha2-256 directory root (`01 70 12 20` and 32 bytes). The claim is
@@ -333,6 +338,10 @@ impl fmt::Display for Refusal {
             Refusal::ManifestInvalid(error) => write!(
                 f,
                 "the Runtime's CapsuleManifest::validate() refused {MANIFEST_FILE}: {error}"
+            ),
+            Refusal::ManifestReplaced => write!(
+                f,
+                "a replacement would drop or overwrite the manifest file {MANIFEST_FILE}"
             ),
             Refusal::NotRegularFile { path, kind } => write!(
                 f,
@@ -779,6 +788,47 @@ impl CheckedBundle {
     /// Whether the one manifest check found `type` to be `wasm`.
     pub fn wasm(&self) -> bool {
         self.wasm
+    }
+
+    /// The lab CID of these entries with `omit` removed and `extra` added.
+    ///
+    /// This bundle is unchanged, so [`CheckedBundle::cid`] still names
+    /// [`CheckedBundle::entries`]. `None` for `extra` with `omit` absent
+    /// returns that CID. A present `omit` is dropped before `extra` is added,
+    /// which is how one path replaces another. The manifest file
+    /// `capsule.json` is never dropped or replaced: the one manifest check
+    /// read those bytes, so a replacement that touches it is refused with
+    /// [`Refusal::ManifestReplaced`] and no CID names the result.
+    pub fn cid_replacing(
+        &self,
+        omit: &str,
+        extra: Option<(&str, &[u8])>,
+    ) -> Result<LabCid, Refusal> {
+        if omit == MANIFEST_FILE || extra.is_some_and(|(path, _)| path == MANIFEST_FILE) {
+            return Err(Refusal::ManifestReplaced);
+        }
+        let present = self.entries.iter().any(|entry| entry.path == omit);
+        if extra.is_none() && !present {
+            return Ok(self.cid);
+        }
+        let mut kept = Vec::new();
+        for entry in &self.entries {
+            if entry.path != omit {
+                kept.push(entry.clone());
+            }
+        }
+        if let Some((path, content)) = extra {
+            if kept.iter().any(|entry| entry.path == path) {
+                return Err(Refusal::DuplicatePath {
+                    path: path.to_owned(),
+                });
+            }
+            kept.push(BundleEntry {
+                path: path.to_owned(),
+                content: content.to_vec(),
+            });
+        }
+        encode_entries(&kept)
     }
 }
 
