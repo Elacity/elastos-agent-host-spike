@@ -1672,14 +1672,17 @@ done
 
 # Installed-app jobs reach this installer, so the post-build measurement uses the
 # Python bundle helper. The Node product-data gate walks docs and stays on
-# source-gate. Reduced fixtures omit the helper.
-if [[ -f "${ROOT}/scripts/standard_app_bundle_budget.py" ]]; then
-    echo "[setup-source-home] measure built standard app bundles"
-    for capsule in "${APP_CAPSULES[@]}"; do
-        python3 -I "${ROOT}/scripts/standard_app_bundle_budget.py" \
-            "${ROOT}/capsules/${capsule}" "${ROOT}"
-    done
+# source-gate. The helper is required: a missing helper must not let an
+# unmeasured bundle through.
+budget_helper="${ROOT}/scripts/standard_app_bundle_budget.py"
+if [[ ! -f "$budget_helper" || -L "$budget_helper" ]]; then
+    echo "[setup-source-home] standard app bundle budget helper is missing: $budget_helper" >&2
+    exit 1
 fi
+echo "[setup-source-home] measure built standard app bundles"
+for capsule in "${APP_CAPSULES[@]}"; do
+    python3 -I "$budget_helper" "${ROOT}/capsules/${capsule}" "${ROOT}"
+done
 
 prepare_media_provider_prerequisite
 

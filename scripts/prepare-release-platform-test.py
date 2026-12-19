@@ -94,6 +94,7 @@ print("aarch64-apple-darwin", flush=True)
 time.sleep(0.2)
 for index in range(2000):
     print(f"synthetic-target-{index:04d}")
+print("wasm32-unknown-unknown")
 '''
 MOCK_MEDIA_BUILD = r'''#!/usr/bin/env python3
 import argparse, hashlib, json, os, pathlib, struct
@@ -196,6 +197,7 @@ class PrepareWorkerTest(unittest.TestCase):
             "release-upstream-assets.py", "release-upstream-input.py", "browser-host-release.py",
             "verify-linux-engine.py", "stage-walletconnect-release.mjs",
             "browser-vm-image-inputs.py", "browser-image-cid-input.py",
+            "standard_app_bundle_budget.py",
         ):
             (scripts / name).write_bytes((SOURCE / "scripts" / name).read_bytes())
             (scripts / name).chmod(0o755)
@@ -260,6 +262,21 @@ class PrepareWorkerTest(unittest.TestCase):
                     platform: self.stale_descriptor(f"{name}-{platform}")
                     for platform in ("linux-amd64", "linux-arm64", "darwin-arm64")
                 }
+        # Documents is the Bus v2 standard app: preparation measures its archive
+        # against the PERF-1 budget, so the fixture keeps its real manifest shape
+        # and a synthetic builder writes a small component in place.
+        documents = self.repo / "capsules" / "documents"
+        shutil.rmtree(documents / "browser")
+        (documents / "capsule.json").write_bytes((SOURCE / "capsules/documents/capsule.json").read_bytes())
+        (documents / "icons").mkdir()
+        for size in (32, 64, 128, 256):
+            (documents / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
+        for name in ("elastos/perf-budgets.json", "elastos/wit-bus-v2/elastos-bus-v2.wit"):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_bytes((SOURCE / name).read_bytes())
+        (scripts / "build-component-capsule.sh").write_text(
+            '#!/bin/sh\nset -e\nprintf "fixture component" > "$1/documents.component.wasm"\n')
+        (scripts / "build-component-capsule.sh").chmod(0o755)
         external["media-tools"] = {
             "install_path": "tools/media-tools",
             "platforms": {platform: {**self.stale_descriptor(f"media-tools-{platform}"),
@@ -364,12 +381,12 @@ class PrepareWorkerTest(unittest.TestCase):
         (self.repo / "elastos").mkdir(exist_ok=True)
         (self.repo / "elastos/Cargo.toml").write_text("[workspace]\n")
         (self.repo / "elastos/Cargo.lock").write_text("version = 4\n")
-        (self.repo / ".gitignore").write_text("__pycache__/\nsecret.txt\n")
+        (self.repo / ".gitignore").write_text("__pycache__/\nsecret.txt\n*.wasm\n")
         mock = self.root / "mock"
         mock.mkdir()
         (mock / "cargo").write_text(MOCK_CARGO)
         (mock / "rustup").write_text(
-            '#!/bin/sh\nprintf "aarch64-apple-darwin\\nx86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n"\n')
+            '#!/bin/sh\nprintf "aarch64-apple-darwin\\nx86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\nwasm32-unknown-unknown\\n"\n')
         (mock / "rustc").write_text(
             '#!/bin/sh\n'
             'if [ "$1" = "-vV" ]; then\n'
@@ -601,6 +618,32 @@ class PrepareWorkerTest(unittest.TestCase):
         (self.repo / "elastos/runtime-fixture.txt").write_text("M2 Runtime source and embedded version")
         self.commit("M2 Runtime fixture")
 
+    def test_reuse_support_measures_retained_documents_archive_against_current_budget(self):
+        # perf1u1-r10 finding 1: reuse keeps previously qualified capsule bytes,
+        # so they are measured against the budget at the current source.
+        (self.repo / "scripts/build-component-capsule.sh").write_text(
+            '#!/bin/sh\nset -e\nhead -c 1572864 /dev/zero > "$1/documents.component.wasm"\n')
+        self.commit("1.5 MiB Documents component")
+        m1 = self.qualified_support_input()
+        budgets_path = self.repo / "elastos/perf-budgets.json"
+        budgets = json.loads(budgets_path.read_text())
+        budgets["standard_app_bundle_mib"] = 1
+        budgets_path.write_text(json.dumps(budgets, indent=2) + "\n")
+        self.commit("tighter standard app budget")
+        m2, result = self.prepare("m2-over-budget", version="0.7.2", reuse_support=m1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the limit is 1048576 bytes (1 MiB)", result.stderr)
+        self.assertFalse(m2.exists())
+
+    def test_prepare_refuses_without_the_bundle_budget_helper(self):
+        # perf1u1-r11 finding 1: a missing helper refuses instead of skipping.
+        (self.repo / "scripts/standard_app_bundle_budget.py").unlink()
+        self.commit("remove budget helper")
+        output, result = self.prepare("no-helper")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Standard app bundle budget helper is missing", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_reuse_support_changes_only_runtime_and_preserves_original_receipt(self):
         m1 = self.qualified_support_input()
         receipt_bytes = (m1 / "platform-input.json").read_bytes()
@@ -766,7 +809,7 @@ class PrepareWorkerTest(unittest.TestCase):
             '#!/bin/sh\n'
             'printf "aarch64-apple-darwin\\n"\n'
             'sleep 0.2\n'
-            'printf "x86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n"\n')
+            'printf "x86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\nwasm32-unknown-unknown\\n"\n')
         output, result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((output / "platform-input.json").is_file())

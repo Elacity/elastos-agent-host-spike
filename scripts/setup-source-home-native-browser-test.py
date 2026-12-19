@@ -44,6 +44,7 @@ SUPPORT = (
     "browser-vm-target-preflight.sh", "setup-source-home-browser-artifacts.sh",
     "stamp-source-home-capsule-metadata.py", "components-release-integrity-check.py",
     "install-source-home-runtime.py", "release-platforms.json", "lib/owned_removal.py",
+    "standard_app_bundle_budget.py",
 )
 CARGO = r'''import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -134,7 +135,8 @@ class NativeSourceHomeTest(unittest.TestCase):
             capsule = self.repo / 'capsules' / name
             write(capsule / 'browser/index.html', 'fixture ' + name)
             write(capsule / 'capsule.json', json.dumps({
-                'name': name, 'type': 'web-projection', 'runtime_abi': 'elastos.runtime-projection/v1',
+                'name': name, 'role': 'app', 'type': 'web-projection',
+                'runtime_abi': 'elastos.runtime-projection/v1',
                 'execution': 'web-projection', 'entrypoint': 'browser/index.html'}))
             external[name] = {'install_path': 'capsules/' + name,
                               'platforms': {PLATFORM: {'strategy': 'source-build'}}}

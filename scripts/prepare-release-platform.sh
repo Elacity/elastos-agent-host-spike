@@ -377,15 +377,18 @@ fi
 
 # Measure the selected Documents archive on both fresh and reuse paths.
 # Reuse keeps previously qualified capsule bytes; those bytes must still meet
-# the current 2 MiB budget. Reduced fixtures omit the helper.
-if [[ -f "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" ]]; then
-    documents_archive="$STAGING/artifacts/documents.tar.gz"
-    if [[ ! -f "$documents_archive" || -L "$documents_archive" ]]; then
-        die "Prepared documents archive is missing: $documents_archive"
-    fi
-    python3 -I "$SOURCE_ROOT/scripts/standard_app_bundle_budget.py" \
-        --archive "$documents_archive" "$SOURCE_ROOT"
+# the current 2 MiB budget. The helper is required: a missing helper must not
+# let an unmeasured archive through. --archive also requires full Bus v2
+# standard app metadata and measures the declared entrypoint.
+budget_helper="$SOURCE_ROOT/scripts/standard_app_bundle_budget.py"
+if [[ ! -f "$budget_helper" || -L "$budget_helper" ]]; then
+    die "Standard app bundle budget helper is missing: $budget_helper"
 fi
+documents_archive="$STAGING/artifacts/documents.tar.gz"
+if [[ ! -f "$documents_archive" || -L "$documents_archive" ]]; then
+    die "Prepared documents archive is missing: $documents_archive"
+fi
+python3 -I "$budget_helper" --archive "$documents_archive" "$SOURCE_ROOT"
 
 if [[ "$SETUP_PLATFORM" == linux-* ]]; then
     [[ -f "$STAGING/artifacts/llama-server-$SETUP_PLATFORM.tar.gz" ]] \

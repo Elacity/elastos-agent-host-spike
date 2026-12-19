@@ -990,5 +990,134 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), f"{expected_sha}  {dest}")
 
 
+    def _write_archive_manifest(self, archive: pathlib.Path, manifest: dict) -> None:
+        with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            self._add_archive_file(
+                tar, "documents/capsule.json", json.dumps(manifest).encode("utf-8")
+            )
+
+    def test_cli_archive_requires_bus_v2_standard_app_metadata(self) -> None:
+        # perf1u1-r11 finding 2: an incomplete manifest must not exempt the
+        # selected Documents release archive from measurement.
+        incomplete = self.root / "incomplete-documents.tar.gz"
+        self._write_archive_manifest(
+            incomplete, {"role": "viewer", "name": "documents", "type": "wasm"}
+        )
+        result = self._run_archive(incomplete)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a Bus v2 standard app bundle", result.stderr)
+
+        projection = self.root / "projection-documents.tar.gz"
+        self._write_archive_manifest(projection, {
+            "name": "documents", "role": "viewer", "type": "wasm",
+            "execution": "web-projection",
+            "runtime_abi": "elastos.runtime-projection/v1",
+            "entrypoint": "browser/index.html",
+        })
+        result = self._run_archive(projection)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a Bus v2 standard app bundle", result.stderr)
+
+        provider = self.root / "provider-documents.tar.gz"
+        manifest = json.loads((self.capsule / "capsule.json").read_text(encoding="utf-8"))
+        manifest["role"] = "provider"
+        self._write_archive_manifest(provider, manifest)
+        result = self._run_archive(provider)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a Bus v2 standard app bundle", result.stderr)
+
+        # A valid Bus v2 manifest without its built entrypoint is not measured
+        # as manifest-only: the declared entrypoint is required.
+        unbuilt = self.root / "unbuilt-documents.tar.gz"
+        entry = self.capsule / "documents.component.wasm"
+        if entry.exists():
+            entry.unlink()
+        with tarfile.open(unbuilt, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(self.capsule, arcname="documents")
+        result = self._run_archive(unbuilt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing standard app bundle file documents.component.wasm", result.stderr)
+
+        # The directory mode keeps its exemption for valid non-standard capsules.
+        web_dir = self.root / "projection"
+        web_dir.mkdir()
+        (web_dir / "capsule.json").write_text(json.dumps({
+            "name": "projection", "role": "viewer", "type": "wasm",
+            "execution": "web-projection",
+            "runtime_abi": "elastos.runtime-projection/v1",
+            "entrypoint": "browser/index.html",
+        }))
+        budget.check_capsule(web_dir, self.root)
+
+    def _run_check(self, *args: str) -> subprocess.CompletedProcess[str]:
+        script = str(pathlib.Path(__file__).resolve().parent / "standard_app_bundle_budget.py")
+        # The timeout bounds a regression that blocks on a FIFO.
+        return subprocess.run(
+            [sys.executable, "-I", script, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    def test_gate_reads_refuse_fifo_inputs_without_blocking(self) -> None:
+        # perf1u1-r10 finding 2 class: every gate read checks the file type
+        # before reading. A FIFO must be refused, not block the gate.
+        (self.capsule / "documents.component.wasm").write_bytes(b"ok")
+        accepted = self._run_check(str(self.capsule), str(self.root))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        for relative in (
+            ("elastos", "perf-budgets.json"),
+            ("elastos", "wit-bus-v2", "elastos-bus-v2.wit"),
+            ("capsules", "documents", "capsule.json"),
+        ):
+            with self.subTest(path="/".join(relative)):
+                target = self.root.joinpath(*relative)
+                saved = target.read_bytes()
+                target.unlink()
+                os.mkfifo(target)
+                try:
+                    result = self._run_check(str(self.capsule), str(self.root))
+                finally:
+                    target.unlink()
+                    target.write_bytes(saved)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must be a regular file", result.stderr)
+
+    def test_read_regular_file_refuses_symlink_and_directory(self) -> None:
+        budget_path = self.root / "elastos" / "perf-budgets.json"
+        link = self.root / "elastos" / "linked-budgets.json"
+        os.symlink(budget_path, link)
+        with self.assertRaises(SystemExit) as linked:
+            budget.read_regular_file(link, "budget")
+        self.assertIn("must not be a symlink", str(linked.exception))
+        with self.assertRaises(SystemExit) as directory:
+            budget.read_regular_file(self.root / "elastos", "budget")
+        self.assertIn("must be a regular file", str(directory.exception))
+        self.assertEqual(
+            budget.read_regular_file(budget_path, "budget"), budget_path.read_bytes()
+        )
+
+    def test_declared_paths_refuse_colon_like_node_and_rust(self) -> None:
+        # The three gates share one path rule: ':' is refused in a declared
+        # entrypoint or icon (a Windows drive or stream, a Unix literal).
+        for field, raw in (
+            ("entrypoint", "documents:stream.component.wasm"),
+            ("entrypoint", "dir/c:documents.component.wasm"),
+            ("icon", "icons:alt"),
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(SystemExit) as raised:
+                    budget.safe_relative_parts(raw, field, "label", trim=field == "icon")
+                self.assertIn("must not contain ':'", str(raised.exception))
+        manifest_path = self.capsule / "capsule.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entrypoint"] = "documents:stream.component.wasm"
+        manifest_path.write_text(json.dumps(manifest))
+        result = self._run_check(str(self.capsule), str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not contain ':'", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

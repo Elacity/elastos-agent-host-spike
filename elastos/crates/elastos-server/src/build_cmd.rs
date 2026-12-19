@@ -169,6 +169,46 @@ fn is_standard_app_bundle_role(role: &CapsuleRole) -> bool {
     matches!(role, CapsuleRole::App | CapsuleRole::Viewer)
 }
 
+/// The declared-path rule the Node and Python budget gates share, so all three
+/// measure the same file. `Path::components` would treat `\` as a separator on
+/// Windows and a literal on Unix, and would collapse `a//b`; this refuses both,
+/// plus a drive or stream `:`, before any path is opened.
+fn check_standard_bundle_path(raw: &str, field: &str, trim: bool) -> anyhow::Result<()> {
+    let value = if trim { raw.trim() } else { raw };
+    anyhow::ensure!(
+        !value.trim().is_empty(),
+        "standard app bundle {field} must not be empty"
+    );
+    anyhow::ensure!(
+        !value.contains('\0'),
+        "standard app bundle {field} contains a NUL byte"
+    );
+    let mut chars = value.chars();
+    let drive = matches!((chars.next(), chars.next()), (Some(c), Some(':')) if c.is_alphabetic());
+    anyhow::ensure!(
+        !value.starts_with('/') && !value.starts_with('\\') && !drive,
+        "standard app bundle {field} must be a relative path"
+    );
+    anyhow::ensure!(
+        !value.contains('\\'),
+        "standard app bundle {field} must not contain a backslash"
+    );
+    anyhow::ensure!(
+        !value.contains(':'),
+        "standard app bundle {field} must not contain ':'"
+    );
+    let mut parts: Vec<&str> = value.split('/').collect();
+    if parts.len() > 1 && parts.last() == Some(&"") {
+        parts.pop();
+    }
+    parts.retain(|part| *part != ".");
+    anyhow::ensure!(
+        !parts.is_empty() && parts.iter().all(|part| !part.is_empty() && *part != ".."),
+        "standard app bundle {field} must not contain empty, '.' or '..' segments"
+    );
+    Ok(())
+}
+
 struct BundleBudget {
     limit: u64,
     mib: Option<u64>,
@@ -593,6 +633,12 @@ fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
         );
     }
     manifest.validate().map_err(anyhow::Error::msg)?;
+    if is_standard_app_bundle_role(&manifest.role) {
+        check_standard_bundle_path(&manifest.entrypoint, "entrypoint", false)?;
+        if let Some(icon) = &manifest.icon {
+            check_standard_bundle_path(icon, "icon", true)?;
+        }
+    }
     Ok((manifest, bytes))
 }
 
@@ -1086,7 +1132,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{run, WIT_FILE};
+    use super::{check_standard_bundle_path, run, WIT_FILE};
 
     struct RestoreCwd(PathBuf);
 
@@ -1251,6 +1297,77 @@ mod tests {
                 "../hello.component.wasm",
             ],
         );
+    }
+
+    #[test]
+    fn build_capsule_refuses_standard_app_paths_the_node_and_python_gates_refuse() {
+        // perf1u1-r10 Low: Node and Python refuse these declared paths; the
+        // Rust builder must not measure a different file than they do.
+        for (field, value, needle) in [
+            (
+                "entrypoint",
+                "dir\\hello.component.wasm",
+                "must not contain a backslash",
+            ),
+            (
+                "entrypoint",
+                "dir//hello.component.wasm",
+                "must not contain empty, '.' or '..' segments",
+            ),
+            (
+                "entrypoint",
+                "hello:stream.component.wasm",
+                "must not contain ':'",
+            ),
+            ("icon", "icons\\alt", "must not contain a backslash"),
+            ("icon", "icons:alt", "must not contain ':'"),
+        ] {
+            refuses(
+                |project| {
+                    let manifest_path = project.join("capsule.json");
+                    let mut manifest: serde_json::Value =
+                        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap())
+                            .unwrap();
+                    manifest["role"] = "app".into();
+                    manifest[field] = value.into();
+                    std::fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap())
+                        .unwrap();
+                },
+                &[&format!("standard app bundle {field} {needle}")],
+            );
+        }
+    }
+
+    #[test]
+    fn standard_bundle_path_rule_matches_the_python_gate() {
+        for ok in [
+            "hello.component.wasm",
+            "./hello.component.wasm",
+            "dir/./hello.component.wasm",
+            "icons/",
+        ] {
+            check_standard_bundle_path(ok, "entrypoint", false).unwrap();
+        }
+        check_standard_bundle_path("  icons  ", "icon", true).unwrap();
+        for bad in [
+            "",
+            "   ",
+            "/abs.component.wasm",
+            "\\abs.component.wasm",
+            "C:hello.component.wasm",
+            "a\\b",
+            "a:b",
+            "a//b",
+            "../a",
+            "a/../b",
+            ".",
+            "a\0b",
+        ] {
+            assert!(
+                check_standard_bundle_path(bad, "entrypoint", false).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
     }
 
     #[test]

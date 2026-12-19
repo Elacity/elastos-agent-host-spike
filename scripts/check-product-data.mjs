@@ -3,7 +3,18 @@
 // Validate shipped data. Runtime and UI behaviour belongs in executable tests.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -526,14 +537,40 @@ function parseJsonStrict(source, label, { integersOnly = false } = {}) {
   return parsed;
 }
 
+// Every budget-gate read checks the file type before reading bytes: a FIFO
+// must not block the gate and a device must not stream into it. The path is
+// inspected first, then opened non-blocking and checked again on the handle.
+// noFollow refuses a symlink at the leaf (as the Python and Rust gates do).
+export function readRegularFileSync(path, label, { noFollow = true } = {}) {
+  let stat;
+  try {
+    stat = noFollow ? lstatSync(path) : statSync(path);
+  } catch (error) {
+    assert.fail(`${label}: cannot read ${error.message}`);
+  }
+  assert(!stat.isSymbolicLink(), `${label}: must not be a symlink`);
+  assert(stat.isFile(), `${label}: must be a regular file`);
+  const flags = fsConstants.O_RDONLY
+    | (fsConstants.O_NONBLOCK ?? 0)
+    | (noFollow ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+  let fd;
+  try {
+    fd = openSync(path, flags);
+  } catch (error) {
+    assert.fail(`${label}: cannot read ${error.message}`);
+  }
+  try {
+    assert(fstatSync(fd).isFile(), `${label}: must be a regular file`);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function loadStandardAppBundleBudget(repoRoot) {
   const path = "elastos/perf-budgets.json";
-  let source;
-  try {
-    source = readFileSync(resolve(repoRoot, path), "utf8");
-  } catch (error) {
-    assert.fail(`${path}: cannot read perf-budgets.json: ${error.message}`);
-  }
+  const source = readRegularFileSync(resolve(repoRoot, path), `${path}: perf-budgets.json`)
+    .toString("utf8");
   const budgets = parseJsonStrict(source, path, { integersOnly: true });
   assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
   const mib = budgets.standard_app_bundle_mib;
@@ -565,12 +602,7 @@ function verifyComponentWitHash(repoRoot, manifest, label) {
   }
   const witRel = BUS_WIT_FILES[manifest.bus_contract];
   assert(witRel, `${label}: component bus_contract`);
-  let witBytes;
-  try {
-    witBytes = readFileSync(resolve(repoRoot, witRel));
-  } catch (error) {
-    assert.fail(`${label}: cannot read ${witRel}: ${error.message}`);
-  }
+  const witBytes = readRegularFileSync(resolve(repoRoot, witRel), `${label}: ${witRel}`);
   const expected = createHash("sha256").update(witBytes).digest("hex");
   assert.equal(
     manifest.wit_world_sha256,
@@ -600,6 +632,12 @@ function relativePathParts(raw, field, label, { trim = false } = {}) {
   assert(
     !value.includes("\\"),
     `${label}: standard app bundle ${field} must not contain a backslash`,
+  );
+  // A ':' names a drive or an NTFS stream on Windows and is a literal on Unix.
+  // The Python and Rust gates refuse it too, so all three measure one file.
+  assert(
+    !value.includes(":"),
+    `${label}: standard app bundle ${field} must not contain ':'`,
   );
   let parts = value.split("/");
   // Accept the same safe relative forms the base and Rust builder already open:
@@ -661,7 +699,9 @@ function inspectCapsuleManifest(repoRoot, relativePath) {
   try {
     stat = lstatSync(abs);
   } catch (error) {
-    if (error?.code === "ENOENT") return false;
+    // ENOTDIR: a regular file such as capsules/.DS_Store has no manifest,
+    // matching the base gate's existsSync skip.
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
     assert.fail(`${relativePath}: cannot stat capsule.json: ${error.message}`);
   }
   // readFileSync follows a FIFO or symlink and can block or leave the capsule.
@@ -705,7 +745,10 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
     for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
       const path = `${base}/${name}/capsule.json`;
       if (!inspectCapsuleManifest(repoRoot, path)) continue;
-      const manifest = json(path);
+      const manifest = parseJsonStrict(
+        readRegularFileSync(resolve(repoRoot, path), `${path}: capsule.json`).toString("utf8"),
+        path,
+      );
       validateCapsule(manifest, path);
       verifyComponentWitHash(repoRoot, manifest, path);
       assert(!manifests[manifest.name], `${path}: duplicate capsule name`);
@@ -749,7 +792,8 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
           const icon = resolve(iconRoot, `icon-${size}.png`);
           assert(existsSync(icon), `${path}: missing ${size}px icon`);
           assert(realpathSync(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
-          const bytes = readFileSync(icon);
+          // Icons may be in-capsule links; the target must still be a regular file.
+          const bytes = readRegularFileSync(icon, `${path}: ${size}px icon`, { noFollow: false });
           same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
           same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
         }

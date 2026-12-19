@@ -45,6 +45,41 @@ BUS_WIT_FILES = {
 }
 
 
+def read_regular_file(path: pathlib.Path, label: str) -> bytes:
+    """Read a gate input only after checking it is a regular file.
+
+    The path is inspected without following a link, then opened non-blocking
+    (and without following a link) and checked again on the handle. A FIFO
+    must not block the gate and a device must not stream into it.
+    """
+    try:
+        meta = path.lstat()
+    except OSError as err:
+        raise SystemExit(f"{label}: cannot read {path}: {err}") from err
+    if stat.S_ISLNK(meta.st_mode):
+        raise SystemExit(f"{label}: {path} must not be a symlink")
+    if not stat.S_ISREG(meta.st_mode):
+        raise SystemExit(f"{label}: {path} must be a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as err:
+        raise SystemExit(f"{label}: cannot read {path}: {err}") from err
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise SystemExit(f"{label}: {path} must be a regular file")
+        try:
+            return handle.read()
+        except OSError as err:
+            raise SystemExit(f"{label}: cannot read {path}: {err}") from err
+
+
 def parse_json_object_strict(text: str, label: str) -> dict:
     def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
@@ -85,9 +120,10 @@ def reject_non_integer_numbers(value: object, label: str) -> None:
 
 def load_budget(root: pathlib.Path) -> tuple[int, int]:
     path = root / "elastos" / "perf-budgets.json"
+    raw = read_regular_file(path, f"{path}: perf-budgets.json")
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as err:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
         raise SystemExit(f"{path}: cannot read perf-budgets.json: {err}") from err
     budgets = parse_json_object_strict(text, str(path))
     reject_non_integer_numbers(budgets, str(path))
@@ -192,10 +228,7 @@ def verify_component_wit_hash(manifest: dict, root: pathlib.Path, label: str) ->
     if wit_parts is None:
         raise SystemExit(f"{label}: component capsule must declare bus_contract in {VALID_BUS_CONTRACTS!r}")
     wit_path = root.joinpath(*wit_parts)
-    try:
-        wit_bytes = wit_path.read_bytes()
-    except OSError as err:
-        raise SystemExit(f"{label}: cannot read {wit_path}: {err}") from err
+    wit_bytes = read_regular_file(wit_path, label)
     expected = hashlib.sha256(wit_bytes).hexdigest()
     if wit_world_sha256 != expected:
         raise SystemExit(
@@ -233,6 +266,10 @@ def safe_relative_parts(
         raise SystemExit(
             f"{label}: standard app bundle {field_name} must not contain a backslash"
         )
+    # A ':' names a drive or an NTFS stream on Windows and is a literal on Unix.
+    # The Node and Rust gates refuse it too, so all three measure one file.
+    if ":" in value:
+        raise SystemExit(f"{label}: standard app bundle {field_name} must not contain ':'")
     parts = value.split("/")
     # Accept the same safe relative forms the base and Rust builder already open:
     # a trailing slash and '.' segments stay inside the capsule. Empty middle
@@ -369,18 +406,29 @@ def check_capsule(
     root: pathlib.Path,
     entrypoint: pathlib.Path | None = None,
     out_dir: pathlib.Path | None = None,
+    *,
+    require_standard_app: bool = False,
 ) -> None:
     manifest_path = capsule_dir / "capsule.json"
     label = str(capsule_dir.resolve())
     regular_file_size_parts(capsule_dir, ["capsule.json"], label)
+    raw = read_regular_file(manifest_path, f"{manifest_path}: capsule.json")
     try:
-        manifest_text = manifest_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as err:
+        manifest_text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
         raise SystemExit(f"{manifest_path}: cannot read capsule.json: {err}") from err
     manifest = parse_json_object_strict(manifest_text, str(manifest_path))
     validate_manifest_metadata(manifest, str(manifest_path))
     verify_component_wit_hash(manifest, root, str(manifest_path))
     if not is_standard_app_bundle(manifest):
+        if require_standard_app:
+            # A release archive selected as a standard app must be measured; an
+            # incomplete manifest must not exempt it from the budget.
+            raise SystemExit(
+                f"{manifest_path}: release capsule must be a Bus v2 standard app bundle "
+                "(role app or viewer, type wasm, execution component, "
+                "runtime_abi elastos.component/v1, bus_contract elastos:bus@2.0.0)"
+            )
         return
     mib, limit = load_budget(root)
     total = bundle_total(capsule_dir, manifest, entrypoint, out_dir)
@@ -409,6 +457,13 @@ def archive_member_parts(name: str, label: str) -> list[str]:
 
 
 def check_archive(archive: pathlib.Path, root: pathlib.Path) -> None:
+    """Measure a release capsule archive that must hold a standard app bundle.
+
+    Release preparation selects this archive as a Bus v2 app/viewer bundle, so
+    the generic exemption for non-standard capsules does not apply here: a
+    manifest without full Bus v2 component metadata is refused, and the
+    declared entrypoint is always measured.
+    """
     label = str(archive)
     try:
         meta = archive.lstat()
@@ -487,7 +542,7 @@ def check_archive(archive: pathlib.Path, root: pathlib.Path) -> None:
                                 f"({BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)"
                             )
                         output.write(chunk)
-            check_capsule(dest_root / capsule_name, root)
+            check_capsule(dest_root / capsule_name, root, require_standard_app=True)
 
 
 def main(argv: list[str]) -> int:

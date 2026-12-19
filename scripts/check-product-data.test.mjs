@@ -819,7 +819,7 @@ test("product data production checks require built standard app components after
     );
     const setup = extractProductionBlock(
       readFileSync(resolve(root, "scripts/setup-source-home.sh"), "utf8"),
-      "if [[ -f \"${ROOT}/scripts/standard_app_bundle_budget.py\" ]]; then",
+      "budget_helper=\"${ROOT}/scripts/standard_app_bundle_budget.py\"",
       "prepare_media_provider_prerequisite",
       "scripts/setup-source-home.sh",
     );
@@ -917,6 +917,35 @@ test("product data production checks require built standard app components after
     const missingArchive = run(prepareScript, prepareEnv);
     assert.notEqual(missingArchive.status, 0, "prepare-release-platform must refuse a missing documents archive");
     assert.match(missingArchive.stderr, /Prepared documents archive is missing/);
+
+    // perf1u1-r11 finding 2: an incomplete Documents manifest must not exempt
+    // the selected release archive (fresh or reused) from measurement.
+    const documentsManifest = resolve(capsuleDir, "capsule.json");
+    const fullManifest = readFileSync(documentsManifest);
+    writeFileSync(documentsManifest, JSON.stringify({ role: "viewer", name: "documents", type: "wasm" }));
+    packDocumentsArchive();
+    const incomplete = run(prepareScript, prepareEnv);
+    assert.notEqual(incomplete.status, 0, "prepare-release-platform must refuse an incomplete documents manifest");
+    assert.match(incomplete.stderr, /must be a Bus v2 standard app bundle/);
+    writeFileSync(documentsManifest, fullManifest);
+    packDocumentsArchive();
+    assert.equal(run(prepareScript, prepareEnv).status, 0, "restored documents archive must pass");
+
+    // perf1u1-r11 finding 1: a missing helper must refuse, not skip measurement.
+    const helper = resolve(fixture, "scripts/standard_app_bundle_budget.py");
+    renameSync(helper, `${helper}.moved`);
+    try {
+      for (const [label, script, env, needle] of [
+        ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }, /standard app bundle budget helper is missing/],
+        ["prepare-release-platform", prepareScript, prepareEnv, /Standard app bundle budget helper is missing/],
+      ]) {
+        const result = run(script, env);
+        assert.notEqual(result.status, 0, `${label} must refuse when the budget helper is missing`);
+        assert.match(result.stderr, needle, `${label}: ${result.stderr}`);
+      }
+    } finally {
+      renameSync(`${helper}.moved`, helper);
+    }
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
@@ -1053,6 +1082,86 @@ test("product data refuses a FIFO capsule.json before reading the manifest", () 
     writeFileSync(manifestPath, original);
     result = run();
     assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data skips a regular file beside capsule folders", () => {
+  // perf1u1-r11 Low: capsules/.DS_Store has no capsule.json; the base gate
+  // skipped it and the manifest inspection must not fail with ENOTDIR.
+  const fixture = dataFixture();
+  try {
+    writeFileSync(resolve(fixture, "capsules/.DS_Store"), "Finder metadata");
+    writeFileSync(resolve(fixture, "elastos/capsules/.DS_Store"), "Finder metadata");
+    const result = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8", timeout: 30000 },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses FIFO gate inputs before reading them", { skip: process.platform === "win32" }, () => {
+  // perf1u1-r10 finding 2 class: every gate read checks the file type first,
+  // so a FIFO refuses instead of blocking the gate.
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(process.execPath, [lint, fixture], { encoding: "utf8", timeout: 30000 });
+    let result = run();
+    assert.equal(result.status, 0, result.stderr);
+    const iconCapsule = paths.find((path) => {
+      const value = json(path);
+      return value.icon !== undefined && value.execution !== "component";
+    });
+    assert.ok(iconCapsule, "a non-standard capsule with icons is needed for this test");
+    const iconValue = json(iconCapsule).icon;
+    for (const relative of [
+      "elastos/perf-budgets.json",
+      "elastos/wit-bus-v2/elastos-bus-v2.wit",
+      `${dirname(iconCapsule)}/${iconValue}/icon-64.png`,
+    ]) {
+      const target = resolve(fixture, relative);
+      const saved = readFileSync(target);
+      unlinkSync(target);
+      execFileSync("mkfifo", [target]);
+      try {
+        result = run();
+      } finally {
+        unlinkSync(target);
+        writeFileSync(target, saved);
+      }
+      assert.equal(result.error, undefined, `${relative}: ${result.error?.message}`);
+      assert.equal(result.signal, null, `${relative}: ${result.stderr}`);
+      assert.notEqual(result.status, 0, `${relative} FIFO must be refused`);
+      assert.match(result.stderr, /must be a regular file/, `${relative}: ${result.stderr}`);
+    }
+    result = run();
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses ':' in declared standard app bundle paths like Python and Rust", () => {
+  const fixture = dataFixture();
+  try {
+    const manifestPath = resolve(fixture, "capsules/documents/capsule.json");
+    const original = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    for (const [field, value] of [
+      ["entrypoint", "documents:stream.component.wasm"],
+      ["icon", "icons:alt"],
+    ]) {
+      writeFileSync(manifestPath, JSON.stringify({ ...original, [field]: value }, null, 2));
+      const result = spawnSync(process.execPath, [lint, fixture], { encoding: "utf8", timeout: 30000 });
+      assert.notEqual(result.status, 0, `${field}=${value} must be refused`);
+      assert.match(result.stderr, new RegExp(`standard app bundle ${field} must not contain ':'`));
+    }
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
