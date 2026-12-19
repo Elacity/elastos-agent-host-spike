@@ -127,6 +127,7 @@ test("product data refuses missing input and missing declared install assets", (
     writeFileSync(join(fixture, "scripts/rejected-terms.txt"), read("scripts/rejected-terms.txt"));
     writeFileSync(join(fixture, "scripts/walletconnect/adapter.mjs"), "");
     writeFileSync(join(fixture, "elastos/CHANGELOG.md"), "");
+    writeFileSync(join(fixture, "elastos/perf-budgets.json"), read("elastos/perf-budgets.json"));
     const manifestPath = join(capsuleRoot, "capsule.json");
     writeFileSync(manifestPath, read("capsules/assistant/capsule.json"));
     assert.throws(() => checkProductData(fixture), /missing entrypoint/);

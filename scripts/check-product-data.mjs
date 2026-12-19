@@ -481,8 +481,10 @@ function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
   if (entryStat !== null) {
     total += entryStat.size;
   }
+  let iconRoot = null;
   if (manifest.icon !== undefined) {
-    const iconDir = relativePathParts(manifest.icon, "icon", capsuleDir, { trim: true }).join("/");
+    const iconParts = relativePathParts(manifest.icon, "icon", capsuleDir, { trim: true });
+    const iconDir = iconParts.join("/");
     for (const size of [32, 64, 128, 256]) {
       total += inspectStandardAppBundleFile(
         repoRoot,
@@ -491,8 +493,9 @@ function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
         "icon",
       ).size;
     }
+    iconRoot = resolve(realpathSync(resolve(repoRoot, capsuleDir)), ...iconParts);
   }
-  return total;
+  return { total, iconRoot };
 }
 
 export function checkProductData(repoRoot = root, { requireBuiltComponents = false } = {}) {
@@ -513,22 +516,12 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
       manifests[manifest.name] = manifest;
       manifestPaths.push(path);
       if (manifest.execution === "web-projection") assert(existsSync(resolve(repoRoot, dirname(path), manifest.entrypoint)), `${path}: missing entrypoint`);
-      if (manifest.icon !== undefined) {
-        present(manifest.icon, `${path}: icon path`);
-        const capsuleRoot = realpathSync(resolve(repoRoot, dirname(path)));
-        const iconRoot = resolve(capsuleRoot, manifest.icon);
-        assert(iconRoot.startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
-        for (const size of [32, 64, 128, 256]) {
-          const icon = resolve(iconRoot, `icon-${size}.png`);
-          assert(existsSync(icon), `${path}: missing ${size}px icon`);
-          assert(realpathSync(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
-          const bytes = readFileSync(icon);
-          same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
-          same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
-        }
-      }
+      let verifiedIconRoot = null;
       if (isBusV2StandardAppBundle(manifest)) {
         const capsuleDir = dirname(path);
+        // Inspect declared bundle files (regular-file/no-symlink checks) and
+        // enforce the byte budget before PNG validation reads icon contents, so
+        // a FIFO cannot block and an oversized icon cannot exhaust memory.
         // Checked-in trees omit gitignored *.wasm; pass --require-built-components
         // for acceptance after building. Even without a built leaf, missing parent
         // directories, symlinks, and available manifest/icon bytes are enforced.
@@ -540,7 +533,8 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
           { allowMissingLeaf: !requireBuiltComponents },
         );
         if (entryStat === null) unbuiltStandardApps.push(manifest.name);
-        const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
+        const { total, iconRoot } = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
+        verifiedIconRoot = iconRoot;
         assert(
           Number.isSafeInteger(total),
           `${path}: standard app bundle size overflows byte accounting`,
@@ -549,6 +543,20 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
           total <= budget.bytes,
           `${path}: standard app bundle is ${total} bytes; the limit is ${budget.bytes} bytes (${budget.mib} MiB)`,
         );
+      }
+      if (manifest.icon !== undefined) {
+        present(manifest.icon, `${path}: icon path`);
+        const capsuleRoot = realpathSync(resolve(repoRoot, dirname(path)));
+        const iconRoot = verifiedIconRoot ?? resolve(capsuleRoot, manifest.icon);
+        assert(iconRoot.startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
+        for (const size of [32, 64, 128, 256]) {
+          const icon = resolve(iconRoot, `icon-${size}.png`);
+          assert(existsSync(icon), `${path}: missing ${size}px icon`);
+          assert(realpathSync(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
+          const bytes = readFileSync(icon);
+          same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
+          same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
+        }
       }
     }
   }

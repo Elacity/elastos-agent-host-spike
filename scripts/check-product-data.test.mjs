@@ -327,9 +327,27 @@ function dataFixture() {
       }
     }
     mkdirSync(resolve(fixture, "docs"));
-    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "elastos/perf-budgets.json", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
+    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
+    }
+    const budgetSource = resolve(root, "elastos/perf-budgets.json");
+    const budgetDest = resolve(fixture, "elastos/perf-budgets.json");
+    mkdirSync(dirname(budgetDest), { recursive: true });
+    if (existsSync(budgetSource)) {
+      copyFileSync(budgetSource, budgetDest);
+    } else {
+      // Supply canonical budget fixture data when running failing-first tests on
+      // a parent checkout that does not yet have elastos/perf-budgets.json.
+      writeFileSync(
+        budgetDest,
+        JSON.stringify({
+          capsule_cold_start_ms: 500,
+          confined_worker_rss_overhead_mib: 24,
+          standard_app_bundle_mib: 2,
+          home_idle_ram_mib: 250,
+        }, null, 2) + "\n",
+      );
     }
     for (const path of paths) {
       const value = json(path);
@@ -699,6 +717,52 @@ test("product data measures available bundle bytes when Wasm is absent and enfor
     result = run(fixture, "--require-built-components");
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout).unbuilt_standard_apps, []);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data inspects standard app bundle icons and enforces budget before reading PNG contents", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const icon32Path = resolve(capsuleDir, "icons/icon-32.png");
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = () => spawnSync(
+      process.execPath,
+      [lint, fixture],
+      { encoding: "utf8", timeout: 5000 },
+    );
+
+    // Within-budget invalid PNG still fails PNG signature validation.
+    writeFileSync(icon32Path, Buffer.alloc(32));
+    let result = run();
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.signal, null, result.stderr);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /32px PNG signature/);
+
+    // An oversized non-PNG icon must fail on the bundle byte budget before PNG
+    // validation reads it into memory.
+    writeFileSync(icon32Path, Buffer.alloc(2 * 1024 * 1024 + 1));
+    result = run();
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.signal, null, result.stderr);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+    assert.doesNotMatch(result.stderr, /PNG signature/);
+
+    // A FIFO icon must be refused as a non-regular file before readFileSync
+    // can block on it.
+    if (process.platform !== "win32") {
+      unlinkSync(icon32Path);
+      execFileSync("mkfifo", [icon32Path]);
+      result = run();
+      assert.equal(result.error, undefined, result.error?.message);
+      assert.equal(result.signal, null, result.stderr);
+      assert.notEqual(result.status, 0, result.stderr);
+      assert.match(result.stderr, /must be a regular file/);
+    }
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
