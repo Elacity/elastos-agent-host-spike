@@ -122,12 +122,16 @@ async function fixture(service = "browser") {
       json({notifications:{unread_count:pending?1:0,attention_count:pending?1:0,entries:[{
         id:`${prefix}:permission`,source_app:walletconnect?"wallet-walletconnect":"browser",kind:`${kind}_${pending?"request":"decision"}`,
         title:pending?"Allow Browser to use the internet?":"Browser internet access",body,severity:pending?"attention":"info",read:!pending,created_at:1794312000,
-        action_ref:{app:"inbox",action_id:pending?`${prefix}-allow:fixture`:state.consent==="granted"?`${prefix}-turn-off:${grantedId}`:`${prefix}-request`},
+        action_ref:{app:"inbox",action_id:pending?`${prefix}-allow:fixture`:state.sharedExit?"browser-internet-turn-off:shared":state.consent==="granted"?`${prefix}-turn-off:${grantedId}`:`${prefix}-request`},
+        secondary_action_ref:pending && state.sharedExit ? {app:"inbox",action_id:"browser-internet-turn-off:shared"} : undefined,
       }]}});return;
     }
     if (url.pathname === "/api/apps/inbox/actions") {
       state.actions.push(input);
-      if(input.action_id === `${prefix}-allow:fixture`) {
+      if(state.sharedExit && input.action_id === "browser-internet-turn-off:shared") {
+        assert.equal(input.step_up_token,undefined);
+        state.sharedExit=false;state.consent="revoked";
+      } else if(input.action_id === `${prefix}-allow:fixture`) {
         assert.equal(input.step_up_token,"fixture-step-up");state.consent="granted";
       } else if(input.action_id === `${prefix}-deny:fixture`) state.consent="refused";
       else if(input.action_id === `${prefix}-turn-off:${grantedId}`) {assert.equal(input.step_up_token,"fixture-step-up");state.consent="revoked";}
@@ -426,6 +430,38 @@ test("restoring after approval never creates a fresh page, and reload never repe
     await page.waitForTimeout(2300);assert.equal(f.state.requests,requests);
     f.state.consent="granted";await page.waitForTimeout(2300);assert.equal(f.state.opens.length,0);
     await page.close();
+  } finally {await browser.close();await f.close();}
+});
+
+test("Inbox stops a shared Browser Exit without first allowing local access", async () => {
+  const f=await fixture();const browser=await chromium.launch({headless:true});
+  try {
+    for (const [width,consent,expired=false] of [[1280,"off"],[390,"refused"],[1280,"requested"],[390,"requested"],[390,"requested",true]]) {
+      f.state.expired=expired;
+      f.state.consent=consent;f.state.sharedExit=true;f.state.actions=[];
+      const page=await browser.newPage({viewport:{width,height:844}});
+      await page.goto(f.url+"?app=inbox");
+      const frame=page.frameLocator("iframe");
+      const detail=frame.locator("#entry-detail");
+      const off=detail.getByRole("button",{name:"Turn off Browser Exit",exact:true});
+      if (consent==="requested" && !expired) {
+        await detail.getByRole("button",{name:"Allow",exact:true}).waitFor({timeout:3000});
+        await detail.getByRole("button",{name:"Don't allow",exact:true}).waitFor({timeout:3000});
+      }
+      await off.click({timeout:3000});
+      const dialog=frame.locator("#browser-internet-confirm");
+      await dialog.getByRole("button",{name:"Cancel"}).click();
+      assert.deepEqual(f.state.actions,[]);
+      await off.click();
+      await dialog.getByRole("button",{name:"Turn off Browser Exit",exact:true}).click();
+      await off.waitFor({state:"hidden"});
+      await detail.getByRole("button",{name:"Allow",exact:true}).waitFor();
+      assert.equal(f.state.consent,"revoked");
+      assert.deepEqual(f.state.actions.map(a=>a.action_id),["browser-internet-turn-off:shared"]);
+      assert.equal(f.state.requests,0);
+      assert.deepEqual(await page.evaluate(()=>approvals),[]);
+      await page.close();
+    }
   } finally {await browser.close();await f.close();}
 });
 

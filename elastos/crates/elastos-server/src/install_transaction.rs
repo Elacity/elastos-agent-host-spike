@@ -28,7 +28,9 @@ const JOURNAL: &str = ".elastos.update-journal.json";
 const JOURNAL_TMP: &str = ".elastos.update-journal.tmp";
 const STAGE: &str = ".elastos.update-stage";
 const ROLLBACK: &str = ".elastos.update-rollback";
-const MAX_JOURNAL: u64 = 16 * 1024;
+// A full CLI rollback with optional components and cached archives needs
+// about 24 KiB. Leave room for longer paths and additional components.
+const MAX_JOURNAL: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +104,16 @@ struct Journal {
     restart: Option<RestartRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     support: Vec<support::Entry>,
+    // Older CLI writers deny unknown fields. Keep them from retiring the
+    // journal until a writer that records individual capsule CIDs finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_capsule_records: bool,
+}
+
+impl Journal {
+    fn before_restart(&self) -> bool {
+        self.restart.is_none() && matches!(self.phase, Phase::Staging | Phase::Prepared)
+    }
 }
 
 /// A restart controller keeps this record and the verified rollback until Home is ready.
@@ -145,6 +157,26 @@ pub(crate) struct RestartRecord {
     pub process_start: Option<String>,
 }
 
+/// Conditions that can clear as the previous controller finishes a restart.
+#[derive(Debug)]
+pub(crate) enum WriterUnavailable {
+    #[cfg(unix)]
+    Busy,
+    PendingRecovery,
+}
+
+impl std::fmt::Display for WriterUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Busy => f.write_str("another writer owns the installation lock"),
+            Self::PendingRecovery => f.write_str(
+                "A signed update requires recovery; preserve its release files and support.",
+            ),
+        }
+    }
+}
+
 /// Serializes installation writers at an absolute, resolved binary parent.
 /// Writers resolve the parent once and use the same path for their destinations.
 /// The lock path stays in place after the guard releases the flock and closes its file.
@@ -171,8 +203,13 @@ impl InstallationGuard {
             .open(&lock_path)
             .context("open installation lock")?;
         check_file(&lock, &lock_path, true)?;
-        let lock = crate::host_lock::FileLock::try_exclusive(lock)
-            .context("another writer owns the installation lock")?;
+        let lock = crate::host_lock::FileLock::try_exclusive(lock).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                anyhow::Error::new(err).context(WriterUnavailable::Busy)
+            } else {
+                anyhow::Error::new(err).context("lock installation")
+            }
+        })?;
         Ok(Self {
             _lock: lock,
             binary_parent: binary_parent.to_path_buf(),
@@ -303,9 +340,7 @@ pub(crate) fn acquire_installed_writer(
     };
     let guard = InstallationGuard::acquire(&parent)?;
     match fs::symlink_metadata(parent.join(JOURNAL)) {
-        Ok(_) => {
-            bail!("A signed update requires recovery; preserve its release files and support.")
-        }
+        Ok(_) => bail!(WriterUnavailable::PendingRecovery),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -368,6 +403,7 @@ impl SupportActivation<'_> {
             bail!("principal-root migration requires its own pending CLI activation");
         }
         transaction.validate_scratch(&journal)?;
+        support::require_installed(transaction, &journal.support, false)?;
         for entry in &journal.entries {
             transaction.check_metadata_custody(entry.id)?;
             let activated = matches!(
@@ -416,13 +452,15 @@ impl SupportActivation<'_> {
 }
 
 impl InstallTransaction {
+    pub(crate) fn pending_recovery_path(binary: &Path) -> Option<PathBuf> {
+        Some(binary.parent()?.join(JOURNAL))
+    }
+
     pub(crate) fn has_pending_recovery(binary: &Path) -> bool {
-        binary
-            .parent()
-            .is_some_and(|parent| match fs::symlink_metadata(parent.join(JOURNAL)) {
-                Ok(_) => true,
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            })
+        Self::pending_recovery_path(binary).is_some_and(|path| match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
     }
     pub(crate) fn acquire(data_dir: &Path, binary: &Path) -> anyhow::Result<Self> {
         if !data_dir.is_absolute() || !binary.is_absolute() {
@@ -668,6 +706,7 @@ impl InstallTransaction {
                     );
                 }
             }
+            support::require_installed(self, &journal.support, false)?;
         } else {
             // Validate the complete restore plan before changing a release file.
             for entry in &journal.entries {
@@ -700,6 +739,7 @@ impl InstallTransaction {
             }
             support::validate_restore(self, &journal.support)?;
             journal.phase = Phase::Recovering;
+            journal.pending_capsule_records = false;
             if let Some(restart) = &mut journal.restart {
                 restart.phase = RestartPhase::Restoring;
                 restart.generation.clear();
@@ -832,6 +872,7 @@ impl InstallTransaction {
             entries,
             restart: None,
             support: Vec::new(),
+            pending_capsule_records: false,
         };
         self.write_journal(&journal)?;
         let result = (|| {
@@ -882,8 +923,22 @@ impl InstallTransaction {
         self.restore_on_error(result)
     }
 
-    pub(crate) fn prepare_support(&self, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
-        support::prepare(self, paths)
+    pub(crate) fn prepare_release_support(
+        &self,
+        paths: &[(PathBuf, PathBuf)],
+        admission: Option<&crate::capsule_record::Admission>,
+    ) -> anyhow::Result<()> {
+        // A new root is walked when staging its ledger. Apply the same
+        // admission check to individual folders before allocating scratch.
+        #[cfg(unix)]
+        for (relative, source) in paths {
+            if support::is_capsule_folder(relative, source) {
+                if let Err(error) = crate::setup::walk_install_bundle(source) {
+                    support::verify_archive(source, admission, error.into())?;
+                }
+            }
+        }
+        support::prepare(self, paths, admission)
     }
 
     pub(crate) fn verify_support(&self, previous: bool) -> anyhow::Result<()> {
@@ -995,7 +1050,7 @@ impl InstallTransaction {
         if journal.restart.is_some() {
             return Ok(false);
         }
-        if !matches!(journal.phase, Phase::Staging | Phase::Prepared) {
+        if !journal.before_restart() {
             bail!("Pending release has no controller restart receipt; use its original recovery owner.");
         }
         self.recover()?;
@@ -1137,7 +1192,6 @@ impl InstallTransaction {
         // The release is final here: support verification is done and no
         // rollback can follow, so each support folder that is a component
         // capsule keeps this release's walk CID.
-        support::record_capsule_folders(self, &journal.support);
         self.cleanup(&journal)
     }
 
@@ -1154,6 +1208,7 @@ impl InstallTransaction {
             bail!("support activation requires a prepared consumed CLI release");
         }
         self.validate_scratch(&journal)?;
+        support::require_original(self, &journal.support)?;
         for entry in &journal.entries {
             self.require_state(
                 entry.id,
@@ -1174,7 +1229,7 @@ impl InstallTransaction {
                 sync_directory(self.destinations[&id].parent().unwrap())?;
                 self.require_state(id, Some(&entry.staged_sha256), Some(entry.staged_mode))?;
             }
-            Ok(())
+            support::activate(self, &journal.support)
         })();
         self.restore_on_error(result)?;
         Ok(SupportActivation {
@@ -1221,7 +1276,8 @@ impl InstallTransaction {
                 require_hash(&self.scratch(entry.id, ROLLBACK), original)?;
             }
         }
-        support::require_original(self, &journal.support)?;
+        let cli_activated = journal.phase == Phase::Committing && journal.restart.is_none();
+        support::require_installed(self, &journal.support, !cli_activated)?;
         let result = (|| {
             journal.phase = Phase::Committing;
             self.write_journal(&journal)?;
@@ -1248,9 +1304,17 @@ impl InstallTransaction {
                     Some(entry.staged_mode),
                 )?;
             }
-            support::activate(self, &journal.support)?;
+            if cli_activated {
+                support::require_installed(self, &journal.support, false)?;
+            } else {
+                support::activate(self, &journal.support)?;
+            }
             after_activation()?;
             journal.phase = Phase::Committed;
+            journal.pending_capsule_records = journal.restart.is_none()
+                && journal.support.iter().any(|entry| {
+                    support::is_capsule_folder(&entry.path, &self.data_dir.join(&entry.path))
+                });
             self.write_journal(&journal)
         })();
         self.restore_on_error(result)?;
@@ -1354,7 +1418,8 @@ impl InstallTransaction {
             check_file(&file, &temporary, true)?;
             fs::remove_file(&temporary)?;
         }
-        let bytes = serde_json::to_vec_pretty(journal)?;
+        // Keep the recovery list compact and enforce the same bound as the reader.
+        let bytes = serde_json::to_vec(journal)?;
         if bytes.len() as u64 > MAX_JOURNAL {
             bail!("installation journal exceeds size limit");
         }
@@ -2017,10 +2082,20 @@ pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyho
     Ok(())
 }
 
-/// A pending Home restart belongs to the retained update controller.
-pub(crate) fn pending_restart_recovery(data_dir: &Path, binary: &Path) -> anyhow::Result<bool> {
-    Ok(read_host_start_journal_at(data_dir, binary)?
-        .is_some_and(|journal| journal.restart.is_some()))
+/// Before restart planning, only a consumed request distinguishes Home from the CLI.
+/// Shipped v2.0.2 hands recovery to the controller only once the restart record
+/// exists (CandidatePending onward). Staging and Prepared without that record
+/// get automatic handoff only after this release's controller is installed.
+/// On v2.0.2, run `elastos update` and then `elastos home --browser` instead.
+pub(crate) fn pending_restart_recovery(
+    data_dir: &Path,
+    binary: &Path,
+    has_active_request: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let Some(journal) = read_host_start_journal_at(data_dir, binary)? else {
+        return Ok(false);
+    };
+    Ok(journal.restart.is_some() || (journal.before_restart() && has_active_request()?))
 }
 
 fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
@@ -2033,7 +2108,7 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
     {
         "An interrupted installation requires recovery. Run install.sh again before starting Home."
     } else {
-        "An interrupted command-line update requires recovery. Run `elastos update` again before starting Home."
+        "An interrupted command-line update requires recovery. Run `elastos update` again. After it succeeds, run `elastos home --browser`."
     }
 }
 
