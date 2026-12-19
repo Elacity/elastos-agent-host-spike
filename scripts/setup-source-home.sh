@@ -153,15 +153,6 @@ require_reviewed_media_tools_dir() {
     done
 }
 
-source_home_cargo_profile() {
-    # Override binaries are not built by this script, so the receipt records dev.
-    if [[ -n "${SETUP_SOURCE_HOME_RUNTIME_BIN:-}" || -n "${SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN:-}" ]]; then
-        printf '%s\n' "dev"
-        return
-    fi
-    printf '%s\n' "release"
-}
-
 source_home_runtime_bin() {
     if [[ -n "${SETUP_SOURCE_HOME_RUNTIME_BIN:-}" ]]; then
         require_reviewed_owner_only_path "${SETUP_SOURCE_HOME_RUNTIME_BIN}" "SETUP_SOURCE_HOME_RUNTIME_BIN" file
@@ -1718,7 +1709,128 @@ if [[ -n "${ELASTOS_BROWSER_VM_CONTROL_SOCKET:-}" || -n "${ELASTOS_BROWSER_VM_CO
     start_browser_runtime_turn
     install_browser_source_home_config
 fi
+stamp_source_home_build_provenance() {
+    python3 - "${DATA_DIR}" "$(source_home_runtime_bin)" "${SOURCE_HOME_BINARY_NAMES_JSON}" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+
+data_dir = pathlib.Path(sys.argv[1])
+runtime_bin = pathlib.Path(sys.argv[2])
+binary_names = json.loads(sys.argv[3])
+
+override_keys = [
+    key for key, value in os.environ.items()
+    if value != "" and (
+        key.startswith("CARGO_PROFILE_RELEASE_")
+        or (key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))
+    )
+]
+if os.environ.get("CARGO_ENCODED_RUSTFLAGS"):
+    override_keys.append("CARGO_ENCODED_RUSTFLAGS")
+rustflags = os.environ.get("RUSTFLAGS", "").strip().split()
+index = 0
+benign = True
+while index < len(rustflags):
+    token = rustflags[index]
+    if token in ("-Dwarnings", "--deny=warnings"):
+        index += 1
+    elif token in ("-D", "--deny") and index + 1 < len(rustflags) and rustflags[index + 1] == "warnings":
+        index += 2
+    else:
+        benign = False
+        break
+if not benign:
+    override_keys.append("RUSTFLAGS")
+override_keys = sorted(set(override_keys))
+release_settings = "shipped" if not override_keys else "overridden"
+
+
+def regular_sha256(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise SystemExit(f"build provenance requires a regular binary: {path.name}") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise SystemExit(f"build provenance requires a regular binary: {path.name}")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
+def entry(path, override_env):
+    if override_env and os.environ.get(override_env):
+        return {
+            "sha256": regular_sha256(path),
+            "cargo_profile": "override",
+            "release_settings": "unverified",
+            "profile_overrides": [override_env],
+        }
+    return {
+        "sha256": regular_sha256(path),
+        "cargo_profile": "release",
+        "release_settings": release_settings,
+        "profile_overrides": list(override_keys),
+    }
+
+
+binaries = {
+    "elastos": entry(runtime_bin, "SETUP_SOURCE_HOME_RUNTIME_BIN"),
+    "shell": entry(data_dir / "bin" / "shell", None),
+}
+for name in binary_names:
+    override = "SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN" if name == "ipfs-provider" else None
+    binaries[name] = entry(data_dir / "bin" / name, override)
+
+receipts_dir = data_dir / "receipts"
+target = receipts_dir / "source-home-build-provenance.json"
+try:
+    existing = target.lstat()
+except FileNotFoundError:
+    existing = None
+if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.geteuid()):
+    raise SystemExit("build provenance destination is unsafe")
+
+payload = (json.dumps({
+    "schema": "elastos.source-home.build-provenance/v1",
+    "binaries": binaries,
+}, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+fd, tmp_name = tempfile.mkstemp(prefix=".source-home-provenance.", dir=receipts_dir)
+tmp_path = pathlib.Path(tmp_name)
+try:
+    os.fchmod(fd, 0o600)
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+    os.fsync(fd)
+    os.close(fd)
+    fd = -1
+    os.replace(tmp_path, target)
+except Exception:
+    if fd >= 0:
+        os.close(fd)
+    tmp_path.unlink(missing_ok=True)
+    raise
+PY
+}
+
 install_collaboration_startup_config
+stamp_source_home_build_provenance
 # On Linux cargo hardlinks target/release/elastos to its deps/ twin, and the
 # installer's artifact gate rejects any multi-link source (hardlink-swap
 # defense, st_nlink must be 1). Hand it a private single-link copy staged
@@ -1732,8 +1844,7 @@ built_runtime="$(source_home_runtime_bin)"
         --source-root "${ROOT}" \
         --data-dir "${DATA_DIR}" \
         --built-runtime "${runtime_stage_dir}/elastos" \
-        --platform "${PLATFORM}" \
-        --cargo-profile "$(source_home_cargo_profile)"
+        --platform "${PLATFORM}"
 )
 
 cat <<EOF

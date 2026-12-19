@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -97,8 +98,13 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(measure.MeasurementError):
             measure.sum_owned_memory(owned, {10: 10})
 
-    def _sample(self, checked, cgroup=None):
-        return {"checked_bytes": checked, "cgroup_bytes": cgroup, "processes": [{"role": "runtime", "bytes": checked}], "rss_bytes": checked}
+    def _sample(self, checked, cgroup=None, rss=None):
+        return {
+            "checked_bytes": checked,
+            "cgroup_bytes": cgroup,
+            "processes": [{"role": "runtime", "bytes": checked}],
+            "rss_bytes": checked if rss is None else rss,
+        }
 
     def test_collect_sample_cgroup_and_judge_samples(self):
         owned = {1: {"role": "runtime"}, 2: {"role": "did_provider"}}
@@ -107,7 +113,7 @@ class MeasureTest(unittest.TestCase):
             return {"checked_bytes": 10 if pid == 1 else 15, "rss_bytes": 20}
 
         counted = measure.collect_sample(owned, read_pid, None)
-        self.assertEqual((counted["checked_bytes"], counted["process_bytes"], counted["rss_bytes"]), (25, 25, 40))
+        self.assertEqual((counted["checked_bytes"], counted["process_bytes"], counted["rss_bytes"]), (40, 25, 40))
         capped = measure.collect_sample(owned, read_pid, 100)
         self.assertEqual(capped["checked_bytes"], 100)
         self.assertEqual(capped["cgroup_bytes"], 100)
@@ -156,6 +162,33 @@ class MeasureTest(unittest.TestCase):
             over, candidate=candidate, platform="darwin-arm64", binary_sha256=digest, require_cgroup=False)
         self.assertFalse(refused["pass"])
         self.assertIn("250", refused["cause"])
+        # RSS over the 250 MiB budget must fail even when PSS/footprint and cgroup are under budget.
+        rss_over = [
+            self._sample(220 * MIB, cgroup=221 * MIB, rss=300 * MIB),
+            self._sample(220 * MIB, cgroup=221 * MIB, rss=220 * MIB),
+            self._sample(220 * MIB, cgroup=221 * MIB, rss=220 * MIB),
+        ]
+        rss_refused = measure.judge_samples(
+            rss_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)
+        self.assertFalse(rss_refused["pass"])
+        self.assertEqual(rss_refused["peak_bytes"], 300 * MIB)
+        self.assertEqual(rss_refused["rss_bytes"], 300 * MIB)
+        self.assertEqual(rss_refused["cgroup_bytes"], 221 * MIB)
+        self.assertIn("250", rss_refused["cause"])
+        rss_at_limit = [self._sample(220 * MIB, cgroup=221 * MIB, rss=250 * MIB)] * 3
+        self.assertTrue(measure.judge_samples(
+            rss_at_limit, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
+        rss_one_over = [self._sample(220 * MIB, cgroup=221 * MIB, rss=250 * MIB + 1)] * 3
+        self.assertFalse(measure.judge_samples(
+            rss_one_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
+        cgroup_over = [self._sample(220 * MIB, cgroup=250 * MIB + 1, rss=220 * MIB)] * 3
+        self.assertFalse(measure.judge_samples(
+            cgroup_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
+        for bad_rss in (None, -1, True, "10"):
+            bad = [{"checked_bytes": 10, "cgroup_bytes": None, "processes": [], "rss_bytes": bad_rss}] * 3
+            with self.assertRaises(measure.MeasurementError):
+                measure.judge_samples(
+                    bad, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
         for platform in (None, "", "Linux"):
             with self.assertRaises(measure.MeasurementError) as caught:
                 measure.judge_samples(
@@ -173,27 +206,53 @@ class MeasureTest(unittest.TestCase):
                 candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=False)
         self.assertIn("unexpected", str(caught.exception))
 
+    def _release_file(self, name, body):
+        path = self.root / "bin" / name
+        path.write_bytes(body)
+        path.chmod(0o700)
+        return path
+
+    def _provenance_receipt(self, overrides=None, omit=()):
+        receipts = self.root / "receipts"
+        receipts.mkdir(exist_ok=True)
+        binaries = {}
+        for path in sorted((self.root / "bin").iterdir(), key=lambda item: item.name):
+            if not measure._release_binary_name(path.name) or path.name in omit or path.is_symlink():
+                continue
+            entry = {
+                "sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                "cargo_profile": "release",
+                "release_settings": "shipped",
+                "profile_overrides": [],
+            }
+            if overrides and path.name in overrides:
+                entry.update(overrides[path.name])
+            binaries[path.name] = entry
+        payload = {"schema": measure.PROVENANCE_SCHEMA, "binaries": binaries}
+        path = receipts / "source-home-build-provenance.json"
+        if path.is_symlink():
+            path.unlink()
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return path
+
     def test_release_gate_refuses_a_link_and_a_changed_hash(self):
         bindir = self.root / "bin"
         bindir.mkdir()
-        runtime = bindir / "elastos"
-        runtime.write_bytes(b"release-bytes")
-        runtime.chmod(0o700)
-        provider = bindir / "model-provider"
-        provider.write_bytes(b"release-provider")
-        provider.chmod(0o700)
+        runtime = self._release_file("elastos", b"release-bytes")
+        provider = self._release_file("model-provider", b"release-provider")
         note = bindir / "README"
         note.write_bytes(b"attempt to add with overflow")
-        quiet = bindir / "chain-provider"
-        quiet.write_bytes(b"chain-bytes")
+        quiet = self._release_file("chain-provider", b"chain-bytes")
         quiet.chmod(0o644)
-        self._profile_receipt("release")
+        self._provenance_receipt()
         measure.assert_release_binaries(self.root)
-        self._profile_receipt("dev")
+        # A synthetic receipt with a release Runtime and a dev provider must fail.
+        self._provenance_receipt(overrides={"model-provider": {"cargo_profile": "dev"}})
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("debug build", str(caught.exception))
-        self._profile_receipt("release")
+        self.assertIn("model-provider", str(caught.exception))
+        self._provenance_receipt()
         linked = bindir / "did-provider"
         linked.symlink_to(provider)
         with self.assertRaises(measure.MeasurementError) as caught:
@@ -209,10 +268,9 @@ class MeasureTest(unittest.TestCase):
             measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": "sha256:" + "ab" * 32}})
         self.assertIn("regular file", str(caught.exception))
         runtime.unlink()
-        runtime.write_bytes(b"release-bytes")
-        runtime.chmod(0o700)
-        (bindir / "did-provider").write_bytes(b"did-bytes")
-        (bindir / "did-provider").chmod(0o700)
+        runtime = self._release_file("elastos", b"release-bytes")
+        self._release_file("did-provider", b"did-bytes")
+        self._provenance_receipt()
         measure.assert_release_binaries(self.root)
         digest = "sha256:" + hashlib.sha256(b"release-bytes").hexdigest()
         self.assertEqual(measure.runtime_sha256(runtime, {"runtime": {"installed_sha256": digest}}), digest)
@@ -228,48 +286,75 @@ class MeasureTest(unittest.TestCase):
         runtime.unlink()
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertIn("no binary", str(caught.exception))
+        self.assertIn("missing: elastos", str(caught.exception))
 
-    def _release_file(self, name, body):
-        path = self.root / "bin" / name
-        path.write_bytes(body)
-        path.chmod(0o700)
-        return path
-
-    def _profile_receipt(self, profile):
-        receipts = self.root / "receipts"
-        receipts.mkdir(exist_ok=True)
-        payload = {"runtime": {"cargo_profile": profile}}
-        (receipts / "source-home-installation.json").write_text(
-            json.dumps(payload) + "\n", encoding="utf-8")
-
-    def test_release_gate_requires_recorded_cargo_profile(self):
+    def test_release_gate_binds_per_binary_shipped_release_provenance(self):
         bindir = self.root / "bin"
         bindir.mkdir()
         runtime = self._release_file("elastos", b"release-bytes")
-        self._release_file("model-provider", b"release-provider")
+        provider = self._release_file("model-provider", b"release-provider")
         self._release_file("shell", b"release-shell")
         chain = self._release_file("chain-provider", b"chain-bytes")
         chain.chmod(0o644)
-        self._profile_receipt("dev")
+        self._provenance_receipt()
+        measure.assert_release_binaries(self.root, required_binaries=("elastos", "model-provider"))
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, required_binaries=("elastos", "wallet-provider"))
+        self.assertIn("wallet-provider", str(caught.exception))
+        # Missing provenance for one provider must fail even when Runtime is release/shipped.
+        self._provenance_receipt(omit=("model-provider",))
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertIn("debug build", str(caught.exception))
-        self._profile_receipt("release")
-        measure.assert_release_binaries(self.root)
-        (self.root / "receipts" / "source-home-installation.json").write_text("{", encoding="utf-8")
+        self.assertIn("has no build provenance", str(caught.exception))
+        # Override provider profile must fail.
+        self._provenance_receipt(overrides={"model-provider": {"cargo_profile": "override"}})
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertIn("release profile", str(caught.exception))
-        self._profile_receipt("debug")
+        self.assertIn("not a release build", str(caught.exception))
+        # CI release profile overrides must fail the shipped release gate.
+        self._provenance_receipt(overrides={
+            "elastos": {
+                "release_settings": "overridden",
+                "profile_overrides": ["CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_LTO"],
+            },
+        })
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertIn("release profile", str(caught.exception))
-        (self.root / "receipts" / "source-home-installation.json").unlink()
+        self.assertIn("shipped release settings", str(caught.exception))
+        # Non-empty profile_overrides must fail even if release_settings says shipped.
+        self._provenance_receipt(overrides={"model-provider": {"profile_overrides": ["RUSTFLAGS"]}})
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
-        self.assertIn("release profile", str(caught.exception))
-        self._profile_receipt("release")
+        self.assertIn("shipped release settings", str(caught.exception))
+        # Swapping a provider binary after stamping provenance must fail by SHA-256.
+        self._provenance_receipt()
+        provider.write_bytes(b"dev-provider-bytes")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("does not match its build provenance", str(caught.exception))
+        provider.write_bytes(b"release-provider")
+        # Malformed, missing, or symlinked provenance receipt must fail.
+        receipt_path = self.root / "receipts" / "source-home-build-provenance.json"
+        receipt_path.write_text("{", encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("unreadable", str(caught.exception))
+        receipt_path.write_text(json.dumps({"schema": "wrong/v0", "binaries": {"elastos": {}}}), encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("invalid", str(caught.exception))
+        outside = self.root / "outside-provenance.json"
+        outside.write_text("{}", encoding="utf-8")
+        receipt_path.unlink()
+        receipt_path.symlink_to(outside)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("regular file", str(caught.exception))
+        receipt_path.unlink()
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("unreadable", str(caught.exception))
+        self._provenance_receipt()
         chain.unlink()
         chain.symlink_to(runtime)
         with self.assertRaises(measure.MeasurementError) as caught:
@@ -293,7 +378,7 @@ class MeasureTest(unittest.TestCase):
         marked = bindir / "home-cli"
         marked.write_bytes(b"unsafe precondition(s) violated")
         marked.chmod(0o755)
-        self._profile_receipt("release")
+        self._provenance_receipt()
         measure.assert_release_binaries(self.root)
         shell.unlink()
         shell.symlink_to(helper)
@@ -301,13 +386,97 @@ class MeasureTest(unittest.TestCase):
             measure.assert_release_binaries(self.root)
         self.assertIn("regular file", str(caught.exception))
         shell.unlink()
-        shell.write_bytes(b"shell-bytes")
-        shell.chmod(0o700)
+        shell = self._release_file("shell", b"shell-bytes")
         runtime.unlink()
         runtime.symlink_to(helper)
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.assert_release_binaries(self.root)
         self.assertIn("regular file", str(caught.exception))
+
+    def test_setup_source_home_stamps_per_binary_build_provenance(self):
+        setup = (REPO / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
+        main = setup.split('echo "[setup-source-home] repo:', 1)[1]
+        self.assertLess(
+            main.index("install_collaboration_startup_config\n"),
+            main.index("stamp_source_home_build_provenance\n"),
+        )
+        self.assertLess(
+            main.index("stamp_source_home_build_provenance\n"),
+            main.index('built_runtime="$(source_home_runtime_bin)"'),
+        )
+        start = setup.index("stamp_source_home_build_provenance() {")
+        end = setup.index("\ninstall_collaboration_startup_config", start)
+        function = setup[start:end]
+
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (self.root / "receipts").mkdir()
+        runtime = self._release_file("elastos", b"runtime-bytes")
+        self._release_file("shell", b"shell-bytes")
+        self._release_file("did-provider", b"did-bytes")
+        self._release_file("ipfs-provider", b"ipfs-bytes")
+
+        def run_stamp(extra_env):
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith(("CARGO_PROFILE_RELEASE_", "CARGO_TARGET_", "SETUP_SOURCE_HOME_"))
+                and key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+            }
+            env.update(extra_env)
+            body = "\n".join((
+                "set -euo pipefail",
+                f'DATA_DIR="{self.root}"',
+                'SOURCE_HOME_BINARY_NAMES_JSON=\'["did-provider","ipfs-provider"]\'',
+                f'source_home_runtime_bin() {{ printf "%s\\n" "{runtime}"; }}',
+                function,
+                "stamp_source_home_build_provenance",
+            ))
+            return subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", body],
+                env=env, capture_output=True, text=True, check=False, timeout=15)
+
+        # Clean shipped environment passes the release gate.
+        self.assertEqual(run_stamp({}).returncode, 0)
+        measure.assert_release_binaries(self.root)
+        # Global CI warning flag (-D warnings) keeps shipped release settings.
+        self.assertEqual(run_stamp({"RUSTFLAGS": "-D warnings"}).returncode, 0)
+        measure.assert_release_binaries(self.root)
+        # CI journey release profile overrides are recorded and rejected by the release gate.
+        self.assertEqual(run_stamp({
+            "CARGO_PROFILE_RELEASE_LTO": "false",
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+        }).returncode, 0)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("shipped release settings", str(caught.exception))
+        # Custom codegen RUSTFLAGS are rejected.
+        self.assertEqual(run_stamp({"RUSTFLAGS": "-D warnings -C opt-level=0"}).returncode, 0)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("shipped release settings", str(caught.exception))
+        # Provider override marks only that provider as override and fails the release gate.
+        self.assertEqual(run_stamp({"SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN": str(bindir / "ipfs-provider")}).returncode, 0)
+        provenance = json.loads((self.root / "receipts/source-home-build-provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(provenance["binaries"]["elastos"]["cargo_profile"], "release")
+        self.assertEqual(provenance["binaries"]["ipfs-provider"]["cargo_profile"], "override")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("ipfs-provider is not a release build", str(caught.exception))
+        # Runtime override fails the release gate.
+        self.assertEqual(run_stamp({"SETUP_SOURCE_HOME_RUNTIME_BIN": str(runtime)}).returncode, 0)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("elastos is not a release build", str(caught.exception))
+        # Symlink at the provenance receipt destination is refused.
+        receipt_path = self.root / "receipts/source-home-build-provenance.json"
+        outside = self.root / "outside-target"
+        outside.write_text("keep", encoding="utf-8")
+        receipt_path.unlink()
+        receipt_path.symlink_to(outside)
+        failed = run_stamp({})
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("unsafe", failed.stderr)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
 
 
 if __name__ == "__main__":

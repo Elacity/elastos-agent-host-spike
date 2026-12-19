@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import os
+import platform as host_platform
 import re
 import runpy
 import select
@@ -2646,7 +2647,10 @@ _PERF = None
 PASSKEY_REGISTRATION = """
 import { createRequire } from "node:module";
 const { chromium } = createRequire(process.env.PERF_PLAYWRIGHT_PACKAGE)("playwright");
-const context = await chromium.launchPersistentContext(process.argv[3], { headless: true });
+const context = await chromium.launchPersistentContext(process.argv[3], {
+  headless: true,
+  args: [process.argv[4]],
+});
 try {
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
@@ -2710,8 +2714,20 @@ def git_rev(revision):
     return value
 
 
-def require_idle_installation(installation, candidate, tree, components_sha256):
-    """The receipt must name this checkout, a clean tree, and a real platform."""
+def host_install_platform(sys_platform=None, machine=None):
+    os_name = sys.platform if sys_platform is None else sys_platform
+    arch = (host_platform.machine() if machine is None else str(machine)).lower()
+    if os_name == "linux" and arch in ("x86_64", "amd64"):
+        return "linux-amd64"
+    if os_name == "linux" and arch in ("aarch64", "arm64"):
+        return "linux-arm64"
+    if os_name == "darwin" and arch in ("arm64", "aarch64"):
+        return "darwin-arm64"
+    raise RuntimeError("idle memory journey is unavailable on this platform")
+
+
+def require_idle_installation(installation, candidate, tree, components_sha256, expected_platform=None):
+    """The receipt must name this checkout, a clean tree, and this host's platform."""
     source = installation.get("source") if isinstance(installation, dict) else None
     runtime = installation.get("runtime") if isinstance(installation, dict) else None
     platform = installation.get("platform") if isinstance(installation, dict) else None
@@ -2729,6 +2745,9 @@ def require_idle_installation(installation, candidate, tree, components_sha256):
         raise RuntimeError("installation receipt does not match this candidate")
     if not isinstance(platform, str) or not INSTALL_PLATFORM.fullmatch(platform):
         raise RuntimeError("installation receipt names no platform")
+    host = host_install_platform() if expected_platform is None else expected_platform
+    if platform != host:
+        raise RuntimeError(f"installation receipt platform {platform} does not match host {host}")
     return platform
 
 
@@ -2767,8 +2786,47 @@ def _path_forms(path):
     return forms
 
 
-def _command_has_path(command, installed):
-    return any(_bounded_path(command, form) for form in _path_forms(installed))
+def _command_starts_with_path(command, target):
+    """True when target is the executable at argv[0], even if it contains spaces."""
+    if not isinstance(command, str):
+        return False
+    for form in _path_forms(target):
+        if not form:
+            continue
+        if command == form or (command.startswith(form) and command[len(form)].isspace()):
+            return True
+    return False
+
+
+def _is_sandbox_exec_command(command):
+    if not isinstance(command, str):
+        return False
+    return command.startswith(("sandbox-exec ", "/usr/bin/sandbox-exec "))
+
+
+def _is_provider_copy_path(path, data):
+    if not isinstance(path, str) or not path:
+        return False
+    candidates = _path_forms(path)
+    for root in _path_forms(data):
+        pattern = re.compile(re.escape(root) + _PROVIDER_COPY_SUFFIX.pattern + r"\Z")
+        if any(pattern.fullmatch(candidate) for candidate in candidates):
+            return True
+    return False
+
+
+def _command_starts_with_provider_copy(command, data):
+    if not isinstance(command, str):
+        return None
+    for root in _path_forms(data):
+        pattern = re.compile(re.escape(root) + _PROVIDER_COPY_SUFFIX.pattern)
+        match = pattern.match(command)
+        if match is None:
+            continue
+        end = match.end()
+        if end == len(command) or command[end].isspace():
+            return match.group(0)
+    return None
 
 
 def _provider_copy_paths(command, data):
@@ -2830,9 +2888,8 @@ def _proc_executable(pid):
 
 
 def _process_runs_provider(pid, command, installed):
-    """A provider may show its bin path, its /proc exe, or a Home provider copy."""
-    if _command_has_path(command, installed):
-        return True
+    """Check /proc/<pid>/exe first; fall back to argv[0] or sandbox-exec provider copy."""
+    data = Path(installed).parent.parent
     executable = _proc_executable(pid)
     if executable:
         try:
@@ -2841,14 +2898,26 @@ def _process_runs_provider(pid, command, installed):
         except OSError as error:
             if error.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM):
                 raise
-    expected = None
-    for token in _provider_copy_paths(command, Path(installed).parent.parent):
-        if expected is None:
+        if _is_provider_copy_path(executable, data):
             expected = _regular_sha256(installed)
+            if expected is not None and _regular_sha256(executable) == expected:
+                return True
+        return False
+    if _command_starts_with_path(command, installed):
+        return True
+    direct_copy = _command_starts_with_provider_copy(command, data)
+    if direct_copy is not None:
+        expected = _regular_sha256(installed)
+        return expected is not None and _regular_sha256(direct_copy) == expected
+    if _is_sandbox_exec_command(command):
+        expected = None
+        for token in _provider_copy_paths(command, data):
             if expected is None:
-                return False
-        if _regular_sha256(token) == expected:
-            return True
+                expected = _regular_sha256(installed)
+                if expected is None:
+                    return False
+            if _regular_sha256(token) == expected:
+                return True
     return False
 
 
@@ -2908,57 +2977,26 @@ def perf_idle_ram_journey(sample_bytes=None, budgets_path=None, home=None, data=
 JOURNEY_HANDLERS = {"perf-idle-ram": perf_idle_ram_journey}
 
 
-def _command_listing():
-    try:
-        return subprocess.check_output(["ps", "-axww", "-o", "command="], text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("the browser process could not be checked") from error
+_PASSKEY_MARKER_RE = re.compile(r"--elastos-idle-passkey=[0-9a-f]{32}")
 
 
 def _browser_process_rows():
     try:
         output = subprocess.check_output(
-            ["ps", "-axww", "-o", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+            ["ps", "-axww", "-o", "pid=,ppid=,uid=,lstart=,args="], text=True, timeout=5)
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError("the browser process could not be checked") from error
     rows = {}
     for line in output.splitlines():
-        fields = line.strip().split(None, 7)
-        if len(fields) == 8 and fields[0].isdigit() and fields[1].isdigit():
+        fields = line.strip().split(None, 8)
+        if len(fields) == 9 and fields[0].isdigit() and fields[1].isdigit() and fields[2].isdigit():
             rows[int(fields[0])] = {
                 "ppid": int(fields[1]),
-                "start": " ".join(fields[2:7]),
-                "command": fields[7],
+                "uid": int(fields[2]),
+                "start": " ".join(fields[3:8]),
+                "command": fields[8],
             }
     return rows
-
-
-def _command_matches_profile(command, profile):
-    """True when profile appears as a path argument or flag value (even with spaces)."""
-    if not isinstance(command, str):
-        return False
-    for form in _path_forms(profile):
-        if not form or form == "/":
-            continue
-        start = 0
-        while True:
-            index = command.find(form, start)
-            if index < 0:
-                break
-            end = index + len(form)
-            before = index == 0 or command[index - 1].isspace() or command[index - 1] == "="
-            after = end == len(command) or command[end].isspace() or command[end] == "/"
-            if before and after:
-                return True
-            start = index + 1
-    return False
-
-
-def _profile_is_running(profile):
-    return any(
-        _command_matches_profile(line, profile)
-        for line in _command_listing().splitlines()
-    )
 
 
 def _protected_pids(rows):
@@ -2973,41 +3011,45 @@ def _protected_pids(rows):
     return protected
 
 
-def _remember_profile_processes(profile, known):
-    rows = {pid: row for pid, row in _browser_process_rows().items()
-            if not row["command"].endswith(" <defunct>")}
-    protected = _protected_pids(rows)
-    roots = {pid for pid, old in known.items() if pid in rows and pid not in protected
-             and all(rows[pid][key] == old[key] for key in ("start", "command"))}
-    roots.update(
-        pid for pid, row in rows.items()
-        if pid not in protected and _command_matches_profile(row["command"], profile))
-    for pid, row in rows.items():
-        if pid in protected:
-            continue
+def _remember_owned_browser_processes(known, *, owner_proc=None, marker=None, rows=None):
+    """Track only same-UID processes proved owned by this passkey registration harness."""
+    all_rows = _browser_process_rows() if rows is None else rows
+    protected = _protected_pids(all_rows)
+    uid = os.geteuid()
+    live = {pid: row for pid, row in all_rows.items()
+            if pid not in protected and row.get("uid") == uid
+            and not row["command"].endswith(" <defunct>")}
+    roots = {pid for pid, old in known.items() if pid in live
+             and all(live[pid][key] == old[key] for key in ("uid", "start", "command"))}
+    if owner_proc is not None and owner_proc.poll() is None and owner_proc.pid in live:
+        roots.add(owner_proc.pid)
+    if isinstance(marker, str) and _PASSKEY_MARKER_RE.fullmatch(marker):
+        roots.update(
+            pid for pid, row in live.items()
+            if _bounded_path(row["command"], marker))
+    for pid, row in live.items():
         parent, visited = pid, set()
-        while parent in rows and parent not in roots and parent not in visited:
+        while parent in live and parent not in roots and parent not in visited:
             visited.add(parent)
-            parent = rows[parent]["ppid"]
+            parent = live[parent]["ppid"]
         if parent in roots:
             known[pid] = row
-    return {pid: row for pid, row in known.items() if pid in rows and pid not in protected
-            and all(rows[pid][key] == row[key] for key in ("start", "command"))}
+    return {pid: row for pid, row in known.items() if pid in live
+            and all(live[pid][key] == row[key] for key in ("uid", "start", "command"))}
 
 
-def stop_profile_processes(profile, wait_s=None):
-    """Stop detached Chromium processes and their descendants for this profile."""
+def stop_owned_browser_processes(known, *, marker=None, wait_s=None):
+    """Stop only browser processes proved owned by this registration harness."""
     if wait_s is None:
         wait_s = PASSKEY_GROUP_STOP_S
-    known = {}
-    remaining = _remember_profile_processes(profile, known)
+    remaining = _remember_owned_browser_processes(known, marker=marker)
     if not remaining:
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         current = _browser_process_rows()
         for pid, row in list(remaining.items()):
             latest = current.get(pid)
-            if latest and all(latest[key] == row[key] for key in ("start", "command")):
+            if latest and all(latest[key] == row[key] for key in ("uid", "start", "command")):
                 try:
                     os.kill(pid, sig)
                 except OSError:
@@ -3015,7 +3057,7 @@ def stop_profile_processes(profile, wait_s=None):
         deadline = time.monotonic() + wait_s
         while remaining and time.monotonic() < deadline:
             time.sleep(0.05)
-            remaining = _remember_profile_processes(profile, known)
+            remaining = _remember_owned_browser_processes(known, marker=marker)
         if not remaining:
             return
 
@@ -3055,34 +3097,73 @@ def register_configured_home(home, browse, environment, profile):
     script = home / "idle-passkey.private.mjs"
     package = Path(__file__).resolve().parents[1] / "elastos/tools/browser-playwright-engine/package.json"
     script.write_text(PASSKEY_REGISTRATION)
+    marker = f"--elastos-idle-passkey={secrets.token_hex(16)}"
     env = dict(environment, PERF_PLAYWRIGHT_PACKAGE=str(package))
     proc = None
+    owned_browser = {}
     try:
         with (home / "idle-passkey.private.log").open("wb") as handle:
             proc = subprocess.Popen(
-                ["node", str(script), f"http://{browse}", str(profile)],
+                ["node", str(script), f"http://{browse}", str(profile), marker],
                 env=env, stdout=handle, stderr=handle, start_new_session=True)
-            try:
-                returncode = proc.wait(timeout=PASSKEY_REGISTRATION_S)
-            except subprocess.TimeoutExpired as error:
-                raise RuntimeError("passkey registration failed") from error
+            deadline = time.monotonic() + PASSKEY_REGISTRATION_S
+            while True:
+                _remember_owned_browser_processes(owned_browser, owner_proc=proc, marker=marker)
+                returncode = proc.poll()
+                if returncode is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("passkey registration failed")
+                time.sleep(0.1)
         if returncode != 0:
             raise RuntimeError("passkey registration failed")
     finally:
+        if proc is not None:
+            try:
+                _remember_owned_browser_processes(owned_browser, owner_proc=proc, marker=marker)
+            except RuntimeError:
+                pass
         stop_process_group(proc)
         try:
-            stop_profile_processes(profile)
+            stop_owned_browser_processes(owned_browser, marker=marker)
         finally:
             script.unlink(missing_ok=True)
     deadline = time.monotonic() + BROWSER_EXIT_WAIT_S
-    while time.monotonic() < deadline and _profile_is_running(profile):
+    while time.monotonic() < deadline and _remember_owned_browser_processes(owned_browser, marker=marker):
         time.sleep(0.2)
-    if _profile_is_running(profile):
+    if _remember_owned_browser_processes(owned_browser, marker=marker):
         raise RuntimeError("the browser process is still running")
+    return owned_browser, marker
+
+
+def _write_json_atomic(path, payload):
+    encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def run_perf_idle_ram(home, data, evidence, release_gate, measure):
     evidence.mkdir(parents=True, exist_ok=True)
+    receipt_path = evidence / "perf-idle-ram.json"
+    if receipt_path.is_symlink() or receipt_path.exists():
+        if receipt_path.is_dir() and not receipt_path.is_symlink():
+            raise RuntimeError("idle memory evidence path is a directory")
+        receipt_path.unlink()
     destination = home.parent / "idle-ram-home"
     if destination.exists() or destination.is_symlink():
         raise RuntimeError("idle memory journey requires a fresh Home")
@@ -3101,13 +3182,13 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
     platform = require_idle_installation(installation, candidate, tree, components_sha256)
     binary = measure["runtime_sha256"](data / "bin/elastos", installation)
     if release_gate:
-        measure["assert_release_binaries"](data)
+        measure["assert_release_binaries"](data, required_binaries=("elastos", *idle_provider_names(platform)))
     # Native providers start only from a signed release digest, also in dev_mode.
     sign_fixture_install(home, data)
     number = free_port()
     address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
     environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
-    finite = child = log = failure = cleanup_failure = None
+    finite = child = log = receipt = failure = cleanup_failure = None
     try:
         if sys.platform == "linux":
             finite = FiniteRuntime(home, data, address, environment, 4)
@@ -3118,19 +3199,19 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                                      env=environment, stdout=log, stderr=log, start_new_session=True)
         else:
             raise RuntimeError("idle memory journey is unavailable on this operating system")
-        wait_healthy(child, browse, "Home", evidence=evidence / "perf-idle-ram.json")
+        wait_healthy(child, browse, "Home", evidence=receipt_path)
         profile = home / "idle-browser-profile"
         profile.mkdir(mode=0o700)
-        register_configured_home(home, browse, environment, profile)
+        browser_known, browser_marker = register_configured_home(home, browse, environment, profile)
         samples, runtime_pid = [], finite.pid if finite is not None else child.pid
         for delay in (5, 1, 1):
             time.sleep(delay)
             if finite is not None and finite.error:
                 raise RuntimeError("idle memory journey lost its process accounting")
-            if _profile_is_running(profile):
+            if _remember_owned_browser_processes(browser_known, marker=browser_marker):
                 raise RuntimeError("the browser process is still running")
             owned = {pid: row for pid, row in owned_processes(process_rows(), runtime_pid, data).items()
-                     if pid != os.getpid() and not _command_matches_profile(row.get("command", ""), profile)}
+                     if pid != os.getpid()}
             require_idle_providers(owned, data, platform)
             if runtime_pid not in owned:
                 raise RuntimeError("owned process list is missing the runtime")
@@ -3144,10 +3225,7 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         receipt = measure["judge_samples"](
             samples, candidate=candidate, platform=platform, binary_sha256=binary,
             require_cgroup=finite is not None)
-        (evidence / "perf-idle-ram.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        if not receipt["pass"]:
-            raise RuntimeError(receipt["cause"])
-    except Exception as error:
+    except BaseException as error:
         failure = error
     finally:
         try:
@@ -3163,10 +3241,24 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
         if log is not None:
             log.close()
-    if failure:
+    if receipt is not None:
+        if cleanup_failure is not None:
+            receipt["pass"] = False
+            receipt["cleanup_passed"] = False
+            receipt["cause"] = receipt.get("cause") or str(cleanup_failure)
+        elif failure is not None:
+            receipt["pass"] = False
+            receipt["cleanup_passed"] = True
+            receipt["cause"] = receipt.get("cause") or "idle memory journey failed"
+        else:
+            receipt["cleanup_passed"] = True
+        _write_json_atomic(receipt_path, receipt)
+    if failure is not None:
         raise failure
-    if cleanup_failure:
+    if cleanup_failure is not None:
         raise cleanup_failure
+    if receipt is not None and not receipt["pass"]:
+        raise RuntimeError(receipt["cause"])
 
 
 def require_message_receipt(path):
@@ -3222,7 +3314,7 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         prepare_assets(root, data, target / "release/localhost-provider")
         runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
         subprocess.run(["python3", "scripts/install-source-home-runtime.py", "--source-root", str(root), "--data-dir", str(data),
-                        "--built-runtime", str(runtime_input), "--platform", "linux-amd64", "--cargo-profile", "release"],
+                        "--built-runtime", str(runtime_input), "--platform", "linux-amd64"],
                        check=True, timeout=60)
         fixture_environment = dict(os.environ, ELASTOS_RELAY_FIXTURE_RELEASE="1", ELASTOS_RELAY_FIXTURE_URL=origin,
                                    ELASTOS_RELAY_FIXTURE_CERT=str(certificate), ELASTOS_RELAY_FIXTURE_KEY=str(key))

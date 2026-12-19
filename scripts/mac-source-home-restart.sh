@@ -240,14 +240,12 @@ if not isinstance(source, dict) or set(source) != {"commit", "tree", "clean"}:
     reject("source")
 if init_mode and source.get("clean") is not True:
     reject("source_clean")
-if not isinstance(runtime, dict) or set(runtime) - {"cargo_profile"} != {
+if not isinstance(runtime, dict) or set(runtime) != {
     "built_sha256",
     "installed_sha256",
     "parity",
 }:
     reject("runtime")
-if "cargo_profile" in runtime and runtime.get("cargo_profile") not in ("release", "dev"):
-    reject("runtime_profile")
 if runtime.get("parity") is not True or runtime.get("built_sha256") != runtime.get("installed_sha256"):
     reject("runtime_parity")
 env = os.environ.copy()

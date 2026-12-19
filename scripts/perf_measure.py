@@ -15,7 +15,10 @@ RUSAGE_INFO_V4 = 4
 RUSAGE_V4_BYTES = 296
 PHYS_FOOTPRINT_OFFSET = 72
 MAX_BINARY_BYTES = 2 * 1024 * 1024 * 1024
+MAX_PROVENANCE_BYTES = 256 * 1024
 BINARY_CHUNK = 1024 * 1024
+PROVENANCE_SCHEMA = "elastos.source-home.build-provenance/v1"
+SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 ROLE = re.compile(r"[a-z0-9_]{1,32}")
 PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _LIB = None
@@ -191,7 +194,7 @@ def collect_sample(owned, read_pid, cgroup_bytes=None):
         readings[pid] = checked
         rss_total += rss
     total, processes = sum_owned_memory(owned, readings)
-    checked = total if cgroup_bytes is None else max(total, cgroup_bytes)
+    checked = max(total, rss_total) if cgroup_bytes is None else max(total, rss_total, cgroup_bytes)
     return {"checked_bytes": checked, "process_bytes": total, "processes": processes, "cgroup_bytes": cgroup_bytes, "rss_bytes": rss_total}
 
 
@@ -214,84 +217,95 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
         raise MeasurementError("idle memory sample names no platform")
     if not isinstance(samples, list) or len(samples) != 3:
         raise MeasurementError("idle memory sample is incomplete")
-    budget, peaks, cgroups = home_idle_budget_bytes(budgets_path), [], []
+    budget, peaks, rss_peaks, cgroups = home_idle_budget_bytes(budgets_path), [], [], []
     for sample in samples:
         checked = sample.get("checked_bytes") if isinstance(sample, dict) else None
+        rss = sample.get("rss_bytes") if isinstance(sample, dict) else None
         cgroup = sample.get("cgroup_bytes") if isinstance(sample, dict) else None
-        if type(checked) is not int or checked < 0 or not isinstance(sample.get("processes"), list):
+        if (type(checked) is not int or checked < 0
+                or type(rss) is not int or rss < 0
+                or not isinstance(sample.get("processes"), list)):
             raise MeasurementError("idle memory sample is incomplete")
         if require_cgroup and (type(cgroup) is not int or cgroup < 0):
             raise MeasurementError("cgroup memory sample is unreadable")
         if not require_cgroup and cgroup is not None:
             raise MeasurementError("cgroup memory sample is unexpected")
-        peaks.append(checked)
+        effective = max(checked, rss)
         if type(cgroup) is int:
+            effective = max(effective, cgroup)
             cgroups.append(cgroup)
+        peaks.append(effective)
+        rss_peaks.append(rss)
     peak = max(peaks)
     worst = samples[peaks.index(peak)]
+    rss_peak = max(rss_peaks)
     cgroup_peak = max(cgroups) if cgroups else None
-    exceeded = over_budget(peak, budget)
+    exceeded = over_budget(peak, budget) or over_budget(rss_peak, budget)
     return _receipt({
         "schema": "perf-idle-ram/v1", "candidate": candidate, "platform": platform, "binary_sha256": binary_sha256,
-        "processes": worst["processes"], "samples_bytes": peaks, "peak_bytes": peak, "rss_bytes": worst["rss_bytes"],
+        "processes": worst["processes"], "samples_bytes": peaks, "peak_bytes": peak, "rss_bytes": rss_peak,
         "total_mib": peak / MIB, "cgroup_bytes": cgroup_peak, "cgroup_mib": None if cgroup_peak is None else cgroup_peak / MIB,
     }, exceeded, budget)
 
 
-def _require_regular_binary(path):
+def _require_regular_file(path, subject="installed binary"):
     try:
         info = Path(path).lstat()
     except OSError as error:
-        raise MeasurementError("installed binary is unreadable") from error
+        raise MeasurementError(f"{subject} is unreadable") from error
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise MeasurementError("installed binary is not a regular file")
+        raise MeasurementError(f"{subject} is not a regular file")
     return info
 
 
-def _open_installed_binary(path, limit):
+def _open_regular_file(path, limit, subject="installed binary"):
     """Read a regular file. A symlink is refused before it is followed."""
-    _require_regular_binary(path)
+    _require_regular_file(path, subject)
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
         descriptor = os.open(path, flags)
     except OSError as error:
-        raise MeasurementError("installed binary is unreadable") from error
+        raise MeasurementError(f"{subject} is unreadable") from error
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > limit:
-            raise MeasurementError("installed binary is unreadable")
+            raise MeasurementError(f"{subject} is unreadable")
         return descriptor, info.st_size
     except Exception:
         os.close(descriptor)
         raise
 
 
-def _read_bounded(descriptor, size, chunk_size):
-    """Yield the file in chunks. A short read is not a trusted binary."""
+def _read_bounded(descriptor, size, chunk_size, subject="installed binary"):
+    """Yield the file in chunks. A short read is not a trusted artifact."""
     remaining = size
     while remaining:
         chunk = os.read(descriptor, min(chunk_size, remaining))
         if not chunk:
-            raise MeasurementError("installed binary is unreadable")
+            raise MeasurementError(f"{subject} is unreadable")
         remaining -= len(chunk)
         yield chunk
+
+
+def _file_sha256(path, limit=MAX_BINARY_BYTES):
+    descriptor, size = _open_regular_file(path, limit, "installed binary")
+    try:
+        digest = hashlib.sha256()
+        for chunk in _read_bounded(descriptor, size, BINARY_CHUNK, "installed binary"):
+            digest.update(chunk)
+    finally:
+        os.close(descriptor)
+    return "sha256:" + digest.hexdigest()
 
 
 def runtime_sha256(runtime_path, receipt, limit=MAX_BINARY_BYTES):
     runtime = receipt.get("runtime") if isinstance(receipt, dict) else None
     expected = runtime.get("installed_sha256") if isinstance(runtime, dict) else None
-    if not isinstance(expected, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+    if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected):
         raise MeasurementError("installation receipt names no binary")
-    descriptor, size = _open_installed_binary(runtime_path, limit)
-    try:
-        digest = hashlib.sha256()
-        for chunk in _read_bounded(descriptor, size, BINARY_CHUNK):
-            digest.update(chunk)
-    finally:
-        os.close(descriptor)
-    actual = "sha256:" + digest.hexdigest()
+    actual = _file_sha256(runtime_path, limit=limit)
     if actual != expected:
         raise MeasurementError("installed binary does not match its receipt")
     return actual
@@ -302,42 +316,55 @@ def _release_binary_name(name):
     return name in ("elastos", "shell") or name.endswith(("-provider", "-adapter", "-exit"))
 
 
-def _recorded_cargo_profile(data):
-    """The profile the installer recorded. Panic strings are not that record."""
-    path = Path(data) / "receipts" / "source-home-installation.json"
+def _read_build_provenance(root):
+    """Per-binary build provenance recorded by setup-source-home.sh."""
+    path = Path(root) / "receipts" / "source-home-build-provenance.json"
+    descriptor, size = _open_regular_file(path, MAX_PROVENANCE_BYTES, "build provenance receipt")
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise MeasurementError("installation receipt names no release profile") from error
-    runtime = parsed.get("runtime") if isinstance(parsed, dict) else None
-    profile = runtime.get("cargo_profile") if isinstance(runtime, dict) else None
-    if profile not in ("dev", "release"):
-        raise MeasurementError("installation receipt names no release profile")
-    return profile
+        raw = b"".join(_read_bounded(descriptor, size, BINARY_CHUNK, "build provenance receipt"))
+    finally:
+        os.close(descriptor)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise MeasurementError("build provenance receipt is unreadable") from error
+    if (not isinstance(parsed, dict)
+            or parsed.get("schema") != PROVENANCE_SCHEMA
+            or not isinstance(parsed.get("binaries"), dict)
+            or not parsed["binaries"]):
+        raise MeasurementError("build provenance receipt is invalid")
+    return parsed["binaries"]
 
 
-def assert_release_binaries(data):
-    """Refuse a dev profile, or a link in place of elastos or a native provider."""
+def assert_release_binaries(data, required_binaries=None):
+    """Refuse any binary missing shipped release provenance, or any link in place of one."""
     root = Path(data)
     try:
         entries = sorted((root / "bin").iterdir(), key=lambda item: item.name)
     except OSError as error:
         raise MeasurementError("installed binary is unreadable") from error
-    saw_runtime = False
-    checked = 0
-    for path in entries:
-        if not _release_binary_name(path.name):
-            continue
-        try:
-            info = path.lstat()
-        except OSError as error:
-            raise MeasurementError("installed binary is unreadable") from error
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise MeasurementError("installed binary is not a regular file")
-        if path.name == "elastos":
-            saw_runtime = True
-        checked += 1
-    if not saw_runtime or checked == 0:
-        raise MeasurementError("installation receipt names no binary")
-    if _recorded_cargo_profile(root) != "release":
-        raise MeasurementError("installed binary is a debug build")
+    binaries = {path.name: path for path in entries if _release_binary_name(path.name)}
+    required = {"elastos"}
+    if required_binaries is not None:
+        required.update(required_binaries)
+    missing = sorted(name for name in required if name not in binaries)
+    if missing:
+        raise MeasurementError("installed release binary is missing: " + ", ".join(missing))
+    digests = {}
+    for name, path in sorted(binaries.items()):
+        digests[name] = _file_sha256(path)
+    provenance = _read_build_provenance(root)
+    for name, actual in sorted(digests.items()):
+        entry = provenance.get(name)
+        if not isinstance(entry, dict):
+            raise MeasurementError(f"installed binary {name} has no build provenance")
+        expected = entry.get("sha256")
+        if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected) or expected != actual:
+            raise MeasurementError(f"installed binary {name} does not match its build provenance")
+        profile = entry.get("cargo_profile")
+        if profile == "dev":
+            raise MeasurementError(f"installed binary {name} is a debug build")
+        if profile != "release":
+            raise MeasurementError(f"installed binary {name} is not a release build")
+        if entry.get("release_settings") != "shipped" or entry.get("profile_overrides") != []:
+            raise MeasurementError(f"installed binary {name} did not use shipped release settings")
