@@ -748,7 +748,10 @@ pub(super) async fn gateway_provider_proxy_inner(
         tracing::Span::current().record("start_kind", "token_uri");
         tracing::Span::current().record("cid", cid.as_str());
     }
-    let mut response = if scheme == "object" {
+    let mut response = if scheme == "object"
+        && (library_operation_needs_runtime_coordinator(&op)
+            || library_request_targets_webspace(&request))
+    {
         let wallet_authority = if (op == "publish" && request.get("protection").is_some())
             || op == "unfinished_protections"
             || op == "discard_protection"

@@ -450,6 +450,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // File-backed localhost routes (require valid session, optional - only if provider_registry is provided)
     // Public contract: rooted `localhost://...` paths.
+    #[cfg(unix)]
+    let home_key_dir = local_apps_dir.clone().or_else(|| data_dir.clone());
     let refusal_dir = local_apps_dir.or(data_dir.clone()).unwrap_or_default();
     let storage_routes = if let Some(registry) = provider_registry {
         let storage_state = handlers::storage::ProviderStorageState {
@@ -579,6 +581,19 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
+    #[cfg(unix)]
+    let home_key_routes = match home_key_dir {
+        Some(dir) => super::gateway_local_control::home_key_router(dir)
+            .layer(axum_middleware::from_fn(shell_only_middleware))
+            .layer(axum_middleware::from_fn_with_state(
+                api_state.clone(),
+                auth_middleware,
+            )),
+        None => Router::new(),
+    };
+    #[cfg(not(unix))]
+    let home_key_routes = Router::new();
+
     // Combine all routes
     let mut app = Router::new()
         .merge(public_routes)
@@ -586,6 +601,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(frame_routes)
         .merge(auth_routes)
         .merge(shell_routes)
+        .merge(home_key_routes)
         .merge(orchestrator_routes)
         .merge(supervisor_routes)
         .merge(namespace_routes)

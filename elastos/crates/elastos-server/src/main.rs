@@ -36,7 +36,7 @@ mod trust_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use security_cmd::{EmergencyCommand, TlsCommand};
+use security_cmd::{EmergencyCommand, SecurityCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -74,6 +74,11 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // removed by the next run.
     if argv.first().is_some_and(|arg| arg == "setup") {
         return std::io::stdout().is_terminal();
+    }
+    // security unlock and wrap-keys read a passphrase from stdin with echo off.
+    // Captured stdout still leaves stdin on the terminal.
+    if argv.first().is_some_and(|arg| arg == "security") {
+        return std::io::stdin().is_terminal();
     }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return false;
@@ -335,6 +340,10 @@ enum Commands {
     /// TLS certificate management
     #[command(subcommand, hide = true)]
     Tls(TlsCommand),
+
+    /// Open, lock, or wrap this Home's archive key
+    #[command(subcommand)]
+    Security(SecurityCommand),
 
     /// Legacy native P2P chat (#general gossip topic); developer smoke tests only
     #[command(hide = true)]
@@ -1600,6 +1609,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Tls(tls_cmd) => {
             security_cmd::run_tls(tls_cmd)?;
+        }
+
+        Commands::Security(cmd) => {
+            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Emergency(cmd) => {

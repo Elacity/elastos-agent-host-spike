@@ -116,8 +116,9 @@ Runtime creates a person's data key during Profile setup or, if the key is missi
 during Recovery Kit export. The person's recovery phrase protects that key.
 Runtime keeps an internal recovery record, including the
 phrase, encrypted in `ElastOS/System/Auth/auth-state.json`; the archive key is
-wrapped as `recovery-archive.key.enc` beside it. Unlock wraps a leftover
-plaintext `recovery-archive.key` and then removes that file. Before that protection exists,
+wrapped as `recovery-archive.key.enc` beside it. `elastos security unlock` or
+`elastos security wrap-keys` wraps a leftover plaintext `recovery-archive.key`
+and then removes that file. Before that protection exists,
 Assistant, direct messages, and People refuse saves. Documents, Library, and
 Home settings can instead write plain data.
 

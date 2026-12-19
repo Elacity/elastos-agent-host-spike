@@ -1083,4 +1083,51 @@ mod locked_startup {
         assert!(ready.is_err());
         Ok(())
     }
+
+    #[test]
+    fn legacy_only_key_keeps_startup_locked_and_refuses_object_admission() -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (declaration, path) = locked_root(dir)?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        let archive = HomeKeyVault::archive_key(dir)?;
+        HomeKeyVault::lock(dir);
+        let plain = recovery_archive_key_path(dir)?;
+        let enc = plain.with_extension("key.enc");
+        std::fs::remove_file(&enc)?;
+        crate::auth_state_files::open_new_secret_file(&plain)?.write_all(archive.as_ref())?;
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600))?;
+        assert!(plain.is_file() && !enc.exists());
+        let state = archive_key_state(dir)?;
+        assert!(
+            state.locked,
+            "a legacy-only archive key must keep Home locked"
+        );
+        assert!(state.legacy_path.is_some() && state.wrapped_path.is_none());
+        let ready = configured_principal_roots_ready(dir, |_| Ok(vec![declaration]));
+        let startup = verify_ready_after_prepare(dir);
+        assert!(
+            startup.is_ok() && ready.is_ok(),
+            "gateway {startup:?}, roots {ready:?}"
+        );
+        let uri = format!(
+            "{}/Documents/secret.md",
+            principal_localhost_root("person:local:locked-startup")
+        );
+        let reply = crate::library::test_object_request(
+            dir,
+            &serde_json::json!({
+                "op": "read",
+                "principal_id": "person:local:locked-startup",
+                "uri": uri,
+            }),
+        );
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert_eq!(reply["message"], "home_locked", "{reply}");
+        assert!(path.is_file());
+        Ok(())
+    }
 }

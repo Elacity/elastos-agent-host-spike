@@ -53,7 +53,8 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
-    let app = gateway_local_control_router(registry, session_registry, attach_secret.clone());
+    let app =
+        gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connections = axum_server::Handle::new();
@@ -130,6 +131,7 @@ impl Drop for GatewayLocalControl {
 }
 
 fn gateway_local_control_router(
+    data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: String,
@@ -145,17 +147,83 @@ fn gateway_local_control_router(
         routes::community_status_router(Some(registry.clone()), session_registry.clone());
     let peer = Router::new()
         .route("/api/provider/peer/get_ticket", post(peer_get_ticket))
+        .with_state(GatewayPeerControlState { registry });
+    #[cfg(unix)]
+    let peer = peer.merge(home_key_router(data_dir.to_owned()));
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    let peer = peer
         .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
             middleware::ApiState { session_registry },
             middleware::auth_middleware,
-        ))
-        .with_state(GatewayPeerControlState { registry });
+        ));
     Router::new()
         .route("/api/health", get(routes::health))
         .merge(community_status)
         .merge(attach)
         .merge(peer)
+}
+
+/// Shell route for this process's Home key. The caller supplies no path.
+#[cfg(unix)]
+pub(crate) fn home_key_router(data_dir: std::path::PathBuf) -> Router {
+    Router::new()
+        .route("/api/security/:action", post(home_security))
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
+        .with_state(data_dir)
+}
+
+#[cfg(unix)]
+async fn home_security(
+    State(dir): State<std::path::PathBuf>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    body: String,
+) -> Result<Json<bool>, (StatusCode, String)> {
+    let phrase = zeroize::Zeroizing::new(body);
+    tokio::task::spawn_blocking(move || home_security_command(dir, action, phrase))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Home could not finish the security command.".to_string(),
+            )
+        })?
+        .map(Json)
+}
+
+#[cfg(unix)]
+pub(crate) fn home_security_command(
+    dir: std::path::PathBuf,
+    action: String,
+    phrase: zeroize::Zeroizing<String>,
+) -> Result<bool, (StatusCode, String)> {
+    use crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED;
+    use crate::HomeKeyVault;
+    match action.as_str() {
+        "status" if phrase.is_empty() => {}
+        "lock" if phrase.is_empty() => HomeKeyVault::lock(&dir),
+        "unlock" | "wrap-keys" => {
+            let phrase = zeroize::Zeroizing::new(phrase.trim().to_owned());
+            if let Err(error) = HomeKeyVault::unlock_with_kek(&dir, phrase) {
+                tracing::warn!(%error, "Home archive unlock failed");
+                let text = error.to_string();
+                let status = if text.contains(PASSPHRASE_UNLOCK_DISABLED) {
+                    StatusCode::NOT_IMPLEMENTED
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                };
+                return Err((status, text));
+            }
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Unknown security command".to_string(),
+            ));
+        }
+    }
+    Ok(HomeKeyVault::is_unlocked(&dir))
 }
 
 async fn peer_get_ticket(
@@ -433,5 +501,140 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(target).unwrap(), b"foreign-bytes");
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn fresh_home_unlock_creates_wrapped_key_without_plaintext() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let plain = dir.join("ElastOS/System/Auth/recovery-archive.key");
+        assert!(!plain.exists());
+        let open = home_security_command(
+            dir.to_owned(),
+            "wrap-keys".into(),
+            zeroize::Zeroizing::new("twelve chars".into()),
+        )
+        .unwrap();
+        assert!(open);
+        assert!(plain.with_extension("key.enc").is_file());
+        assert!(!plain.exists());
+        crate::auth::load_or_create_recovery_archive_key(dir).unwrap();
+        crate::HomeKeyVault::lock(dir);
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn legacy_home_wrap_keys_migrates_plaintext() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let plain = dir.join("ElastOS/System/Auth/recovery-archive.key");
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        crate::auth_state_files::open_new_secret_file(&plain)
+            .unwrap()
+            .write_all(&[7; 32])
+            .unwrap();
+        assert!(crate::auth::load_or_create_recovery_archive_key(dir).is_err());
+        let open = home_security_command(
+            dir.to_owned(),
+            "wrap-keys".into(),
+            zeroize::Zeroizing::new("twelve chars".into()),
+        )
+        .unwrap();
+        assert!(open);
+        assert!(!plain.exists());
+        assert!(plain.with_extension("key.enc").is_file());
+        crate::HomeKeyVault::lock(dir);
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn short_home_passphrase_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let error = home_security_command(
+            dir.to_owned(),
+            "unlock".into(),
+            zeroize::Zeroizing::new("eleven char".into()),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.1, "use at least 12 characters");
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        assert!(!dir
+            .join("ElastOS/System/Auth/recovery-archive.key.enc")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_security_action_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        for action in ["UNLOCK", "wrap_keys", "unlock/../lock", ""] {
+            let error = home_security_command(
+                temp.path().to_owned(),
+                action.into(),
+                zeroize::Zeroizing::new(String::new()),
+            )
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::BAD_REQUEST, "{action}");
+            assert_eq!(error.1, "Unknown security command", "{action}");
+        }
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn local_control_unlock_opens_a_fresh_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let control = start_gateway_local_control(dir, Arc::new(ProviderRegistry::new()))
+            .await
+            .unwrap();
+        let coords = crate::runtime_control::read_attachable_runtime_coords(
+            dir,
+            crate::runtime_control::AttachableRuntimeKind::Gateway,
+        )
+        .await
+        .unwrap();
+        let tokens = crate::runtime_control::attach_to_runtime(&coords)
+            .await
+            .unwrap();
+        let client = crate::tls_provider::reqwest_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let denied = client
+            .post(format!("{}/api/security/unlock", coords.api_url))
+            .body("twelve chars")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let response = client
+            .post(format!("{}/api/security/unlock", coords.api_url))
+            .header("Authorization", format!("Bearer {}", tokens.shell_token))
+            .body("twelve chars")
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        assert!(response.json::<bool>().await.unwrap());
+        let plain = dir.join("ElastOS/System/Auth/recovery-archive.key");
+        assert!(plain.with_extension("key.enc").is_file() && !plain.exists());
+        let too_long = client
+            .post(format!("{}/api/security/unlock", coords.api_url))
+            .header("Authorization", format!("Bearer {}", tokens.shell_token))
+            .body("x".repeat(4097))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_long.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        crate::HomeKeyVault::lock(dir);
+        control.shutdown().await.unwrap();
     }
 }

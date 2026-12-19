@@ -1467,7 +1467,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             ))
             .await
         }
-        request => match dispatch_object(registry, raw, &request).await {
+        request => match registry.send_raw("object", raw).await {
             Ok(mut reply) => {
                 fill_fenced_library_fields(&data_dir, &mut reply);
                 return reply;
@@ -1485,51 +1485,6 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
     }
 }
 
-fn touches_records(request: &ObjectProviderRequest) -> bool {
-    matches!(
-        request,
-        ObjectProviderRequest::Rename { .. }
-            | ObjectProviderRequest::Move { .. }
-            | ObjectProviderRequest::Trash { .. }
-            | ObjectProviderRequest::Restore { .. }
-            | ObjectProviderRequest::DeletePermanently { .. }
-            | ObjectProviderRequest::EmptyTrash { .. }
-    )
-}
-
-// An in-process ObjectProvider can also be registered. Its direct callers
-// take this same lock, but a forwarded call already holds it.
-tokio::task_local! {
-    static FORWARDED_PUBLICATION: ();
-}
-
-async fn dispatch_object(
-    registry: Arc<ProviderRegistry>,
-    raw: &Value,
-    request: &ObjectProviderRequest,
-) -> Result<Value, ProviderError> {
-    if !touches_records(request) {
-        return registry.send_raw("object", raw).await;
-    }
-    // Lock order: PUBLICATIONS, then the object pipe admission inside
-    // send_raw. Publish already holds PUBLICATIONS before content I/O.
-    let guard = PUBLICATIONS.lock().await;
-    let raw = raw.clone();
-    // The pipe drains after caller cancellation. Keep the publication
-    // record reserved until send_raw has also received that reply.
-    let fence = elastos_runtime::provider::dispatch::DispatchFence::current();
-    tokio::spawn(async move {
-        let _guard = guard;
-        let call = FORWARDED_PUBLICATION.scope((), registry.send_raw("object", &raw));
-        match fence {
-            Some(fence) => fence.scope(call).await,
-            None => call.await,
-        }
-    })
-    .await
-    .map_err(|err| ProviderError::Provider(err.to_string()))?
-}
-
 /// A file operation that moves or checks publication records (rename, move,
 /// trash, restore, delete) runs under `PUBLICATIONS`, so a publish never
 /// writes a record for a file that moved meanwhile.
@@ -1537,19 +1492,23 @@ async fn handle_library_request_serialized(
     data_dir: PathBuf,
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
-    let serialized = if touches_records(&request) && FORWARDED_PUBLICATION.try_with(|_| ()).is_err()
-    {
-        Some(PUBLICATIONS.lock().await)
-    } else {
-        None
+    let touches_records = matches!(
+        request,
+        ObjectProviderRequest::Rename { .. }
+            | ObjectProviderRequest::Move { .. }
+            | ObjectProviderRequest::Trash { .. }
+            | ObjectProviderRequest::Restore { .. }
+            | ObjectProviderRequest::DeletePermanently { .. }
+            | ObjectProviderRequest::EmptyTrash { .. }
+    );
+    let _serialized = match touches_records {
+        true => Some(PUBLICATIONS.lock().await),
+        false => None,
     };
-    tokio::task::spawn_blocking(move || {
-        let _serialized = serialized;
-        handle_library_request(&data_dir, request)
-    })
-    .await
-    .map_err(|err| anyhow!("object provider task failed: {err}"))
-    .and_then(|result| result)
+    tokio::task::spawn_blocking(move || handle_library_request(&data_dir, request))
+        .await
+        .map_err(|err| anyhow!("object provider task failed: {err}"))
+        .and_then(|result| result)
 }
 
 async fn handle_library_webspace_request(
