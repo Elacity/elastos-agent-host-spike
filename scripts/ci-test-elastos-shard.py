@@ -243,10 +243,20 @@ def planned_runs(shard: int, harness: list[str]) -> list[list[str]]:
 
 
 def _capture(command: list[str], destination: Path, append: bool) -> None:
+    # Cargo writes "Running" and "Doc-tests" on stderr and the `: test` rows
+    # on stdout. Both streams go into the list file. Without the headers,
+    # shard 0 treats doctests as harness tests and stops before it runs any.
     mode = "a" if append else "w"
+    before = destination.stat().st_size if append and destination.exists() else 0
     with destination.open(mode, encoding="utf-8") as handle:
-        result = subprocess.run(command, stdout=handle)
+        result = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT)
     if result.returncode != 0:
+        # The compiler text is in the list file with the headers. Repeat the
+        # new bytes on stderr so the step log still names the failure.
+        added = destination.read_bytes()[before:]
+        text = added.decode("utf-8", errors="replace")
+        if text:
+            sys.stderr.write(text if text.endswith("\n") else text + "\n")
         raise ShardSplitError(f"{command[0]} {command[1]} exited {result.returncode}")
 
 
@@ -307,9 +317,12 @@ def execute(shard: int, list_dir: Path) -> None:
 
 
 def show(shard: int, list_dir: Path) -> None:
-    full_text = (list_dir / FULL_NAME).read_text(encoding="utf-8")
-    shard_text = (list_dir / SHARD_NAME).read_text(encoding="utf-8")
-    doc_text = (list_dir / DOC_NAME).read_text(encoding="utf-8")
+    try:
+        full_text = (list_dir / FULL_NAME).read_text(encoding="utf-8")
+        shard_text = (list_dir / SHARD_NAME).read_text(encoding="utf-8")
+        doc_text = (list_dir / DOC_NAME).read_text(encoding="utf-8")
+    except FileNotFoundError as error:
+        raise ShardSplitError(f"{list_dir.name} is missing {error.filename}") from error
     verify_shard_lists(shard, full_text, shard_text, doc_text)
     full_h, full_d = parse_cargo_list(full_text)
     shard_h, _shard_d = parse_cargo_list(shard_text)

@@ -6,8 +6,11 @@ and checks that the union check fails.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -36,6 +39,52 @@ def listed(harness, docs=()):
     lines.extend(f"{name}: test" for name in docs)
     lines.append(f"{len(docs)} tests, 0 benchmarks")
     return "\n".join(lines) + "\n"
+
+
+# Cargo writes section headers on stderr and `: test` rows on stdout. This
+# shim does the same, so a capture that drops stderr fails the split.
+LIST_SHIM = r"""
+import json
+import sys
+
+SPEC = json.loads(sys.argv[1])
+mode = sys.argv[2]
+names = sys.argv[3:]
+
+
+def err(line):
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
+
+
+def out(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def rows(chosen):
+    for name in chosen:
+        out(f"{name}: test")
+    count = len(chosen)
+    noun = "test" if count == 1 else "tests"
+    out(f"{count} {noun}, 0 benchmarks")
+
+
+if mode == "full":
+    err("     Running unittests src/lib.rs (target/debug/deps/crate-hash)")
+    rows(SPEC["harness"])
+    err("   Doc-tests demo")
+    rows(SPEC["docs"])
+elif mode == "harness":
+    err("     Running unittests src/lib.rs (target/debug/deps/crate-hash)")
+    rows(names)
+elif mode == "doc":
+    err("   Doc-tests demo")
+    rows(SPEC["docs"])
+else:
+    sys.stderr.write("unknown list mode\n")
+    sys.exit(2)
+"""
 
 
 class ParseTests(unittest.TestCase):
@@ -149,6 +198,71 @@ class SplitTests(unittest.TestCase):
         )
 
 
+class CaptureTests(unittest.TestCase):
+    def test_write_lists_keeps_doc_headers_cargo_writes_on_stderr(self):
+        names = [f"case_{index:03d}" for index in range(40)]
+        docs = ["src/lib.rs - f (line 1)"]
+        left, _right = shard.partition(names)
+        payload = json.dumps({"harness": names, "docs": docs})
+        base = [sys.executable, "-c", LIST_SHIM, payload]
+        originals = (
+            shard.full_list_command,
+            shard.harness_list_command,
+            shard.doc_list_command,
+        )
+        shard.full_list_command = lambda: [*base, "full"]
+        shard.harness_list_command = lambda batch: [*base, "harness", *batch]
+        shard.doc_list_command = lambda: [*base, "doc"]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                list_dir = Path(tmp) / "elastos-lists"
+                full_h, owned = shard.write_lists(0, list_dir)
+                full_text = (list_dir / shard.FULL_NAME).read_text(encoding="utf-8")
+                doc_text = (list_dir / shard.DOC_NAME).read_text(encoding="utf-8")
+        finally:
+            (
+                shard.full_list_command,
+                shard.harness_list_command,
+                shard.doc_list_command,
+            ) = originals
+        self.assertEqual(full_h, names)
+        self.assertEqual(owned, left)
+        self.assertIn("Running unittests", full_text)
+        self.assertIn("Doc-tests demo", full_text)
+        self.assertIn("Doc-tests demo", doc_text)
+        harness, parsed = shard.parse_cargo_list(doc_text)
+        self.assertEqual(harness, [])
+        self.assertEqual(parsed, docs)
+
+    def test_capture_keeps_a_failing_commands_stderr_in_the_list_file(self):
+        fail = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('rustc failed\\n'); sys.exit(1)",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "list.txt"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(shard.ShardSplitError) as caught:
+                    shard._capture(fail, dest, append=False)
+            self.assertIn("exited 1", str(caught.exception))
+            self.assertIn("rustc failed\n", dest.read_text(encoding="utf-8"))
+            self.assertIn("rustc failed\n", stderr.getvalue())
+
+            dest.write_text("already listed\n", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(shard.ShardSplitError):
+                    shard._capture(fail, dest, append=True)
+            saved = dest.read_text(encoding="utf-8")
+            self.assertTrue(saved.startswith("already listed\n"))
+            self.assertIn("rustc failed\n", saved)
+            shown = stderr.getvalue()
+            self.assertIn("rustc failed\n", shown)
+            self.assertNotIn("already listed", shown)
+
+
 class UnionFileTests(unittest.TestCase):
     def setUp(self):
         self.names = [f"case_{index:03d}" for index in range(40)]
@@ -199,6 +313,26 @@ class UnionFileTests(unittest.TestCase):
                 shard.check_union(root)
             self.assertIn("shard 1", str(caught.exception))
 
+    def test_show_missing_list_file_raises_shard_split_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                shard.show(0, root)
+            except FileNotFoundError as error:
+                self.fail(f"missing list escaped as FileNotFoundError: {error}")
+            except shard.ShardSplitError as error:
+                message = str(error)
+            else:
+                self.fail("show returned")
+            self.assertIn(f"{root.name} is missing", message)
+            self.assertIn(shard.FULL_NAME, message)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = shard.main(["show", "--shard", "0", "--list-dir", str(root)])
+            self.assertEqual(code, 1)
+            self.assertIn("::error::ci-test-elastos-shard:", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
 
 class WorkflowTests(unittest.TestCase):
     def test_ci_keeps_test_elastos_as_the_aggregator(self):
@@ -220,6 +354,10 @@ class WorkflowTests(unittest.TestCase):
             shard_job,
         )
         self.assertIn("python3 -I scripts/ci-test-elastos-shard.py check-union", aggregator)
+        self.assertIn(
+            'test "${{ needs.test-elastos-shard.result }}" = success',
+            aggregator,
+        )
         self.assertIn("name: test-elastos-list-${{ matrix.shard }}\n", shard_job)
         self.assertIn("if: matrix.shard == '0'\n", shard_job)
         self.assertIn("if: matrix.shard == '1'\n", shard_job)
@@ -242,6 +380,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             apparmor.index("stock_ubuntu_apparmor_refuses_engine_start"),
             apparmor.index("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"),
+        )
+
+    def test_upload_overwrites_the_shard_list_artifact_on_rerun(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        shard_job = text.split("\n  test-elastos-shard:\n", 1)[1].split("\n  test-elastos:\n", 1)[0]
+        upload = shard_job.split("\n      - name: upload workspace test lists\n", 1)[1]
+        self.assertTrue(upload.startswith("        if: always()\n"), upload.splitlines()[0])
+        self.assertIn("actions/upload-artifact@", upload)
+        self.assertIn("\n          overwrite: true\n", upload)
+        self.assertLess(
+            upload.index("\n        with:\n"),
+            upload.index("\n          overwrite: true\n"),
+        )
+        self.assertIn("name: test-elastos-list-${{ matrix.shard }}\n", upload)
+
+    def test_studio_readme_names_the_shard_job_on_elastos_mq(self):
+        readme = (Path(__file__).resolve().parents[1] / "ops/studio-runner/README.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("`test-elastos`", readme)
+        self.assertIn("CI's `test-elastos-shard` job runs on our own Mac Studio", readme)
+        self.assertIn(
+            "`test-elastos-shard` asks for `[self-hosted, linux, arm64, elastos-mq]`",
+            readme,
         )
 
 

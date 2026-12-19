@@ -1106,6 +1106,7 @@ jobs:
           path: ${{ runner.temp }}/elastos-lists/
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
 
   test-elastos:
     name: test-elastos
