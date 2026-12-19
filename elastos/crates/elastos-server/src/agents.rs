@@ -133,7 +133,7 @@ const REPEATED_ID: &str = "agent id is repeated";
 const REPEATED_ROOT: &str = "agent root is repeated";
 const REPEATED_AGENT_DID: &str = "agent signing DID is repeated";
 const BAD_AGENT_DID: &str = "agent signing DID is invalid";
-const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
+pub(crate) const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
 const HELD_BY_OWNER_FILE: &str =
     "agent id, root or binding is held by a record in the sign-in file";
 const BAD_PROTECTION: &str = "agent storage protection is invalid";
@@ -2429,10 +2429,8 @@ pub(crate) fn set_active(
     Ok(shown)
 }
 
-/// The recorded DID for one agent id. Tests read it back. Unit 4 is the
-/// production caller; until that caller exists the function is test-only,
-/// so a library build does not carry an unused item.
-#[cfg(all(test, unix))]
+/// The recorded DID for one agent id. `admit_launch` checks it against the
+/// stored agent record; Unit 4's DID resolver uses the same lookup.
 pub(crate) fn agent_did_for_principal(
     data_dir: &Path,
     agent_id: &str,

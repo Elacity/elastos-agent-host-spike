@@ -618,6 +618,101 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn session_proxy_refuses_agent_signing_custody_with_operation_not_allowed() {
+        for kind in [SessionType::Shell, SessionType::Capsule] {
+            let registry = Arc::new(ProviderRegistry::new());
+            let provider = Arc::new(CapturingSchemeProvider::new("localhost"));
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
+            let app = Router::new()
+                .route("/api/provider/:scheme/:op", post(provider_proxy))
+                .layer(Extension(Session::new(kind, None)))
+                .with_state(ProviderProxyState {
+                    data_dir: std::path::PathBuf::new(),
+                    registry,
+                    capability_manager: None,
+                });
+
+            for path in [
+                "localhost://UsersAI/agent-root/.AppData/ElastOS/Agent/signing-key.json",
+                "UsersAI/agent-root/.appdata/ELASTOS/agent/signing-key.json",
+                "localhost://UsersAI/agent-root/./.AppData//ElastOS/Agent",
+            ] {
+                for op in [
+                    "read", "list", "write", "delete", "stat", "mkdir", "exists", "resolve",
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/provider/localhost/{op}"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::json!({"path": path, "data": "x"}).to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::FORBIDDEN,
+                        "{kind:?} {op} {path}"
+                    );
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let text = String::from_utf8_lossy(&body);
+                    assert!(
+                        text.starts_with("operation_not_allowed:")
+                            && text.contains(".AppData/ElastOS/Agent/"),
+                        "{kind:?} {op} {path}: {text}"
+                    );
+                }
+            }
+
+            for ancestor in [
+                "localhost://UsersAI/agent-root",
+                "localhost://UsersAI/agent-root/.AppData",
+                "UsersAI/agent-root/.appdata/ELASTOS",
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/provider/localhost/delete")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({"path": ancestor}).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{kind:?} delete {ancestor}"
+                );
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&body);
+                let expected =
+                    "delete cannot remove a UsersAI path that holds .AppData/ElastOS/Agent/";
+                assert!(
+                    text.starts_with("operation_not_allowed:") && text.contains(expected),
+                    "{kind:?} delete {ancestor}: {text}"
+                );
+            }
+            assert!(provider.requests.lock().await.is_empty(), "{kind:?}");
+        }
+    }
+
     // These routes have no principal-bound provider entrance for a launched
     // agent. The same-root checks therefore assert closure on this route.
     async fn s5_launched_agent() -> (

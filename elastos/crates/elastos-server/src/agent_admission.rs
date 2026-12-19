@@ -303,11 +303,22 @@ pub(crate) fn admit_launch(
     if stored.record.localhost_root != root {
         return Err(Refused("agent record's root is not the root its id owns".to_string()).into());
     }
-    let actor_did = stored
-        .agent_did
-        .clone()
+    let actor_did = crate::agents::agent_did_for_principal(data_dir, agent_id)?
+        .filter(|did| stored.agent_did.as_deref() == Some(did.as_str()))
         .ok_or_else(|| anyhow::Error::from(Refused(NO_SIGNING_KEY.to_string())))?;
-    // One open: the signer verifies the sealed key and domain-signs with it.
+    #[cfg(unix)]
+    {
+        let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
+            data_dir,
+            &stored.protection,
+        )?);
+        let verified_did =
+            crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?;
+        if verified_did != actor_did {
+            return Err(Refused(NO_SIGNING_KEY.to_string()).into());
+        }
+    }
+    // Also prove the sealed key can domain-sign before the guest starts.
     // Guests never see this signature.
     let _signature = crate::agent_signing_key::sign_agent_envelope(
         data_dir,

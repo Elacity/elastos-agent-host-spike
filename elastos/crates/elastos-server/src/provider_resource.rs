@@ -551,6 +551,10 @@ fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Resu
     Ok(format!("elastos://{provider}/{op}"))
 }
 
+fn folds_to_segment(segment: &str, target: &str) -> bool {
+    segment.to_uppercase().to_lowercase() == target
+}
+
 /// Agent Host journals live under `.AppData/Agents/` in a person's root. The
 /// data directory may sit on a filesystem that folds case and Unicode (APFS)
 /// and drops empty and `.` segments, so the area is found that way: under
@@ -572,8 +576,9 @@ pub(crate) fn in_agents_area(path: &str) -> bool {
         .split('/')
         .filter(|segment| !matches!(*segment, "" | "."))
         .collect();
-    let folds_to = |segment: &str, target: &str| segment.to_uppercase().to_lowercase() == target;
-    named.len() >= 3 && folds_to(named[1], ".appdata") && folds_to(named[2], "agents")
+    named.len() >= 3
+        && folds_to_segment(named[1], ".appdata")
+        && folds_to_segment(named[2], "agents")
 }
 
 /// Named segments under `localhost://UsersAI/`. Empty and `.` segments are
@@ -586,10 +591,6 @@ fn usersai_named_segments(rooted: &str) -> Option<Vec<&str>> {
             .filter(|segment| !matches!(*segment, "" | "."))
             .collect(),
     )
-}
-
-fn folds_to_agent_name(segment: &str, target: &str) -> bool {
-    segment.to_uppercase().to_lowercase() == target
 }
 
 /// An agent's signing key lives at `UsersAI/<root>/.AppData/ElastOS/Agent`.
@@ -606,15 +607,16 @@ pub(crate) fn in_agent_signing_custody(path: &str) -> bool {
         return false;
     };
     named.len() >= 4
-        && folds_to_agent_name(named[1], ".appdata")
-        && folds_to_agent_name(named[2], "elastos")
-        && folds_to_agent_name(named[3], "agent")
+        && folds_to_segment(named[1], ".appdata")
+        && folds_to_segment(named[2], "elastos")
+        && folds_to_segment(named[3], "agent")
 }
 
 /// `UsersAI/<root>`, that root's `.AppData`, and `.AppData/ElastOS` hold the
-/// signing-key directory. A recursive delete of any of those names removes
-/// the key. The same empty-segment and case fold as the directory rule apply.
-fn is_agent_signing_custody_ancestor(path: &str) -> bool {
+/// signing-key directory. A recursive delete, replace, move, rename or
+/// overwrite of any of those names can remove or damage the key. The same
+/// empty-segment and case fold as the directory rule apply.
+pub(crate) fn is_agent_signing_custody_ancestor(path: &str) -> bool {
     let Some(rooted) = rooted_localhost_uri(path) else {
         return false;
     };
@@ -623,9 +625,9 @@ fn is_agent_signing_custody_ancestor(path: &str) -> bool {
     };
     match named.as_slice() {
         [_root] => true,
-        [_root, appdata] => folds_to_agent_name(appdata, ".appdata"),
+        [_root, appdata] => folds_to_segment(appdata, ".appdata"),
         [_root, appdata, elastos] => {
-            folds_to_agent_name(appdata, ".appdata") && folds_to_agent_name(elastos, "elastos")
+            folds_to_segment(appdata, ".appdata") && folds_to_segment(elastos, "elastos")
         }
         _ => false,
     }

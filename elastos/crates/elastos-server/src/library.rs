@@ -1695,12 +1695,22 @@ fn handle_library_request_in_context(
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library Trash objects can be restored or deleted permanently");
             }
+            if is_runtime_private_uri(&target.localhost_root, &target.uri)
+                || crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
+            {
+                bail!("runtime-private Library objects cannot be renamed");
+            }
             let parent_uri = target
                 .uri
                 .rsplit_once('/')
                 .map(|(parent, _)| parent)
                 .ok_or_else(|| anyhow!("library rename target has no parent"))?;
             let new_uri = child_uri(parent_uri, &name)?;
+            if is_runtime_private_uri(&target.localhost_root, &new_uri)
+                || crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri)
+            {
+                bail!("runtime-private Library objects cannot be renamed");
+            }
             move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
             let object = library_object_in_context(data_dir, context, &new_uri)?;
             append_library_event_in_context(
@@ -1733,6 +1743,11 @@ fn handle_library_request_in_context(
             {
                 bail!("library Trash objects can be moved only through trash or restore");
             }
+            if is_runtime_private_uri(&target.localhost_root, &target.uri)
+                || crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
+            {
+                bail!("runtime-private Library objects cannot be moved");
+            }
             if parent.uri == target.uri || parent.uri.starts_with(&(target.uri.clone() + "/")) {
                 bail!("library object cannot be moved inside itself");
             }
@@ -1743,6 +1758,11 @@ fn handle_library_request_in_context(
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
             let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
+            if is_runtime_private_uri(&target.localhost_root, &new_uri)
+                || crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri)
+            {
+                bail!("runtime-private Library objects cannot be moved");
+            }
             move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
             let object = library_object_in_context(data_dir, context, &new_uri)?;
             append_library_event_in_context(
@@ -1812,7 +1832,9 @@ fn handle_library_request_in_context(
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library object is already in Trash");
             }
-            if is_runtime_private_uri(&target.localhost_root, &target.uri) {
+            if is_runtime_private_uri(&target.localhost_root, &target.uri)
+                || crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri)
+            {
                 bail!("runtime-private Library objects cannot be moved to Trash");
             }
             refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
@@ -1882,6 +1904,9 @@ fn handle_library_request_in_context(
             let restore_target = library_target_in_context(data_dir, context, &restore_uri)?;
             if is_trash_uri(&restore_target.localhost_root, &restore_target.uri) {
                 bail!("library restore target cannot be inside Trash");
+            }
+            if crate::provider_resource::is_agent_signing_custody_ancestor(&restore_target.uri) {
+                bail!("paths holding .AppData/ElastOS/Agent/ cannot be restore targets");
             }
             move_library_object_in_context(data_dir, context, &target.uri, &restore_target.uri)?;
             remove_trash_record_in_context(data_dir, context, &target.uri)?;
@@ -5604,6 +5629,9 @@ fn write_library_file_bytes_in_context(
     if is_trash_uri(&target.localhost_root, &target.uri) {
         bail!("library Trash accepts objects only through delete");
     }
+    if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
+        bail!("paths holding .AppData/ElastOS/Agent/ cannot be overwritten");
+    }
     if create_only && if_revision.is_some_and(|value| !value.trim().is_empty()) {
         bail!("library create-only write does not accept if_revision");
     }
@@ -7370,6 +7398,9 @@ fn selected_archive_conflict_uri(
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<Option<String>> {
     let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
+    if crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri) {
+        bail!("paths holding .AppData/ElastOS/Agent/ cannot be replaced or overwritten");
+    }
     if !target.path.exists() {
         return Ok(Some(candidate_uri.to_string()));
     }
@@ -9201,6 +9232,11 @@ fn move_library_object_in_context(
 ) -> anyhow::Result<()> {
     let from = library_target_in_context(data_dir, context, from_uri)?;
     let to = library_target_in_context(data_dir, context, to_uri)?;
+    if crate::provider_resource::is_agent_signing_custody_ancestor(&from.uri)
+        || crate::provider_resource::is_agent_signing_custody_ancestor(&to.uri)
+    {
+        bail!("paths holding .AppData/ElastOS/Agent/ cannot be moved");
+    }
     if !from.path.exists() {
         bail!("library source object not found");
     }
@@ -15683,6 +15719,315 @@ mod r5a_tests {
             .join(protection.localhost_root.trim_start_matches("localhost://"))
             .join("Notes/kept")
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_refuses_agent_signing_custody_paths_including_case_folded() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::r4_fixture::store(dir.path(), crate::auth::PrincipalKind::Agent);
+        let principal = crate::auth::r4_fixture::AGENT_ID;
+        let root = crate::auth::r4_fixture::AGENT_ROOT;
+        let key_uri = format!("{root}/.AppData/ElastOS/Agent/signing-key.json");
+        let key_path =
+            elastos_common::localhost::rooted_localhost_fs_path(dir.path(), &key_uri).unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        std::fs::write(&key_path, b"sealed-key-sentinel").unwrap();
+
+        for uri in [
+            format!("{root}/.AppData/ElastOS/Agent"),
+            key_uri.clone(),
+            format!("{root}/.appdata/ELASTOS/agent/signing-key.json"),
+            format!("{root}/.AppData//ElastOS/Agent/signing-key.json"),
+        ] {
+            for op in ["stat", "read", "list"] {
+                let reply = super::handle_object_provider_raw_request(
+                    dir.path(),
+                    &serde_json::json!({
+                        "op": op,
+                        "principal_id": principal,
+                        "uri": uri,
+                    }),
+                );
+                assert_eq!(reply["status"], "error", "{op} {uri}: {reply}");
+                assert!(
+                    reply["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("paths under .AppData/ElastOS/Agent/ are not Library objects"),
+                    "{op} {uri}: {reply}"
+                );
+            }
+            let write_reply = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "write",
+                    "principal_id": principal,
+                    "uri": uri,
+                    "data": base64::engine::general_purpose::STANDARD.encode(b"overwrite"),
+                }),
+            );
+            assert_eq!(write_reply["status"], "error", "write {uri}: {write_reply}");
+            assert!(
+                write_reply["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("paths under .AppData/ElastOS/Agent/ are not Library objects"),
+                "write {uri}: {write_reply}"
+            );
+        }
+
+        // Ordinary valid Library writes and reads under the same agent root still pass.
+        let note_uri = format!("{root}/Documents/ordinary note:1.txt");
+        let wrote = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": note_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"ordinary note"),
+            }),
+        );
+        assert_eq!(wrote["status"], "ok", "{wrote}");
+        let read = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "read",
+                "principal_id": principal,
+                "uri": note_uri,
+            }),
+        );
+        assert_eq!(read["status"], "ok", "{read}");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(read["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            b"ordinary note"
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_refuses_archive_replace_and_mutations_on_agent_signing_custody_ancestors() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::r4_fixture::store(dir.path(), crate::auth::PrincipalKind::Agent);
+        let principal = crate::auth::r4_fixture::AGENT_ID;
+        let root = crate::auth::r4_fixture::AGENT_ROOT;
+        let key_uri = format!("{root}/.AppData/ElastOS/Agent/signing-key.json");
+        let key_path =
+            elastos_common::localhost::rooted_localhost_fs_path(dir.path(), &key_uri).unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        std::fs::write(&key_path, b"sealed-key-sentinel").unwrap();
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for entry in [
+            ".AppData",
+            ".appdata",
+            ".AppData/ElastOS",
+            ".appdata/elastos",
+        ] {
+            writer.start_file(entry, options).unwrap();
+            writer.write_all(b"overwrite").unwrap();
+        }
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let archive_uri = format!("{root}/Documents/hostile.zip");
+        let planted = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": archive_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(&zip_bytes),
+            }),
+        );
+        assert_eq!(planted["status"], "ok", "{planted}");
+
+        for entry in [
+            ".AppData",
+            ".appdata",
+            ".AppData/ElastOS",
+            ".appdata/elastos",
+        ] {
+            let reply = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "archive_extract_entries",
+                    "principal_id": principal,
+                    "uri": archive_uri,
+                    "destination_uri": root,
+                    "entries": [entry],
+                    "conflict_policy": "replace",
+                }),
+            );
+            assert_eq!(reply["status"], "error", "replace {entry}: {reply}");
+            let message = reply["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(
+                    "paths holding .AppData/ElastOS/Agent/ cannot be replaced or overwritten"
+                ),
+                "replace {entry}: {reply}"
+            );
+            assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+        }
+
+        let ancestors = [
+            format!("{root}/.AppData"),
+            format!("{root}/.appdata"),
+            format!("{root}/.AppData/ElastOS"),
+            format!("{root}/.appdata/elastos"),
+        ];
+        for uri in &ancestors {
+            let wrote = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "write",
+                    "principal_id": principal,
+                    "uri": uri,
+                    "data": base64::engine::general_purpose::STANDARD.encode(b"overwrite"),
+                }),
+            );
+            assert_eq!(wrote["status"], "error", "write {uri}: {wrote}");
+            assert!(
+                wrote["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("paths holding .AppData/ElastOS/Agent/ cannot be overwritten"),
+                "write {uri}: {wrote}"
+            );
+
+            let renamed = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "rename",
+                    "principal_id": principal,
+                    "uri": uri,
+                    "name": "relocated",
+                }),
+            );
+            assert_eq!(renamed["status"], "error", "rename {uri}: {renamed}");
+            assert!(
+                renamed["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("cannot be renamed"),
+                "rename {uri}: {renamed}"
+            );
+
+            let moved = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "move",
+                    "principal_id": principal,
+                    "uri": uri,
+                    "target_parent_uri": format!("{root}/Documents"),
+                }),
+            );
+            assert_eq!(moved["status"], "error", "move {uri}: {moved}");
+            assert!(
+                moved["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("cannot be moved"),
+                "move {uri}: {moved}"
+            );
+
+            let trashed = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "trash",
+                    "principal_id": principal,
+                    "uri": uri,
+                }),
+            );
+            assert_eq!(trashed["status"], "error", "trash {uri}: {trashed}");
+            assert!(
+                trashed["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("cannot be moved to Trash"),
+                "trash {uri}: {trashed}"
+            );
+        }
+
+        // Renaming a sibling onto .AppData/.appdata and restoring from Trash
+        // onto an ancestor must also refuse.
+        let sibling_uri = format!("{root}/sibling.txt");
+        let sibling = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "write",
+                "principal_id": principal,
+                "uri": sibling_uri,
+                "data": base64::engine::general_purpose::STANDARD.encode(b"sibling"),
+            }),
+        );
+        assert_eq!(sibling["status"], "ok", "{sibling}");
+        for bad_name in [".AppData", ".appdata"] {
+            let renamed = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "rename",
+                    "principal_id": principal,
+                    "uri": sibling_uri,
+                    "name": bad_name,
+                }),
+            );
+            assert_eq!(
+                renamed["status"], "error",
+                "rename onto {bad_name}: {renamed}"
+            );
+            assert!(
+                renamed["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("cannot be renamed"),
+                "rename onto {bad_name}: {renamed}"
+            );
+        }
+
+        let trashed_sibling = super::handle_object_provider_raw_request(
+            dir.path(),
+            &serde_json::json!({
+                "op": "trash",
+                "principal_id": principal,
+                "uri": sibling_uri,
+            }),
+        );
+        assert_eq!(trashed_sibling["status"], "ok", "{trashed_sibling}");
+        let trash_uri = trashed_sibling["data"]["object"]["uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for target_uri in &ancestors {
+            let restored = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "restore",
+                    "principal_id": principal,
+                    "uri": trash_uri,
+                    "target_uri": target_uri,
+                }),
+            );
+            assert_eq!(
+                restored["status"], "error",
+                "restore {target_uri}: {restored}"
+            );
+            assert!(
+                restored["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("paths holding .AppData/ElastOS/Agent/ cannot be restore targets"),
+                "restore {target_uri}: {restored}"
+            );
+        }
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
     }
 }
 

@@ -205,7 +205,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
             data_key_id,
             created_at,
         );
-        return Err(Refused(PLATFORM_REFUSED.to_string()).into());
+        Err(Refused(PLATFORM_REFUSED.to_string()).into())
     }
     #[cfg(unix)]
     {
@@ -213,7 +213,9 @@ pub(crate) fn mint_and_store_agent_signing_key(
         rand::rngs::OsRng.fill_bytes(seed.as_mut_slice());
         let signing_key = SigningKey::from_bytes(&seed);
         let agent_did = crate::crypto::encode_signing_key_did(&signing_key);
-        if crate::collaboration_profile_authority::load_existing_device_did(data_dir)?.as_deref()
+        if crate::collaboration_profile_authority::load_existing_device_did(data_dir)
+            .map_err(|_| Refused(crate::agents::DEVICE_KEY_UNREADABLE.to_string()))?
+            .as_deref()
             == Some(agent_did.as_str())
         {
             anyhow::bail!("agent signing DID collided with the Home device DID");
@@ -332,7 +334,7 @@ fn open_verified_signing_key(
     #[cfg(not(unix))]
     {
         let _ = (data_dir, stored, agent_data_key, recorded_did);
-        return Err(Refused(PLATFORM_REFUSED.to_string()).into());
+        Err(Refused(PLATFORM_REFUSED.to_string()).into())
     }
     #[cfg(unix)]
     {
@@ -360,8 +362,7 @@ fn open_verified_signing_key(
             return Err(Refused(BUNDLE_TOO_LARGE.to_string()).into());
         }
         let mut encrypted = Vec::new();
-        (&file)
-            .take(len.saturating_add(1))
+        file.take(len.saturating_add(1))
             .read_to_end(&mut encrypted)
             .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
         if encrypted.len() as u64 != len
@@ -406,7 +407,9 @@ fn open_verified_signing_key(
         if derived != recorded_did {
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
         }
-        if crate::collaboration_profile_authority::load_existing_device_did(data_dir)?.as_deref()
+        if crate::collaboration_profile_authority::load_existing_device_did(data_dir)
+            .map_err(|_| Refused(crate::agents::DEVICE_KEY_UNREADABLE.to_string()))?
+            .as_deref()
             == Some(derived.as_str())
         {
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
@@ -415,7 +418,7 @@ fn open_verified_signing_key(
     }
 }
 
-pub(crate) fn verify_agent_signing_key(
+fn open_verified_signing_key_for_stored(
     data_dir: &Path,
     stored: &StoredAgent,
     agent_data_key: &[u8; 32],
@@ -426,13 +429,24 @@ pub(crate) fn verify_agent_signing_key(
     open_verified_signing_key(data_dir, stored, agent_data_key, recorded_did)
 }
 
+/// Verifies the sealed signing-key bundle for a stored agent and returns its
+/// verified DID. The private `SigningKey` stays inside this module.
+pub(crate) fn verify_agent_signing_key(
+    data_dir: &Path,
+    stored: &StoredAgent,
+    agent_data_key: &[u8; 32],
+) -> anyhow::Result<String> {
+    open_verified_signing_key_for_stored(data_dir, stored, agent_data_key)
+        .map(|(did, _signing_key)| did)
+}
+
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
 /// `admit_launch` is the production caller: every admitted launch proves the
-/// sealed key can domain-sign before the guest starts. The key is opened once.
-/// `stored_agent` refuses a Home with agents off, an inactive agent, a retired
-/// agent, and an owner who is not an admin, before the key is opened. Guests
-/// never receive the key.
+/// sealed key can domain-sign before the guest starts. `stored_agent` refuses
+/// a Home with agents off, an inactive agent, a retired agent, and an owner
+/// who is not an admin, before the key is opened. Guests never receive the
+/// key.
 pub(crate) fn sign_agent_envelope(
     data_dir: &Path,
     owner_id: &str,
@@ -444,7 +458,7 @@ pub(crate) fn sign_agent_envelope(
     #[cfg(not(unix))]
     {
         let _ = (domain, payload);
-        return verify_agent_signing_key(data_dir, &stored, &[0u8; 32]).map(|_| Vec::new());
+        verify_agent_signing_key(data_dir, &stored, &[0u8; 32]).map(|_| Vec::new())
     }
     #[cfg(unix)]
     {
@@ -452,7 +466,7 @@ pub(crate) fn sign_agent_envelope(
             data_dir,
             &stored.protection,
         )?);
-        let (_did, signing_key) = verify_agent_signing_key(data_dir, &stored, &key)?;
+        let (_did, signing_key) = open_verified_signing_key_for_stored(data_dir, &stored, &key)?;
         crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
     }
 }

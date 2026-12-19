@@ -2128,9 +2128,10 @@ fn two_racing_creates_with_one_request_id_leave_one_agent() {
 #[test]
 fn sign_agent_envelope_refuses_without_the_feature() {
     let home = Home::new();
-    // The DID read is test-only. The tests that assert a recorded DID compile
-    // only with the feature, so this build still has to call it.
-    let _ = crate::agents::agent_did_for_principal(home.path(), AGENT_A);
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), AGENT_A).unwrap(),
+        None
+    );
     let error = crate::agent_signing_key::sign_agent_envelope(
         home.path(),
         OWNER_ID,
@@ -2261,6 +2262,12 @@ fn admitted_agent_actor_did_matches_and_signs() {
     .unwrap()
     .unwrap();
     assert_eq!(admitted.actor_did(), agent_did);
+    let stored = stored_created(&home, &created.agent_id);
+    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+    let verified_did: String =
+        crate::agent_signing_key::verify_agent_signing_key(home.path(), &stored, &data_key)
+            .unwrap();
+    assert_eq!(verified_did, agent_did);
     let domain = "elastos.agent.signing-key.test/v1";
     let payload = b"unit-1";
     let signature = crate::agent_signing_key::sign_agent_envelope(
@@ -2697,6 +2704,63 @@ fn sign_agent_envelope_refuses_an_owner_exec_or_setuid_signing_key() {
 
 #[cfg(feature = "prototype-agents")]
 #[test]
+fn sign_agent_envelope_refuses_oversized_signing_key_bundle() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-sign-oversized");
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    let key_path = signing_key_file(&home, &created.agent_id);
+    let original = std::fs::read(&key_path).unwrap();
+    let max_encrypted = crate::agent_signing_key::MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES * 4;
+
+    // At the encrypted byte cap: rejected as unreadable envelope, not oversized.
+    std::fs::write(&key_path, vec![b'x'; max_encrypted]).unwrap();
+    set_mode(&key_path, 0o600);
+    assert_eq!(
+        refusal_of(sign_unit(&home, &created.agent_id)),
+        "agent signing key bundle is missing or unreadable"
+    );
+
+    // One byte over the encrypted cap: refused before reading the file body.
+    std::fs::write(&key_path, vec![b'x'; max_encrypted + 1]).unwrap();
+    set_mode(&key_path, 0o600);
+    assert_eq!(
+        refusal_of(sign_unit(&home, &created.agent_id)),
+        "agent signing key bundle is too large"
+    );
+
+    // One byte over the plaintext cap inside a valid custody envelope: refused.
+    let stored = stored_created(&home, &created.agent_id);
+    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+    let root = stored.record.localhost_root.clone();
+    let uri = crate::agent_signing_key::agent_signing_key_uri(&root);
+    let oversized_plaintext =
+        vec![b'p'; crate::agent_signing_key::MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES + 1];
+    let sealed = crate::agent_signing_key::seal_agent_signing_key_bundle(
+        &created.agent_id,
+        &root,
+        &uri,
+        stored.protection.data_key_id.as_str(),
+        &data_key,
+        &oversized_plaintext,
+    )
+    .unwrap();
+    assert!(sealed.len() <= max_encrypted);
+    std::fs::write(&key_path, sealed).unwrap();
+    set_mode(&key_path, 0o600);
+    assert_eq!(
+        refusal_of(sign_unit(&home, &created.agent_id)),
+        "agent signing key bundle is too large"
+    );
+
+    // Restoring the valid bundle succeeds again.
+    std::fs::write(&key_path, original).unwrap();
+    set_mode(&key_path, 0o600);
+    assert!(sign_unit(&home, &created.agent_id).is_ok());
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
 fn check_refuses_invalid_duplicate_and_device_agent_did() {
     let home = Home::new();
     let (_, device_did) = elastos_identity::load_or_create_did(home.path()).unwrap();
@@ -2709,6 +2773,14 @@ fn check_refuses_invalid_duplicate_and_device_agent_did() {
     let mut second = stored_agent(OWNER_ID, AGENT_B);
     second.agent_did = first.agent_did.clone();
     home.plant(&as_json(&enabled_file(vec![first, second])));
+    assert_eq!(home.refusal(), REPEATED_AGENT_DID);
+
+    // Retired tombstones still hold their DID so it can never be reused.
+    let mut retired_first = stored_agent(OWNER_ID, AGENT_A);
+    retired_first.record.retired_at = Some(10);
+    let mut reused = stored_agent(OWNER_ID, AGENT_B);
+    reused.agent_did = retired_first.agent_did.clone();
+    home.plant(&as_json(&enabled_file(vec![retired_first, reused])));
     assert_eq!(home.refusal(), REPEATED_AGENT_DID);
 
     let mut colliding = stored_agent(OWNER_ID, AGENT_A);
@@ -2749,6 +2821,21 @@ fn agent_did_stays_immutable_across_rename_and_retire() {
         Some(before.clone())
     );
     set_active(home.path(), &home.caller(), &created.agent_id, true, 11).unwrap();
+    assert_eq!(
+        crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
+        Some(before.clone())
+    );
+    charge_model_spend(
+        home.path(),
+        OWNER_ID,
+        &created.agent_id,
+        (0, 0),
+        10,
+        1_000,
+        None,
+    )
+    .unwrap();
+    assert!(loaded(&home).agents[0].model_tokens_spent > 0);
     assert_eq!(
         crate::agents::agent_did_for_principal(home.path(), &created.agent_id).unwrap(),
         Some(before.clone())
