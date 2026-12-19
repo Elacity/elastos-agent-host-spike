@@ -19,7 +19,9 @@ use elastos_runtime::capability::{
 };
 use elastos_runtime::session::{Session, SessionId};
 
-use crate::provider_resource::ensure_generic_wallet_capability;
+use crate::provider_resource::{
+    ensure_catalog_or_marketplace_capability, ensure_generic_wallet_capability,
+};
 use crate::resource_bridge::reject_localhost_user_area_root;
 
 /// Shared state for capability handlers
@@ -163,6 +165,14 @@ pub async fn request_capability(
     }
 
     if let Err(reason) = ensure_generic_wallet_capability(&input.resource, action) {
+        return Ok(Json(RequestCapabilityOutput {
+            status: "denied".to_string(),
+            request_id: None,
+            token: None,
+            reason: Some(reason),
+        }));
+    }
+    if let Err(reason) = ensure_catalog_or_marketplace_capability(&input.resource, action) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: None,
@@ -3075,5 +3085,90 @@ mod tests {
         ComputeProvider::stop(guests.as_ref(), &handle)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_capability_refuses_unmapped_catalog_and_marketplace_names() {
+        let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let store = std::sync::Arc::new(CapabilityStore::new());
+        let metrics =
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
+        let capability_manager = std::sync::Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            metrics,
+        ));
+        let state = CapabilityState {
+            pending_store: std::sync::Arc::new(PendingRequestStore::new(audit.clone())),
+            capability_manager,
+            capability_store: store,
+            policy_evaluator: std::sync::Arc::new(PolicyEvaluator::new(
+                Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
+                audit,
+            )),
+            host_state: None,
+            v2_guests: None,
+        };
+        let session = Session::new_capsule("marketplace".into());
+
+        for (resource, action) in [
+            ("elastos://catalog/contract_audit", "read"),
+            ("elastos://catalog/*", "read"),
+            ("elastos://Catalog/list", "read"),
+            ("elastos://catalog/list?x=1", "read"),
+            ("elastos://marketplace/content_use", "write"),
+            ("elastos://marketplace/listing", "read"),
+            ("elastos://marketplace/channels", "read"),
+            ("elastos://marketplace/buy", "read"),
+            ("elastos://marketplace/*", "write"),
+        ] {
+            let Json(output) = request_capability(
+                State(state.clone()),
+                Extension(session.clone()),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: action.into(),
+                    reason: "test".into(),
+                }),
+            )
+            .await
+            .expect("refusal returns structured denied output");
+            assert_eq!(output.status, "denied", "{resource} {action}");
+            assert!(output.request_id.is_none(), "{resource} {action}");
+            assert!(output.token.is_none(), "{resource} {action}");
+            assert!(
+                output
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("elastos://catalog/list")),
+                "{resource} {action}: {:?}",
+                output.reason
+            );
+        }
+        assert!(
+            state.pending_store.list_pending().await.is_empty(),
+            "unmapped catalog/marketplace names must not enqueue pending requests"
+        );
+
+        for (resource, action) in [
+            ("elastos://catalog/list", "read"),
+            ("elastos://catalog/interfaces", "read"),
+            ("elastos://marketplace/buy", "write"),
+        ] {
+            let Json(output) = request_capability(
+                State(state.clone()),
+                Extension(session.clone()),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: action.into(),
+                    reason: "test".into(),
+                }),
+            )
+            .await
+            .expect("mapped resource creates a pending request");
+            assert_eq!(output.status, "pending", "{resource} {action}");
+            assert!(output.request_id.is_some(), "{resource} {action}");
+        }
+        assert_eq!(state.pending_store.list_pending().await.len(), 3);
     }
 }

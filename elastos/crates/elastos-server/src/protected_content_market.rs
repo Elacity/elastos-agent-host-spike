@@ -224,6 +224,22 @@ pub(crate) struct RuntimeMarketBuyItemClaim {
     pub(crate) kid: Option<String>,
 }
 
+impl RuntimeMarketBuyItemClaim {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        validate_runtime_market_text(&self.chain_namespace)?;
+        self.chain_namespace
+            .strip_prefix("eip155:")
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| anyhow::anyhow!(RUNTIME_MARKET_ITEM_INVALID_MESSAGE))?;
+        validate_runtime_market_text(&self.network)?;
+        validate_runtime_custody_evm_address(&self.ledger)
+            .map_err(|_| anyhow::anyhow!(RUNTIME_MARKET_ITEM_INVALID_MESSAGE))?;
+        validate_runtime_custody_canonical_quantity(&self.token_id)
+            .map_err(|_| anyhow::anyhow!(RUNTIME_MARKET_ITEM_INVALID_MESSAGE))?;
+        Ok(())
+    }
+}
+
 /// The terms the buyer agreed to, exactly as the page sends them (§5.2, R20).
 /// The seller is named once, at the top of the request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

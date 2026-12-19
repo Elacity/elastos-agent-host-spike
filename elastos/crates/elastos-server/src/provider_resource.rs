@@ -14,6 +14,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
+const CATALOG_OPERATIONS: &[&str] = &["list", "interfaces"];
+const MARKETPLACE_OPERATIONS: &[&str] = &["buy"];
 
 /// Build the capability resource string for a provider request.
 ///
@@ -33,8 +35,8 @@ pub fn build_capability_resource(
 
     match scheme {
         "localhost" => localhost_resource(op, request),
-        "catalog" => simple_elastos_resource("catalog", op, &["list", "interfaces"]),
-        "marketplace" => simple_elastos_resource("marketplace", op, &["buy"]),
+        "catalog" => simple_elastos_resource("catalog", op, CATALOG_OPERATIONS),
+        "marketplace" => simple_elastos_resource("marketplace", op, MARKETPLACE_OPERATIONS),
         "availability" => simple_elastos_resource("availability", op, &["ensure", "status"]),
         "block-graph" => simple_elastos_resource(
             "block-graph",
@@ -125,14 +127,10 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
 
     match scheme {
         "localhost" | "webspace" => localhost_op_required_action(op),
-        "catalog" => match op {
-            "list" | "interfaces" => Some(Action::Read),
-            _ => None,
-        },
-        "marketplace" => match op {
-            "buy" => Some(Action::Write),
-            _ => None,
-        },
+        "catalog" => CATALOG_OPERATIONS.contains(&op).then_some(Action::Read),
+        "marketplace" => MARKETPLACE_OPERATIONS
+            .contains(&op)
+            .then_some(Action::Write),
         "launch" => match op {
             "read" => Some(Action::Read),
             "digest" => Some(Action::Read),
@@ -814,6 +812,45 @@ pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Resul
     }
     Err(
         "generic Wallet access is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+            .to_string(),
+    )
+}
+
+pub fn is_catalog_or_marketplace_resource(resource: &str) -> bool {
+    resource
+        .get(..10)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("elastos://"))
+        .and_then(|_| resource[10..].split(['/', '?', '#']).next())
+        .is_some_and(|scheme| {
+            scheme.eq_ignore_ascii_case("catalog") || scheme.eq_ignore_ascii_case("marketplace")
+        })
+}
+
+/// Only mapped catalog and marketplace resources with their canonical action
+/// are grantable capabilities. Unmapped names, wildcards, query or fragment
+/// suffixes, and mismatched actions fail closed before a pending request is
+/// created.
+pub fn ensure_catalog_or_marketplace_capability(
+    resource: &str,
+    action: Action,
+) -> Result<(), String> {
+    if !is_catalog_or_marketplace_resource(resource) {
+        return Ok(());
+    }
+    if let Some(rest) = resource.strip_prefix("elastos://") {
+        if let Some((scheme, op)) = rest.split_once('/') {
+            if matches!(scheme, "catalog" | "marketplace")
+                && !op.is_empty()
+                && !op.contains(['/', '?', '#'])
+                && build_capability_resource(scheme, op, &Value::Null).as_deref() == Ok(resource)
+                && provider_operation_action(scheme, op) == Some(action)
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(
+        "catalog and marketplace capabilities are limited to read on elastos://catalog/list or elastos://catalog/interfaces, and write on elastos://marketplace/buy"
             .to_string(),
     )
 }
@@ -2422,5 +2459,84 @@ mod tests {
             object_operation_action("download_owned_copy"),
             Some(Action::Write)
         );
+    }
+
+    #[test]
+    fn catalog_and_marketplace_capabilities_allow_only_mapped_resources_and_actions() {
+        for (resource, action) in [
+            ("elastos://catalog/list", Action::Read),
+            ("elastos://catalog/interfaces", Action::Read),
+            ("elastos://marketplace/buy", Action::Write),
+        ] {
+            assert!(
+                ensure_catalog_or_marketplace_capability(resource, action).is_ok(),
+                "{resource} {action}"
+            );
+        }
+        // Ordinary non-catalog/marketplace resources pass through unchanged.
+        for other in [
+            "localhost://Users/self/Documents/my file: 1.txt",
+            "elastos://content/fetch",
+            "elastos://model/offers",
+        ] {
+            assert!(
+                ensure_catalog_or_marketplace_capability(other, Action::Read).is_ok(),
+                "{other}"
+            );
+        }
+        // Wrong actions on mapped resources fail closed.
+        for (resource, action) in [
+            ("elastos://catalog/list", Action::Write),
+            ("elastos://catalog/list", Action::Delete),
+            ("elastos://catalog/interfaces", Action::Write),
+            ("elastos://marketplace/buy", Action::Read),
+            ("elastos://marketplace/buy", Action::Buy),
+            ("elastos://marketplace/buy", Action::Execute),
+        ] {
+            assert!(
+                ensure_catalog_or_marketplace_capability(resource, action).is_err(),
+                "{resource} {action}"
+            );
+        }
+        // Unmapped names, wildcards, mixed case, plural/camelCase, query/fragment,
+        // empty, dot and parent segments all fail closed.
+        for (resource, action) in [
+            ("elastos://catalog/contract_audit", Action::Read),
+            ("elastos://catalog/*", Action::Read),
+            ("elastos://catalog", Action::Read),
+            ("elastos://catalog/", Action::Read),
+            ("elastos://Catalog/list", Action::Read),
+            ("ELASTOS://catalog/list", Action::Read),
+            ("elastos://catalog/List", Action::Read),
+            ("elastos://catalog/lists", Action::Read),
+            ("elastos://catalog/contractAudit", Action::Read),
+            ("elastos://catalog/list?x=1", Action::Read),
+            ("elastos://catalog/list#frag", Action::Read),
+            ("elastos://catalog/./list", Action::Read),
+            ("elastos://catalog/../catalog/list", Action::Read),
+            ("elastos://catalog//list", Action::Read),
+            ("elastos://catalog/list/", Action::Read),
+            ("elastos://marketplace/*", Action::Write),
+            ("elastos://marketplace/channels", Action::Read),
+            ("elastos://marketplace/items", Action::Read),
+            ("elastos://marketplace/listing", Action::Read),
+            ("elastos://marketplace/pay_tokens", Action::Read),
+            ("elastos://marketplace/channel_access", Action::Read),
+            ("elastos://marketplace/content_use", Action::Write),
+            ("elastos://marketplace/content_open", Action::Read),
+            ("elastos://Marketplace/buy", Action::Write),
+            ("elastos://marketplace/BUY", Action::Write),
+            ("elastos://marketplace/buys", Action::Write),
+            ("elastos://marketplace/contentUse", Action::Write),
+            ("elastos://marketplace/buy?x=1", Action::Write),
+            ("elastos://marketplace/buy#frag", Action::Write),
+            ("elastos://marketplace/./buy", Action::Write),
+            ("elastos://marketplace/../marketplace/buy", Action::Write),
+        ] {
+            assert!(
+                ensure_catalog_or_marketplace_capability(resource, action).is_err(),
+                "{resource} {action}"
+            );
+        }
     }
 }

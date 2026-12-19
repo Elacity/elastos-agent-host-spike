@@ -252,7 +252,6 @@ mod component_bridge {
             "network": "base-mainnet",
             "ledger": FIXTURE_LEDGER,
             "token_id": "0x1",
-            "operative": FIXTURE_OPERATIVE,
         })
     }
 
@@ -343,6 +342,10 @@ mod component_bridge {
         )
         .await;
         assert_eq!(audit["code"], "invalid_resource_invoke", "{audit}");
+        assert!(
+            audit.get("use_spent").is_none(),
+            "pre-spend refusal must not mark a grant spent: {audit}"
+        );
         let content_use = invoke(
             &ctx,
             "elastos://marketplace/content_use",
@@ -369,6 +372,10 @@ mod component_bridge {
         )
         .await;
         assert_eq!(buy["code"], "custody_elsewhere", "{buy}");
+        assert_eq!(
+            buy["use_spent"], true,
+            "a failed post-spend JSON invoke must stamp use_spent: {buy}"
+        );
         assert!(
             buy["message"]
                 .as_str()
@@ -376,6 +383,20 @@ mod component_bridge {
                 .contains("Add the pool in Custody."),
             "{buy}"
         );
+
+        let use_grant_probe = invoke(
+            &ctx,
+            MARKET_BUY,
+            "buy",
+            json!({ "use_grant": true }),
+            Action::Write,
+        )
+        .await;
+        assert_eq!(
+            use_grant_probe["type"], "error",
+            "use_grant shortcut is read-only and must not bypass marketplace/buy: {use_grant_probe}"
+        );
+        assert_eq!(use_grant_probe["use_spent"], true, "{use_grant_probe}");
 
         let guest_only = invoke(
             &ctx,
@@ -388,6 +409,25 @@ mod component_bridge {
         assert_ne!(
             guest_only["code"], "custody_elsewhere",
             "guest key_envelope bytes are not custody: {guest_only}"
+        );
+
+        // Sending operative on buy violates RuntimeMarketBuyItemClaim's schema.
+        let mut with_operative = buy_item();
+        with_operative["operative"] = json!(FIXTURE_OPERATIVE);
+        let rejected_operative = invoke(
+            &ctx,
+            MARKET_BUY,
+            "buy",
+            json!({
+                "asset_uri": format!("elastos://{FIXTURE_FOLDER}"),
+                "item": with_operative,
+            }),
+            Action::Write,
+        )
+        .await;
+        assert_eq!(
+            rejected_operative["code"], "unavailable",
+            "unexpected operative field fails closed: {rejected_operative}"
         );
 
         // Manifest ceiling still binds catalog reads.
@@ -583,6 +623,56 @@ mod component_bridge {
         assert_eq!(
             remote["response"]["code"], "principal_context_required",
             "{remote}"
+        );
+
+        // Unmapped catalog/marketplace names are not grantable via local or
+        // remote request_capability even under wildcard manifest ceilings.
+        for (resource, action) in [
+            ("elastos://catalog/contract_audit", "read"),
+            ("elastos://catalog/*", "read"),
+            ("elastos://Catalog/list", "read"),
+            ("elastos://catalog/list?x=1", "read"),
+            ("elastos://marketplace/content_use", "write"),
+            ("elastos://marketplace/listing", "read"),
+            ("elastos://marketplace/channels", "read"),
+            ("elastos://marketplace/buy", "read"),
+            ("elastos://marketplace/*", "write"),
+        ] {
+            let line = json!({"id": 4, "request": {
+                "type": "request_capability",
+                "resource": resource,
+                "action": action,
+                "reason": "test",
+            }})
+            .to_string();
+            let local_refused = handle_component_resource_request(&line, ctx.clone())
+                .await
+                .unwrap()["response"]
+                .take();
+            assert_eq!(
+                local_refused["code"], "invalid_resource_invoke",
+                "local request_capability {resource} {action}: {local_refused}"
+            );
+            let mut remote_refused = crate::resource_bridge::handle_remote_request_with_audit_dir(
+                &line,
+                "http://127.0.0.1:9",
+                "client-token",
+                "marketplace",
+                &ctx.manifest_capabilities,
+                Some("person:marketplace-buyer"),
+                Some(data_dir.as_path()),
+            )
+            .await
+            .unwrap();
+            let remote_refused = remote_refused["response"].take();
+            assert_eq!(
+                remote_refused["code"], "invalid_resource_invoke",
+                "remote request_capability {resource} {action}: {remote_refused}"
+            );
+        }
+        assert!(
+            ctx.pending_store.list_pending().await.is_empty(),
+            "unmapped capability requests must never enqueue pending grants"
         );
     }
 }

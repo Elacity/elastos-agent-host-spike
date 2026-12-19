@@ -89,6 +89,11 @@ const V2_STOP_GRACE: Duration = Duration::from_millis(20);
 /// this too. Host code that blocks cannot be cut, the same limit
 /// `COMPONENT_RUN_DEADLINE` carries: the timeout lands on the next yield.
 const V2_HOST_DEADLINE: Duration = Duration::from_secs(2);
+/// Non-read JSON invokes can cross chain RPC and Carrier reads whose inner
+/// server deadline is 30 s (`MARKET_LISTING_DEADLINE`, wrapping the 20 s
+/// folder fetch). The outer host wait is 35 s so the server answers cleanly
+/// before the host cuts it, and guest stop cancels the wait immediately.
+const V2_JSON_INVOKE_DEADLINE: Duration = Duration::from_secs(35);
 /// How long the frame route's client waits. A frame read that cannot check
 /// the book in this time answers empty, never the stored frame.
 pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
@@ -2448,10 +2453,10 @@ impl V2Join {
     }
 }
 
-/// Stores a stop or cancel flag and wakes one clock sleep.
+/// Stores a stop or cancel flag and wakes every waiting sleep or host call.
 fn raise_flag(flag: &AtomicBool, wake: &tokio::sync::Notify) {
     flag.store(true, Ordering::Release);
-    wake.notify_one();
+    wake.notify_waiters();
 }
 
 /// Moves this guest's worker into the one join, or returns the join a stop
@@ -2712,6 +2717,45 @@ async fn await_v2_bridge(bridge: &OpenBridge, deadline: Duration) -> HostAnswer 
     })) {
         Ok(result) => result,
         Err(_) => Err("panicked".into()),
+    }
+}
+
+/// Awaits one v2 bridge call up to `deadline`, cancelling immediately when
+/// `stop_requested` or `cancel_requested` is raised via `wake`.
+async fn await_v2_bridge_cancellable(
+    bridge: &OpenBridge,
+    deadline: Duration,
+    stop_requested: &AtomicBool,
+    cancel_requested: &AtomicBool,
+    wake: &tokio::sync::Notify,
+) -> HostAnswer {
+    let stopped =
+        || stop_requested.load(Ordering::Acquire) || cancel_requested.load(Ordering::Acquire);
+    if stopped() {
+        return Err(BOOK_CLOSED.into());
+    }
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if stopped() {
+        return Err(BOOK_CLOSED.into());
+    }
+    tokio::select! {
+        biased;
+        _ = async {
+            loop {
+                notified.as_mut().await;
+                if stopped() {
+                    break;
+                }
+                notified.set(wake.notified());
+                notified.as_mut().enable();
+                if stopped() {
+                    break;
+                }
+            }
+        } => Err(BOOK_CLOSED.into()),
+        answer = await_v2_bridge(bridge, deadline) => answer,
     }
 }
 
@@ -3195,7 +3239,9 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         | "hosted_agent_run_refused" => elastos::bus::types::BusError::Denied(message),
         "not_found" => elastos::bus::types::BusError::NotFound(message),
         "timeout" => elastos::bus::types::BusError::Timeout(message),
-        "unavailable" => elastos::bus::types::BusError::Unavailable(message),
+        "unavailable" | "protected_content_off" => {
+            elastos::bus::types::BusError::Unavailable(message)
+        }
         // The bridge refuses these before storage, so nothing was written: the
         // guest may treat them as a refusal, not an unknown result.
         "invalid"
@@ -3617,9 +3663,16 @@ impl ComponentState {
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
         let grant = pending.grant.clone();
         let finished = (move || {
-            let response = decode_bridge(raw).map_err(v2_error)?;
-            let (result, audit) = match response {
+            let raw = raw.map_err(|err| v2_error(bridge_failure(err)))?;
+            let envelope: ResponseEnvelope =
+                serde_json::from_str(&raw).map_err(|err| V2BusError::Internal(err.to_string()))?;
+            let (result, audit) = match envelope.response {
                 RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                RuntimeResponse::Error { code, message }
+                    if code == "principal_context_required" =>
+                {
+                    return Err(V2BusError::Denied(message));
+                }
                 other => return Err(v2_error(response_error(&other))),
             };
             if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
@@ -3631,6 +3684,9 @@ impl ComponentState {
                     .get("message")
                     .and_then(|value| value.as_str())
                     .unwrap_or("invoke failed");
+                if code == "principal_context_required" {
+                    return Err(V2BusError::Denied(message.to_string()));
+                }
                 return Err(v2_error(bus_error(code, message)));
             }
             if book.lock().expect("grant book").blocks_read(&pending.grant) {
@@ -4165,6 +4221,7 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         let host_wait = wait.max(V2_SLEEP_FLOOR);
         let notified = wake.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
         #[cfg(test)]
         let _sleeping = accessor.with(|mut access| {
             let flag = access.get().in_clock_sleep.clone();
@@ -4313,13 +4370,14 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
-        let (opened, bucket, pending, grants, stop_requested, cancel_requested) =
-            accessor.with(|mut access| {
+        let (opened, bucket, pending, grants, stop_requested, cancel_requested, wake) = accessor
+            .with(|mut access| {
                 let opened = charge_access(&mut access);
                 let bucket = access.get().fuel_bucket.clone();
                 let grants = access.get().grants.clone();
                 let stop_requested = access.get().stop_requested.clone();
                 let cancel_requested = access.get().cancel_requested.clone();
+                let wake = access.get().wake.clone();
                 let pending = if request.operation == "read" {
                     access.get().begin_read(&request, had_body)
                 } else {
@@ -4332,12 +4390,28 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                     grants,
                     stop_requested,
                     cancel_requested,
+                    wake,
                 )
             });
         let _guard = arm_host_wait(opened, &bucket);
         let pending = pending?;
         let grant_id = pending.grant.clone();
-        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+        // Local reads stay on V2_HOST_DEADLINE (2 s). Non-read JSON invokes
+        // use V2_JSON_INVOKE_DEADLINE (35 s > 30 s MARKET_LISTING_DEADLINE >
+        // 20 s MARKET_LISTING_FETCH_TIMEOUT) and cancel at once on stop.
+        let deadline = if pending.json {
+            V2_JSON_INVOKE_DEADLINE
+        } else {
+            V2_HOST_DEADLINE
+        };
+        let raw = await_v2_bridge_cancellable(
+            &pending.bridge,
+            deadline,
+            &stop_requested,
+            &cancel_requested,
+            &wake,
+        )
+        .await;
         let read = accessor.with(|mut access| {
             release_access(&mut access);
             access.get().finish_read(pending, raw)
@@ -8046,6 +8120,284 @@ mod tests {
         assert_eq!(value["data"]["schema"], "elastos.capsules.catalog/v1");
     }
 
+    #[test]
+    fn v2_json_invoke_failed_one_use_grant_marks_book_spent() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                match value["request"]["token"].as_str() {
+                    Some("once-custody") => Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "error",
+                            "code": "custody_elsewhere",
+                            "message": "Add the pool in Custody.",
+                            "use_spent": true
+                        }
+                    })
+                    .to_string()),
+                    Some("once-oversized") => Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "resource_result",
+                            "result": { "status": "ok", "data": "x".repeat(JSON_INVOKE_MAX) },
+                            "use_spent": true
+                        }
+                    })
+                    .to_string()),
+                    _ => Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "error",
+                            "code": "manifest_capability_denied",
+                            "message": "capsule manifest does not declare authority"
+                        }
+                    })
+                    .to_string()),
+                }
+            })),
+            "capsule".into(),
+            Some("person:local:test".into()),
+        );
+        let hold_once = |state: &mut ComponentState, token: &str| {
+            let pending = state
+                .begin_grant(elastos::bus::types::CapabilityRequest {
+                    resource: "elastos://marketplace/buy".into(),
+                    actions: vec!["write".into()],
+                    reason: "buy".into(),
+                })
+                .unwrap();
+            state
+                .finish_grant(
+                    pending,
+                    Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "capability_token",
+                            "token": token,
+                            "max_uses": 1
+                        }
+                    })
+                    .to_string()),
+                )
+                .unwrap();
+        };
+        hold_once(&mut state, "once-custody");
+        hold_once(&mut state, "once-oversized");
+        hold_once(&mut state, "once-unspent");
+
+        let mut req = v2::elastos::bus::types::InvokeRequest {
+            resource: "elastos://marketplace/buy".into(),
+            operation: "buy".into(),
+            grant: Some("once-custody".into()),
+            params: b"{}".to_vec(),
+        };
+        let err = state.windowed_read(&req, false).unwrap_err();
+        assert!(
+            matches!(err, V2BusError::Denied(ref m) if m.contains("Custody")),
+            "{err:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let retry = state.windowed_read(&req, false).unwrap_err();
+        assert!(
+            matches!(retry, V2BusError::Denied(ref m) if m == "the grant is spent"),
+            "retry must fail locally without hitting the bridge: {retry:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        req.grant = Some("once-oversized".into());
+        let err = state.windowed_read(&req, false).unwrap_err();
+        assert!(matches!(err, V2BusError::Invalid(_)), "{err:?}");
+        let retry = state.windowed_read(&req, false).unwrap_err();
+        assert!(
+            matches!(retry, V2BusError::Denied(ref m) if m == "the grant is spent"),
+            "oversized result after runtime spend must mark book spent: {retry:?}"
+        );
+
+        req.grant = Some("once-unspent".into());
+        let before = calls.load(Ordering::Relaxed);
+        let err = state.windowed_read(&req, false).unwrap_err();
+        assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        let retry = state.windowed_read(&req, false).unwrap_err();
+        assert!(
+            matches!(retry, V2BusError::Denied(ref m) if m != "the grant is spent"),
+            "pre-spend refusal without use_spent must keep the grant unspent: {retry:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
+    }
+
+    #[test]
+    fn v2_json_invoke_maps_protected_content_off_and_principal_context_required() {
+        let invoke_code = |code: &'static str, message: &'static str| {
+            let mut state = ComponentState::new(
+                Some(Arc::new(move |_, _, _| {
+                    Ok(serde_json::json!({
+                        "id": 1,
+                        "response": { "type": "error", "code": code, "message": message }
+                    })
+                    .to_string())
+                })),
+                "capsule".into(),
+                None,
+            );
+            state.grants.lock().expect("grant book").hold(
+                "grant-token",
+                "elastos://catalog/list",
+                "read",
+            );
+            state
+                .windowed_read(&catalog_list_request(), false)
+                .unwrap_err()
+        };
+        const PRINCIPAL_MSG: &str = "Open this app from your Home to use catalog and marketplace.";
+        assert!(matches!(
+            invoke_code("protected_content_off", "protected content is off"),
+            V2BusError::Unavailable(ref m) if m == "protected content is off"
+        ));
+        assert!(matches!(
+            invoke_code("principal_context_required", PRINCIPAL_MSG),
+            V2BusError::Denied(ref m) if m == PRINCIPAL_MSG
+        ));
+        assert!(matches!(
+            invoke_code("manifest_capability_denied", "denied by manifest"),
+            V2BusError::Denied(ref m) if m == "denied by manifest"
+        ));
+    }
+
+    #[tokio::test]
+    async fn v2_json_invoke_survives_past_host_deadline_and_cancels_on_stop() {
+        // 1. A slow JSON invoke (> V2_HOST_DEADLINE) succeeds on V2_JSON_INVOKE_DEADLINE.
+        let slow_provider = ComponentProvider::new();
+        slow_provider.set_bus_hostcall_async(Arc::new(|line, _, _| {
+            let line = line.to_string();
+            Box::pin(async move {
+                let value: serde_json::Value =
+                    serde_json::from_str(&line).map_err(|err| err.to_string())?;
+                match value["request"]["type"].as_str() {
+                    Some("request_capability") => Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "capability_token",
+                            "token": "grant-token",
+                            "max_uses": 1
+                        }
+                    })
+                    .to_string()),
+                    Some("resource_invoke") => {
+                        tokio::time::sleep(V2_HOST_DEADLINE + Duration::from_millis(100)).await;
+                        Ok(serde_json::json!({
+                            "id": 1,
+                            "response": {
+                                "type": "resource_result",
+                                "result": {
+                                    "status": "ok",
+                                    "data": { "schema": "elastos.capsules.catalog/v1", "capsules": [] }
+                                },
+                                "audit": "catalog-slow",
+                                "use_spent": true
+                            }
+                        })
+                        .to_string())
+                    }
+                    other => Err(format!("unexpected bridge request: {other:?}")),
+                }
+            })
+        }));
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-json-invoke.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&slow_provider, bytes.clone()).await;
+        let mut activation = slow_provider.start_resident(&handle).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(6), activation.ended())
+            .await
+            .expect("slow JSON invoke finishes past V2_HOST_DEADLINE");
+        assert_eq!(outcome, ActivationOutcome::Returned);
+
+        // 2. Guest stop cancels an in-flight 35 s JSON invoke immediately and drops its future.
+        let stop_provider = ComponentProvider::new();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let bridge_dropped = Arc::new(AtomicBool::new(false));
+        let dropped_flag = bridge_dropped.clone();
+        stop_provider.set_bus_hostcall_async(Arc::new(move |line, _, _| {
+            let line = line.to_string();
+            let entered_slot = entered_slot.clone();
+            let dropped_flag = dropped_flag.clone();
+            Box::pin(async move {
+                let value: serde_json::Value =
+                    serde_json::from_str(&line).map_err(|err| err.to_string())?;
+                match value["request"]["type"].as_str() {
+                    Some("request_capability") => Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "capability_token",
+                            "token": "grant-token",
+                            "max_uses": 1
+                        }
+                    })
+                    .to_string()),
+                    Some("resource_invoke") => {
+                        struct DropFlag(Arc<AtomicBool>);
+                        impl Drop for DropFlag {
+                            fn drop(&mut self) {
+                                self.0.store(true, Ordering::Release);
+                            }
+                        }
+                        let _drop_guard = DropFlag(dropped_flag);
+                        if let Some(tx) = entered_slot.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<HostAnswer>().await
+                    }
+                    other => Err(format!("unexpected bridge request: {other:?}")),
+                }
+            })
+        }));
+        let handle = load_v2_fixture(&stop_provider, bytes).await;
+        let _activation = stop_provider.start_resident(&handle).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("guest reached async JSON invoke")
+            .expect("entered");
+        tokio::time::timeout(Duration::from_secs(1), stop_provider.stop_resident(&handle))
+            .await
+            .expect("stop cancels a 35 s JSON invoke well under 1 s")
+            .expect("stop succeeds");
+        assert!(
+            bridge_dropped.load(Ordering::Acquire),
+            "stopping the guest must drop the in-flight bridge future"
+        );
+        assert!(stop_provider.instances.read().await.is_empty());
+        assert_eq!(stop_provider.threads_live.load(Ordering::Acquire), 0);
+
+        // 3. Cancellable bridge still enforces its timeout when not stopped.
+        let slow: BridgeHostcallAsync = Arc::new(|_, _, _| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok("late".into())
+            })
+        });
+        let bridge = OpenBridge {
+            line: String::new(),
+            async_host: Some(slow),
+            sync_host: None,
+            capsule_id: "capsule".into(),
+            principal: None,
+        };
+        let stop = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let wake = tokio::sync::Notify::new();
+        let timed_out =
+            await_v2_bridge_cancellable(&bridge, Duration::from_millis(20), &stop, &cancel, &wake)
+                .await;
+        assert_eq!(timed_out.unwrap_err(), "timeout");
+    }
+
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
         v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Users/self/Documents/note.bin".into(),
@@ -10550,12 +10902,18 @@ mod tests {
                 "{code}"
             );
         }
+        for code in ["custody_elsewhere", "manifest_capability_denied"] {
+            assert!(
+                matches!(invoke_with(code), elastos::bus::types::BusError::Denied(_)),
+                "{code}"
+            );
+        }
         assert!(
             matches!(
-                invoke_with("custody_elsewhere"),
-                elastos::bus::types::BusError::Denied(_)
+                invoke_with("protected_content_off"),
+                elastos::bus::types::BusError::Unavailable(_)
             ),
-            "custody_elsewhere"
+            "protected_content_off"
         );
         // A failure that may come after storage stays Internal, and a token
         // refusal stays Denied.

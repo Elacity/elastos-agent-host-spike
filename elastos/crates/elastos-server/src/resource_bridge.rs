@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
-    build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
+    build_capability_resource, ensure_catalog_or_marketplace_capability,
+    ensure_generic_wallet_capability, is_catalog_or_marketplace_resource, is_wallet_resource,
     provider_operation_action, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
@@ -3034,8 +3035,10 @@ async fn authorize_and_dispatch_resource_invoke(
             resource_error_response("capability_denied", "Capability validation failed"),
         );
     }
-    dispatch.use_spent = dispatch.operation == "read";
-    let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
+    dispatch.use_spent = true;
+    let use_grant_only =
+        dispatch.operation == "read" && dispatch.request["use_grant"].as_bool() == Some(true);
+    let response = if use_grant_only {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
         finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
     } else {
@@ -4576,6 +4579,16 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                if let Err(message) = ensure_catalog_or_marketplace_capability(resource, action) {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": {
+                            "type": "error",
+                            "code": "invalid_resource_invoke",
+                            "message": message,
+                        },
+                    }));
+                }
                 if !manifest_allows_resource(
                     &ctx.manifest_capabilities,
                     resource,
@@ -5191,6 +5204,25 @@ pub async fn handle_remote_request_with_audit_dir(
                 };
                 if let Err(message) = ensure_generic_wallet_capability(resource, action) {
                     return Ok(bridge_error_envelope(id, "generic_wallet_denied", &message));
+                }
+            }
+            if is_catalog_or_marketplace_resource(resource) {
+                let action = match parse_action(action_str) {
+                    Some(action) => action,
+                    None => {
+                        return Ok(bridge_error_envelope(
+                            id,
+                            "invalid_action",
+                            &format!("Unknown action: {action_str}"),
+                        ));
+                    }
+                };
+                if let Err(message) = ensure_catalog_or_marketplace_capability(resource, action) {
+                    return Ok(bridge_error_envelope(
+                        id,
+                        "invalid_resource_invoke",
+                        &message,
+                    ));
                 }
             }
             // The word as the Runtime will read it. One that is no action

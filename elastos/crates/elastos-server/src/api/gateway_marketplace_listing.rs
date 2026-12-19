@@ -35,7 +35,9 @@
 //! release rests on.
 
 use super::*;
-use crate::protected_content_market::{normalize_runtime_market_kid, RuntimeMarketItem};
+use crate::protected_content_market::{
+    normalize_runtime_market_kid, RuntimeMarketBuyItemClaim, RuntimeMarketItem,
+};
 use elastos_protected_content_provider_contracts::PROTECTION;
 use elastos_runtime::provider::dispatch::DispatchFence;
 use tracing::Instrument;
@@ -620,7 +622,7 @@ pub(crate) async fn component_bridge_market_buy_custody(
         return Err(ComponentBridgeBuyRefusal::ContentOff);
     }
     let Some(item) = body.get("item").cloned().and_then(|value| {
-        serde_json::from_value::<RuntimeMarketItem>(value)
+        serde_json::from_value::<RuntimeMarketBuyItemClaim>(value)
             .ok()
             .filter(|item| item.validate().is_ok())
     }) else {
@@ -638,26 +640,39 @@ pub(crate) async fn component_bridge_market_buy_custody(
         cache_dir: data_dir.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
     };
-    let verified = match verify_market_item_on_chain(&state, &item.ledger, &item.token_id).await {
-        Ok(verified) => verified,
-        Err(MarketListingRefusal::AssetMismatch | MarketListingRefusal::LegacyListing) => {
+    // Nested deadlines: MARKET_LISTING_FETCH_TIMEOUT (20 s) <
+    // MARKET_LISTING_DEADLINE (30 s, here) < V2_JSON_INVOKE_DEADLINE (35 s,
+    // outer Bus v2 hostcall in component.rs). No locks are held across awaits.
+    let deadline = tokio::time::Instant::now() + MARKET_LISTING_DEADLINE;
+    let fence = DispatchFence::current()
+        .unwrap_or_else(|| DispatchFence::new(|| Ok(())))
+        .with_deadline(deadline);
+    let check = async {
+        let verified = match verify_market_item_on_chain(&state, &item.ledger, &item.token_id).await
+        {
+            Ok(verified) => verified,
+            Err(MarketListingRefusal::AssetMismatch | MarketListingRefusal::LegacyListing) => {
+                return Err(ComponentBridgeBuyRefusal::Market(
+                    RuntimeMarketBuyRefusal::AssetMismatch,
+                ));
+            }
+            Err(_) => return Ok(MarketItemCustody::Unknown),
+        };
+        let asset_uri = format!("elastos://{}", verified.folder_cid);
+        let claimed = body.get("asset_uri").and_then(serde_json::Value::as_str);
+        if claimed != Some(asset_uri.as_str())
+            || item.chain_namespace != verified.item.chain_namespace
+            || item.network != verified.item.network
+        {
             return Err(ComponentBridgeBuyRefusal::Market(
                 RuntimeMarketBuyRefusal::AssetMismatch,
             ));
         }
-        Err(_) => return Ok(MarketItemCustody::Unknown),
+        Ok(runtime_market_buy_item_custody(&state, &verified.item, &verified.folder_cid).await)
     };
-    let asset_uri = format!("elastos://{}", verified.folder_cid);
-    let claimed = body.get("asset_uri").and_then(serde_json::Value::as_str);
-    if claimed != Some(asset_uri.as_str())
-        || item.chain_namespace != verified.item.chain_namespace
-        || item.network != verified.item.network
-    {
-        return Err(ComponentBridgeBuyRefusal::Market(
-            RuntimeMarketBuyRefusal::AssetMismatch,
-        ));
-    }
-    Ok(runtime_market_buy_item_custody(&state, &verified.item, &verified.folder_cid).await)
+    tokio::time::timeout_at(deadline, fence.scope(check))
+        .await
+        .unwrap_or(Ok(MarketItemCustody::Unknown))
 }
 
 /// Where the keys of an item a buy names are held, read before anything is
