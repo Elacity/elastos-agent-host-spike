@@ -13,9 +13,17 @@ use std::sync::Arc;
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
-    ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
-    STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
+    run_archive_parser, ActivationOrder, ActivationOutcome, ComponentProvider, HostState,
+    LaunchRead, ParserControl, ParserRun, ParserRunError, ResidentActivation, COMPONENT_MAX_BYTES,
+    PARSER_ARCHIVE_MAX, PARSER_BUFFER_MAX, PARSER_EPOCH_TICKS, PARSER_FUEL, PARSER_MEMORY_MAX,
+    PARSER_NAME, PARSER_RESULT_MAX, SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    V2_FRAME_ROUTE_DEADLINE,
+};
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub use component::{
+    last_parser_fuel, parser_fuel_budget, parser_instantiations, parser_stores,
+    reset_parser_witness, set_parser_deliver_hook,
 };
 
 /// Synchronous request/response bridge from a Component into the Runtime Bus.

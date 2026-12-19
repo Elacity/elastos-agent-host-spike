@@ -1586,9 +1586,11 @@ name = "elastos-compute"
 version = "2.0.2"
 dependencies = [
  "async-trait",
+ "ed25519-dalek",
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-module-record",
  "serde_json",
  "tempfile",
  "tokio",
