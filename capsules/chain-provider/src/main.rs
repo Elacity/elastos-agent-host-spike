@@ -277,17 +277,14 @@ struct ChainProvider {
 }
 
 fn published_routes(networks: &[ChainNetwork]) -> Vec<Value> {
-    let mut routes = Vec::new();
-    for network in networks {
-        let url = network.rpc_url.trim().trim_end_matches('/');
-        if !url.is_empty() {
-            routes.push(json!({
-                "network_id": network.id, "kind": network.kind,
-                "source": {"kind": "network"}, "index": 0, "url": url
-            }));
-        }
-    }
-    routes
+    let publish = |n: &ChainNetwork| {
+        let url = n.rpc_url.trim().trim_end_matches('/');
+        (!url.is_empty()).then(|| {
+            json!({"network_id":n.id, "kind":n.kind,
+            "source":{"kind":"network"}, "index":0, "url":url})
+        })
+    };
+    networks.iter().filter_map(publish).collect()
 }
 
 impl ChainProvider {

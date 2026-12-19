@@ -1713,23 +1713,18 @@ mod tests {
             let started = start(None).await;
             let bridge = &started.bridge;
             let saved = bridge.chain_restart_plan().unwrap();
-            let row = serde_json::json!({
-                "id":"local", "kind":"bitcoin_rest", "rpc_url":"https://local.test",
-                "display_name":"Local BTC", "native_symbol":"BTC", "provider":"operator", "mainnet":false
-            });
+            let row = serde_json::json!({"id":"local", "kind":"bitcoin_rest", "rpc_url":"https://local.test",
+                "display_name":"Local BTC", "native_symbol":"BTC", "provider":"operator", "mainnet":false});
             let duplicate = raw_init(serde_json::json!({"networks":[row,row]}));
             let first = bridge.send_raw(&duplicate).await;
             replace_by_rename(&started.resolv, b"nameserver 127.0.0.1\n");
             let second = bridge.send_raw(&duplicate).await;
             bridge.shutdown().await.unwrap();
-            for result in [first, second] {
-                assert!(
-                    matches!(result, Err(BridgeError::Refused(s)) if s == "www_chain_routes_refused")
-                );
-            }
+            let code = "www_chain_routes_refused";
+            assert!(matches!(first, Err(BridgeError::Refused(s)) if s == code));
+            assert!(matches!(second, Err(BridgeError::Refused(s)) if s == code));
             assert_eq!(bridge.chain_resolver_restarts(), 1);
-            // Keep operator settings out of assertion output.
-            assert!(bridge.chain_restart_plan().unwrap() == saved);
+            assert!(bridge.chain_restart_plan().unwrap() == saved); // Keep settings private.
         }
 
         fn other_issuer_hex() -> String {

@@ -1274,12 +1274,9 @@ impl ProviderRegistry {
             let Some(entry) = sub_providers.get_mut(&key) else {
                 return Ok(());
             };
-            // A late refresh can retire only the registration that took its Init.
-            if let Some(expected) = expected {
-                if !matches!(entry, SubProviderRegistration::Ready { provider, .. } if Arc::ptr_eq(provider, expected))
-                {
-                    return Ok(());
-                }
+            let stale = |old| entry.ready_provider().is_none_or(|p| !Arc::ptr_eq(&p, old));
+            if expected.is_some_and(stale) {
+                return Ok(());
             }
             match entry {
                 SubProviderRegistration::Ready {
@@ -1681,9 +1678,10 @@ impl ProviderRegistry {
                 .await
                 .map_err(|_| ProviderError::Provider("chain configuration timed out".into()))?;
         if matches!(&response, Err(ProviderError::Provider(code)) if code == CHAIN_ROUTES_REFUSED) {
-            let _ = self
-                .unregister_provider_target("chain", Some(&provider))
-                .await;
+            let retire = self.unregister_provider_target("chain", Some(&provider));
+            if let Err(error) = retire.await {
+                tracing::warn!(%error, "Chain provider shutdown failed after route refusal");
+            }
         }
         let response = response?;
         if response["status"] != "ok" {
@@ -3703,6 +3701,7 @@ mod tests {
                 return Ok(response);
             }
             Ok(match request["op"].as_str().unwrap() {
+                "init" => return Err(ProviderError::Provider(CHAIN_ROUTES_REFUSED.into())),
                 "runtime_prepare_backend" => serde_json::json!({"status":"ok"}),
                 "runtime_hash_staged_directory" => {
                     serde_json::json!({"status":"ok","data":{"cid":"bafybeihgnsjhpoktqbyspaqv6moblyny3txs5nkjdxfx7wm346odxkhlrm"}})
@@ -4518,19 +4517,22 @@ mod tests {
 
     #[tokio::test]
     async fn chain_late_refusal_preserves_the_replacement() {
-        let registry = ProviderRegistry::new();
-        let old: Arc<dyn Provider> = Arc::new(MockProvider::new());
-        let replacement = Arc::new(PrivateIpfsMock::default());
-        registry
-            .register_sub_provider("chain", replacement.clone())
-            .await
-            .unwrap();
-        registry
-            .unregister_provider_target("chain", Some(&old))
-            .await
-            .unwrap();
-        assert!(!replacement.stopped.load(Ordering::Acquire));
-        assert!(registry.get_sub_provider("chain").await.is_some());
+        let reg = ProviderRegistry::new();
+        let old = Arc::new(PrivateIpfsMock::default());
+        old.hold.store(true, Ordering::Release);
+        let install = |p| reg.register_sub_provider("chain", p);
+        install(old.clone()).await.unwrap();
+        let next = Arc::new(PrivateIpfsMock::default());
+        let config = Default::default();
+        let (result, ()) = tokio::join!(reg.refresh_chain_configuration(&config), async {
+            old.entered.notified().await;
+            reg.unregister_sub_provider("chain").await.unwrap();
+            install(next.clone()).await.unwrap();
+            old.release.notify_one();
+        });
+        assert!(matches!(result, Err(ProviderError::Provider(s)) if s == CHAIN_ROUTES_REFUSED));
+        assert!(!next.stopped.load(Ordering::Acquire));
+        assert!(reg.get_sub_provider("chain").await.is_some());
     }
 
     #[tokio::test]

@@ -87,7 +87,6 @@ fn published_routes_trim_whitespace_and_trailing_slashes() {
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0]["url"], "https://example.test/api");
 }
-
 #[test]
 fn published_routes_omit_empty_urls() {
     let mut networks = default_networks();
@@ -118,17 +117,15 @@ fn operator_settings_arrive_through_init_and_are_not_in_the_reply() {
     let text = serde_json::to_string(&init).unwrap();
     assert!(!text.contains(secret), "{text}");
     assert!(!text.contains("rpc-user"), "{text}");
-    let reply = json!(init);
-    let routes = reply["data"]["routes"].as_array().unwrap();
+    let routes = &ok_data(init)["routes"];
     for (id, kind, host) in [
         ("base-mainnet", "evm_json_rpc", "base.example.test"),
         ("btc-mainnet", "bitcoin_rest", "btc.example.test"),
     ] {
         assert_eq!(text.matches(host).count(), 1);
-        assert!(routes.contains(&json!({
-            "network_id": id, "kind": kind, "source": {"kind": "network"},
-            "index": 0, "url": format!("https://{host}")
-        })));
+        let row = json!({"network_id":id, "kind":kind, "source":{"kind":"network"},
+                         "index":0, "url":format!("https://{host}")});
+        assert!(routes.as_array().unwrap().contains(&row));
     }
     assert_eq!(
         provider.rpc_url_for("base-mainnet"),
