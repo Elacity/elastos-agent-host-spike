@@ -1495,6 +1495,7 @@ class ReleasePolicyTests(unittest.TestCase):
                       "confine_helper_tests::musl_release_helpers_start_under_the_fence", script)
         self.assertIn('run_with_budget 35m "release build of $name for $target"', script)
         self.assertIn('run_with_budget 39m "host test compile and run for $target"', script)
+        self.assertIn('run_with_budget 10s "rustc host query for $target"', script)
         self.assertNotIn('run_bounded "${MUSL_FENCE_LIMIT:-39m}" "musl helper fence for $target"', script)
         self.assertNotIn("MUSL_FENCE_BOUNDED", script)
         self.assertIn("timeout --verbose --kill-after=5s $limit", script)
