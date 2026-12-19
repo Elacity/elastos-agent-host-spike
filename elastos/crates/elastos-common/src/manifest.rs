@@ -1235,11 +1235,9 @@ impl CapsuleManifest {
             return Err("modular component capsules cannot declare wit_world_sha256".to_string());
         }
         if let Some(contract) = self.bus_contract.as_deref() {
-            if contract == ELASTOS_BUS_V1_CONTRACT || contract == ELASTOS_BUS_V2_CONTRACT {
-                return Err(format!(
-                    "modular component capsules cannot declare bus_contract=\"{contract}\""
-                ));
-            }
+            return Err(format!(
+                "modular component capsules cannot declare bus_contract=\"{contract}\""
+            ));
         }
         if !self.wit_interfaces.contains_key("elastos:core@0.1") {
             return Err("modular component capsules must pin \"elastos:core@0.1\"".to_string());
@@ -2699,6 +2697,13 @@ mod tests {
         let mut malformed = base.clone();
         malformed["wit_interfaces"]["elastos:core@0.1"] = serde_json::json!("ABC");
         let error = refused(malformed);
+        assert!(error.contains("SHA-256"), "{error}");
+        assert!(error.contains("elastos:core@0.1"), "{error}");
+
+        let mut uppercase = base.clone();
+        uppercase["wit_interfaces"]["elastos:core@0.1"] = serde_json::json!("A".repeat(64));
+        let error = refused(uppercase);
+        assert!(error.contains("lowercase"), "{error}");
         assert!(error.contains("elastos:core@0.1"), "{error}");
 
         let mut unknown = base.clone();
@@ -2745,10 +2750,50 @@ mod tests {
         let mut model = model_content_fixture();
         model["wit_interfaces"] = base["wit_interfaces"].clone();
         let error = refused(model);
-        assert!(
-            error.contains("model_content") || error.contains("wit_interfaces"),
-            "{error}"
-        );
+        assert!(error.contains("model_content"), "{error}");
+    }
+
+    /// Modular capsules omit `bus_contract`. Any present value is refused,
+    /// including legacy v1, v2, mixed case, and an unknown descriptor.
+    #[test]
+    fn modular_component_manifest_refuses_any_bus_contract() {
+        let core = crate::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        let base = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "modular-capsule",
+            "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+            "execution": "component", "entrypoint": "main.component.wasm",
+            "wit_interfaces": { "elastos:core@0.1": core }
+        });
+        for contract in [
+            ELASTOS_BUS_V1_CONTRACT,
+            ELASTOS_BUS_V2_CONTRACT,
+            "elastos:bus@unknown",
+            "elastos:bus@1.0.0",
+            "Elastos:Bus@v1",
+            "ELASTOS:BUS@V1",
+        ] {
+            let mut value = base.clone();
+            value["bus_contract"] = serde_json::json!(contract);
+            let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
+            let error = manifest.validate().unwrap_err();
+            assert!(
+                error.contains("bus_contract"),
+                "contract {contract:?} must be refused: {error}"
+            );
+            assert!(
+                error.contains(contract),
+                "refusal must name {contract:?}: {error}"
+            );
+        }
+        let mut unknown = base;
+        unknown["bus_contract"] = serde_json::json!("elastos:bus@unknown");
+        let bytes = serde_json::to_vec(&unknown).unwrap();
+        match crate::PinnedManifest::parse(&bytes) {
+            Err(crate::PinnedManifestError::Invalid(text)) => {
+                assert!(text.contains("bus_contract"), "{text}");
+            }
+            other => panic!("pinned parse must refuse unknown bus_contract: {other:?}"),
+        }
     }
 
     #[test]
