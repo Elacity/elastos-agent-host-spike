@@ -6,7 +6,8 @@ import { BROWSER_TEST_MS, STATE_WAIT_MS, waitForBrowserState } from "./lib/brows
 const requestFixture = () => ({ ...packets.n7PrivateSummaries.find(f => f.id === "site-wallet").summary, created_at:Math.floor(Date.now()/1000),
   requesting_app_name:"Browser", chain_namespace: "eip155:20", expires_at: Math.floor(Date.now() / 1000) + 600 });
 
-test("n5_permission_entry_all_states: Inbox existing routes", async t => {
+// 30 s per state, 360 s per pair of sequential browsers, below the 1200 s file cap.
+test("n5_permission_entry_all_states: Inbox existing routes", { timeout: 3 * BROWSER_TEST_MS }, async t => {
   for (const status of ["requested", "granted", "refused", "revoked", "expired", "cleanup"]) await t.test(status, async t => {
     const r = await runtimeView(t, "inbox", { entries: [permissionEntry(status)], permission: status });
     const labels = await r.frame.locator("#entry-detail button").allTextContents();
@@ -16,7 +17,7 @@ test("n5_permission_entry_all_states: Inbox existing routes", async t => {
   });
 });
 
-test("n5_allow_after_refusal_off_expiry: current question and proof", async t => {
+test("n5_allow_after_refusal_off_expiry: current question and proof", { timeout: 2 * BROWSER_TEST_MS }, async t => {
   for (const permission of ["refused", "revoked", "expired"]) await t.test(permission, async t => {
     const r = await runtimeView(t, "inbox", { permission, entries: [permissionEntry(permission)] });
     await r.frame.getByRole("button", { name: "Allow", exact: true }).click();
@@ -28,7 +29,7 @@ test("n5_allow_after_refusal_off_expiry: current question and proof", async t =>
   });
 });
 
-test("n5_inbox_action_by_kind_and_409: decision and conflict", { timeout: BROWSER_TEST_MS }, async t => {
+test("n5_inbox_action_by_kind_and_409: decision and conflict", { timeout: 2 * BROWSER_TEST_MS }, async t => {
   await t.test("decision never offers Don't Allow", async t => {
     const entry = { ...permissionEntry("requested"), kind: "walletconnect_internet_decision" };
     const r = await runtimeView(t, "inbox", { entries: [entry], permission: "requested" });
@@ -257,7 +258,7 @@ test("n4_old_record_and_reopened_window: legacy Wallet fallback", async t => {
   assert.deepEqual(r.errors, []);
 });
 
-test("n5_cleanup_blocks_allow_until_complete: Inbox cases", async t => {
+test("n5_cleanup_blocks_allow_until_complete: Inbox cases", { timeout: BROWSER_TEST_MS }, async t => {
   for (const initial of ["cleanup", "granted"]) await t.test(initial === "cleanup" ? "already pending cleanup" : "failure after granted Turn Off", async t => {
     const r = await runtimeView(t, "inbox", { permission:initial, cleanupFailure:true, entries:[permissionEntry(initial)],
       accounts:[{ account_id:"account:kept" }] });
@@ -280,7 +281,7 @@ test("n5_cleanup_blocks_allow_until_complete: Inbox cases", async t => {
   });
 });
 
-test("n4_pending_requests_current_session_only: stale cards and counts", async t => {
+test("n4_pending_requests_current_session_only: stale cards and counts", { timeout: BROWSER_TEST_MS }, async t => {
   await t.test("Wallet", async t => {
   const r = await runtimeView(t, "wallet", { approvals: [], requestId: "request:previous-session" });
   await r.frame.locator("#wallet-status").filter({ hasText: "This request is unavailable. Check Activity and any wallet you used, then go back to the app and start a new request." }).waitFor();

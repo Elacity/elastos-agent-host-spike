@@ -12,7 +12,7 @@ export async function observeCopiedFeedback(frame,selector,errorText){
    }else if(!(button?.textContent==='Copied'||button?.getAttribute('title')==='Copied'&&button?.getAttribute('aria-label')==='Copied'))return;
    state.seen=true;observer.disconnect();
   });
-  observer.observe(document,{subtree:true,attributes:true,childList:true,characterData:true,attributeFilter:['title','aria-label']});
+  observer.observe(document,{subtree:true,attributes:true,childList:true,characterData:true,attributeFilter:errorText?['hidden','data-tone']:['title','aria-label']});
   return {state,stop:()=>observer.disconnect()};
  },{selector,errorText});
  return {

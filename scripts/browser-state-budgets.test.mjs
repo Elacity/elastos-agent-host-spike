@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { STATE_WAIT_MS as wait } from "./lib/browser-state-fixture.mjs";
@@ -11,12 +12,14 @@ const cases = new Map();
 export default function register(name, options, run) {
   cases.set(name, { timeout: options.timeout ?? 60_000, run: run ?? options });
 }
-async function collect(suite) {
+// For linked journeys the test context supplies the window up to the first follow-up click.
+export const linkedWindow = t => t;
+async function collect(suite, prefix = "wallet-") {
   cases.clear();
-  const url = new URL(`./wallet-${suite}.test.mjs`, import.meta.url).href;
+  const url = new URL(`./${prefix}${suite}.test.mjs`, import.meta.url).href;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL === url && specifier === "node:test") return { url: import.meta.url, shortCircuit: true };
+      if (context.parentURL === url && ["node:test", "./lib/walletconnect-linked-window-fixture.mjs"].includes(specifier)) return { url: import.meta.url, shortCircuit: true };
       return next(specifier, context);
     },
   });
@@ -53,8 +56,16 @@ test("Wallet mutations keep the full mount deadline and the short state deadline
   assert.deepEqual(progress.mock.calls.map(c => c.arguments[0]), ["metamask mounted", "metamask linked"]);
 });
 
-test("Wallet card suite covers six bounded status and layout checks", async t => {
+test("Runtime journeys budget each browser and six bounded Wallet card checks", async t => {
   await collect("runtime-lane");
+  const groups = [];
+  for (const [name, { timeout }] of cases) {
+    const launches = /permission_entry_all|projection_all|Wallet cards/.test(name) ? 6 :
+      /allow_after_refusal|action_by_kind/.test(name) ? 3 : /metadata_bounds|cleanup_blocks|pending_requests/.test(name) ? 2 : 0;
+    if (launches) groups.push([name, launches, timeout]);
+  }
+  assert.equal(groups.length, 8);
+  for (const [name, count, ms] of groups) assert.ok(ms >= 6 * count * wait && ms < 1_200_000, name);
   const cards = cases.get("n3_reject_dismiss_acknowledgement: Wallet cards");
   const children = [], opened = new Error("checked card page");
   const page = { setDefaultTimeout(ms) { assert.equal(ms, wait, "Wallet status and Activity"); throw opened; } };
@@ -67,4 +78,41 @@ test("Wallet card suite covers six bounded status and layout checks", async t =>
   assert.equal(children.length, 6);
   for (const ms of children) assert.ok(ms >= 6 * wait, "status, box, refresh, Activity, setup and cleanup");
   assert.ok(cards.timeout > children.reduce((a, b) => a + b) && cards.timeout < 1_200_000);
+});
+
+test("Wallet state waits reject five-second literals in every affected suite", () => {
+  const check = (source, file) => assert.doesNotMatch(source, /\b5_?000\b/, file);
+  for (const file of ["lib/wallet-copy-feedback", "lib/wallet-runtime-browser", "wallet-product-layout-smoke",
+    "wallet-round3-browser.test", "wallet-round6.test", "wallet-extension-fix1.test", "wallet-runtime-lane.test",
+    "wallet-extension-window.test", "wallet-extension-handoff-contract.test", "lib/walletconnect-linked-window-fixture"]) {
+    const source = readFileSync(new URL(`./${file}.mjs`, import.meta.url), "utf8");
+    check(source, file);
+    const sites = source.split("\n").filter(line => !line.startsWith("import ") && line.includes("STATE_WAIT_MS"));
+    assert.ok(sites.length, file);
+    for (const site of sites) for (const literal of ["5000", "5_000"]) {
+      assert.throws(() => check(site.replace("STATE_WAIT_MS", literal), file), { code: "ERR_ASSERTION", message: file });
+    }
+  }
+});
+
+test("Every linked WalletConnect journey has time for multiple state waits", async t => {
+  await collect("linked-states", "walletconnect-");
+  assert.equal(cases.size, 48);
+  for (const [name, { timeout }] of cases) assert.ok(timeout >= 12 * wait && timeout < 1_200_000, name);
+  // Stop at Back or Start over. The Add instructions must already be visible.
+  const next = new Error("next action");
+  t.mock.method(globalThis, "fetch", async () => ({ json: () => ({ accounts: [{}] }) }));
+  for (const start of ["add-account duplicate", "add-account Back", "add-account qr-cancelled",
+    "add-account recognizes", "later approval appears normally after add-account", "add-account links wallet-metamask"]) {
+    const [name, { run }] = [...cases].find(([name]) => name.startsWith(start) && name.endsWith("chromium"));
+    const steps = [];
+    const step = async value => { await new Promise(setImmediate); steps.push(value); };
+    await assert.rejects(run({
+      link() {}, refresh() {}, page: { setViewportSize() {} }, frame: { evaluate() {} },
+      peer: { selectAccount() {}, choose() {}, client: { session: { getAll: () => [] } } },
+      fixture: { state: { accounts: [{}] } }, idle: () => step("idle"), state: s => step("state " + s),
+      async click(action) { if (action !== "add-account") throw next; await step(action); },
+    }), error => error === next);
+    assert.deepEqual(steps, ["idle", "add-account", "state add-account"], name);
+  }
 });
