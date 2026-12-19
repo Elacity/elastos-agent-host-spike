@@ -928,7 +928,8 @@ jobs:
             custody_consent::tests::feature_off_offer_on_empty_home \
             custody_consent::tests::feature_off_offer_failure_preserves_file \
             custody_pool_setup::tests::custody_local_node_keyed_is_unknown_without_product_bundle \
-            custody_pool_setup::tests::feature_off_removal_preserves_tombstone
+            custody_pool_setup::tests::feature_off_removal_preserves_tombstone \
+            server_infra::managed::chain::tests::only_absent_custody_permits_local_issuer_without_product_bundle
           do
             log="${RUNNER_TEMP}/custody-feature-off.log"
             cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
