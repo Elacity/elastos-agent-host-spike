@@ -9,7 +9,7 @@
 # are synchronous, and a Tokio timer does not interrupt them.
 #
 # There is no outer timeout re-exec. The wall clock is MUSL_FENCE_LIMIT
-# (default 39m, under the 40m step). Each command gets min(its cap, remaining
+# (default 64m, under the 65m step). Each command gets min(its cap, remaining
 # wall clock). A deadline signals the command's whole session: the leader's
 # process group plus every process whose session id is the leader's pid, so a
 # child that called setpgid cannot survive. Output goes to a file rather than
@@ -290,6 +290,11 @@ run_with_budget() {
   run_bounded "${use}s" "$what" "$@"
 }
 
+# The default wall clock (MUSL_FENCE_LIMIT overrides it). Keep it under the
+# workflow step's timeout-minutes, so this script names the command that ran
+# out before GitHub kills the step.
+FENCE_DEFAULT_LIMIT=64m
+
 # A failing command inside $(...) does not stop the script under set -e.
 # Return the build's own status so a timeout or a cargo error cannot fall
 # through to a binary left by an earlier step.
@@ -349,9 +354,11 @@ if [[ "${1:-}" == "--self-test" ]]; then
       exit 1
       ;;
   esac
-  got="$(limit_to_seconds 39m)" || exit 1
-  if [[ "$got" -ne 2340 ]]; then
-    echo "musl helper fence: self-test 39m was ${got}s" >&2
+  # The default wall clock. The arm64 runner failed three times at 39m while
+  # still compiling (19 Dec); 64m stays a minute under the 65m step.
+  got="$(limit_to_seconds "$FENCE_DEFAULT_LIMIT")" || exit 1
+  if [[ "$got" -ne 3840 ]]; then
+    echo "musl helper fence: self-test default ${FENCE_DEFAULT_LIMIT} was ${got}s, not 3840s" >&2
     exit 1
   fi
   got="$(limit_to_seconds 180s)" || exit 1
@@ -646,8 +653,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 # Under the workflow step timeout, so this message is printed before GitHub
-# kills the step. The default 39m leaves a minute inside the 40m step.
-FENCE_LIMIT="${MUSL_FENCE_LIMIT:-39m}"
+# kills the step. FENCE_DEFAULT_LIMIT leaves a minute inside the 65m step.
+FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"
 FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
 SECONDS=0
 
