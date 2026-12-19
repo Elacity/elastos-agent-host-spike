@@ -238,7 +238,10 @@ pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPaylo
         let scratch = tempfile::tempdir_in(data.join("publisher"))?;
         let signed = sign_bundle(data, folder, Some(&scratch.path().join("signature.json")))?;
         let bundle = checked_bundle_within(folder, BUNDLE_WALK_BUDGET)?;
-        bundle.check_name(&signed.cid)?;
+        ensure!(
+            bundle.cid().to_string() == signed.cid,
+            "Bundle changed after signing"
+        );
         ensure!(signed.signer_did == key.did(), "Publisher key changed");
         let app = admit_bundle_manifest(&bundle)?;
         ensure!(app.kind == BundleKind::Program, "Expected an app component");

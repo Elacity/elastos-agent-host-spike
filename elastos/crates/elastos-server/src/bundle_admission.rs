@@ -127,6 +127,8 @@ pub enum BundleRefusal {
     /// The admitted component could not be compiled or started, or it ended
     /// in an error. Everything before this passed.
     StartFailed(String),
+    /// The admitted resident name belongs to a first-party or installed component.
+    ResidentNameReserved,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -194,6 +196,7 @@ impl BundleRefusal {
             BundleRefusal::ManifestInvalid(_) => "bundle_manifest_invalid",
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
+            BundleRefusal::ResidentNameReserved => "resident_name_reserved",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
@@ -256,6 +259,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::ManifestInvalid(why) => write!(f, "{code}: {why}"),
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
+            BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {
@@ -533,9 +537,8 @@ pub fn check_bundle_signature(
     record_work("signature check");
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
     record_work("trust scan");
-    let trusted = verifier.trusts(&key);
-    let approved = signer_fingerprint_is_approved(verifier, &parsed.signer_did, &key);
-    if !(named_key && verified && (trusted || approved)) {
+    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && accepted_key) {
         return Err(not_accepted(&computed));
     }
     Ok(AcceptedSignature {
@@ -570,6 +573,21 @@ fn signer_fingerprint_is_approved(
         approved |= same_publisher && same_fingerprint && has_approval_time;
     }
     approved && !key.is_weak()
+}
+
+/// Whether this Home accepts `key` for `signer_did`.
+///
+/// Trust is read, and every approved row is read. A weak key is not an
+/// approval. The signature check calls this after the signature is verified.
+/// Catalog refresh calls it for the publisher before any Carrier read.
+pub(crate) fn publisher_key_is_accepted(
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    key: &VerifyingKey,
+) -> bool {
+    let trusted = verifier.trusts(key);
+    let approved = signer_fingerprint_is_approved(verifier, signer_did, key);
+    trusted || approved
 }
 
 /// The one refusal, and the one log line, for a signer that is not a
@@ -611,6 +629,7 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
         Refusal::InvalidRootPath { .. } => "bundle_walk_invalid_root_path",
         Refusal::OverBudget { .. } => "bundle_walk_over_budget",
         Refusal::PinRefused { .. } => "bundle_walk_pin_refused",
+        Refusal::ManifestReplaced => "bundle_walk_manifest_replaced",
         Refusal::NotALabCid { .. } => "bundle_walk_not_a_cid",
         Refusal::NameMismatch { .. } => "bundle_walk_name_mismatch",
     };
@@ -624,6 +643,52 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
 pub(crate) struct WalkedBundle {
     pub bundle: CheckedBundle,
     pub report: WalkReport,
+}
+
+impl WalkedBundle {
+    pub(crate) fn admitted_cid(&mut self, expected: &str) -> Result<LabCid, BundleRefusal> {
+        let asked = expected
+            .parse()
+            .map_err(|error: Refusal| BundleRefusal::CidFormInvalid(error.to_string()))?;
+        crate::stage_cmd::identity_for_asked(
+            &self.bundle,
+            &mut self.report,
+            &asked,
+            BUNDLE_WALK_BUDGET,
+        )
+    }
+}
+
+/// Copy a bounded folder walk only when it still has its admitted identity.
+pub fn snapshot_admitted_folder(
+    source: &Path,
+    expected: &str,
+    destination: &Path,
+) -> anyhow::Result<()> {
+    let mut walked = walk_folder(
+        source,
+        crate::stage_cmd::folder_walk_budget(BUNDLE_WALK_BUDGET, true),
+    )?;
+    let cid = walked.admitted_cid(expected)?;
+    if cid.to_string() != expected {
+        return Err(BundleRefusal::CidMismatch {
+            asked: expected.to_owned(),
+            computed: cid.to_string(),
+        }
+        .into());
+    }
+    // The admitted identity omitted the transport manifest. The snapshot is
+    // those signed bytes, not the publication file beside them.
+    let omit_transport = cid != walked.bundle.cid();
+    for entry in walked.bundle.entries() {
+        if omit_transport && entry.path == crate::content::CONTENT_OBJECT_MANIFEST_PATH {
+            continue;
+        }
+        let path = destination.join(&entry.path);
+        std::fs::create_dir_all(path.parent().expect("bundle entry has a parent"))?;
+        std::fs::write(path, &entry.content)?;
+    }
+    Ok(())
 }
 
 struct SeenPin {
@@ -881,17 +946,86 @@ impl<'a> From<&'a LabCid> for CapsuleSource<'a> {
     }
 }
 
-/// Bind a root to its release row and close its requirements with the
-/// remaining walk budget. This check neither fetches nor publishes artifacts.
+/// The custody that authorizes the root. A standalone folder needs a
+/// detached signature over its entire walked CID.
+#[cfg(unix)]
+pub(crate) enum AdmissionPolicy<'a> {
+    Release {
+        pins: &'a crate::capsule_record::ReleasePins,
+        row: &'a crate::capsule_record::AdmittedRow,
+    },
+    Trusted {
+        trust: &'a SignatureVerifier,
+        expected_cid: Option<&'a LabCid>,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct AdmittedFolder {
+    pub(crate) cid: String,
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) publisher: Option<String>,
+}
+
+/// Bind a root to its publisher and close requirements within the remaining
+/// walk budget. This check neither fetches nor publishes artifacts.
 #[cfg(unix)]
 pub(crate) async fn admit_capsule(
     data_dir: &Path,
     source: CapsuleSource<'_>,
-    pins: &crate::capsule_record::ReleasePins,
-    row: &crate::capsule_record::AdmittedRow,
+    policy: AdmissionPolicy<'_>,
     budget: Budget,
     store: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<AdmittedFolder, BundleRefusal> {
+    let (pins, row) = match policy {
+        AdmissionPolicy::Release { pins, row } => (pins, row),
+        AdmissionPolicy::Trusted {
+            trust,
+            expected_cid,
+        } => {
+            let CapsuleSource::Folder(folder) = source else {
+                return Err(BundleRefusal::ManifestInvalid(
+                    "standalone admission requires a folder".into(),
+                ));
+            };
+            let mut walked = walk_folder(
+                folder,
+                crate::stage_cmd::folder_walk_budget(budget, expected_cid.is_some()),
+            )?;
+            let cid = match expected_cid {
+                Some(asked) => crate::stage_cmd::identity_for_asked(
+                    &walked.bundle,
+                    &mut walked.report,
+                    asked,
+                    budget,
+                )?,
+                None => walked.bundle.cid(),
+            };
+            let signature =
+                check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+            admit_module_record(&walked.bundle, &signature.signer_did)?;
+            let manifest = walked
+                .bundle
+                .entry(MANIFEST_FILE)
+                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
+            close_release(
+                (&cid.to_string(), walked.bundle.manifest_name(), manifest),
+                (trust, &store_revocations(data_dir)?),
+                budget_after(budget, &walked.report),
+                store,
+                RequirementRelease::UnpinnedRefused,
+                None,
+                store,
+            )
+            .await?;
+            return Ok(AdmittedFolder {
+                cid: cid.to_string(),
+                manifest: manifest.to_vec(),
+                publisher: Some(signature.signer_did),
+            });
+        }
+    };
     let name = row.name();
     let record = pins
         .record(row)
@@ -930,7 +1064,13 @@ pub(crate) async fn admit_capsule(
     let (manifest, report) = match source {
         CapsuleSource::ReleaseFolder(folder) => {
             let install_path = row.info().install_path.as_deref().unwrap_or_default();
-            if install_path.is_empty() || store.join(install_path) != folder {
+            let installed = store.join(install_path);
+            if install_path.is_empty()
+                || (installed != folder
+                    && !std::fs::canonicalize(&installed).is_ok_and(|expected| {
+                        std::fs::canonicalize(folder).is_ok_and(|actual| actual == expected)
+                    }))
+            {
                 return Err(release_refusal(
                     name,
                     &anyhow::anyhow!("folder is outside its signed destination"),
@@ -946,7 +1086,7 @@ pub(crate) async fn admit_capsule(
                         _ => check_signature(&file, &cid)?,
                     }
                     admit_module_record(&walked.bundle, publisher)?;
-                    Some(walked.report)
+                    Some(walked)
                 }
                 FolderIdentity::Archive(cid) => {
                     compare_cid(&cid, "signed archive CID")?;
@@ -958,7 +1098,7 @@ pub(crate) async fn admit_capsule(
             // archive check for oversized release artifacts.
             let mut session = crate::release_closure::Session::new(store, None);
             let (manifest, entries) =
-                session.open_artifact(row, budget).await.map_err(|error| {
+                session.open_artifact(row, budget, walked.as_ref()).await.map_err(|error| {
                     release_refusal(
                         name,
                         &error.context(format!(
@@ -971,7 +1111,7 @@ pub(crate) async fn admit_capsule(
                     "a Carrier bundle was not walked, so its record cannot be checked".into(),
                 ));
             }
-            let report = walked.unwrap_or(WalkReport {
+            let report = walked.map(|walked| walked.report).unwrap_or(WalkReport {
                 entries,
                 bytes: manifest.len() as u64,
                 ..WalkReport::default()
@@ -1024,8 +1164,12 @@ pub(crate) async fn admit_capsule(
         None,
         store,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(AdmittedFolder {
+        cid: record.bundle_cid.clone(),
+        manifest,
+        publisher: None,
+    })
 }
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
@@ -1116,9 +1260,6 @@ fn provides_is_carrier(provides: &str) -> bool {
 
 fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     let bytes = bundle.entry(MANIFEST_FILE)?;
-    // `ordinary_manifest` is the reader `admit_bundle_manifest` uses. The
-    // plain `CapsuleManifest` parse refuses `requires[].cid`, so a pinned
-    // bundle would look like it had no manifest.
     ordinary_manifest(bytes).ok()
 }
 
@@ -1266,7 +1407,7 @@ async fn close_release(
                 // the bounded bundle walk and its separate identity check.
                 if closed.bundle_cid.is_none() {
                     let (manifest, entries) = session
-                        .open_artifact(&row, *budget)
+                        .open_artifact(&row, *budget, None)
                         .await
                         .map_err(|error| release_refusal(&name, &error))?;
                     budget.max_entries = budget.max_entries.saturating_sub(entries);
@@ -1774,16 +1915,17 @@ pub struct AdmittedBundle {
     pub pins: Vec<(String, String)>,
 }
 
-pub(crate) fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
-    if let Err(error) = PinnedManifest::parse(bytes) {
+pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
+    let pinned = PinnedManifest::parse(bytes).map_err(|error| {
         let text = match error {
             PinnedManifestError::Unparsed(text) | PinnedManifestError::Invalid(text) => text,
             PinnedManifestError::Pin { code, requirement } => format!("{code}: {requirement}"),
         };
-        return Err(serde_json::Error::custom(text));
-    }
-    if let Ok(manifest) = serde_json::from_slice(bytes) {
-        return Ok(manifest);
+        serde_json::Error::custom(text)
+    })?;
+    // Admission carries the checked pins separately from the execution manifest.
+    if pinned.pins().is_empty() {
+        return serde_json::from_slice(bytes);
     }
     let mut unpinned: serde_json::Value = serde_json::from_slice(bytes)?;
     let requires = unpinned
@@ -1837,12 +1979,6 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         })?
         .pins()
         .to_vec();
-    // The manifest that can start is read here, from the same bytes, by the
-    // ordinary type, which refuses a pin: so the pins, which that reader
-    // has checked and `pins` now holds, are taken off first. Without a pin
-    // the bytes are read as they are. `ordinary_manifest` is that read: it
-    // refuses a bad pin before it strips one, and a manifest with no pin is
-    // parsed as written.
     let manifest = ordinary_manifest(bytes).map_err(|error| invalid(error.to_string()))?;
     let native_provider = manifest.role == CapsuleRole::Provider
         && manifest.capsule_type == CapsuleType::NativeProvider
@@ -2256,8 +2392,6 @@ pub(crate) mod tests {
     }
 
     /// The archive guard sees a Carrier whose manifest pins a dependency.
-    /// The plain `CapsuleManifest` parse refuses that pin, so this assert
-    /// fails when `manifest_bytes_are_carrier` uses it.
     #[cfg(unix)]
     #[test]
     fn a_pinned_carrier_manifest_is_still_a_carrier() {
@@ -2290,10 +2424,8 @@ pub(crate) mod tests {
             "cid": CID_A
         }]);
         let pinned = serde_json::to_vec(&manifest).unwrap();
-        assert!(
-            serde_json::from_slice::<CapsuleManifest>(&pinned).is_err(),
-            "the plain parse refuses a pin"
-        );
+        let metadata: CapsuleManifest = serde_json::from_slice(&pinned).unwrap();
+        assert_eq!(metadata.requires[0].cid.as_deref(), Some(CID_A));
         assert!(
             manifest_bytes_are_carrier(&pinned),
             "a pin must not hide a Carrier from the archive record guard"

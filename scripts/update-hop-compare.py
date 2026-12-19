@@ -77,14 +77,15 @@ Old keeps that release's Runtime, Home support and source installer; CI
 republishes them under one disposable key, so this proves the published code and
 data layout, not the maintainer key. build.rs compiles this source twice: as new,
 the release after old, and as next, the release after new; the build receipt
-binds sources, version environments, command and the binary hashes. Refusals claim
+binds sources, version environments, command and the binary hashes. Update refusals claim
 next's version and are offered to an installed new release, so this source's
 update code refuses them. Through the pages, old's System installs new although its
 support changed (#246) and Home reconnects on it; new's System refuses a tampered
 offer, shows the install command for a release with an unknown component kind (#89)
 and applies next. After a plain update to old is refused, explicit Undo restores
 new from next. An explicit rollback to old is refused because old has no signed
-capsule records. The running Home and its installed files stay unchanged.
+capsule records. A second rollback to an unsigned copy of old fails the signer
+check. The running Home and its installed files stay unchanged.
 check-result is the CI verdict on result.json.
 `selectors` uses m1-install/old and m2-discovery/new with the same refusal list.
 
@@ -628,6 +629,8 @@ CLI_INSTALL_COMMAND = "Run this once: curl -fsSL '" + CLI_INSTALL_GATEWAY + "/in
 CLI_PHASES = ("old", "new", *CLI_REFUSALS, CLI_INSTALLER_CASE)
 # A cross-version fixture also publishes the release after new, which new's System applies.
 CLI_SYSTEM_PHASE = "next"
+CLI_UNSIGNED_ROLLBACK = "unsigned-rollback"
+CLI_UNSIGNED_REFUSAL = "Missing signer_did in envelope"
 CLI_PRE_RECORDS_REFUSAL = "update required: this Home's release predates signed capsule records"
 CLI_DATA = "Library/Application Support/elastos" if sys.platform == "darwin" else ".local/share/elastos"
 # `home --browser` opens Home with `open` on Mac and `xdg-open` on Linux; the fixture's no-op replaces it.
@@ -905,6 +908,8 @@ def cli_admit(config, local_rehearsal=None):
     for selector, positive in (("m1-install", "old"), ("m2-discovery", "new")):
         need(selectors[selector] == {"positive": positive, "refusals": list(refusals)}, "selector phase mapping differs")
     expected_phases = (set(CLI_PHASES) if refusals else {"old", "new"}) | ({CLI_SYSTEM_PHASE} if "previous" in manifest else set())
+    if "previous" in manifest and refusals:
+        expected_phases.add(CLI_UNSIGNED_ROLLBACK)
     need(set(manifest["publications"]) == expected_phases, "complete scoped publication set required")
     for phase, publication in manifest["publications"].items():
         need(set(publication) == {"head", "release", "receipt", "binary", "components", "catalogue"}, "publication snapshot incomplete")
@@ -915,9 +920,13 @@ def cli_admit(config, local_rehearsal=None):
         for key, envelope, domain in (("head", head, "elastos.release.head.v1"), ("release", release, "elastos.release.v1")):
             need(envelope["payload"]["version"] == expected_version and envelope["payload"]["channel"] == manifest["channel"], "publication version/channel differs")
             need(envelope["payload"]["schema"] == ("elastos.release.head/v1" if key == "head" else "elastos.release/v1"), "publication schema differs")
-            wrong = phase == "wrong-signer-" + key
-            need((envelope["signer_did"] != signer) == wrong, "publication signer phase differs")
-            cli_signature(installer, cli_path(root, publication[key]), domain, envelope["signer_did"], env)
+            if phase == CLI_UNSIGNED_ROLLBACK:
+                need(envelope == cli_unsigned_envelope(root, manifest, publication, key),
+                     "unsigned rollback differs from the pinned payload")
+            else:
+                wrong = phase == "wrong-signer-" + key
+                need((envelope["signer_did"] != signer) == wrong, "publication signer phase differs")
+                cli_signature(installer, cli_path(root, publication[key]), domain, envelope["signer_did"], env)
             cid = manifest["files"][publication[key]]["cid"]
             cli_metadata_cid(cid, cli_path(root, publication[key]).read_bytes())
             need(receipt["last_" + key + "_cid"] == cid, "publication receipt CID differs")
@@ -969,7 +978,7 @@ def cli_admit(config, local_rehearsal=None):
     for key in ("components", "catalogue"):
         need(all(manifest["files"][publication[key]]["sha256"] == manifest["files"][new[key]]["sha256"]
                  for name, publication in manifest["publications"].items()
-                 if not (key == "components" and (name == CLI_INSTALLER_CASE or name == "old" and "previous" in manifest))),
+                 if not (key == "components" and (name == CLI_INSTALLER_CASE or name in ("old", CLI_UNSIGNED_ROLLBACK) and "previous" in manifest))),
              "qualified support bytes changed")
     if CLI_INSTALLER_CASE in manifest["publications"]:
         future = cli_json(cli_path(root, manifest["publications"][CLI_INSTALLER_CASE]["components"]))
@@ -1494,13 +1503,14 @@ def cli_support_view(manifest, release):
         return manifest
     previous, setup_files = manifest["previous"], cli_setup_files(manifest)
     did_files = {"capsules/did-provider/capsule.json"} if CLI_DID_SETUP else set()
-    if release == "old":
+    old = {name: value for name, value in manifest["publications"].items() if name in ("old", CLI_UNSIGNED_ROLLBACK)}
+    if release in old:
         shared = {target: relative for target, relative in manifest["consumer"]["files"].items()
                   if target not in setup_files and target not in did_files}
         return {**manifest, "support_of": "old", "setup": previous["setup"], "consumer": {"files": {**shared, **previous["support"]}},
-                "qualified_capsules": previous["qualified_capsules"], "publications": {"old": manifest["publications"]["old"]}}
+                "qualified_capsules": previous["qualified_capsules"], "publications": old}
     return {**manifest, "support_of": "new", "initial_home": {**manifest["initial_home"], "files": sorted({*setup_files, *did_files, CLI_OPENER})},
-            "publications": {name: value for name, value in manifest["publications"].items() if name != "old"}}
+            "publications": {name: value for name, value in manifest["publications"].items() if name not in old}}
 
 
 def cli_support_views(manifest):
@@ -1793,8 +1803,19 @@ def cli_check_build_versions(build, target, previous):
              name + " compiled version differs from the hop target")
 
 
+def cli_unsigned_envelope(root, manifest, publication, key):
+    """Keep the pinned payload and bind the head to the unsigned release bytes."""
+    payload = cli_json(cli_path(root, manifest["publications"]["old"][key]))["payload"]
+    if key == "head":
+        binding = manifest["files"][publication["release"]]
+        payload.update(latest_release_cid=binding["cid"], release_sha256=binding["sha256"])
+    return {"payload": payload}
+
+
 def cli_phase_version(manifest, phase):
-    """Refusals are offered to an installed new release, so they claim the release after it."""
+    """Only the rollback refusal targets the pinned older release."""
+    if phase == CLI_UNSIGNED_ROLLBACK:
+        return manifest["old"]["version"]
     if phase in ("old", "new"):
         return manifest[phase]["version"]
     return cli_advance_version(manifest["new"]["version"])
@@ -2620,6 +2641,13 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             content(head)
             receipt = add(phase + "/receipt.json", {"last_head_cid": manifest["files"][head]["cid"], "last_release_cid": manifest["files"][release]["cid"]})
             manifest["publications"][phase] = {"head": head, "release": release, "receipt": receipt, "binary": binary_relative, "components": components, "catalogue": catalogue}
+        unsigned = manifest["publications"]["old"].copy()
+        for key in ("release", "head"):
+            unsigned[key] = add(CLI_UNSIGNED_ROLLBACK + "/" + key + ".json", cli_unsigned_envelope(root, manifest, unsigned, key))
+            content(unsigned[key])
+        unsigned["receipt"] = add(CLI_UNSIGNED_ROLLBACK + "/receipt.json",
+                                  {"last_" + key + "_cid": manifest["files"][unsigned[key]]["cid"] for key in ("head", "release")})
+        manifest["publications"][CLI_UNSIGNED_ROLLBACK] = unsigned
         manifest["installer"] = add("install.sh", stamp(Path(__file__).with_name("install.sh").read_text()))
         # This source serves the hop, as the seed serves releases it did not build.
         manifest["holder"]["files"] = {".local/bin/elastos": next_relative, CLI_DATA + "/components.json": new["components"],
@@ -3484,19 +3512,26 @@ def cli_process_executable(pid):
 def cli_private_json(path, limit=256 * 1024, private=True):
     """A Home record the observer reads. Private records are exactly 0600; the host lock
     (private=False) follows the person's umask and must only be closed to others' writes."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        mode = stat.S_IMODE(info.st_mode)
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
-             and (mode == 0o600 if private else mode & 0o7022 == 0) and info.st_size <= limit,
-             "private Home record ownership or bound differs")
-        raw = stream.read(limit + 1)
-        need(len(raw) <= limit, "private Home record grew beyond its bound")
-        def unique(pairs):
-            need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
-            return dict(pairs)
-        return json.loads(raw, object_pairs_hook=unique)
+    for attempt in range(2):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            # The controller publishes status by rename. If it retired our inode
+            # between open and fstat, discard it and validate the new file once.
+            if attempt == 0 and info.st_nlink == 0 and Path(path).parts[-2:] == ("update-controller", "status.json"):
+                continue
+            mode = stat.S_IMODE(info.st_mode)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                 and (mode == 0o600 if private else mode & 0o7022 == 0) and info.st_size <= limit,
+                 "private Home record ownership or bound differs")
+            raw = stream.read(limit + 1)
+            break
+    need(len(raw) <= limit, "private Home record grew beyond its bound")
+
+    def unique(pairs):
+        need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
+        return dict(pairs)
+    return json.loads(raw, object_pairs_hook=unique)
 
 
 def cli_home_base(value, public=False):
@@ -3814,7 +3849,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     def undo(browser):
         """Refuse a plain downgrade, then Undo to the signed release with the same data
-        and account. Refuse explicit rollback to the pre-records release while Home runs."""
+        and account. Check the signed and unsigned older releases while Home runs."""
         written = cli_path(directory, "state/written-after-update")
         written.write_text(os.urandom(16).hex() + "\n")
         written.chmod(0o600)
@@ -3844,22 +3879,29 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
              + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
         observe_data("undo")
         need(cli_home_snapshot(manifest, home_path) == before, "the previous release changed data written after the update")
-        publish("old")
-        release_before = cli_rollback_release_snapshot(home_path)
-        legacy = command("undo-pre-records", ["update", "--rollback-to", head("old"), "--yes"])
-        need(legacy["exit"] != 0 and not legacy["timed_out"] and CLI_PRE_RECORDS_REFUSAL in
-             (processes.text("undo-pre-records", "stderr") + processes.text("undo-pre-records")),
-             "pre-records rollback did not report UpdateRequired"
-             + cli_ci_stderr_detail(processes, manifest, "undo-pre-records", "Undo"))
-        need(cli_rollback_release_snapshot(home_path) == release_before, "pre-records rollback changed installed release or recovery files")
-        status = cli_private_json(directory / "update-controller/status.json")
-        still_ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new")
-        need(still_ready == ready, "pre-records rollback changed the running Home")
+
+        def refused_rollback(phase, label, boundary):
+            publish(phase)
+            release_before = cli_rollback_release_snapshot(home_path)
+            result = command(label, ["update", "--rollback-to", head(phase), "--yes"])
+            need(result["exit"] != 0 and result["timed_out"] is False and boundary in
+                 (processes.text(label, "stderr") + processes.text(label)),
+                 label + " did not report " + boundary + cli_ci_stderr_detail(processes, manifest, label, "Undo"))
+            if phase == CLI_UNSIGNED_ROLLBACK:
+                need("Fetching release:" not in processes.text(label), "unsigned head reached the release download")
+            need(cli_rollback_release_snapshot(home_path) == release_before, label + " changed installed release or recovery files")
+            status = cli_private_json(directory / "update-controller/status.json")
+            still_ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new")
+            need(still_ready == ready, label + " changed the running Home")
+            return {**result, "version": manifest["old"]["version"], "head_cid": head(phase),
+                    "boundary": boundary, "release_files_unchanged": True, "home_kept": True}
+
+        legacy = refused_rollback("old", "undo-pre-records", CLI_PRE_RECORDS_REFUSAL)
+        unsigned = refused_rollback(CLI_UNSIGNED_ROLLBACK, "undo-unsigned-rollback", CLI_UNSIGNED_REFUSAL)
         return {"status": "passed", "from": manifest[CLI_SYSTEM_PHASE]["version"],
                 "version": manifest["new"]["version"], "head_cid": head("new"),
                 "refused_plain_update": {"boundary": "older than installed release", **refused}, "rollback": rollback,
-                "refused_pre_records": {**legacy, "version": manifest["old"]["version"], "head_cid": head("old"),
-                                        "boundary": CLI_PRE_RECORDS_REFUSAL, "release_files_unchanged": True, "home_kept": True},
+                "refused_pre_records": legacy, "refused_unsigned_rollback": unsigned,
                 "readiness": {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")},
                 "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group),
                               "after_update": ["state/written-after-update"]},
@@ -4187,7 +4229,7 @@ def cli_run(config, output, local_rehearsal=None):
                     CLI_PUBLISHER + "/artifacts/elastos-" + manifest["platform"]: publication["binary"],
                     CLI_PUBLISHER + "/artifacts/components-" + manifest["platform"] + ".json": publication["components"],
                     CLI_PUBLISHER + "/artifacts/model-catalog.json": publication["catalogue"]}
-        support = cli_support_view(manifest, "old" if name == "old" else "new")
+        support = cli_support_view(manifest, name)
         snapshot.update({CLI_PUBLISHER + "/artifacts/" + artifact: relative
                          for artifact, relative in support.get("setup", {}).get("artifacts", {}).items()})
         cli_copy(root, manifest, snapshot, holder_data)
@@ -4539,17 +4581,19 @@ def cli_check_result(result, platform):
     need(undo.get("status") == "passed" and undo.get("from") == next_version and undo["version"] == result["new"]["version"]
          and undo["refused_plain_update"]["exit"] != 0 and undo["rollback"]["exit"] == 0,
          "the explicit Undo between releases with signed records did not pass")
-    legacy = undo.get("refused_pre_records", {})
-    need(type(legacy.get("exit")) is int and legacy["exit"] != 0 and legacy.get("timed_out") is False
-         and legacy.get("version") == previous["version"] and legacy.get("boundary") == CLI_PRE_RECORDS_REFUSAL
-         and legacy.get("release_files_unchanged") is True and legacy.get("home_kept") is True,
-         "the rollback to the pre-records release was not refused with release files and Home unchanged")
+    for key, boundary in (("refused_pre_records", CLI_PRE_RECORDS_REFUSAL), ("refused_unsigned_rollback", CLI_UNSIGNED_REFUSAL)):
+        refusal = undo.get(key)
+        need(isinstance(refusal, dict) and type(refusal.get("exit")) is int and refusal["exit"] != 0
+             and refusal.get("timed_out") is False and refusal.get("version") == previous["version"]
+             and refusal.get("boundary") == boundary and refusal.get("release_files_unchanged") is True
+             and refusal.get("home_kept") is True, "missing or invalid rollback refusal: " + key)
     cli_check_user_data(home.get("user_data_zero_loss"), stages)
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,
             "provider_warnings_new": [], "undo": {"version": undo["version"], "plain_update_refused": True,
-                                                   "pre_records_rollback_refused": legacy["version"]}}
+                                                   "pre_records_rollback_refused": previous["version"],
+                                                   "unsigned_rollback_refused": previous["version"]}}
 
 
 def main():

@@ -189,14 +189,8 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()
 async fn trusted(runtime: &Runtime, did: &str) -> Result<()> {
     let key = crate::crypto::decode_did_key(did)?;
     let verifier = runtime.signature_verifier().await;
-    let fingerprint = crate::publisher_key::fingerprint(&key);
     ensure!(
-        !key.is_weak()
-            && (verifier.trusts(&key)
-                || verifier
-                    .approved_publishers()
-                    .iter()
-                    .any(|p| p.did == did && p.fingerprint == fingerprint && p.approved_at != 0)),
+        !key.is_weak() && admission::publisher_key_is_accepted(&verifier, did, &key),
         "Unapproved publisher"
     );
     Ok(())

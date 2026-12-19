@@ -3,6 +3,49 @@ use super::*;
 const CANDIDATE_PID: u32 = 42001;
 const PREVIOUS_PID: u32 = 42002;
 
+// Model durable checkpoints using the real signed update's staged files.
+impl InstallTransaction {
+    pub(crate) fn interrupt_before_restart_plan(&self, staging: bool) {
+        let mut journal = self.read_journal().unwrap().unwrap();
+        assert_eq!(journal.phase, Phase::Prepared);
+        assert_eq!(
+            journal.restart.take().unwrap().phase,
+            RestartPhase::CandidatePending
+        );
+        assert!(!journal.support.is_empty());
+        journal.schema = "elastos.install-transaction/v3".into();
+        if staging {
+            journal.phase = Phase::Staging;
+            // An interrupted support copy has no authority over live bytes.
+            fs::write(
+                self.data_dir.join(support::SCRATCH).join("stage-0"),
+                b"partial",
+            )
+            .unwrap();
+        }
+        self.write_journal(&journal).unwrap();
+    }
+
+    pub(crate) fn interrupt_activation(&self) {
+        let mut journal = self.read_journal().unwrap().unwrap();
+        assert_eq!(journal.phase, Phase::Prepared);
+        journal.phase = Phase::Committing;
+        self.write_journal(&journal).unwrap();
+        let id = ReleaseFile::RuntimeBinary;
+        fs::rename(self.scratch(id, STAGE), &self.destinations[&id]).unwrap();
+    }
+
+    pub(crate) fn interrupt_restoration(&self) {
+        let mut journal = self.read_journal().unwrap().unwrap();
+        assert_eq!(journal.phase, Phase::Committed);
+        let restart = journal.restart.as_mut().unwrap();
+        assert_eq!(restart.phase, RestartPhase::CandidatePending);
+        journal.phase = Phase::Recovering;
+        restart.phase = RestartPhase::Restoring;
+        self.write_journal(&journal).unwrap();
+    }
+}
+
 struct RestartFixture {
     root: tempfile::TempDir,
     data: PathBuf,

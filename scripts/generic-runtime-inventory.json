@@ -1350,6 +1350,16 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/wallet/runtime_lane.rs",
+      "name": "literal:protected_content_purchase_buy",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/wallet/runtime_lane.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/carrier.rs",
       "name": "literal:protected-content-listing",
       "slice": 3
