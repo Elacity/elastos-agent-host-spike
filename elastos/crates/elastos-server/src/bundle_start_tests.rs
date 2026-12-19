@@ -6006,10 +6006,17 @@ fn carrier_library_manifest() -> serde_json::Value {
     carrier_manifest()
 }
 
+#[cfg(unix)]
+fn stdio_carrier_claim_refusal() -> &'static str {
+    "bundle_not_a_component: elastos://carrier requires runtime_abi \
+     elastos.carrier-library/v1, not elastos.provider-stdio/v1"
+}
+
 /// A signed `elastos.carrier-library/v1` bundle stages into the store and a
 /// pending install. A stdio provider that claims the same provides is refused
-/// before any write. Falsifier: drop the CarrierLibraryV1 admit branch, or
-/// drop the stdio `provides_is_carrier` guard.
+/// before any write, including on a Home directory that does not exist yet.
+/// Falsifier: drop the CarrierLibraryV1 admit branch, drop the stdio
+/// `provides_is_carrier` guard, or restore the false "not native-provider" cause.
 #[cfg(unix)]
 #[tokio::test]
 async fn carrier_library_stages_and_stdio_claim_is_refused() {
@@ -6022,8 +6029,32 @@ async fn carrier_library_stages_and_stdio_claim_is_refused() {
         &sha256_hex(shipped),
     );
     let sig = home.dir.path().join("library.sig.json");
-    let data = home.data();
-    for claim in ["elastos://carrier", "elastos://carrier/*"] {
+    for (index, claim) in ["elastos://carrier", "elastos://carrier/*"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut stdio = provider_manifest();
+        stdio["provides"] = claim.into();
+        stdio["authority"]["capabilities"][0]["resource"] = claim.into();
+        let squat = write_bundle(&home, "stdio-squat", &stdio, b"stdio", None);
+        let squat_cid = bundle_cid(&squat).unwrap();
+        let squat_sig = home.dir.path().join("stdio.sig.json");
+        fs::write(&squat_sig, signed(&squat_cid, &publisher)).unwrap();
+        let data = home.dir.path().join(format!("uncreated-home-{index}"));
+        assert!(!data.exists(), "{claim}");
+        let refusal = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            stdio_carrier_claim_refusal(),
+            "{claim}"
+        );
+        assert!(
+            !data.exists(),
+            "{claim}: stdio squat created a Home before the library was staged"
+        );
+
         let mut manifest = carrier_library_manifest();
         manifest["provides"] = claim.into();
         let folder = write_bundle(&home, "library", &manifest, shipped, Some(&record));
@@ -6043,17 +6074,14 @@ async fn carrier_library_stages_and_stdio_claim_is_refused() {
         assert_eq!(pending[0].bundle_cid, cid);
         assert_eq!(pending[0].scheme, "carrier");
 
-        let mut stdio = provider_manifest();
-        stdio["provides"] = claim.into();
-        stdio["authority"]["capabilities"][0]["resource"] = claim.into();
-        let squat = write_bundle(&home, "stdio-squat", &stdio, b"stdio", None);
-        let squat_cid = bundle_cid(&squat).unwrap();
-        let squat_sig = home.dir.path().join("stdio.sig.json");
-        fs::write(&squat_sig, signed(&squat_cid, &publisher)).unwrap();
-        let refusal = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
+        let populated = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
             .await
             .unwrap_err();
-        assert_eq!(refusal.code(), "bundle_not_a_component", "{claim}");
+        assert_eq!(
+            populated.to_string(),
+            stdio_carrier_claim_refusal(),
+            "{claim}"
+        );
         assert!(!bundle_slot(&data, &squat_cid.parse().unwrap()).exists());
         assert_eq!(
             crate::provider_install::pending(&data).unwrap().len(),
@@ -6065,6 +6093,81 @@ async fn carrier_library_stages_and_stdio_claim_is_refused() {
             .await
             .unwrap();
     }
+}
+
+/// `BundleKind::CarrierLibrary` is not a provider. Stdio start refuses it
+/// before a child exists, and a capsule start refuses it as a root and as a
+/// pin. Falsifier: return `BundleKind::Provider` from the carrier-library arm,
+/// or delete either start refusal. This test then fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_kind_is_distinct_and_refused_by_stdio_start_and_capsule_start() {
+    use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+
+    let publisher = key(220);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-kind";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "library-kind",
+        &carrier_library_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, BundleKind::CarrierLibrary);
+    assert!(admitted.component.is_empty());
+    assert!(admitted.files.is_empty());
+
+    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a library provider is not started by its own CID"
+    );
+    let root = manifest_pinning("root", &[("carrier", cid.as_str())]);
+    let root_cid = home
+        .staged("root", &root, &quiet_component(), &publisher)
+        .await;
+    assert_eq!(
+        home.run(&root_cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a library provider is pinned where a program must be (requirement carrier)"
+    );
+
+    let hex_key = hex::encode(publisher.verifying_key().to_bytes());
+    fs::write(
+        home.data().join("config.toml"),
+        format!("trusted_keys = [{hex_key:?}]\n"),
+    )
+    .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    let error = crate::provider_install::start_approved_provider_bundle(
+        &home.runtime,
+        &registry,
+        &home.data(),
+        &cid,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("provider_bundle_kind_mismatch"),
+        "{error:#}"
+    );
+    assert!(registry.schemes().await.is_empty());
+    assert!(home
+        .runtime
+        .running_bundle_providers
+        .lock()
+        .await
+        .is_empty());
+    assert!(!home.data().join(format!("provider-{cid}")).exists());
+    assert!(home.runtime.list_capsules().await.is_empty());
+    assert!(home.calls().is_empty());
 }
 
 #[tokio::test]

@@ -627,10 +627,12 @@ mod tests {
         let stored = home.store_names();
         for claim in ["elastos://carrier", "elastos://carrier/*"] {
             let (_, sig) = offer("elastos.provider-stdio/v1", claim);
-            let result = home.stage(&source, &sig).await;
-            assert!(
-                matches!(result, Err(BundleRefusal::NotAComponent(_))),
-                "{result:?}"
+            let refusal = home.stage(&source, &sig).await.unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                "bundle_not_a_component: elastos://carrier requires runtime_abi \
+                 elastos.carrier-library/v1, not elastos.provider-stdio/v1",
+                "{claim}: {refusal}"
             );
             assert_eq!(home.store_names(), stored);
             assert_eq!(

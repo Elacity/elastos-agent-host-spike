@@ -1985,7 +1985,8 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         // signed `elastos.carrier-library/v1` library may provide it.
         if stdio_provider && provides_is_carrier(provides) {
             return Err(BundleRefusal::NotAComponent(
-                "provider shape is not native-provider".into(),
+                "elastos://carrier requires runtime_abi elastos.carrier-library/v1, not elastos.provider-stdio/v1"
+                    .into(),
             ));
         }
         let scheme = provides
