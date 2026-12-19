@@ -4410,7 +4410,7 @@ async fn handle_request_with_launch(
                         "id": id,
                         "response": {
                             "type": "error",
-                            "code": "invalid_resource_invoke",
+                            "code": "direct_addressing_refused",
                             "message": message,
                         },
                     }));
@@ -4846,7 +4846,7 @@ pub async fn handle_remote_request_with_audit_dir(
     } else {
         Ok(api_base?)
     };
-    let client = crate::tls_provider::https_client();
+    let client = crate::tls_provider::reqwest_client();
 
     let response = match request_type {
         "resource_invoke" => {
@@ -5048,7 +5048,7 @@ pub async fn handle_remote_request_with_audit_dir(
                     "id": id,
                     "response": {
                         "type": "error",
-                        "code": "invalid_resource_invoke",
+                        "code": "direct_addressing_refused",
                         "message": message,
                     }
                 }));

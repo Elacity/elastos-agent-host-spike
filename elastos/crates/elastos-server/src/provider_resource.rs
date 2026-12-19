@@ -25,44 +25,75 @@ pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
     let Some(rest) = uri.strip_prefix("elastos://") else {
         return Ok(());
     };
-    let (scheme, path) = match rest.split_once('/') {
-        Some((scheme, path)) => (scheme, path),
-        None => return Ok(()),
-    };
-    if scheme != "peer" && scheme != "carrier" {
+    let scheme_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let scheme = &rest[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("peer") && !scheme.eq_ignore_ascii_case("carrier") {
         return Ok(());
     }
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    if path_has_direct_addressing(path) {
+    if remainder_has_direct_addressing(&rest[scheme_end..]) {
         return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
     }
     Ok(())
 }
 
-fn path_has_direct_addressing(path: &str) -> bool {
-    if path.is_empty() {
+fn remainder_has_direct_addressing(remainder: &str) -> bool {
+    if remainder.is_empty() {
         return false;
     }
-    let lower = path.to_ascii_lowercase();
+    let lower = remainder.to_ascii_lowercase();
     for scheme in ["http://", "https://", "tcp://", "udp://"] {
         if lower.contains(scheme) {
             return true;
         }
     }
-    path.split('/').any(segment_is_direct_address)
+    remainder
+        .split(['/', '?', '#', '&', '='])
+        .any(segment_is_direct_address)
 }
 
 fn segment_is_direct_address(segment: &str) -> bool {
-    if segment.is_empty() || segment.starts_with("did:") {
+    if segment.is_empty()
+        || segment
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("did:"))
+    {
         return false;
     }
-    if segment.starts_with('[') {
+    if looks_like_ipv6(segment) || segment.starts_with('[') {
         return true;
     }
     if looks_like_ipv4_host(segment) {
         return true;
     }
     looks_like_host_port(segment)
+}
+
+fn looks_like_ipv6(text: &str) -> bool {
+    let candidate = if let Some(rest) = text.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return true;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return true;
+            };
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return true;
+            }
+        }
+        addr
+    } else {
+        text
+    };
+    let candidate = candidate
+        .split_once('%')
+        .map(|(addr, _)| addr)
+        .unwrap_or(candidate);
+    let colons = candidate.bytes().filter(|byte| *byte == b':').count();
+    colons >= 2
+        && candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':' || byte == b'.')
 }
 
 fn looks_like_ipv4_host(text: &str) -> bool {

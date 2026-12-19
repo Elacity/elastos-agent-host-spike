@@ -125,6 +125,8 @@ pub async fn request_capability(
             "Unsupported resource scheme. Allowed: elastos://, localhost://".to_string(),
         ));
     }
+    crate::provider_resource::refuse_direct_tcp_addressing(&input.resource)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     reject_localhost_user_area_root(&input.resource)
         .map_err(|message| (StatusCode::FORBIDDEN, message))?;
 
@@ -1042,6 +1044,10 @@ mod tests {
             "elastos://carrier/2001:db8::1/echo",
             "elastos://peer?http://127.0.0.1:8080",
             "elastos://peer/list_peers?url=http://127.0.0.1:8080",
+            "elastos://Peer/127.0.0.1:8080",
+            "elastos://peer/list_peers#http://127.0.0.1:8080",
+            "elastos://CARRIER/127.0.0.1:8080/echo",
+            "elastos://peer/list_peers?127.0.0.1=x",
         ];
         for resource in refused {
             let state = test_state();
@@ -1069,7 +1075,9 @@ mod tests {
         }
         for resource in [
             "elastos://peer/list_peers",
+            "elastos://Peer/list_peers",
             "elastos://peer/invite?token=abc-123",
+            "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
         ] {
             let state = test_state();
             let body = request_capability(

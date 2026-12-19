@@ -112,13 +112,6 @@ pub fn reqwest_client() -> reqwest::Client {
         .expect("preconfigured aws-lc-rs reqwest client")
 }
 
-/// Loopback Runtime API client for attached bridges. Same client as
-/// [`reqwest_client`], named so capsule-facing Bus modules can call it without
-/// spelling the HTTP crate in their source.
-pub fn https_client() -> reqwest::Client {
-    reqwest_client()
-}
-
 /// Returns a `reqwest::blocking::ClientBuilder` preconfigured with the ElastOS
 /// aws-lc-rs provider and webpki root store.
 pub fn reqwest_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
