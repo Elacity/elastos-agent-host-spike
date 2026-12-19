@@ -1108,6 +1108,7 @@ struct CutoverBoot {
     data: PathBuf,
     /// Runtime whose update journal this boot is waiting on. A simulated boot
     /// leaves this empty and is treated as a repair that is already writing.
+    #[cfg(unix)]
     binary: Option<PathBuf>,
     native_refused: bool,
 }
@@ -1305,6 +1306,7 @@ fn schedule_signed_archive_repair_after_cutover(
 ) {
     home_restart().boot = Some(CutoverBoot {
         data: data.clone(),
+        #[cfg(unix)]
         binary: Some(binary.clone()),
         native_refused: false,
     });
@@ -3791,5 +3793,23 @@ fn browser_archive_repair_wait_is_unix_only() {
     assert!(
         production.contains("#[cfg(unix)]\nconst BROWSER_ARCHIVE_REPAIR_WAIT"),
         "Unix browser admission is the only caller of the repair wait"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cutover_boot_binary_is_unix_only() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    assert!(
+        production.contains("    #[cfg(unix)]\n    binary: Option<PathBuf>,"),
+        "CutoverBoot.binary is read only on Unix"
+    );
+    assert!(
+        production.contains("        #[cfg(unix)]\n        binary: Some(binary.clone()),"),
+        "scheduled repair stores the runtime only on Unix"
     );
 }
