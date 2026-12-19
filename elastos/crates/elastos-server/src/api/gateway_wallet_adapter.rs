@@ -4,7 +4,7 @@ use elastos_runtime::provider::{
     ProviderInvocation, ProviderInvocationTransport, ProviderRegistry, ProviderTransfer,
 };
 use elastos_wallet_contract::{
-    WalletProviderOperationV2, WalletProviderRequestV2, WalletProviderResponseV2,
+    WalletProviderOperationV2, WalletProviderRequestV2, WalletProviderResponseV2, WalletResultV2,
     MAX_INVOCATION_TTL_SECS, WALLET_BUS_OPERATION,
 };
 use rand::RngCore;
@@ -22,6 +22,9 @@ impl std::fmt::Display for WalletMetadataUnsupported {
     }
 }
 impl std::error::Error for WalletMetadataUnsupported {}
+
+#[cfg(test)]
+pub(in crate::api) use tests::test_authority;
 
 /// Private Runtime adapter for authority-bound Wallet Bus v2 calls.
 pub(in crate::api) struct RuntimeWalletAdapter<'a> {
@@ -100,6 +103,9 @@ impl<'a> RuntimeWalletAdapter<'a> {
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Wallet provider response is missing status"))?;
         if status != "ok" {
+            if response.get("code").and_then(serde_json::Value::as_str) == Some("wallet_locked") {
+                anyhow::bail!("wallet_locked");
+            }
             if matches!(&request.operation, WalletProviderOperationV2::LinkVerifiedAccount { provider_id, wallet_peer_name, .. }
                 if provider_id.is_some() || wallet_peer_name.is_some())
                 && response.get("code").and_then(serde_json::Value::as_str)
@@ -117,8 +123,14 @@ impl<'a> RuntimeWalletAdapter<'a> {
             .get("data")
             .ok_or_else(|| anyhow::anyhow!("Wallet provider response is missing v2 data"))?;
         let bytes = serde_json::to_vec(data)?;
-        WalletProviderResponseV2::decode_for_request(&bytes, &request)
-            .map_err(|err| anyhow::anyhow!("invalid Wallet provider v2 response: {err}"))
+        let decoded = WalletProviderResponseV2::decode_for_request(&bytes, &request)
+            .map_err(|err| anyhow::anyhow!("invalid Wallet provider v2 response: {err}"))?;
+        if let WalletResultV2::Error { code, .. } = &decoded.result {
+            if code == "wallet_locked" {
+                anyhow::bail!("wallet_locked");
+            }
+        }
+        Ok(decoded)
     }
 }
 
@@ -283,7 +295,7 @@ mod tests {
         }
     }
 
-    fn test_authority() -> RuntimeWalletAuthority {
+    pub(in crate::api) fn test_authority() -> RuntimeWalletAuthority {
         RuntimeWalletAuthority::from_verified_context(
             VerifiedWalletInvocationContext::new(
                 "principal:did:key:test",

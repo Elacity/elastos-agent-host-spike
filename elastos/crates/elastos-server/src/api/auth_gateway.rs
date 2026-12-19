@@ -1239,6 +1239,9 @@ pub async fn revoke_session(
                 }),
             );
             super::gateway::drop_frame_shells_for(&target.principal_id).await;
+            if let Err(err) = lock_wallet_when_no_human_remains(&state).await {
+                return auth_error_response(err);
+            }
             if let Err(err) = super::gateway::retire_inactive_walletconnect_attempts(&state).await {
                 return auth_error_response(err);
             }
@@ -1257,9 +1260,13 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((response, principal)) => {
             super::gateway::drop_frame_shells_for(&principal).await;
-            match super::gateway::retire_inactive_walletconnect_attempts(&state).await {
-                Ok(()) => Json(response).into_response(),
-                Err(err) => auth_error_response(err),
+            if let Err(err) = lock_wallet_when_no_human_remains(&state).await {
+                auth_error_response(err)
+            } else {
+                match super::gateway::retire_inactive_walletconnect_attempts(&state).await {
+                    Ok(()) => Json(response).into_response(),
+                    Err(err) => auth_error_response(err),
+                }
             }
         }
         Err(err) => auth_error_response(err),
@@ -1268,6 +1275,21 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
         http_response.headers_mut().append(SET_COOKIE, cookie);
     }
     http_response
+}
+
+async fn lock_wallet_when_no_human_remains(state: &GatewayState) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if !crate::wallet_key_custody::human_sessions_remain(&state.data_dir) {
+        crate::lock_home_wallet(&state.data_dir, state.provider_registry.as_deref()).await?;
+    }
+    // The non-Unix body has no provider lock to await. Yield so this function
+    // stays async on every target.
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        tokio::task::yield_now().await;
+    }
+    Ok(())
 }
 
 fn sign_out_session_inner(
@@ -1712,6 +1734,7 @@ async fn passkey_revoke_scoped_inner(
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
+    lock_wallet_when_no_human_remains(state).await?;
     // The agent stop, credential removal and audit row below still run when
     // retiring WalletConnect attempts fails; its error is reported after them.
     let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;

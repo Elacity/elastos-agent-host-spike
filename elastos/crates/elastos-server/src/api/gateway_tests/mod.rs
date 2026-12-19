@@ -1483,6 +1483,8 @@ mod stab_s3_listing_access;
 mod stab_s4_cover_reads;
 mod stab_s5_buy_offer_no_wallet_account;
 mod wallet;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod wallet_key_custody;
 mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]

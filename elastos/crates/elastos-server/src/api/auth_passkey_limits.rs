@@ -20,6 +20,7 @@ enum CeremonyKind {
     Registration,
     Authentication,
     WalletAuthentication,
+    HomeUnlock,
 }
 
 impl CeremonyKind {
@@ -30,13 +31,14 @@ impl CeremonyKind {
             | "/api/auth/owner-recovery/complete" => Some(Self::Registration),
             "/api/auth/passkey/authenticate/begin" => Some(Self::Authentication),
             "/api/auth/wallet/signin/begin" => Some(Self::WalletAuthentication),
+            "/api/auth/home/unlock" => Some(Self::HomeUnlock),
             _ => None,
         }
     }
 
     fn limits(self) -> (usize, usize) {
         match self {
-            Self::Registration => (MAX_SHORT_BEGINS, MAX_PENDING_STARTS),
+            Self::Registration | Self::HomeUnlock => (MAX_SHORT_BEGINS, MAX_PENDING_STARTS),
             Self::Authentication | Self::WalletAuthentication => (32, 64),
         }
     }
@@ -46,13 +48,14 @@ impl CeremonyKind {
             Self::Registration => 0,
             Self::Authentication => 1,
             Self::WalletAuthentication => 2,
+            Self::HomeUnlock => 3,
         }
     }
 }
 
 #[derive(Default)]
 struct BeginLimiter {
-    clients: BTreeMap<(PathBuf, Option<IpAddr>), [VecDeque<Instant>; 3]>,
+    clients: BTreeMap<(PathBuf, Option<IpAddr>), [VecDeque<Instant>; 4]>,
 }
 
 impl BeginLimiter {
@@ -117,6 +120,7 @@ fn begin_limit_response(kind: CeremonyKind, retry: Duration) -> Response {
         CeremonyKind::Registration => "passkey sign-up",
         CeremonyKind::Authentication => "passkey sign-in",
         CeremonyKind::WalletAuthentication => "wallet sign-in",
+        CeremonyKind::HomeUnlock => "Home unlock",
     };
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -426,6 +430,7 @@ mod tests {
             (CeremonyKind::Registration, "passkey sign-up"),
             (CeremonyKind::Authentication, "passkey sign-in"),
             (CeremonyKind::WalletAuthentication, "wallet sign-in"),
+            (CeremonyKind::HomeUnlock, "Home unlock"),
         ] {
             let response = begin_limit_response(kind, Duration::from_millis(180_500));
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -491,5 +496,20 @@ mod tests {
         ] {
             assert!(admit_passkey_begin(Path::new("home"), None, path).is_ok());
         }
+    }
+
+    #[test]
+    fn home_unlock_uses_its_own_begin_quota() {
+        let kind = CeremonyKind::from_path("/api/auth/home/unlock").unwrap();
+        let mut limiter = BeginLimiter::default();
+        let root = Path::new("home-unlock");
+        let now = Instant::now();
+        for _ in 0..MAX_SHORT_BEGINS {
+            assert!(limiter.admit(root, None, kind, now).is_ok());
+        }
+        assert!(limiter.admit(root, None, kind, now).is_err());
+        assert!(limiter
+            .admit(root, None, CeremonyKind::Authentication, now)
+            .is_ok());
     }
 }

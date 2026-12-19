@@ -26,13 +26,31 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
     "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
 
+#[derive(Debug)]
+pub(crate) struct PassphraseUnlockDisabled;
+impl std::error::Error for PassphraseUnlockDisabled {}
+impl std::fmt::Display for PassphraseUnlockDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PASSPHRASE_UNLOCK_DISABLED)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct UnsupportedHomePassphraseSettings;
+impl std::error::Error for UnsupportedHomePassphraseSettings {}
+impl std::fmt::Display for UnsupportedHomePassphraseSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported Home passphrase settings")
+    }
+}
+
 pub trait HomeKekBackend {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
 }
 impl HomeKekBackend for Zeroizing<String> {
     #[cfg(not(feature = "passphrase-unlock"))]
     fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
-        anyhow::bail!(PASSPHRASE_UNLOCK_DISABLED)
+        Err(PassphraseUnlockDisabled.into())
     }
 
     #[cfg(feature = "passphrase-unlock")]
@@ -79,10 +97,9 @@ impl WrappedHomeKeyEnvelopeV1 {
             e.schema == SCHEMA && e.key_purpose == purpose,
             "wrong wrapped key format or purpose"
         );
-        ensure!(
-            e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF),
-            "unsupported Home passphrase settings"
-        );
+        if e.kek_backend != "passphrase" || e.kdf_params.as_deref() != Some(KDF) {
+            return Err(UnsupportedHomePassphraseSettings.into());
+        }
         Ok(e)
     }
 
@@ -246,6 +263,12 @@ impl HomeKeyVault {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&home_key(dir))
+    }
+
+    pub(crate) fn passphrase_kek(dir: &Path) -> Result<Key> {
+        let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+        let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+        Ok(vault._kek.clone())
     }
 
     pub(crate) fn archive_key(dir: &Path) -> Result<Key> {

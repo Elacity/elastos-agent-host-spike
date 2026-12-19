@@ -74,7 +74,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     Some(value)
 }
 
-fn same_gateway_origin(headers: &HeaderMap) -> bool {
+pub(super) fn same_gateway_origin(headers: &HeaderMap) -> bool {
     let Some(host) = single_header(headers, "host") else {
         return false;
     };
@@ -160,6 +160,7 @@ fn sign_in_route(path: &str, method: &Method) -> bool {
                     | "/api/auth/wallet/cancel"
                     | "/api/auth/owner-recovery/begin"
                     | "/api/auth/owner-recovery/complete"
+                    | "/api/auth/home/unlock"
             )
     )
 }
