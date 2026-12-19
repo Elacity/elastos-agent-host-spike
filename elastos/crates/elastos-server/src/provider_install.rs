@@ -1249,6 +1249,9 @@ pub(crate) async fn start_approved_provider_bundle_within(
         &cid,
         &trust,
     )?;
+    let dir = runtime.revocation_trust_dir(Some(data_dir))?;
+    let set = crate::bundle_revocation::load_revocations(&dir)?;
+    bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
     let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
@@ -1261,7 +1264,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
         &cid,
         &admitted.manifest.name,
         manifest_bytes,
-        &trust,
+        (&trust, &set),
         bundle_admission::budget_after(budget, &walked.report),
         data_dir,
     )
