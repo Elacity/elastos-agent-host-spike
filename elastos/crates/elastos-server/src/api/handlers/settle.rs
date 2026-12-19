@@ -283,16 +283,17 @@ mod tests {
         state_over(Arc::new(saved.await.unwrap()), SigningKey::from_bytes(key))
     }
 
-    /// The store's replacement of its saved list cannot be renamed over a
-    /// folder, so every revoke save of the Home at `dir` fails until
-    /// [`unblock_store`] moves that folder aside.
+    /// The store writes `revoked_tokens.tmp` and then renames it onto the saved
+    /// list. A folder at that temp name makes every revoke save fail until
+    /// [`unblock_store`] moves the folder aside. The saved list stays a file
+    /// a restart can load.
     fn block_store(dir: &Path) {
-        std::fs::create_dir(capability_store_dir(dir).join("revoked_tokens")).unwrap();
+        std::fs::create_dir(capability_store_dir(dir).join("revoked_tokens.tmp")).unwrap();
     }
 
     fn unblock_store(dir: &Path) {
         let store = capability_store_dir(dir);
-        std::fs::rename(store.join("revoked_tokens"), store.join("blocked")).unwrap();
+        std::fs::rename(store.join("revoked_tokens.tmp"), store.join("blocked")).unwrap();
     }
 
     fn pending_list(dir: &Path) -> Vec<TokenId> {

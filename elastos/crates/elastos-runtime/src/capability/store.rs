@@ -7,8 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tokio::sync::RwLock;
 
 use super::token::TokenId;
@@ -21,6 +23,9 @@ use super::token::TokenId;
 pub struct CapabilityStore {
     /// Revocation epoch — all tokens with epoch < this value are rejected.
     epoch: AtomicU64,
+
+    /// Serializes epoch file writes so concurrent advances cannot race.
+    epoch_lock: Mutex<()>,
 
     /// Per-token use counts
     use_counts: RwLock<HashMap<TokenId, u32>>,
@@ -37,6 +42,7 @@ impl CapabilityStore {
     pub fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            epoch_lock: Mutex::new(()),
             use_counts: RwLock::new(HashMap::new()),
             revoked_tokens: RwLock::new(HashSet::new()),
             storage_path: None,
@@ -52,6 +58,7 @@ impl CapabilityStore {
 
         let store = Self {
             epoch: AtomicU64::new(0),
+            epoch_lock: Mutex::new(()),
             use_counts: RwLock::new(HashMap::new()),
             revoked_tokens: RwLock::new(HashSet::new()),
             storage_path: Some(path.clone()),
@@ -76,18 +83,15 @@ impl CapabilityStore {
     /// the next startup loads the higher epoch and tokens stay revoked.
     /// Returns the new epoch value.
     pub fn advance_epoch(&self) -> u64 {
+        let _guard = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let new_epoch = self.epoch.load(Ordering::SeqCst) + 1;
 
         // Persist FIRST — crash-safe ordering
         if let Some(path) = &self.storage_path {
-            let epoch_path = path.join("epoch");
-            let tmp_path = path.join("epoch.tmp");
-            if let Err(e) = fs::write(&tmp_path, new_epoch.to_string())
-                .and_then(|_| fs::rename(&tmp_path, &epoch_path))
-            {
+            if let Err(e) = persist_epoch_file(path, new_epoch) {
                 tracing::error!(
                     "CRITICAL: Failed to persist epoch to {}: {}. Epoch advance aborted.",
-                    epoch_path.display(),
+                    path.join("epoch").display(),
                     e
                 );
                 // Do NOT advance in-memory if persistence failed —
@@ -165,9 +169,10 @@ impl CapabilityStore {
     /// Persist state to disk
     pub async fn persist(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            // Persist epoch
-            let epoch_path = path.join("epoch");
-            fs::write(epoch_path, self.current_epoch().to_string())?;
+            {
+                let _guard = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                persist_epoch_file(path, self.current_epoch())?;
+            }
 
             // Persist revoked tokens
             self.persist_revoked_tokens(&*self.revoked_tokens.write().await)?;
@@ -180,28 +185,54 @@ impl CapabilityStore {
         if let Some(path) = &self.storage_path {
             // Load epoch
             let epoch_path = path.join("epoch");
-            if epoch_path.exists() {
-                if let Ok(content) = fs::read_to_string(&epoch_path) {
-                    if let Ok(epoch) = content.trim().parse::<u64>() {
-                        self.set_epoch(epoch);
-                    }
-                }
+            if let Some(mut file) = open_state_file(&epoch_path)? {
+                let mut content = String::new();
+                file.read_to_string(&mut content).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("capability epoch unreadable: {e}"),
+                    )
+                })?;
+                let epoch = content.trim().parse::<u64>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "capability epoch is malformed",
+                    )
+                })?;
+                self.set_epoch(epoch);
             }
 
             // Load revoked tokens
             let revoked_path = path.join("revoked_tokens");
-            if revoked_path.exists() {
-                if let Ok(content) = fs::read_to_string(&revoked_path) {
-                    let mut revoked = self.revoked_tokens.write().await;
-                    for line in content.lines() {
-                        if let Ok(bytes) = hex::decode(line.trim()) {
-                            if bytes.len() == 16 {
-                                let mut arr = [0u8; 16];
-                                arr.copy_from_slice(&bytes);
-                                revoked.insert(TokenId(arr));
-                            }
-                        }
+            if let Some(mut file) = open_state_file(&revoked_path)? {
+                let mut content = String::new();
+                file.read_to_string(&mut content).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("capability revoked_tokens unreadable: {e}"),
+                    )
+                })?;
+                let mut revoked = self.revoked_tokens.write().await;
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
+                    let bytes = hex::decode(trimmed).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "capability revoked_tokens entry is malformed",
+                        )
+                    })?;
+                    if bytes.len() != 16 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "capability revoked_tokens entry is malformed",
+                        ));
+                    }
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&bytes);
+                    revoked.insert(TokenId(arr));
                 }
             }
         }
@@ -210,7 +241,6 @@ impl CapabilityStore {
 
     /// Persist revoked tokens to disk (atomic write via temp + rename)
     fn persist_revoked_tokens(&self, revoked: &HashSet<TokenId>) -> std::io::Result<()> {
-        use std::io::Write;
         if let Some(path) = &self.storage_path {
             let revoked_path = path.join("revoked_tokens");
             let tmp_path = path.join("revoked_tokens.tmp");
@@ -233,6 +263,122 @@ impl CapabilityStore {
     }
 }
 
+/// Atomically persist the epoch file (temp + sync + rename + dir sync).
+fn persist_epoch_file(dir: &Path, epoch: u64) -> std::io::Result<()> {
+    let epoch_path = dir.join("epoch");
+    refuse_non_regular_state_path(&epoch_path)?;
+    let tmp_path = dir.join("epoch.tmp");
+    // Open the directory before the rename. An open error must not leave the
+    // new epoch on disk while the caller keeps the old epoch in memory.
+    #[cfg(unix)]
+    let directory = open_epoch_directory(dir)?;
+    let mut file = open_epoch_temp(&tmp_path)?;
+    write!(file, "{epoch}")?;
+    file.sync_all()?;
+    fs::rename(&tmp_path, &epoch_path)?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
+}
+
+/// Open `dir` with `O_DIRECTORY` so the directory sync uses that handle.
+#[cfg(unix)]
+fn open_epoch_directory(dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+}
+
+/// Open options for `epoch.tmp`: private mode `0o600`, no symlink follow, non-blocking.
+fn epoch_temp_options() -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options
+}
+
+/// Create or replace `epoch.tmp` without following a symlink or blocking on a fifo.
+fn open_epoch_temp(path: &Path) -> std::io::Result<fs::File> {
+    let file = epoch_temp_options().open(path)?;
+    #[cfg(unix)]
+    tighten_epoch_temp(&file)?;
+    Ok(file)
+}
+
+/// Refuse a fifo that `O_NONBLOCK` could open, and set the temp file to `0o600`.
+#[cfg(unix)]
+fn tighten_epoch_temp(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capability state path is not a regular file",
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Open a persisted state file with `O_NOFOLLOW` and `O_NONBLOCK` on Unix.
+/// Missing is clean. A fifo returns instead of blocking.
+fn open_state_file(path: &Path) -> std::io::Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "capability state path is not a regular file",
+                ));
+            }
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capability state path is a symlink",
+        )),
+        Err(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("capability state unreadable: {e}"),
+        )),
+    }
+}
+
+/// Refuse an existing epoch path that is a symlink or non-regular file.
+fn refuse_non_regular_state_path(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capability state path is not a regular file",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("capability state unreadable: {e}"),
+        )),
+    }
+}
+
 impl Default for CapabilityStore {
     fn default() -> Self {
         Self::new()
@@ -242,6 +388,79 @@ impl Default for CapabilityStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// Run `work` on another thread so a blocking `open` fails the test
+    /// instead of stalling the suite.
+    #[cfg(unix)]
+    fn expect_within_two_seconds<T: Send + 'static>(
+        label: &'static str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(value) => value,
+            Err(_) => panic!("{label} blocked for more than 2 seconds"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Force the common umask so a missing tighten-to-`0o600` shows up as `0o644`.
+    /// `umask(2)` is process-global, so these tests take one mutex first.
+    #[cfg(unix)]
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    struct RestoreUmask {
+        previous: libc::mode_t,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl RestoreUmask {
+        fn group_read() -> Self {
+            let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self {
+                previous: unsafe { libc::umask(0o022) },
+                _lock: lock,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreUmask {
+        fn drop(&mut self) {
+            unsafe { libc::umask(self.previous) };
+        }
+    }
+
+    /// Restore a directory mode even when an assertion fails.
+    #[cfg(unix)]
+    struct RestoreDirMode {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
 
     #[tokio::test]
     async fn persistence_reports_a_failed_revocation_list_write() {
@@ -322,6 +541,342 @@ mod tests {
 
             let token_id = TokenId::from_bytes([1u8; 16]);
             assert!(store.is_token_revoked(&token_id).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn with_persistence_refuses_malformed_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("epoch"), "not-a-number").unwrap();
+        assert!(
+            CapabilityStore::with_persistence(dir.path()).await.is_err(),
+            "malformed epoch must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_persistence_refuses_malformed_revoked_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("revoked_tokens"), "not-valid-hex").unwrap();
+        assert!(
+            CapabilityStore::with_persistence(dir.path()).await.is_err(),
+            "malformed revoked_tokens must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_refuses_epoch_symlink_and_leaves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside_target");
+        fs::write(&outside, "sentinel").unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("epoch")).unwrap();
+        assert!(
+            store.persist().await.is_err(),
+            "persist must refuse an epoch symlink"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "sentinel",
+            "symlink target must stay unchanged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_persistence_refuses_epoch_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside_epoch");
+        fs::write(&outside, "7").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("epoch")).unwrap();
+        let Err(err) = CapabilityStore::with_persistence(dir.path()).await else {
+            panic!("an epoch symlink must fail closed");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "7");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_persistence_refuses_revoked_tokens_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside_revoked");
+        let body = "00112233445566778899aabbccddeeff\n";
+        fs::write(&outside, body).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("revoked_tokens")).unwrap();
+        let Err(err) = CapabilityStore::with_persistence(dir.path()).await else {
+            panic!("a revoked_tokens symlink must fail closed");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), body);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_persistence_refuses_non_regular_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("epoch")).unwrap();
+        let Err(err) = CapabilityStore::with_persistence(dir.path()).await else {
+            panic!("a directory epoch must fail closed");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_persistence_refuses_non_regular_revoked_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        make_fifo(&path.join("revoked_tokens"));
+        let loaded = expect_within_two_seconds("revoked_tokens fifo", move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(CapabilityStore::with_persistence(&path))
+        });
+        let Err(err) = loaded else {
+            panic!("a fifo must not load as revoked_tokens");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn with_persistence_refuses_wrong_length_revoked_token() {
+        for line in ["aa\n", "00112233445566778899aabbccddeeff00\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("revoked_tokens"), line).unwrap();
+            let Err(err) = CapabilityStore::with_persistence(dir.path()).await else {
+                panic!("wrong-length revoked token must fail closed: {line}");
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{line}: {err}");
+            assert!(err.to_string().contains("malformed"), "{line}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_refuses_epoch_tmp_symlink_and_leaves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside_target");
+        fs::write(&outside, "sentinel").unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("epoch.tmp")).unwrap();
+        assert_eq!(
+            store.advance_epoch(),
+            0,
+            "an epoch.tmp symlink must abort the advance"
+        );
+        assert_eq!(store.current_epoch(), 0);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_temp_options_creates_file_mode_0600_before_tighten() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("epoch.tmp");
+        let _umask = RestoreUmask::group_read();
+        let _file = epoch_temp_options().open(&tmp).unwrap();
+        assert_eq!(
+            file_mode(&tmp),
+            0o600,
+            "a new epoch.tmp must be created mode 0600 without waiting for fchmod"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_creates_epoch_file_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let _umask = RestoreUmask::group_read();
+        assert_eq!(store.advance_epoch(), 1);
+        assert_eq!(
+            file_mode(&dir.path().join("epoch")),
+            0o600,
+            "a new epoch file must be private"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_tightens_existing_epoch_tmp_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let tmp = dir.path().join("epoch.tmp");
+        fs::write(&tmp, "stale").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(store.advance_epoch(), 1);
+        assert_eq!(
+            file_mode(&dir.path().join("epoch")),
+            0o600,
+            "an existing epoch.tmp must be tightened before it becomes epoch"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("epoch")).unwrap(), "1");
+    }
+
+    /// Opening the store directory after the rename can leave epoch `1` on disk
+    /// while `advance_epoch` still returns `0`. Mode `0o300` lets rename run and
+    /// refuses a directory open, so this fails if that open moves after rename.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_leaves_epoch_untouched_when_directory_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "this test needs a non-root user so mode 0o300 refuses a directory open"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let original = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreDirMode {
+            path: dir.path().to_path_buf(),
+            mode: original,
+        };
+        assert_eq!(
+            store.advance_epoch(),
+            0,
+            "a directory that cannot be opened must abort the advance"
+        );
+        assert_eq!(store.current_epoch(), 0);
+        drop(_restore);
+        assert!(
+            !dir.path().join("epoch").exists(),
+            "epoch must stay untouched when the directory cannot be opened"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_leaves_epoch_untouched_when_directory_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "this test needs a non-root user so mode 0o300 refuses a directory open"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let original = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreDirMode {
+            path: dir.path().to_path_buf(),
+            mode: original,
+        };
+        assert!(
+            store.persist().await.is_err(),
+            "persist must fail when the directory cannot be opened"
+        );
+        drop(_restore);
+        assert!(
+            !dir.path().join("epoch").exists(),
+            "persist must not publish epoch when the directory cannot be opened"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_refuses_epoch_tmp_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        make_fifo(&dir.path().join("epoch.tmp"));
+        let epoch = expect_within_two_seconds("epoch.tmp fifo", move || store.advance_epoch());
+        assert_eq!(epoch, 0, "a fifo must not accept the new epoch");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_refuses_epoch_tmp_fifo_held_open() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let fifo = dir.path().join("epoch.tmp");
+        make_fifo(&fifo);
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert_eq!(
+            store.advance_epoch(),
+            0,
+            "an open fifo must not take the epoch"
+        );
+        assert_eq!(store.current_epoch(), 0);
+        assert!(!dir.path().join("epoch").exists());
+        let mut pulled = String::new();
+        let _ = Read::read_to_string(&mut &reader, &mut pulled);
+        assert!(pulled.is_empty(), "epoch bytes reached the fifo: {pulled}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_advance_epoch_calls_keep_every_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            std::sync::Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let store = std::sync::Arc::clone(&store);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.advance_epoch()
+            }));
+        }
+        let mut epochs = Vec::new();
+        for handle in handles {
+            epochs.push(handle.join().unwrap());
+        }
+        epochs.sort();
+        assert_eq!(epochs, vec![1, 2], "each advance must land");
+        assert_eq!(store.current_epoch(), 2);
+        let loaded = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(loaded.current_epoch(), 2, "disk must keep both advances");
+    }
+
+    #[tokio::test]
+    async fn persist_does_not_regress_a_concurrent_advance() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let store =
+                std::sync::Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let advancing = std::sync::Arc::clone(&store);
+            let advance_barrier = std::sync::Arc::clone(&barrier);
+            let advancer = std::thread::spawn(move || {
+                advance_barrier.wait();
+                advancing.advance_epoch()
+            });
+            let persisting = std::sync::Arc::clone(&store);
+            let persist_barrier = barrier;
+            let persister = std::thread::spawn(move || {
+                persist_barrier.wait();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(persisting.persist())
+            });
+            let advanced = advancer.join().unwrap();
+            persister.join().unwrap().unwrap();
+            let loaded = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+            assert_eq!(
+                loaded.current_epoch(),
+                store.current_epoch(),
+                "persist must not rewrite a newer epoch"
+            );
+            assert_eq!(loaded.current_epoch(), advanced);
         }
     }
 }
