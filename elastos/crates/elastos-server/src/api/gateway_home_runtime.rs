@@ -154,20 +154,28 @@ pub(super) async fn home_launch(
         }
     }
 
-    let Some(target_summary) = target_summary else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Home target not found" })),
-        ));
+    // Check a signed viewer before minting the launch token, including when a
+    // content capsule's viewer failed discovery admission.
+    let viewer = match target_summary.as_ref() {
+        Some(summary) => summary.viewer.clone(),
+        None => {
+            let (data, name) = (state.data_dir.clone(), target.to_string());
+            blocking_capsule_inventory(move || installed_content_viewer(&data, &name)).await
+        }
     };
-    // Check a signed viewer before minting the launch token for it.
-    if let Some(viewer) = target_summary.viewer.clone() {
+    if let Some(viewer) = viewer {
         let required =
             crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
             .map_err(home_target_package_error)?;
     }
+    let Some(target_summary) = target_summary else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Home target not found" })),
+        ));
+    };
 
     // Launch is the authenticated mutation boundary for state that used to
     // be changed by the target's first summary GET. Existing-only Profile
@@ -651,6 +659,14 @@ pub(super) fn runtime_owns_local_frame(
             .is_some_and(|local| local.0 == target.target)
 }
 
+fn installed_content_viewer(data_dir: &FsPath, target: &str) -> Option<String> {
+    let dir = crate::api::capsule_inventory::installed_active_capsule_dir(data_dir, target)?;
+    let manifest = crate::api::capsule_inventory::load_capsule_manifest(&dir, target)?;
+    (manifest.role == CapsuleRole::Content)
+        .then_some(manifest.viewer)
+        .flatten()
+}
+
 /// Launch the executable capsule for a Home target. Content bound to a Bus v2
 /// component viewer starts that viewer with the content capsule as its
 /// selected resource after admitting both packages; web-projection content
@@ -669,6 +685,13 @@ pub(super) async fn launch_runtime_backed_home_target_for_summary(
                 detail: Some(format!("content target {} has no viewer", target.target)),
             }));
         };
+        if viewer == DOCUMENTS_CAPSULE_ID && document_uri.is_none() {
+            return Ok(Some(GatewayRuntimeLaunchOutcome {
+                status: "failed".to_string(),
+                capsule_id: None,
+                detail: Some(crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string()),
+            }));
+        }
         for package in [target.target.as_str(), viewer] {
             if let Err(err) = ensure_home_target_package(data_dir, package, false).await {
                 if err.is::<crate::setup::CapsuleAdmissionRefused>() {

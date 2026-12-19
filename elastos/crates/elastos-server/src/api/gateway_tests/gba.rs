@@ -1079,3 +1079,58 @@ async fn viewer_content_serves_a_signed_rom_and_refuses_tampered_bytes() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn viewer_storage_admits_signed_bound_content_and_refuses_tampered_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let app = gateway_router(test_state_without_source_mode(data));
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[GBA_EMULATOR_CAPSULE_ID, "gba-ucity"],
+    );
+    let owner = passkey_authority(data);
+    crate::auth::store_test_principal_root_protection(data, &owner.principal_id);
+    let token = app_token_for_authority(data, GBA_EMULATOR_CAPSULE_ID, &owner);
+    let uri = "/api/viewers/gba-emulator/storage/gba-ucity/save/slot.sav";
+    let call = |method: &'static str, if_none_match: bool, body: &'static str| {
+        let mut req = test_browser_request("localhost:61180", "null")
+            .method(method)
+            .uri(uri)
+            .header("x-elastos-home-token", &token);
+        if if_none_match {
+            req = req.header("if-none-match", "*");
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let raw = res.into_body();
+            let bytes = axum::body::to_bytes(raw, usize::MAX).await.unwrap();
+            (status, bytes.to_vec())
+        }
+    };
+    assert_eq!(call("PUT", true, "clean").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        call("GET", false, "").await,
+        (StatusCode::OK, b"clean".to_vec())
+    );
+
+    let rom = data.join("capsules/gba-ucity/ucity.gba");
+    std::fs::write(&rom, b"tampered").unwrap();
+    assert_eq!(
+        call("GET", false, "").await,
+        (StatusCode::NOT_FOUND, Vec::new())
+    );
+    assert_eq!(
+        call("PUT", false, "overwrite").await,
+        (StatusCode::NOT_FOUND, Vec::new())
+    );
+    std::fs::write(&rom, b"rom-data").unwrap();
+    assert_eq!(
+        call("GET", false, "").await,
+        (StatusCode::OK, b"clean".to_vec())
+    );
+}

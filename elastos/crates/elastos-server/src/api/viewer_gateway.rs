@@ -269,6 +269,9 @@ pub async fn viewer_storage_get(
             Ok(target) => target,
             Err(err) => return viewer_error_response(err),
         };
+    if !admit_viewer_storage_content(&state.data_dir, &target).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match std::fs::symlink_metadata(&target.path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (StatusCode::NOT_FOUND, "viewer storage file not found").into_response();
@@ -310,6 +313,9 @@ pub async fn viewer_storage_put(
             Ok(target) => target,
             Err(err) => return viewer_error_response(err),
         };
+    if !admit_viewer_storage_content(&state.data_dir, &target).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let precondition = match viewer_storage_precondition(&headers) {
         Ok(precondition) => precondition,
         Err(status) => {
@@ -603,6 +609,16 @@ struct ViewerStorageTarget {
     principal_id: String,
     root: crate::auth::ResolvedPrincipalRoot,
     object_uri: String,
+    bound_content: Option<String>,
+}
+
+async fn admit_viewer_storage_content(data_dir: &FsPath, target: &ViewerStorageTarget) -> bool {
+    match target.bound_content.as_deref() {
+        Some(content) => crate::setup::admit_browser_capsule_folder(data_dir, content)
+            .await
+            .is_ok(),
+        None => true,
+    }
 }
 
 fn viewer_storage_read(data_dir: &FsPath, target: &ViewerStorageTarget) -> anyhow::Result<Vec<u8>> {
@@ -724,6 +740,7 @@ fn viewer_storage_target_for_context(
         principal_id,
         root: context.root().clone(),
         object_uri,
+        bound_content: (capsule != viewer).then(|| capsule.to_string()),
     })
 }
 

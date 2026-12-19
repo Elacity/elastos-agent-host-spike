@@ -6618,34 +6618,28 @@ impl std::error::Error for LocalCapsuleOnly {}
 /// An installed root is opened only when its signed archive and every
 /// dependency still match. Fetch is absent, so this publishes nothing and
 /// takes no installation writer.
-pub(crate) async fn verify_installed_launch_closure(
+pub(crate) fn verify_installed_launch_closure_sync(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        let data = data_dir.to_path_buf();
-        let name = name.to_owned();
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let data = fs::canonicalize(data)?;
-            // A source Home keeps its separate development trust path.
-            let Some(pins) = installed_launch_release_pins(&data)? else {
-                anyhow::ensure!(source_home_dev_mode(&data), missing_trusted_source_error());
-                return Ok(());
-            };
-            if pins.component(&name).is_some_and(|component| {
-                component.platforms.is_empty()
-                    && component.capsule_metadata.is_none()
-                    && component.provider_runtime.is_none()
-                    && component.install_path.as_deref() == Some(&format!("capsules/{name}"))
-            }) {
-                return Err(LocalCapsuleOnly(name).into());
-            }
-            let row = pins.resolve(&name, false)?;
-            runtime.block_on(judge_installed_closure(&data, &row, &pins))
-        })
-        .await?
+        let data = fs::canonicalize(data_dir)?;
+        // A source Home keeps its separate development trust path.
+        let Some(pins) = installed_launch_release_pins(&data)? else {
+            anyhow::ensure!(source_home_dev_mode(&data), missing_trusted_source_error());
+            return Ok(());
+        };
+        if pins.component(name).is_some_and(|component| {
+            component.platforms.is_empty()
+                && component.capsule_metadata.is_none()
+                && component.provider_runtime.is_none()
+                && component.install_path.as_deref() == Some(&format!("capsules/{name}"))
+        }) {
+            return Err(LocalCapsuleOnly(name.to_owned()).into());
+        }
+        let row = pins.resolve(name, false)?;
+        futures_lite::future::block_on(judge_installed_closure(&data, &row, &pins))
     }
     #[cfg(not(unix))]
     {
@@ -6660,6 +6654,15 @@ pub(crate) async fn verify_installed_launch_closure(
         installed_release_signers(data_dir)?;
         anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
     }
+}
+
+pub(crate) async fn verify_installed_launch_closure(
+    data_dir: &Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let data = data_dir.to_path_buf();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || verify_installed_launch_closure_sync(&data, &name)).await?
 }
 
 /// A successful admission binds the response to the same installed file state

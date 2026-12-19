@@ -587,6 +587,12 @@ pub(super) fn list_launchable_browser_capsules_for(
                 if !dir.join(&manifest.entrypoint).is_file() {
                     continue;
                 }
+                if manifest.role != CapsuleRole::App
+                    && crate::setup::verify_installed_launch_closure_sync(data_dir, &manifest.name)
+                        .is_err()
+                {
+                    continue;
+                }
                 manifest
             }
             Err(_) => continue,
@@ -800,10 +806,14 @@ fn launchable_viewer_manifest(data_dir: &Path, viewer: &str) -> Option<CapsuleMa
         return None;
     }
     if manifest.is_component_capsule() {
-        let ready = is_typed_frame_contract(
-            manifest.runtime_abi.as_ref(),
-            manifest.bus_contract.as_deref(),
-        ) && dir.join(&manifest.entrypoint).is_file();
+        // Documents opens authorized library URIs, not bound content capsules.
+        let ready = viewer != "documents"
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            )
+            && dir.join(&manifest.entrypoint).is_file()
+            && crate::setup::verify_installed_launch_closure_sync(data_dir, viewer).is_ok();
         return ready.then_some(manifest);
     }
     load_browser_capsule(&dir, viewer).map(|capsule| capsule.manifest)
@@ -854,130 +864,85 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn removed_web_projection_roots_return_named_404() {
+    async fn removed_web_projections_return_named_404_and_preserve_declared_icons() {
         assert!(REMOVED_WEB_PROJECTIONS.contains(&"documents"));
-        for &app in REMOVED_WEB_PROJECTIONS {
-            let response = serve_browser_app_root(AxumPath(app.to_owned())).await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{app}");
-            let body = axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .unwrap();
-            assert_eq!(body, format!("web_projection_removed: {app}"));
-        }
-    }
-
-    #[tokio::test]
-    async fn component_capsule_web_path_is_named_404() {
         let dir = tempfile::tempdir().unwrap();
+        let body = |res: Response| async move {
+            let status = res.status();
+            let ct = res.headers().get("content-type").cloned();
+            let raw = res.into_body();
+            let bytes = axum::body::to_bytes(raw, 1024).await.unwrap();
+            (status, ct, bytes)
+        };
         for &app in REMOVED_WEB_PROJECTIONS {
+            let want = format!("web_projection_removed: {app}");
+            let (st, _, b) = body(serve_browser_app_root(AxumPath(app.to_owned())).await).await;
+            assert_eq!((st, b.as_ref()), (StatusCode::NOT_FOUND, want.as_bytes()));
             for path in [None, Some("index.html")] {
-                let response = serve_browser_capsule_path(
-                    dir.path(),
-                    &axum::http::HeaderMap::new(),
-                    app,
-                    path,
-                )
-                .await;
-                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{app} {path:?}");
-                let body = axum::body::to_bytes(response.into_body(), 1024)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    body.as_ref(),
-                    format!("web_projection_removed: {app}").as_bytes(),
-                    "{app} {path:?}"
-                );
+                let hdrs = axum::http::HeaderMap::new();
+                let res = serve_browser_capsule_path(dir.path(), &hdrs, app, path).await;
+                let (st, _, b) = body(res).await;
+                assert_eq!((st, b.as_ref()), (StatusCode::NOT_FOUND, want.as_bytes()));
             }
         }
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        assert!(!source.join("browser").exists());
-        let manifest = load_capsule_manifest(&source, "documents").unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        assert!(!src.join("browser").exists());
+        assert!(load_browser_capsule(&src, "documents").is_none());
+        let manifest = load_capsule_manifest(&src, "documents").unwrap();
         assert!(manifest.is_component_capsule());
-        assert!(load_browser_capsule(&source, "documents").is_none());
-    }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn removed_web_projection_preserves_declared_icon_serving() {
-        let dir = tempfile::tempdir().unwrap();
-        activate_test_capsule(dir.path(), "documents");
-        let capsule_dir = dir.path().join("capsules/documents");
-        let icons_dir = capsule_dir.join("icons");
-        fs::create_dir_all(&icons_dir).unwrap();
-        let manifest = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../capsules/documents/capsule.json"
-        ));
-        fs::write(capsule_dir.join("capsule.json"), manifest).unwrap();
-        fs::write(capsule_dir.join("documents.component.wasm"), b"\0asm").unwrap();
-        for size in [32_u32, 64, 128, 256] {
+        #[cfg(unix)]
+        {
+            activate_test_capsule(dir.path(), "documents");
+            let cap = dir.path().join("capsules/documents");
+            fs::create_dir_all(cap.join("icons")).unwrap();
             fs::write(
-                icons_dir.join(format!("icon-{size}.png")),
-                format!("doc-icon-{size}"),
+                cap.join("capsule.json"),
+                include_str!("../../../../../capsules/documents/capsule.json"),
             )
             .unwrap();
-        }
-        fs::write(icons_dir.join("extra.png"), b"undeclared").unwrap();
-
-        for size in [32_u32, 64, 128, 256] {
-            let response = serve_browser_capsule_path(
+            fs::write(cap.join("documents.component.wasm"), b"\0asm").unwrap();
+            let hdrs = test_request_headers();
+            for size in [32_u32, 64, 128, 256] {
+                let path = format!("icons/icon-{size}.png");
+                fs::write(cap.join(&path), format!("doc-icon-{size}")).unwrap();
+                let res = serve_browser_capsule_path(dir.path(), &hdrs, "documents", Some(&path));
+                let (st, ct, b) = body(res.await).await;
+                assert_eq!(st, StatusCode::OK);
+                assert_eq!(ct.as_ref().unwrap(), "image/png");
+                assert_eq!(b.as_ref(), format!("doc-icon-{size}").as_bytes());
+            }
+            fs::write(cap.join("icons/extra.png"), b"undeclared").unwrap();
+            for path in [
+                None,
+                Some("index.html"),
+                Some("capsule.json"),
+                Some("documents.component.wasm"),
+                Some("icons/extra.png"),
+                Some("icons/../capsule.json"),
+                Some("ICONS/icon-64.png"),
+                Some("icons/icon-64.png?v=1"),
+                Some("icons/icon-64.png#frag"),
+                Some(""),
+                Some("."),
+                Some(".."),
+            ] {
+                let res = serve_browser_capsule_path(dir.path(), &hdrs, "documents", path).await;
+                let (st, _, b) = body(res).await;
+                assert_eq!(st, StatusCode::NOT_FOUND, "{path:?}");
+                assert_eq!(b.as_ref(), b"web_projection_removed: documents", "{path:?}");
+            }
+            let icon64 = cap.join("icons/icon-64.png");
+            fs::remove_file(&icon64).unwrap();
+            std::os::unix::fs::symlink("../capsule.json", &icon64).unwrap();
+            let linked = serve_browser_capsule_path(
                 dir.path(),
-                &test_request_headers(),
+                &hdrs,
                 "documents",
-                Some(&format!("icons/icon-{size}.png")),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK, "icon-{size}.png");
-            assert_eq!(response.headers()["content-type"], "image/png");
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert_eq!(bytes.as_ref(), format!("doc-icon-{size}").as_bytes());
-        }
-
-        for rejected in [
-            None,
-            Some("index.html"),
-            Some("capsule.json"),
-            Some("documents.component.wasm"),
-            Some("icons/extra.png"),
-            Some("icons/../capsule.json"),
-            Some("ICONS/icon-64.png"),
-            Some("icons/icon-64.png?v=1"),
-            Some("icons/icon-64.png#frag"),
-            Some(""),
-            Some("."),
-            Some(".."),
-        ] {
-            let response = serve_browser_capsule_path(
-                dir.path(),
-                &test_request_headers(),
-                "documents",
-                rejected,
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{rejected:?}");
-            let body = axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .unwrap();
-            assert_eq!(
-                body.as_ref(),
-                b"web_projection_removed: documents",
-                "{rejected:?}"
+                Some("icons/icon-64.png"),
             );
+            assert_eq!(linked.await.status(), StatusCode::NOT_FOUND);
         }
-
-        let icon64 = icons_dir.join("icon-64.png");
-        fs::remove_file(&icon64).unwrap();
-        std::os::unix::fs::symlink("../capsule.json", &icon64).unwrap();
-        let linked = serve_browser_capsule_path(
-            dir.path(),
-            &test_request_headers(),
-            "documents",
-            Some("icons/icon-64.png"),
-        )
-        .await;
-        assert_eq!(linked.status(), StatusCode::NOT_FOUND);
     }
 
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;
@@ -1091,29 +1056,19 @@ mod tests {
 
     fn write_test_bus_v2_component(data_dir: &Path, name: &str, role: &str) {
         activate_test_capsule(data_dir, name);
-        let capsule_dir = data_dir.join("capsules").join(name);
-        fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = format!("{name}.component.wasm");
-        fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": name,
-                "version": "0.1.0",
-                "description": format!("Bus v2 {role}"),
-                "author": "elastos",
-                "role": role,
-                "type": "wasm",
-                "runtime_abi": "elastos.component/v1",
-                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
-                "execution": "component",
-                "entrypoint": entrypoint
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(capsule_dir.join(entrypoint), b"\0asm").unwrap();
+        let dir = data_dir.join("capsules").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = format!("{name}.component.wasm");
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+            "author": "elastos", "role": role, "type": "wasm",
+            "runtime_abi": "elastos.component/v1", "execution": "component",
+            "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+            "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+            "entrypoint": entry
+        });
+        fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join(entry), b"\0asm").unwrap();
     }
 
     fn write_test_icon_content_capsule(
@@ -3069,76 +3024,49 @@ mod tests {
 
     #[test]
     fn bus_v2_shell_and_viewer_are_launchable_with_bound_content() {
-        let data_dir = tempfile::tempdir().unwrap();
-        write_test_bus_v2_component(data_dir.path(), "bus-shell", "shell");
-        write_test_bus_v2_component(data_dir.path(), "bus-viewer", "viewer");
-        write_test_viewer_capsule(
-            data_dir.path(),
-            "bus-content",
-            "bus-viewer",
-            "game.gba",
-            "Bound content",
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        write_test_bus_v2_component(data, "bus-shell", "shell");
+        write_test_bus_v2_component(data, "bus-viewer", "viewer");
+        write_test_bus_v2_component(data, "documents", "viewer");
+        write_test_viewer_capsule(data, "bus-content", "bus-viewer", "game.gba", "Bound");
+        write_test_viewer_capsule(data, "doc-content", "documents", "note.md", "Doc");
 
-        let listed = list_launchable_browser_capsules_for(data_dir.path(), "darwin-arm64");
-        for name in ["bus-shell", "bus-viewer"] {
-            let capsule = listed
-                .iter()
-                .find(|capsule| capsule.name == name)
-                .unwrap_or_else(|| panic!("{name} must be launchable"));
-            assert!(capsule.typed_frame, "{name}");
-        }
-        assert!(!is_viewer_capsule(data_dir.path(), "bus-viewer"));
-        assert!(
-            resolve_viewer_bound_capsule(data_dir.path(), "bus-content", "bus-viewer").is_some()
-        );
-        let bound = list_viewer_bound_capsules(data_dir.path(), "bus-viewer");
-        assert!(
-            bound.iter().any(|capsule| capsule.name == "bus-content"),
-            "content bound to a Bus v2 viewer must be listed"
-        );
+        // Unadmitted Bus v2 shells and viewers stay out of discovery without dev_mode.
+        fs::remove_file(data.join("config.toml")).unwrap();
+        let hidden = list_launchable_browser_capsules_for(data, "darwin-arm64");
+        assert!(["bus-shell", "bus-viewer", "documents"]
+            .iter()
+            .all(|n| !hidden.iter().any(|c| c.name == *n)));
+        assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_none());
 
-        let shell_wasm = data_dir
-            .path()
-            .join("capsules/bus-shell/bus-shell.component.wasm");
-        fs::remove_file(&shell_wasm).unwrap();
-        assert!(
-            !list_launchable_browser_capsules_for(data_dir.path(), "darwin-arm64")
-                .iter()
-                .any(|capsule| capsule.name == "bus-shell"),
-            "a Bus v2 shell without its component entrypoint is not launchable"
-        );
-        fs::write(&shell_wasm, b"\0asm").unwrap();
-        fs::remove_file(
-            data_dir
-                .path()
-                .join("capsules/bus-viewer/bus-viewer.component.wasm"),
-        )
-        .unwrap();
-        assert!(
-            resolve_viewer_bound_capsule(data_dir.path(), "bus-content", "bus-viewer").is_none()
-        );
-        assert!(
-            list_viewer_bound_capsules(data_dir.path(), "bus-viewer").is_empty(),
-            "content stays unbound when the viewer component entrypoint is missing"
-        );
+        fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
+        let listed = list_launchable_browser_capsules_for(data, "darwin-arm64");
+        assert!(["bus-shell", "bus-viewer", "documents"]
+            .iter()
+            .all(|n| listed.iter().any(|c| c.name == *n && c.typed_frame)));
+        assert!(!is_viewer_capsule(data, "bus-viewer"));
+        assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_some());
+        assert!(list_viewer_bound_capsules(data, "bus-viewer")
+            .iter()
+            .any(|c| c.name == "bus-content"));
+        // Documents requires a selected library URI, never bound content.
+        assert!(resolve_viewer_bound_capsule(data, "doc-content", "documents").is_none());
+        assert!(list_viewer_bound_capsules(data, "documents").is_empty());
 
-        // Restore the entrypoint so only the Bus contract excludes this viewer.
-        write_test_bus_v2_component(data_dir.path(), "bus-viewer", "viewer");
-        let viewer_dir = data_dir.path().join("capsules/bus-viewer");
-        let path = viewer_dir.join("capsule.json");
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        manifest["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V1_CONTRACT);
-        manifest["wit_world_sha256"] =
-            serde_json::json!(elastos_common::elastos_bus_v1_wit_sha256());
-        fs::write(path, manifest.to_string()).unwrap();
-        assert!(load_capsule_manifest(&viewer_dir, "bus-viewer")
-            .unwrap()
-            .is_component_capsule());
-        assert!(
-            resolve_viewer_bound_capsule(data_dir.path(), "bus-content", "bus-viewer").is_none()
-        );
-        assert!(list_viewer_bound_capsules(data_dir.path(), "bus-viewer").is_empty());
+        fs::remove_file(data.join("capsules/bus-shell/bus-shell.component.wasm")).unwrap();
+        assert!(!list_launchable_browser_capsules_for(data, "darwin-arm64")
+            .iter()
+            .any(|c| c.name == "bus-shell"));
+        fs::remove_file(data.join("capsules/bus-viewer/bus-viewer.component.wasm")).unwrap();
+        assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_none());
+
+        write_test_bus_v2_component(data, "bus-viewer", "viewer");
+        let path = data.join("capsules/bus-viewer/capsule.json");
+        let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        m["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V1_CONTRACT);
+        m["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v1_wit_sha256());
+        fs::write(path, m.to_string()).unwrap();
+        assert!(list_viewer_bound_capsules(data, "bus-viewer").is_empty());
     }
 }

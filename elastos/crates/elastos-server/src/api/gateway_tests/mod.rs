@@ -163,15 +163,17 @@ async fn home_launch_routes_only_local_component_frames_to_runtime_admission() {
     let data = &home.data;
     let path = data.join("capsules/documents/capsule.json");
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let viewer = home_launch_target(data, "documents").unwrap();
+    assert!(home_launch_target(data, "documents").is_none());
     let local = ensure_home_target_package(data, "documents", false)
         .await
         .unwrap_err();
-    assert!(!runtime_owns_local_frame(Some(&viewer), &local));
 
     manifest["role"] = json!("app");
     std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let frame = home_launch_target(data, "documents").unwrap();
+    let mut viewer = frame.clone();
+    viewer.role = CapsuleRole::Viewer;
+    assert!(!runtime_owns_local_frame(Some(&viewer), &local));
     assert!(runtime_owns_local_frame(Some(&frame), &local), "{local:#}");
     assert!(
         crate::setup::admit_browser_capsule_folder(data, "documents")

@@ -802,7 +802,33 @@ async fn dispatch_capsule_launch_affordance(
                 "launch target not found".to_string(),
             )
         })?;
+    let admit_package = |package: &str| {
+        let data = state.data_dir.clone();
+        let package = package.to_string();
+        async move {
+            ensure_home_target_package(&data, &package, false)
+                .await
+                .map_err(|err| {
+                    let (status, code) = if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+                        (StatusCode::FORBIDDEN, "capsule_admission_refused")
+                    } else {
+                        (StatusCode::BAD_GATEWAY, "runtime_launch_failed")
+                    };
+                    (status, code, format!("{err:#}"))
+                })
+        }
+    };
     if !catalog_target.launchable {
+        let bound_content =
+            catalog_target.role == CapsuleRole::Content && catalog_target.viewer.is_some();
+        if catalog_target.installed && (catalog_target.role.is_shell_launchable() || bound_content)
+        {
+            for package in std::iter::once(catalog_target.name.as_str())
+                .chain(catalog_target.viewer.as_deref())
+            {
+                admit_package(package).await?;
+            }
+        }
         return Err((
             StatusCode::FORBIDDEN,
             "target_not_launchable",
@@ -827,16 +853,7 @@ async fn dispatch_capsule_launch_affordance(
         )
     })?;
     if let Some(viewer) = target_summary.viewer.as_deref() {
-        ensure_home_target_package(&state.data_dir, viewer, false)
-            .await
-            .map_err(|err| {
-                let (status, code) = if err.is::<crate::setup::CapsuleAdmissionRefused>() {
-                    (StatusCode::FORBIDDEN, "capsule_admission_refused")
-                } else {
-                    (StatusCode::BAD_GATEWAY, "runtime_launch_failed")
-                };
-                (status, code, format!("{err:#}"))
-            })?;
+        admit_package(viewer).await?;
     }
     let launch = launch_runtime_backed_home_target_for_summary(
         &state.data_dir,

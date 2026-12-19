@@ -11370,7 +11370,7 @@ async fn home_launch_routes_keep_cli_scope_refusal_on_wire() {
 #[test]
 fn test_home_launch_seeded_viewers_keep_their_attach_routes() {
     let dir = tempfile::tempdir().unwrap();
-    seed_test_browser_capsules(dir.path());
+    seed_source_browser_capsules(dir.path());
     for viewer in ["archive-manager", GBA_EMULATOR_CAPSULE_ID] {
         let target = home_launch_target(dir.path(), viewer).expect("installed web viewer");
         assert_eq!(target.role, elastos_common::CapsuleRole::Viewer);
@@ -11814,125 +11814,33 @@ async fn test_home_launch_validates_shell_targets() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
-async fn bus_v2_content_uses_the_viewer_in_home_and_launch_targets() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let state = test_state(data);
-    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
-    for targets in [home_launch_targets(data), home_targets(data)] {
-        let note = targets.iter().find(|t| t.target == "sample-note").unwrap();
-        assert_eq!(note.viewer.as_deref(), Some("documents"));
-        assert_eq!(note.attach_kind, "component");
-        assert!(note.route.is_empty());
-        let game = targets.iter().find(|t| t.target == "gba-ucity").unwrap();
-        assert_eq!(game.attach_kind, "iframe");
-        assert_eq!(game.route, "/apps/gba-emulator/?capsule=gba-ucity");
+fn install_bus_v2_component(data: &std::path::Path, name: &str, role: &str, wasm: Option<&[u8]>) {
+    activate_test_capsule(data, name);
+    let dir = data.join("capsules").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(dir.join("browser"));
+    let entry = if role == "shell" {
+        format!("{name}.wasm")
+    } else {
+        format!("{name}.component.wasm")
+    };
+    let manifest = json!({
+        "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+        "author": "elastos", "role": role, "type": "wasm",
+        "runtime_abi": "elastos.component/v1", "execution": "component",
+        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "entrypoint": entry
+    });
+    std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+    if let Some(bytes) = wasm {
+        std::fs::write(dir.join(entry), bytes).unwrap();
     }
-    #[cfg(unix)]
-    {
-        let runtime = start_fake_runtime(
-            data,
-            Arc::new(TokioMutex::new(FakePeerBus::default())),
-            "bus-v2-content-launch",
-        )
-        .await;
-        let app = gateway_router(state);
-        let token = granted_home_app_token(data);
-        let signatures = super::super::gateway_home_token::home_launch_signature_calls_for_test;
-        let (status, launch) = home_test_post_json(
-            &app,
-            "/api/apps/home/launch",
-            &token,
-            "http://localhost:61180",
-            json!({"target": "sample-note"}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{launch}");
-        assert_eq!(launch["target"], "sample-note");
-        assert_eq!(launch["viewer"], "documents");
-        assert_eq!(launch["attach_kind"], "component");
-        assert_eq!(launch["route"], "");
-        assert_eq!(launch["launch_status"], "launched", "{launch}");
-        assert_eq!(launch["capsule_id"], "wasm-documents-instance");
-        let launched = runtime.launch_requests.lock().await.clone();
-        assert_eq!(launched.len(), 1, "{launched:?}");
-        assert_eq!(
-            std::path::Path::new(launched[0]["path"].as_str().unwrap()).file_name(),
-            Some(std::ffi::OsStr::new("documents"))
-        );
-        let grant = launched[0]["launch_grant"].as_str().unwrap();
-        let grant_payload = decode_home_launch_token_payload_for_test(grant);
-        let ctx = &grant_payload["launch_context"];
-        assert_eq!(ctx["selected_resource"], "sample-note");
-        assert_eq!(ctx["executable_actor"], "documents");
-        let mut grant_headers = HeaderMap::new();
-        grant_headers.insert("x-elastos-home-token", grant.parse().unwrap());
-        require_internal_shell_launch_grant_principal(data, &grant_headers, &["documents"])
-            .unwrap();
-
-        let (game_status, game) = home_test_post_json(
-            &app,
-            "/api/apps/home/launch",
-            &token,
-            "http://localhost:61180",
-            json!({"target": "gba-ucity"}),
-        )
-        .await;
-        assert_eq!(game_status, StatusCode::OK, "{game}");
-        assert_eq!(game["attach_kind"], "iframe");
-        let route =
-            assert_isolated_launch_route(game["route"].as_str().unwrap_or(""), "gba-emulator");
-        assert_eq!(
-            route
-                .query_pairs()
-                .find(|(key, _)| key == "capsule")
-                .unwrap()
-                .1,
-            "gba-ucity"
-        );
-        assert_eq!(runtime.launch_requests.lock().await.len(), 1);
-
-        // Missing component entrypoints leave the launch catalog and refuse launch.
-        install_bus_v2_home_gui(data);
-        std::fs::remove_file(data.join("capsules/home-gui/home-gui.wasm")).unwrap();
-        std::fs::remove_file(data.join("capsules/documents/documents.component.wasm")).unwrap();
-        for missing in [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "sample-note"] {
-            let before = signatures(data);
-            let (status, body) = home_test_post_json(
-                &app,
-                "/api/apps/home/launch",
-                &token,
-                "http://localhost:61180",
-                json!({"target": missing}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{missing} {body}");
-            assert_eq!(signatures(data), before, "{missing} signed a token");
-        }
-    }
-    #[cfg(not(unix))]
-    drop(state);
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() {
-    use super::super::gateway_home_token::home_launch_signature_calls_for_test;
-
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let state = test_state_without_source_mode(data);
-    install_bus_v2_home_gui(data);
-    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
-    write_test_viewer_capsule(
-        data,
-        "unsigned-note",
-        "documents",
-        "unsigned.md",
-        "Unsigned note",
-    );
-    for (shell, interface_id, manifest) in [
+fn install_shell_open_interfaces(data: &std::path::Path) {
+    let shells = [
         (
             HOME_GUI_SHELL_ID,
             "elastos.shell.gui",
@@ -11943,317 +11851,281 @@ async fn shell_capsule_open_withholds_the_launch_token_for_a_bus_v2_component() 
             "elastos.shell.cli",
             include_str!("../../../../../../capsules/home-cli/capsule.json"),
         ),
-    ] {
+    ];
+    for (shell, iface, manifest) in shells {
         let path = data.join("capsules").join(shell).join("capsule.json");
-        let mut installed: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let source: serde_json::Value = serde_json::from_str(manifest).unwrap();
-        let interface = source["interfaces"]
+        let mut cur: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let src: Value = serde_json::from_str(manifest).unwrap();
+        let found = src["interfaces"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|interface| interface["id"] == interface_id)
+            .find(|i| i["id"] == iface)
             .unwrap();
-        installed["interfaces"] = json!([interface]);
-        std::fs::write(&path, serde_json::to_vec(&installed).unwrap()).unwrap();
-    }
-    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "sample-note"];
-    let signed = [
-        HOME_GUI_SHELL_ID,
-        DOCUMENTS_CAPSULE_ID,
-        "sample-note",
-        GBA_EMULATOR_CAPSULE_ID,
-        "gba-ucity",
-    ];
-    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &signed);
-    bind_signed_release_runtime_to_running_image(data);
-    let runtime = start_fake_runtime(
-        data,
-        Arc::new(TokioMutex::new(FakePeerBus::default())),
-        "bus-v2-component-open",
-    )
-    .await;
-    let app = gateway_router(state);
-    let owner = passkey_authority(data);
-    for (shell, interface) in [
-        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
-        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
-    ] {
-        let token = app_token_for_authority_apps(data, shell, &owner, &[shell, HOME_CAPSULE_ID]);
-        let open = |target: &str| {
-            home_test_post_json(
-                &app,
-                "/api/capsules/interfaces/invoke",
-                &token,
-                "null",
-                json!({
-                    "request_id": format!("open-{target}-{shell}"),
-                    "capsule": shell,
-                    "interface": interface,
-                    "method": "capsule.open",
-                    "input": {"target": target}
-                }),
-            )
-        };
-        for target in targets {
-            let before = home_launch_signature_calls_for_test(data);
-            let (status, result) = open(target).await;
-            assert_eq!(status, StatusCode::OK, "{shell} {target} {result}");
-            assert_eq!(result["output"]["target"], target, "{result}");
-            assert_eq!(result["output"]["attach_kind"], "component", "{result}");
-            assert_eq!(result["output"]["launch_status"], "launched", "{result}");
-            // Runtime launch signs one grant. A component has no page route, so
-            // capsule.open must not sign a second token into that route.
-            let signatures = home_launch_signature_calls_for_test(data);
-            assert_eq!(
-                signatures,
-                before + 1,
-                "{shell} {target} signed {signatures} after {before}"
-            );
-            assert_eq!(result["output"]["route"], "", "{shell} {target} {result}");
-            assert!(
-                !result.to_string().contains("home_token"),
-                "{shell} {target} {result}"
-            );
-            if target == "sample-note" {
-                assert_eq!(result["output"]["capsule_id"], "wasm-documents-instance");
-                let req = runtime.launch_requests.lock().await.last().unwrap().clone();
-                assert_eq!(
-                    std::path::Path::new(req["path"].as_str().unwrap()).file_name(),
-                    Some(std::ffi::OsStr::new("documents"))
-                );
-                let token_str = req["launch_grant"].as_str().unwrap();
-                let grant = decode_home_launch_token_payload_for_test(token_str);
-                assert_eq!(grant["launch_context"]["selected_resource"], "sample-note");
-                assert_eq!(grant["launch_context"]["executable_actor"], "documents");
-            }
-        }
-
-        let before = home_launch_signature_calls_for_test(data);
-        let launched_before = runtime.launch_requests.lock().await.len();
-        let (status, denied) = open("unsigned-note").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{shell} {denied}");
-        assert_eq!(denied["code"], "capsule_admission_refused");
-        assert_eq!(
-            home_launch_signature_calls_for_test(data),
-            before,
-            "{shell}"
-        );
-        assert_eq!(runtime.launch_requests.lock().await.len(), launched_before);
-
-        let (status, game) = open("gba-ucity").await;
-        assert_eq!(status, StatusCode::OK, "{shell} {game}");
-        assert_eq!(game["output"]["attach_kind"], "iframe");
-        assert!(game["output"]["route"]
-            .as_str()
-            .unwrap()
-            .starts_with("/apps/gba-emulator/?capsule=gba-ucity#home_token="));
-        assert_eq!(runtime.launch_requests.lock().await.len(), launched_before);
+        cur["interfaces"] = json!([found]);
+        std::fs::write(&path, serde_json::to_vec(&cur).unwrap()).unwrap();
     }
 }
 
 #[cfg(unix)]
-fn bind_signed_release_runtime_to_running_image(data: &std::path::Path) {
-    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
-
-    let running = crate::running_executable::RunningExecutable::current().unwrap();
-    let sources_path = data.join("sources.json");
-    let mut sources: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&sources_path).unwrap()).unwrap();
-    let install_path =
-        std::path::PathBuf::from(sources["sources"][0]["install_path"].as_str().unwrap());
-    let image = std::env::current_exe().unwrap();
-    std::fs::remove_file(&install_path).unwrap();
-    // A second name for the test image fails the single-link release check.
-    std::fs::copy(&image, &install_path).unwrap();
-    std::fs::set_permissions(&install_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let descriptor = running_image_descriptor(&install_path);
-    assert_eq!(
-        descriptor["sha256"], running.sha256,
-        "release runtime digest"
-    );
-
-    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
-    let manifest_path = publisher_release_manifest_path(data);
-    let mut release: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    let platform = crate::update::detect_release_platform();
-    release["payload"]["platforms"][platform]["binary"] = descriptor;
-    let release_bytes =
-        signed_test_release_envelope(&key, release["payload"].clone(), "elastos.release.v1");
-    let head_path = publisher_release_head_path(data);
-    let mut head: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
-    head["payload"]["latest_release_cid"] = json!(raw_release_cid(&release_bytes));
-    head["payload"]["release_sha256"] = json!(hex::encode(Sha256::digest(&release_bytes)));
-    let head_bytes =
-        signed_test_release_envelope(&key, head["payload"].clone(), "elastos.release.head.v1");
-    std::fs::write(&manifest_path, &release_bytes).unwrap();
-    std::fs::write(&head_path, &head_bytes).unwrap();
-    sources["sources"][0]["head_cid"] = json!(raw_release_cid(&head_bytes));
-    std::fs::write(&sources_path, serde_json::to_vec(&sources).unwrap()).unwrap();
-}
-
-#[cfg(unix)]
-fn running_image_descriptor(path: &std::path::Path) -> serde_json::Value {
-    use sha2::{Digest, Sha256};
-    let mut file = std::fs::File::open(path).unwrap();
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut buf = [0u8; 1024 * 1024];
-    loop {
-        let count = std::io::Read::read(&mut file, &mut buf).unwrap();
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buf[..count]);
-        size += count as u64;
-    }
-    let digest = hasher.finalize();
-    serde_json::json!({
-        "cid": raw_release_cid_digest(digest.as_slice()),
-        "sha256": hex::encode(digest),
-        "size": size,
-    })
-}
-
-#[cfg(unix)]
-fn raw_release_cid(bytes: &[u8]) -> String {
-    raw_release_cid_digest(&sha2::Sha256::digest(bytes))
-}
-
-#[cfg(unix)]
-fn raw_release_cid_digest(digest: &[u8]) -> String {
-    cid::Cid::new_v1(
-        0x55,
-        cid::multihash::Multihash::<64>::wrap(0x12, digest).unwrap(),
-    )
-    .to_string()
-}
-
-#[cfg(unix)]
-fn signed_test_release_envelope(
-    key: &ed25519_dalek::SigningKey,
-    payload: serde_json::Value,
-    domain: &str,
-) -> Vec<u8> {
-    let payload_bytes = serde_json::to_vec(&payload).unwrap();
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(key, domain, &payload_bytes);
-    serde_json::to_vec(&json!({
-        "payload": payload,
-        "signature": signature,
-        "signer_did": signer_did,
-    }))
-    .unwrap()
-}
-
-#[cfg(unix)]
-fn install_bus_v2_home_gui(data: &std::path::Path) {
-    let dir = data.join("capsules/home-gui");
-    std::fs::remove_dir_all(dir.join("browser")).unwrap();
-    let manifest = json!({
-        "schema": "elastos.capsule/v1", "name": "home-gui", "version": "0.1.0",
-        "author": "elastos", "role": "shell", "type": "wasm",
-        "runtime_abi": "elastos.component/v1", "execution": "component",
-        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
-        "entrypoint": "home-gui.wasm"
+async fn invoke_shell_open(
+    app: &axum::Router,
+    data: &std::path::Path,
+    owner: &TestPasskeyAuthority,
+    shell: &str,
+    iface: &str,
+    target: &str,
+) -> (StatusCode, Value) {
+    let token = app_token_for_authority_apps(data, shell, owner, &[shell, HOME_CAPSULE_ID]);
+    let req = json!({
+        "request_id": format!("open-{target}-{shell}"),
+        "capsule": shell, "interface": iface, "method": "capsule.open",
+        "input": {"target": target}
     });
-    std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+    home_test_post_json(app, "/api/capsules/interfaces/invoke", &token, "null", req).await
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn bus_v2_home_gui_is_selectable_without_a_web_projection() {
+async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
-    let app = gateway_router(test_state(data));
-    install_bus_v2_home_gui(data);
-    let token = passkey_authority(data).home_token;
-    let origin = "http://localhost:61180";
-    let uri = "/api/apps/home/active-shell";
-    let (status, summary) = home_test_get_json(&app, uri, &token, origin).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(summary["active"], HOME_GUI_SHELL_ID);
-    assert!(summary["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["name"] == HOME_GUI_SHELL_ID
-            && c["route"] == HOME_ROUTE
-            && c["launchable"] == true));
-    let select = json!({"active": HOME_GUI_SHELL_ID});
-    let (status, saved) = home_test_post_json(&app, uri, &token, origin, select.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved["active"], HOME_GUI_SHELL_ID);
-    std::fs::remove_file(data.join("capsules/home-gui/home-gui.wasm")).unwrap();
-    let refused = app
-        .oneshot(
-            test_browser_request("localhost:61180", origin)
-                .method("POST")
-                .uri(uri)
-                .header("x-elastos-home-token", token)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(select.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn bus_v2_shell_and_viewer_launch_require_admission() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let state = test_state_without_source_mode(data);
-    install_bus_v2_home_gui(data);
-    write_test_viewer_capsule(data, "sample-note", "documents", "note.md", "Sample note");
-    let targets = [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "sample-note"];
-    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["assistant"]);
-    for target in targets {
-        let refusal =
-            home_launch_refusal_before_token(state.clone(), target, StatusCode::FORBIDDEN).await;
-        assert_eq!(refusal["code"], "capsule_admission_refused");
-        assert!(
-            refusal["error"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("{target} is not in the signed release")),
-            "{refusal}"
-        );
+    let state = test_state(data);
+    let wasm = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
+    ));
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, "bus-viewer", "viewer", Some(wasm));
+    write_test_viewer_capsule(data, "sample-note", "bus-viewer", "note.md", "Sample note");
+    write_test_viewer_capsule(data, "doc-note", "documents", "note.md", "Doc note");
+    for targets in [home_launch_targets(data), home_targets(data)] {
+        let note = targets.iter().find(|t| t.target == "sample-note").unwrap();
+        assert_eq!(note.viewer.as_deref(), Some("bus-viewer"));
+        assert_eq!(note.attach_kind, "component");
+        assert!(note.route.is_empty());
+        assert!(!targets.iter().any(|t| t.target == "doc-note"));
+        let game = targets.iter().find(|t| t.target == "gba-ucity").unwrap();
+        assert_eq!(game.attach_kind, "iframe");
+        assert_eq!(game.route, "/apps/gba-emulator/?capsule=gba-ucity");
     }
-    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &targets);
-    // The signed fixture names a stand-in runtime. Point that digest at this
-    // process so Home can reach the fake runtime instead of stopping first.
-    bind_signed_release_runtime_to_running_image(data);
-    let _runtime = start_fake_runtime(
-        data,
-        Arc::new(TokioMutex::new(FakePeerBus::default())),
-        "bus-v2-shell-viewer",
-    )
-    .await;
-    let app = gateway_router(state);
-    let token = granted_home_app_token(data);
-    for target in targets {
-        let (status, launch) = home_test_post_json(
+    #[cfg(unix)]
+    {
+        install_shell_open_interfaces(data);
+        let fake = start_fake_runtime(
+            data,
+            Arc::new(TokioMutex::new(FakePeerBus::default())),
+            "bus-v2-content-launch",
+        )
+        .await;
+        let app = gateway_router(state);
+        let owner = passkey_authority(data);
+        let token = granted_home_app_token(data);
+        let sigs = super::super::gateway_home_token::home_launch_signature_calls_for_test;
+        let origin = "http://localhost:61180";
+        let (st, body) = home_test_post_json(
             &app,
             "/api/apps/home/launch",
             &token,
-            "http://localhost:61180",
-            json!({"target": target}),
+            origin,
+            json!({"target": "sample-note"}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{launch}");
-        assert_eq!(launch["target"], target);
-        assert_eq!(launch["attach_kind"], "component");
-        assert_eq!(launch["route"], "");
-        assert_eq!(launch["launch_status"], "launched", "{launch}");
-        assert!(launch["capsule_id"].is_string(), "{launch}");
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["viewer"], "bus-viewer");
+        assert_eq!(body["attach_kind"], "component");
+        assert_eq!(body["route"], "");
+        assert_eq!(body["launch_status"], "launched");
+
+        // Feed the exact Gateway payload into the real Runtime launch handler.
+        let launched = fake.launch_requests.lock().await.clone();
+        assert_eq!(launched.len(), 1);
+        let store = elastos_storage::providers::LocalFSProvider::new(data.join("storage")).await;
+        let comp = Arc::new(elastos_compute::providers::ComponentProvider::new());
+        let rt = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+            Arc::new(store.unwrap()),
+            Vec::new(),
+            Some(comp),
+        ));
+        rt.configure_capsule_admission(data, &[], true)
+            .await
+            .unwrap();
+        let req: crate::api::routes::LaunchRequest =
+            serde_json::from_value(launched[0].clone()).unwrap();
+        let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let started = crate::api::routes::launch_capsule(
+            axum::Extension(rt.clone()),
+            axum::Extension(audit),
+            axum::Extension(Some(data.to_path_buf())),
+            None,
+            AxumJson(req),
+        )
+        .await
+        .expect("real Runtime starts the bound Bus v2 viewer")
+        .0;
+        let started = serde_json::to_value(started).unwrap();
+        assert_eq!(started["name"], "bus-viewer");
+        assert_eq!(started["status"], "starting");
+        let id = started["id"].as_str().unwrap();
+        rt.stop_capsule_with_reason(id, "user").await.unwrap();
+
+        // capsule.open from both shells withholds the page token on components.
+        let shells = [
+            (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+            (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+        ];
+        for (shell, iface) in shells {
+            for target in [HOME_GUI_SHELL_ID, "bus-viewer", "sample-note"] {
+                let before = sigs(data);
+                let (st, res) = invoke_shell_open(&app, data, &owner, shell, iface, target).await;
+                assert_eq!(st, StatusCode::OK, "{shell} {target} {res}");
+                assert_eq!(res["output"]["attach_kind"], "component");
+                assert_eq!(res["output"]["route"], "");
+                assert!(!res.to_string().contains("home_token"));
+                assert_eq!(sigs(data), before + 1, "{shell} {target}");
+            }
+            let launched_before = fake.launch_requests.lock().await.len();
+            let (st, game) = invoke_shell_open(&app, data, &owner, shell, iface, "gba-ucity").await;
+            assert_eq!(st, StatusCode::OK, "{game}");
+            assert_eq!(game["output"]["attach_kind"], "iframe");
+            assert!(game["output"]["route"]
+                .as_str()
+                .unwrap()
+                .starts_with("/apps/gba-emulator/?capsule=gba-ucity#home_token="));
+            assert_eq!(fake.launch_requests.lock().await.len(), launched_before);
+        }
+
+        // Documents bound content and missing component entrypoints return 404.
+        for rel in [
+            "capsules/home-gui/home-gui.wasm",
+            "capsules/documents/documents.component.wasm",
+            "capsules/bus-viewer/bus-viewer.component.wasm",
+        ] {
+            std::fs::remove_file(data.join(rel)).unwrap();
+        }
+        for missing in [
+            "doc-note",
+            HOME_GUI_SHELL_ID,
+            DOCUMENTS_CAPSULE_ID,
+            "bus-viewer",
+            "sample-note",
+        ] {
+            let before = sigs(data);
+            let req = json!({"target": missing});
+            let (st, _) =
+                home_test_post_json(&app, "/api/apps/home/launch", &token, origin, req).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
+            assert_eq!(sigs(data), before, "{missing}");
+        }
     }
+    #[cfg(not(unix))]
+    drop(state);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bus_v2_discovery_and_viewer_admission_gates() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, "bus-viewer", "viewer", Some(b"\0asm"));
+    write_test_viewer_capsule(data, "sample-note", "bus-viewer", "note.md", "Sample note");
+    write_test_viewer_capsule(data, "unsigned-note", "bus-viewer", "u.md", "Unsigned");
+    install_shell_open_interfaces(data);
+
+    // Unsigned Bus v2 shells and viewers stay out of discovery and active-shell.
+    let sign = |names: &[&str]| {
+        crate::setup::release_closure_tests::sign_installed_route_capsules(data, names)
+    };
+    sign(&["assistant"]);
+    for target in [HOME_GUI_SHELL_ID, DOCUMENTS_CAPSULE_ID, "bus-viewer"] {
+        assert!(home_launch_target(data, target).is_none(), "{target}");
+        let refusal =
+            home_launch_refusal_before_token(state.clone(), target, StatusCode::FORBIDDEN).await;
+        assert_eq!(refusal["code"], "capsule_admission_refused");
+        assert!(refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{target} is not in the signed release")));
+    }
+    let app = gateway_router(state.clone());
+    let owner = passkey_authority(data);
+    let origin = "http://localhost:61180";
+    let shell_uri = "/api/apps/home/active-shell";
+    let select_gui = || {
+        home_test_post_json(
+            &app,
+            shell_uri,
+            &owner.home_token,
+            origin,
+            json!({"active": HOME_GUI_SHELL_ID}),
+        )
+    };
+    let (st, summary) = home_test_get_json(&app, shell_uri, &owner.home_token, origin).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!summary["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == HOME_GUI_SHELL_ID && c["launchable"] == true));
+    assert_eq!(select_gui().await.0, StatusCode::BAD_REQUEST);
+
+    // Signed content with an unadmitted Bus v2 viewer is refused before signing
+    // or contacting Runtime through both launch interfaces.
+    sign(&[HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID, "sample-note"]);
+    let runtime = start_fake_runtime(
+        data,
+        Arc::new(TokioMutex::new(FakePeerBus::default())),
+        "bus-v2-admission",
+    )
+    .await;
+    let target = "sample-note";
+    assert!(home_launch_target(data, target).is_none());
+    let refusal =
+        home_launch_refusal_before_token(state.clone(), target, StatusCode::FORBIDDEN).await;
+    assert_eq!(refusal["code"], "capsule_admission_refused");
+    assert!(refusal["error"]
+        .as_str()
+        .unwrap()
+        .contains("bus-viewer is not in the signed release"));
+    assert!(runtime.launch_requests.lock().await.is_empty());
+
+    let shells = [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ];
+    for (shell, iface) in shells {
+        let before = sigs(data);
+        let (st, denied) = invoke_shell_open(&app, data, &owner, shell, iface, target).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {denied}");
+        assert_eq!(denied["code"], "capsule_admission_refused");
+        assert!(denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("bus-viewer is not in the signed release"));
+        assert_eq!(sigs(data), before);
+        assert!(runtime.launch_requests.lock().await.is_empty());
+    }
+
+    // Signed Bus v2 shell and viewer become selectable; unsigned content stays refused.
+    sign(&[HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID, "bus-viewer", target]);
+    assert!(home_launch_target(data, target).is_some());
+    let (st, saved) = select_gui().await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["active"], HOME_GUI_SHELL_ID);
+    for (shell, iface) in shells {
+        let before = sigs(data);
+        let (st, denied) =
+            invoke_shell_open(&app, data, &owner, shell, iface, "unsigned-note").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {denied}");
+        assert_eq!(denied["code"], "capsule_admission_refused");
+        assert_eq!(sigs(data), before);
+        assert!(runtime.launch_requests.lock().await.is_empty());
+    }
+    std::fs::remove_file(data.join("capsules/home-gui/home-gui.wasm")).unwrap();
+    assert_eq!(select_gui().await.0, StatusCode::BAD_REQUEST);
 }
 
 #[cfg(unix)]
