@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkBusWit, extractTable } from "./check-elastos-bus-wit.mjs";
+import {
+  assertBusV1RemovalDateStated,
+  checkBusWit,
+  extractTable,
+} from "./check-elastos-bus-wit.mjs";
 
 // The eight-interface authority table the v2 WIT world and both Rust
 // allowlists (componentize tool and runtime admission) must carry.
@@ -98,3 +102,51 @@ for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"])
     assert.deepEqual(extractTable(source, tableName), v2AuthorityTable);
   });
 }
+
+test("Bus v1 removal check refuses a bare date that is not the removal paragraph", () => {
+  assert.throws(
+    () =>
+      assertBusV1RemovalDateStated(
+        "An unrelated note mentions 2027-03-31.\n\nBus v1 stays.\n",
+        "2027-03-31",
+        "sample",
+      ),
+    /BUS_V1_REMOVAL_DATE/,
+  );
+});
+
+test("Bus v1 removal check refuses a second date beside BUS_V1_REMOVAL_DATE", () => {
+  assert.throws(
+    () =>
+      assertBusV1RemovalDateStated(
+        "Bus v1 removal date: 2027-06-30 (`BUS_V1_REMOVAL_DATE`). Also 2027-03-31.\n",
+        "2027-03-31",
+        "sample",
+      ),
+    /must name only 2027-03-31/,
+  );
+});
+
+test("Bus v1 removal check refuses a paragraph that does not refuse the init scaffold", () => {
+  assert.throws(
+    () =>
+      assertBusV1RemovalDateStated(
+        "Runtime removes Bus v1 on 2027-03-31 (`BUS_V1_REMOVAL_DATE`).\n",
+        "2027-03-31",
+        "sample",
+      ),
+    /refuses a Bus v1 scaffold/,
+  );
+});
+
+test("Bus v1 removal check reads a CRLF removal paragraph", () => {
+  const doc = [
+    "Earlier date 2026-01-01 stays outside.",
+    "",
+    "Runtime removes Bus v1 on 2027-03-31 (`BUS_V1_REMOVAL_DATE`).",
+    "`elastos init` refuses a Bus v1 scaffold on or after that day.",
+    "",
+    "Later date 2028-01-01 stays outside.",
+  ].join("\r\n");
+  assertBusV1RemovalDateStated(doc, "2027-03-31", "sample");
+});

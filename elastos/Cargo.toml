@@ -12,6 +12,7 @@ members = [
     "crates/elastos-compute",
     "crates/elastos-component-worker",
     "crates/elastos-frame-rules",
+    "crates/elastos-capsule-os",
     "crates/elastos-crosvm",
     "crates/elastos-vz",
     "crates/elastos-tls",

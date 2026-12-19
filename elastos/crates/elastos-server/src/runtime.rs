@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
+use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
@@ -686,6 +687,9 @@ pub struct Runtime {
     /// Launches kept for their page after the program's start is over, by a
     /// launch id of their own (`page_launch.rs`). The bridge never reads them.
     pub(crate) page_launches: crate::page_launch::PageLaunches,
+    /// The rights check for a capsule whose manifest declares `access`.
+    /// A Runtime with no rights adapter installed refuses every check.
+    access_gate: RwLock<Arc<dyn AccessGate>>,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -2501,6 +2505,10 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
+fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
+    RwLock::new(Arc::new(crate::access_gate::DenyAllAccessGate))
+}
+
 impl Runtime {
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
@@ -2540,6 +2548,7 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            access_gate: closed_access_gate(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2582,11 +2591,35 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            access_gate: closed_access_gate(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Replace the rights check. The next paid-capsule check uses `gate`.
+    pub async fn set_access_gate(&self, gate: Arc<dyn AccessGate>) {
+        *self.access_gate.write().await = gate;
+    }
+
+    /// Ask the installed rights check whether `principal_id` holds `policy`.
+    /// `session` is the launch session when the caller has one.
+    /// The default check refuses with [`AccessDenial::NotConfigured`].
+    pub async fn check_capsule_access(
+        &self,
+        principal_id: &str,
+        policy: &elastos_common::AccessPolicy,
+        session: Option<&str>,
+    ) -> std::result::Result<AccessGrant, AccessDenial> {
+        let gate = Arc::clone(&*self.access_gate.read().await);
+        let query = AccessQuery {
+            principal_id: principal_id.to_string(),
+            policy: policy.clone(),
+            session: session.map(str::to_string),
+        };
+        gate.check_access(&query).await
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
@@ -13112,6 +13145,100 @@ pub(crate) mod tests {
         assert!(ended.ended_at.is_some());
         assert_eq!(ended.session_id, handle.id.0);
         assert_v2_home_cleared(&runtime, &component, &handle).await;
+    }
+
+    fn parked_plan_guest() -> Vec<u8> {
+        let resource = "elastos://inspect/submit_agent_plan";
+        let operation = "submit_agent_plan";
+        let len = format!("i32.const {} ;; resource length", resource.len());
+        let mut source = include_str!("../../../tests/fixtures/components/v2-provider-invoke.wat")
+            .replacen("elastos://object/stat", resource, 1)
+            .replacen("i32.const 21 ;; resource length", &len, 1);
+        let anchor = "(data (i32.const 224) \"{\\\"n\\\":1}\")";
+        let planted = format!("{anchor}\n    (data (i32.const 320) \"{operation}\")");
+        source = source
+            .replacen(anchor, &planted, 1)
+            .replacen(
+                "i32.const 72 i32.const 200 i32.store",
+                "i32.const 72 i32.const 320 i32.store",
+                1,
+            )
+            .replacen(
+                "i32.const 76 i32.const 5 i32.store",
+                &format!("i32.const 76 i32.const {} i32.store", operation.len()),
+                1,
+            );
+        wat::parse_str(&source).expect("parked plan guest")
+    }
+
+    /// A stop while a v2 guest is parked in providers.invoke returns the
+    /// closed book as Denied. The Runtime records that end as stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_a_parked_v2_invoke_is_recorded_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        component.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(concat!(
+                    r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"},"#,
+                    r#""audit":"w1","use_spent":true}}"#
+                )
+                .to_string())
+            })
+        }));
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("parked-plan")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component
+            .load_admitted(parked_plan_guest(), manifest)
+            .await
+            .unwrap();
+        let resource = "elastos://inspect/submit_agent_plan";
+        component
+            .testing_hold_grant(&handle.id, "grant-token", resource, "submit_agent_plan")
+            .await;
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: "parked-plan".to_string(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id.clone(),
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
+            .await
+            .expect("the parked invoke reaches the bridge");
+        let ended = runtime
+            .stop_capsule_with_reason(handle.id.as_str(), "user")
+            .await
+            .unwrap()
+            .expect("the capsule is registered");
+        assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
+        assert_eq!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
     }
 
     /// A start task that panics, with no stop requested, is the guest's failure.

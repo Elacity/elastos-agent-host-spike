@@ -4,8 +4,11 @@
 Harness tests (the `: test` lines `cargo test --workspace -- --list` prints
 outside `Doc-tests`) are assigned by the low bit of SHA-256 over the test
 name. A few names are pinned so the step that already runs them stays on
-that shard. `cargo test -- --exact` does not run doctests: rustdoc filters
-them out. Shard 0 runs `cargo test --workspace --doc` once. Shard 0's
+that shard. The browser-vz-engine-supervisor binary stays whole on shard 0:
+its lifetime-lock tests share process-wide flock state with sibling tests,
+and `cargo test -- --exact` argv batches would otherwise run a subset.
+`cargo test -- --exact` does not run doctests: rustdoc filters them out.
+Shard 0 runs `cargo test --workspace --doc` once. Shard 0's
 `cargo test --doc -- --list` must match the `Doc-tests` section of the full
 list. The two harness lists must be disjoint and their multiset union must
 equal the full harness list.
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -37,13 +41,25 @@ PINS = {
     "resource_bridge::tests::b4r_write_grant_on_localhost_read_is_refused": 1,
     "resource_bridge::tests::b4r_webspace_write_required_right_is_unchanged_from_base": 1,
 }
+# Keep this binary whole. Hash-splitting it, or splitting its names across
+# argv batches, ran shard 0's lock tests beside ungated sibling spawns and
+# without the rest of the binary (merge-queue mq2314).
+UNSPLIT_UNIT = "src/bin/browser-vz-engine-supervisor.rs"
+UNSPLIT_SHARD = 0
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 class ShardSplitError(Exception):
     """The shard lists do not partition the workspace list."""
 
 
-def assign(name: str, pins: dict[str, int] | None = None) -> int:
+def assign(
+    name: str,
+    pins: dict[str, int] | None = None,
+    unsplit: set[str] | None = None,
+) -> int:
+    if unsplit and name in unsplit:
+        return UNSPLIT_SHARD
     chosen = PINS if pins is None else pins
     pinned = chosen.get(name)
     if pinned is not None:
@@ -53,26 +69,52 @@ def assign(name: str, pins: dict[str, int] | None = None) -> int:
     return hashlib.sha256(name.encode("utf-8")).digest()[0] & 1
 
 
-def partition(names: list[str], pins: dict[str, int] | None = None) -> tuple[list[str], list[str]]:
+def partition(
+    names: list[str],
+    pins: dict[str, int] | None = None,
+    unsplit: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
     shards: tuple[list[str], list[str]] = ([], [])
     for name in names:
-        shards[assign(name, pins)].append(name)
+        shards[assign(name, pins, unsplit)].append(name)
     return shards
 
 
 def _strip_ansi(text: str) -> str:
-    out = []
-    index = 0
-    while index < len(text):
-        if text.startswith("\x1b[", index):
-            end = text.find("m", index + 2)
-            if end == -1:
-                break
-            index = end + 1
+    return _ANSI.sub("", text)
+
+
+def is_unsplit_unit(unit: str) -> bool:
+    return UNSPLIT_UNIT in unit
+
+
+def unsplit_names_from_list(text: str) -> set[str]:
+    names: set[str] = set()
+    unit = ""
+    mode = "harness"
+    for raw in _strip_ansi(text).splitlines():
+        line = raw.strip()
+        if line.startswith("Doc-tests ") and line.split(None, 1)[0] == "Doc-tests":
+            mode = "doc"
             continue
-        out.append(text[index])
-        index += 1
-    return "".join(out)
+        if line.startswith("Running "):
+            unit = line
+            mode = "harness"
+            continue
+        # Cargo can flush the next binary's stdout `: test` row before that
+        # binary's stderr `Running` header. The summary line ends this unit.
+        if line.endswith(", 0 benchmarks") and (
+            line.endswith(" tests, 0 benchmarks")
+            or line.endswith(" test, 0 benchmarks")
+        ):
+            unit = ""
+            continue
+        name = test_name(line)
+        if name is None or mode != "harness":
+            continue
+        if is_unsplit_unit(unit):
+            names.add(name)
+    return names
 
 
 def test_name(line: str) -> str | None:
@@ -134,6 +176,8 @@ def multiset_diff(expected: list[str], actual: list[str]) -> tuple[list[str], li
 
 
 def assert_harness_union(full: list[str], left: list[str], right: list[str]) -> None:
+    if not full:
+        raise ShardSplitError("workspace list has no harness tests")
     overlap = Counter(left) & Counter(right)
     if overlap:
         raise ShardSplitError("a harness test is in both shards: " + sample(list(overlap)))
@@ -168,7 +212,18 @@ def verify_shard_lists(shard: int, full_text: str, shard_text: str, doc_text: st
         raise ShardSplitError("exact list selected a doctest: " + sample(shard_d))
     if doc_h:
         raise ShardSplitError("doctest list selected a harness test: " + sample(doc_h))
-    left, right = partition(full_h)
+    unsplit = unsplit_names_from_list(full_text)
+    left, right = partition(full_h, unsplit=unsplit)
+    if unsplit and not unsplit <= set(left):
+        raise ShardSplitError(
+            "browser-vz-engine-supervisor tests must stay on shard 0: "
+            + sample(sorted(unsplit - set(left)))
+        )
+    if unsplit & set(right):
+        raise ShardSplitError(
+            "shard 1 listed a browser-vz-engine-supervisor test: "
+            + sample(sorted(unsplit & set(right)))
+        )
     assert_harness_union(full_h, left, right)
     expected = left if shard == 0 else right
     missing, extra = multiset_diff(expected, shard_h)
@@ -185,20 +240,11 @@ def _reject(name: str) -> None:
         raise ShardSplitError(f"refusing test name {name!r}")
 
 
-def harness_batches(names: list[str]) -> list[list[str]]:
-    unique: list[str] = []
-    seen: set[str] = set()
-    for name in names:
-        if name in seen:
-            continue
-        seen.add(name)
-        _reject(name)
-        unique.append(name)
-    unique.sort()
+def _batch_sorted(names: list[str]) -> list[list[str]]:
     batches: list[list[str]] = []
     current: list[str] = []
     size = 0
-    for name in unique:
+    for name in names:
         extra = len(name.encode("utf-8")) + 1
         if current and size + extra > ARGV_BUDGET:
             batches.append(current)
@@ -208,6 +254,34 @@ def harness_batches(names: list[str]) -> list[list[str]]:
         size += extra
     if current:
         batches.append(current)
+    return batches
+
+
+def harness_batches(
+    names: list[str],
+    keep_together: set[str] | None = None,
+) -> list[list[str]]:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        _reject(name)
+        unique.append(name)
+    unique.sort()
+    grouped = set(keep_together or ())
+    held = [name for name in unique if name in grouped]
+    rest = [name for name in unique if name not in grouped]
+    batches: list[list[str]] = []
+    if held:
+        size = sum(len(name.encode("utf-8")) + 1 for name in held)
+        if size > ARGV_BUDGET:
+            raise ShardSplitError(
+                "browser-vz-engine-supervisor tests exceed the argument budget"
+            )
+        batches.append(held)
+    batches.extend(_batch_sorted(rest))
     return batches
 
 
@@ -231,10 +305,17 @@ def doc_run_command() -> list[str]:
     return ["cargo", "test", "--workspace", "--doc", "--no-fail-fast"]
 
 
-def planned_runs(shard: int, harness: list[str]) -> list[list[str]]:
+def planned_runs(
+    shard: int,
+    harness: list[str],
+    keep_together: set[str] | None = None,
+) -> list[list[str]]:
     if shard not in (0, 1):
         raise ShardSplitError(f"shard must be 0 or 1, got {shard}")
-    commands = [harness_run_command(batch) for batch in harness_batches(harness)]
+    held = keep_together if shard == UNSPLIT_SHARD else None
+    commands = [
+        harness_run_command(batch) for batch in harness_batches(harness, held)
+    ]
     if not commands:
         raise ShardSplitError(f"shard {shard} has no harness tests to run")
     if shard == 0:
@@ -284,10 +365,12 @@ def write_lists(shard: int, list_dir: Path) -> tuple[list[str], list[str]]:
     _capture(full_list_command(), full_path, append=False)
     full_text = full_path.read_text(encoding="utf-8")
     full_h, _full_d = parse_cargo_list(full_text)
-    left, right = partition(full_h)
+    unsplit = unsplit_names_from_list(full_text)
+    left, right = partition(full_h, unsplit=unsplit)
     assert_harness_union(full_h, left, right)
     owned = left if shard == 0 else right
-    batches = harness_batches(owned)
+    held = unsplit if shard == UNSPLIT_SHARD else None
+    batches = harness_batches(owned, held)
     if not batches:
         raise ShardSplitError(f"shard {shard} has no harness tests")
     for index, batch in enumerate(batches):
@@ -307,13 +390,16 @@ def write_lists(shard: int, list_dir: Path) -> tuple[list[str], list[str]]:
 
 def execute(shard: int, list_dir: Path) -> None:
     _full_h, owned = write_lists(shard, list_dir)
-    full_h, full_d = parse_cargo_list((list_dir / FULL_NAME).read_text(encoding="utf-8"))
+    full_text = (list_dir / FULL_NAME).read_text(encoding="utf-8")
+    full_h, full_d = parse_cargo_list(full_text)
     print(
         f"Workspace listed tests: {len(full_h) + len(full_d)}",
         flush=True,
     )
     print(f"Shard {shard} harness tests: {len(owned)}", flush=True)
-    _run_all(planned_runs(shard, owned))
+    unsplit = unsplit_names_from_list(full_text)
+    held = unsplit if shard == UNSPLIT_SHARD else None
+    _run_all(planned_runs(shard, owned, held))
 
 
 def show(shard: int, list_dir: Path) -> None:

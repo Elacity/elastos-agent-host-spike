@@ -41,6 +41,26 @@ def listed(harness, docs=()):
     return "\n".join(lines) + "\n"
 
 
+VZ_UNIT = (
+    "     Running unittests src/bin/browser-vz-engine-supervisor.rs "
+    "(target/debug/deps/browser_vz_engine_supervisor-hash)"
+)
+VZ_LOCK = "tests::principal_profile_disk_rejects_a_second_vm_owner"
+VZ_SPAWN = "tests::shared_owner_reacquires_profile_during_sibling_spawns_200_times"
+VZ_SIBLING = "tests::kernel_lifetime_lock_releases_after_owner_process_death"
+VZ_LINUX = "linux::tests::vm_release_waits_for_sibling_exec_before_closing_cloexec_leases"
+
+
+def listed_vz(harness, docs=()):
+    lines = [VZ_UNIT]
+    lines.extend(f"{name}: test" for name in harness)
+    lines.append(f"{len(harness)} tests, 0 benchmarks")
+    lines.append("   Doc-tests demo")
+    lines.extend(f"{name}: test" for name in docs)
+    lines.append(f"{len(docs)} tests, 0 benchmarks")
+    return "\n".join(lines) + "\n"
+
+
 # Cargo writes section headers on stderr and `: test` rows on stdout. This
 # shim does the same, so a capture that drops stderr fails the split.
 LIST_SHIM = r"""
@@ -112,6 +132,12 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(harness, [])
         self.assertEqual(docs, [])
 
+    def test_non_sgr_ansi_does_not_eat_the_test_name(self):
+        text = "\x1b[2Ktests::kept_after_erase: test\n"
+        harness, docs = shard.parse_cargo_list(text)
+        self.assertEqual(harness, ["tests::kept_after_erase"])
+        self.assertEqual(docs, [])
+
 
 class SplitTests(unittest.TestCase):
     def test_hash_split_covers_every_name_once_and_both_shards(self):
@@ -127,6 +153,85 @@ class SplitTests(unittest.TestCase):
         bit = hashlib.sha256(name.encode("utf-8")).digest()[0] & 1
         self.assertEqual(shard.assign(name, {}), bit)
         self.assertEqual(shard.assign(name, {name: 1 - bit}), 1 - bit)
+
+    def test_empty_workspace_list_fails_the_union(self):
+        with self.assertRaises(shard.ShardSplitError) as caught:
+            shard.assert_harness_union([], [], [])
+        self.assertIn("no harness tests", str(caught.exception))
+
+    def test_vz_supervisor_lock_tests_stay_with_their_binary(self):
+        names = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX, "other::independent_1"]
+        vz_names = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX]
+        hash_left, hash_right = shard.partition(vz_names)
+        self.assertTrue(hash_left)
+        self.assertTrue(hash_right)
+        left, right = shard.partition(names, unsplit=set(vz_names))
+        self.assertEqual(
+            set(left) & {VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX},
+            {VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX},
+        )
+        self.assertFalse(set(right) & {VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX})
+        shard.assert_harness_union(names, left, right)
+
+    def test_vz_supervisor_names_share_one_exact_batch(self):
+        names = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, "other::independent_1"]
+        held = {VZ_LOCK, VZ_SPAWN, VZ_SIBLING}
+        batches = shard.harness_batches(names, keep_together=held)
+        together = [batch for batch in batches if VZ_LOCK in batch]
+        self.assertEqual(len(together), 1)
+        self.assertEqual(set(together[0]), {VZ_LOCK, VZ_SPAWN, VZ_SIBLING})
+        self.assertNotIn("other::independent_1", together[0])
+        flat = [name for batch in batches for name in batch]
+        self.assertEqual(sorted(flat), sorted(names))
+
+    def test_unsplit_names_come_from_the_supervisor_running_line(self):
+        text = listed(["other::independent_1"]) + listed_vz(
+            [VZ_LOCK, VZ_SPAWN, VZ_LINUX]
+        )
+        self.assertEqual(
+            shard.unsplit_names_from_list(text),
+            {VZ_LOCK, VZ_SPAWN, VZ_LINUX},
+        )
+        self.assertNotIn("other::independent_1", shard.unsplit_names_from_list(text))
+
+    def test_stdout_row_after_supervisor_summary_is_not_unsplit(self):
+        text = (
+            VZ_UNIT
+            + "\n"
+            + f"{VZ_LOCK}: test\n"
+            + f"{VZ_SPAWN}: test\n"
+            + "2 tests, 0 benchmarks\n"
+            + "missing_transport_exits_before_any_vz_or_path_effect: test\n"
+            + "1 test, 0 benchmarks\n"
+            + "     Running tests/browser_vz_engine_supervisor_process.rs "
+            + "(target/debug/deps/browser_vz_engine_supervisor_process-hash)\n"
+        )
+        self.assertEqual(
+            shard.unsplit_names_from_list(text),
+            {VZ_LOCK, VZ_SPAWN},
+        )
+
+    def test_shard_0_planned_runs_keep_vz_supervisor_names_in_one_command(self):
+        names = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, "other::independent_1"]
+        held = {VZ_LOCK, VZ_SPAWN, VZ_SIBLING}
+        commands = shard.planned_runs(0, names, keep_together=held)
+        harness = [command for command in commands if "--doc" not in command]
+        together = [command for command in harness if VZ_LOCK in command]
+        self.assertEqual(len(together), 1)
+        exact = together[0][together[0].index("--exact") + 1 :]
+        self.assertEqual(set(exact) & held, held)
+        self.assertNotIn("other::independent_1", exact)
+        shard1 = shard.planned_runs(1, names, keep_together=held)
+        mixed = [command for command in shard1 if VZ_LOCK in command]
+        self.assertEqual(len(mixed), 1)
+        mixed_exact = mixed[0][mixed[0].index("--exact") + 1 :]
+        self.assertIn("other::independent_1", mixed_exact)
+
+    def test_vz_supervisor_keep_together_over_budget_fails(self):
+        huge = "tests::" + ("x" * shard.ARGV_BUDGET)
+        with self.assertRaises(shard.ShardSplitError) as caught:
+            shard.harness_batches([huge, "other::independent_1"], keep_together={huge})
+        self.assertIn("argument budget", str(caught.exception))
 
     def test_production_pins_keep_the_named_steps_on_one_shard(self):
         self.assertEqual(
@@ -288,6 +393,60 @@ class UnionFileTests(unittest.TestCase):
             root = Path(tmp)
             self.write_tree(root, self.left, self.right, self.docs, [])
             shard.check_union(root)
+
+    def test_vz_supervisor_unit_lists_stay_on_shard_0(self):
+        vz = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX]
+        extra = [f"case_{index:03d}" for index in range(40)]
+        names = extra + vz
+        full = listed(extra) + listed_vz(vz, self.docs)
+        unsplit = set(vz)
+        left, right = shard.partition(names, unsplit=unsplit)
+        self.assertTrue(unsplit <= set(left))
+        self.assertFalse(unsplit & set(right))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, harness, docs in ((0, left, self.docs), (1, right, [])):
+                directory = root / f"{shard.ARTIFACT}-{index}"
+                directory.mkdir()
+                (directory / shard.FULL_NAME).write_text(full, encoding="utf-8")
+                (directory / shard.SHARD_NAME).write_text(listed(harness, ()), encoding="utf-8")
+                if index == 0:
+                    doc_text = listed([], docs)
+                else:
+                    doc_text = "shard 1 runs no doctests\n"
+                (directory / shard.DOC_NAME).write_text(doc_text, encoding="utf-8")
+            shard.check_union(root)
+            shard.verify_shard_lists(
+                0,
+                full,
+                listed(left, ()),
+                listed([], self.docs),
+            )
+
+    def test_shard_1_listing_a_vz_supervisor_name_fails(self):
+        vz = [VZ_LOCK, VZ_SPAWN, VZ_SIBLING, VZ_LINUX]
+        extra = [f"case_{index:03d}" for index in range(40)]
+        names = extra + vz
+        full = listed(extra) + listed_vz(vz, self.docs)
+        unsplit = set(vz)
+        left, right = shard.partition(names, unsplit=unsplit)
+        moved = right + [VZ_LOCK]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(shard.ShardSplitError) as caught:
+                shard.verify_shard_lists(
+                    1,
+                    full,
+                    listed(moved, ()),
+                    "shard 1 runs no doctests\n",
+                )
+            message = str(caught.exception)
+            self.assertTrue(
+                "browser-vz-engine-supervisor" in message or "differs" in message,
+                message,
+            )
+            self.assertIn(VZ_LOCK, left)
+            self.assertNotIn(VZ_LOCK, right)
 
     def test_a_dropped_harness_name_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

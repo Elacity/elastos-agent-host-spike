@@ -286,11 +286,6 @@
     },
     {
       "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
-      "name": "elacity-player",
-      "slice": 2
-    },
-    {
-      "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
       "name": "literal:protected_content_creator_mint",
       "slice": 3
     },
@@ -1115,11 +1110,6 @@
       "slice": 3
     },
     {
-      "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
-      "name": "elacity-reader",
-      "slice": 2
-    },
-    {
       "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
       "name": "ddrm",
       "slice": 3
@@ -1138,16 +1128,6 @@
       "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
       "name": "elacity-mint",
       "slice": 3
-    },
-    {
-      "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
-      "name": "elacity-player",
-      "slice": 2
-    },
-    {
-      "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
-      "name": "elacity-reader",
-      "slice": 2
     },
     {
       "file": "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
