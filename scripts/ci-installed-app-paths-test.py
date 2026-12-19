@@ -916,7 +916,11 @@ class IdleRamJourneyTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             self.journey.run_perf_idle_ram(source_home, source_home / "data", evidence, False, measure)
         self.assertIn("fresh Home", str(caught.exception))
-        self.assertFalse(receipt_path.exists(), "stale passing receipt survived an early failure")
+        self.assertTrue(receipt_path.exists(), "early failure left no idle memory receipt")
+        early = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertFalse(early["pass"])
+        self.assertIn("fresh Home", early["cause"])
+        self.assertNotIn("peak_bytes", early)
         existing_dest.rmdir()
 
         # Under-budget sampling followed by a cleanup failure must publish pass=False after cleanup.
@@ -982,6 +986,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 patches = (
                     mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
                     mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+                    mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
                     mock.patch.object(self.journey, "sign_fixture_install"),
                     mock.patch.object(self.journey, "free_port", return_value=12345),
                     mock.patch.object(self.journey, "wait_healthy"),
@@ -1006,6 +1011,171 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.assertFalse(published["pass"])
                 self.assertFalse(published["cleanup_passed"])
                 self.assertIn("stop cleanly", published["cause"])
+
+    def test_idle_budget_is_bound_to_the_candidate_tree(self):
+        measure = self.journey.perf_module()
+        canonical = (REPO / "elastos/perf-budgets.json").read_bytes()
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+        self.assertEqual(self.journey.git_show(head, "elastos/perf-budgets.json"), canonical)
+        live_bound, live_text = self.journey.require_candidate_idle_budget(head)
+        self.assertEqual(live_bound, 250 * 1024 * 1024)
+        self.assertEqual(live_text.encode("utf-8"), canonical)
+        edited = self.root / "edited-budgets.json"
+        edited.write_text(json.dumps({
+            "capsule_cold_start_ms": 500,
+            "confined_worker_rss_overhead_mib": 24,
+            "standard_app_bundle_mib": 2,
+            "home_idle_ram_mib": 300,
+        }) + "\n", encoding="utf-8")
+        with mock.patch.object(self.journey, "git_show", return_value=canonical):
+            bound, text = self.journey.require_candidate_idle_budget(
+                "a" * 40, working_path=REPO / "elastos/perf-budgets.json")
+        self.assertEqual(bound, 250 * 1024 * 1024)
+        self.assertEqual(text.encode("utf-8"), canonical)
+        with mock.patch.object(self.journey, "git_show", return_value=canonical):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_candidate_idle_budget("a" * 40, working_path=edited)
+        self.assertEqual(str(caught.exception), "performance budget does not match this candidate")
+        over = 251 * 1024 * 1024
+        refused = measure["judge_samples"](
+            [{
+                "checked_bytes": over,
+                "process_bytes": over,
+                "cgroup_bytes": None,
+                "processes": [{"role": "runtime", "bytes": over, "rss_bytes": over}],
+                "rss_bytes": over,
+            }] * 3,
+            candidate="a" * 40, platform=self.journey.host_install_platform(),
+            binary_sha256="sha256:" + "c" * 64, require_cgroup=False,
+            budgets_text=canonical.decode("utf-8"))
+        self.assertFalse(refused["pass"])
+        self.assertEqual(refused["budget_mib"], 250)
+        source = inspect.getsource(self.journey.run_perf_idle_ram)
+        for word in ("require_candidate_idle_budget", "judge_samples"):
+            self.assertIn(word, source)
+            missing = source.replace(word, "")
+            self.assertNotIn(word, missing)
+            with self.assertRaises(AssertionError):
+                self.assertIn(word, missing)
+        self.assertLess(source.index("require_candidate_idle_budget"), source.index("judge_samples"))
+        oversized = b"x" * (self.journey.MAX_BUDGET_BYTES + 1)
+        with mock.patch.object(self.journey.subprocess, "check_output", return_value=oversized):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.git_show("a" * 40, "elastos/perf-budgets.json")
+        self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        with mock.patch.object(self.journey.subprocess, "check_output", return_value=b""):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.git_show("a" * 40, "elastos/perf-budgets.json")
+        self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        with mock.patch.object(self.journey.subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "git")):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.git_show("a" * 40, "elastos/perf-budgets.json")
+        self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        for bad_rev, bad_path in (
+            ("", "elastos/perf-budgets.json"),
+            ("HEAD", "elastos/perf-budgets.json"),
+            ("A" * 40, "elastos/perf-budgets.json"),
+            ("a" * 39, "elastos/perf-budgets.json"),
+            ("a" * 40 + "?", "elastos/perf-budgets.json"),
+            ("a" * 40 + "#", "elastos/perf-budgets.json"),
+            ("../" + "a" * 37, "elastos/perf-budgets.json"),
+            ("a" * 40, ""),
+            ("a" * 40, "."),
+            ("a" * 40, ".."),
+            ("a" * 40, "elastos/perf-budgets.json.bak"),
+            ("a" * 40, "Elastos/perf-budgets.json"),
+        ):
+            with self.subTest(revision=bad_rev, path=bad_path):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.git_show(bad_rev, bad_path)
+                self.assertEqual(str(caught.exception), "performance budget is unreadable")
+        missing = self.root / "missing-budgets.json"
+        with mock.patch.object(self.journey, "git_show", return_value=canonical):
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.require_candidate_idle_budget("a" * 40, working_path=missing)
+        self.assertEqual(str(caught.exception), "performance budget file is unreadable")
+
+    def test_idle_ram_writes_a_failure_receipt_when_a_sample_is_unreadable(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        host = self.journey.host_install_platform()
+        run_home = self.root / "home"
+        run_ev = self.root / "evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        run_receipt = run_ev / "perf-idle-ram.json"
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            dest.mkdir(parents=True, mode=0o700)
+            copied = dest / "data"
+            (copied / "bin").mkdir(parents=True)
+            (copied / "receipts").mkdir(parents=True)
+            runtime = copied / "bin/elastos"
+            runtime.write_bytes(b"runtime-bytes")
+            runtime.chmod(0o700)
+            components = copied / "components.json"
+            components.write_text("{}\n", encoding="utf-8")
+            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+                "source": {"commit": commit, "tree": tree, "clean": True},
+                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+                "components_sha256": comp_sha,
+                "platform": host,
+            }) + "\n", encoding="utf-8")
+            return copied
+
+        fake_pid = os.getpid() + 100000
+
+        class FakeFinite:
+            def __init__(self, *_args, **_kwargs):
+                self.pid = fake_pid
+                self.error = None
+                self.group = self.root / "cgroup"
+
+            def start(self):
+                return self
+
+            def finish(self):
+                return {"status": "passed"}
+
+        FakeFinite.root = self.root
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = lambda _pid: (_ for _ in ()).throw(
+            measure["MeasurementError"]("owned process memory sample is missing"))
+        fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 1024, "peak_bytes": 1024}
+        fake_child = mock.Mock(pid=fake_pid)
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", return_value={}),
+            mock.patch.object(self.journey, "owned_processes", return_value={fake_pid: {"role": "runtime", "command": "elastos"}}),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=fake_child),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(measure["MeasurementError"]) as caught:
+                self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, fake_measure)
+        self.assertEqual(str(caught.exception), "owned process memory sample is missing")
+        self.assertTrue(run_receipt.is_file(), "unreadable sample left no idle memory receipt")
+        published = json.loads(run_receipt.read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertTrue(published["cleanup_passed"])
+        self.assertEqual(published["cause"], "owned process memory sample is missing")
+        self.assertEqual(published["candidate"], commit)
+        self.assertNotIn("peak_bytes", published)
+        self.assertNotIn("processes", published)
 
 
 if __name__ == "__main__":

@@ -2714,6 +2714,43 @@ def git_rev(revision):
     return value
 
 
+MAX_BUDGET_BYTES = 64 * 1024
+
+
+def git_show(revision, path):
+    if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40,64}", revision)
+            or path != "elastos/perf-budgets.json"):
+        raise RuntimeError("performance budget is unreadable")
+    try:
+        raw = subprocess.check_output(["git", "show", f"{revision}:{path}"], timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("performance budget is unreadable") from error
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > MAX_BUDGET_BYTES:
+        raise RuntimeError("performance budget is unreadable")
+    return bytes(raw)
+
+
+def require_candidate_idle_budget(candidate, working_path=None):
+    """Read the idle-RAM budget from the candidate tree and refuse a drifted working copy."""
+    blob = git_show(candidate, "elastos/perf-budgets.json")
+    path = Path(working_path) if working_path is not None else Path(__file__).resolve().parents[1] / "elastos" / "perf-budgets.json"
+    try:
+        working = path.read_bytes()
+    except OSError as error:
+        raise RuntimeError("performance budget file is unreadable") from error
+    if working != blob:
+        raise RuntimeError("performance budget does not match this candidate")
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeError as error:
+        raise RuntimeError("performance budget file is unreadable") from error
+    measure = perf_module()
+    try:
+        return measure["home_idle_budget_bytes"](text=text), text
+    except measure["MeasurementError"] as error:
+        raise RuntimeError(str(error)) from error
+
+
 def host_install_platform(sys_platform=None, machine=None):
     os_name = sys.platform if sys_platform is None else sys_platform
     arch = (host_platform.machine() if machine is None else str(machine)).lower()
@@ -3310,6 +3347,33 @@ def _write_json_atomic(path, payload):
         raise
 
 
+def _idle_failure_cause(error):
+    if isinstance(error, (RuntimeError, AssertionError)):
+        text = str(error).strip()
+        marker = "; evidence:"
+        if marker in text:
+            text = text.split(marker, 1)[0].strip()
+        if text and "/" not in text and "\\" not in text and len(text) <= 200:
+            return text
+    return "idle memory journey failed"
+
+
+def _idle_failure_receipt(cause, cleanup_passed, candidate=None, platform=None, binary=None):
+    receipt = {
+        "schema": "perf-idle-ram/v1",
+        "pass": False,
+        "cause": cause,
+        "cleanup_passed": cleanup_passed,
+    }
+    if isinstance(candidate, str) and candidate:
+        receipt["candidate"] = candidate
+    if isinstance(platform, str) and platform:
+        receipt["platform"] = platform
+    if isinstance(binary, str) and binary:
+        receipt["binary_sha256"] = binary
+    return receipt
+
+
 def run_perf_idle_ram(home, data, evidence, release_gate, measure):
     evidence.mkdir(parents=True, exist_ok=True)
     receipt_path = evidence / "perf-idle-ram.json"
@@ -3318,31 +3382,34 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             raise RuntimeError("idle memory evidence path is a directory")
         receipt_path.unlink()
     destination = home.parent / "idle-ram-home"
-    if destination.exists() or destination.is_symlink():
-        raise RuntimeError("idle memory journey requires a fresh Home")
-    data = fresh_fixture(home, data, destination, include_engine=False)
-    home = destination
-    try:
-        installation = json.loads((data / "receipts/source-home-installation.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise RuntimeError("installation receipt is unreadable") from error
-    candidate = git_rev("HEAD")
-    tree = git_rev("HEAD^{tree}")
-    try:
-        components_sha256 = "sha256:" + digest(data / "components.json")
-    except OSError as error:
-        raise RuntimeError("installation receipt does not match this candidate") from error
-    platform = require_idle_installation(installation, candidate, tree, components_sha256)
-    binary = measure["runtime_sha256"](data / "bin/elastos", installation)
-    if release_gate:
-        measure["assert_release_binaries"](data, required_binaries=("elastos", *idle_provider_names(platform)))
-    # Native providers start only from a signed release digest, also in dev_mode.
-    sign_fixture_install(home, data)
-    number = free_port()
-    address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
-    environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
+    candidate = platform = binary = None
     finite = child = log = receipt = failure = cleanup_failure = None
+    budget_text = None
     try:
+        if destination.exists() or destination.is_symlink():
+            raise RuntimeError("idle memory journey requires a fresh Home")
+        data = fresh_fixture(home, data, destination, include_engine=False)
+        home = destination
+        try:
+            installation = json.loads((data / "receipts/source-home-installation.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise RuntimeError("installation receipt is unreadable") from error
+        candidate = git_rev("HEAD")
+        tree = git_rev("HEAD^{tree}")
+        try:
+            components_sha256 = "sha256:" + digest(data / "components.json")
+        except OSError as error:
+            raise RuntimeError("installation receipt does not match this candidate") from error
+        platform = require_idle_installation(installation, candidate, tree, components_sha256)
+        _budget_bytes, budget_text = require_candidate_idle_budget(candidate)
+        binary = measure["runtime_sha256"](data / "bin/elastos", installation)
+        if release_gate:
+            measure["assert_release_binaries"](data, required_binaries=("elastos", *idle_provider_names(platform)))
+        # Native providers start only from a signed release digest, also in dev_mode.
+        sign_fixture_install(home, data)
+        number = free_port()
+        address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
+        environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
         if sys.platform == "linux":
             finite = FiniteRuntime(home, data, address, environment, 4)
             child = finite.start()
@@ -3377,7 +3444,7 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             samples.append(measure["collect_sample"](owned, measure["sample_process"], cgroup_bytes))
         receipt = measure["judge_samples"](
             samples, candidate=candidate, platform=platform, binary_sha256=binary,
-            require_cgroup=finite is not None)
+            require_cgroup=finite is not None, budgets_text=budget_text)
     except BaseException as error:
         failure = error
     finally:
@@ -3394,23 +3461,33 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
         if log is not None:
             log.close()
-    if receipt is not None:
+    cleanup_passed = cleanup_failure is None
+    if receipt is None:
+        cause = _idle_failure_cause(cleanup_failure if failure is None else failure)
+        if cleanup_failure is not None and failure is not None:
+            cause = _idle_failure_cause(failure)
+        receipt = _idle_failure_receipt(
+            cause, cleanup_passed, candidate=candidate, platform=platform, binary=binary)
         if cleanup_failure is not None:
-            receipt["pass"] = False
             receipt["cleanup_passed"] = False
-            receipt["cause"] = receipt.get("cause") or str(cleanup_failure)
-        elif failure is not None:
-            receipt["pass"] = False
-            receipt["cleanup_passed"] = True
-            receipt["cause"] = receipt.get("cause") or "idle memory journey failed"
-        else:
-            receipt["cleanup_passed"] = True
-        _write_json_atomic(receipt_path, receipt)
+            if failure is None:
+                receipt["cause"] = str(cleanup_failure)
+    elif cleanup_failure is not None:
+        receipt["pass"] = False
+        receipt["cleanup_passed"] = False
+        receipt["cause"] = receipt.get("cause") or str(cleanup_failure)
+    elif failure is not None:
+        receipt["pass"] = False
+        receipt["cleanup_passed"] = True
+        receipt["cause"] = receipt.get("cause") or _idle_failure_cause(failure)
+    else:
+        receipt["cleanup_passed"] = True
+    _write_json_atomic(receipt_path, receipt)
     if failure is not None:
         raise failure
     if cleanup_failure is not None:
         raise cleanup_failure
-    if receipt is not None and not receipt["pass"]:
+    if not receipt["pass"]:
         raise RuntimeError(receipt["cause"])
 
 

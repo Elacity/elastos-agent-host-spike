@@ -43,11 +43,16 @@ def default_budget_path():
     return Path(__file__).resolve().parents[1] / "elastos" / "perf-budgets.json"
 
 
-def home_idle_budget_bytes(path=None):
-    source = Path(path) if path is not None else default_budget_path()
+def home_idle_budget_bytes(path=None, text=None):
+    if text is None:
+        source = Path(path) if path is not None else default_budget_path()
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise MeasurementError("performance budget file is unreadable") from error
     try:
-        parsed = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        parsed = json.loads(text)
+    except (TypeError, json.JSONDecodeError) as error:
         raise MeasurementError("performance budget file is unreadable") from error
     value = parsed.get("home_idle_ram_mib") if isinstance(parsed, dict) else None
     if type(value) is not int or value <= 0:
@@ -72,10 +77,10 @@ def _receipt(fields, exceeded, budget):
     return fields
 
 
-def evaluate_idle_sample(total_bytes, budgets_path=None):
+def evaluate_idle_sample(total_bytes, budgets_path=None, budgets_text=None):
     if type(total_bytes) is not int or total_bytes < 0:
         raise MeasurementError("idle memory sample is not a byte count")
-    budget = home_idle_budget_bytes(budgets_path)
+    budget = home_idle_budget_bytes(budgets_path, text=budgets_text)
     exceeded = over_budget(total_bytes, budget)
     return _receipt({"schema": "perf-idle-ram/v1", "total_bytes": total_bytes, "total_mib": total_bytes / MIB}, exceeded, budget)
 
@@ -230,21 +235,26 @@ def read_cgroup_memory(directory):
     return {"current_bytes": current, "peak_bytes": peak}
 
 
-def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup, budgets_path=None):
+def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup, budgets_path=None, budgets_text=None):
     if not isinstance(platform, str) or not PLATFORM.fullmatch(platform):
         raise MeasurementError("idle memory sample names no platform")
     if not isinstance(samples, list) or len(samples) != 3:
         raise MeasurementError("idle memory sample is incomplete")
-    budget, peaks, rss_peaks, cgroups = home_idle_budget_bytes(budgets_path), [], [], []
+    budget, peaks, rss_peaks, process_peaks, cgroups = (
+        home_idle_budget_bytes(budgets_path, text=budgets_text), [], [], [], [])
+    recorded = []
     for sample in samples:
         checked = sample.get("checked_bytes") if isinstance(sample, dict) else None
         rss = sample.get("rss_bytes") if isinstance(sample, dict) else None
+        process_bytes = sample.get("process_bytes") if isinstance(sample, dict) else None
         cgroup = sample.get("cgroup_bytes") if isinstance(sample, dict) else None
         processes = sample.get("processes") if isinstance(sample, dict) else None
         if (type(checked) is not int or checked < 0
                 or type(rss) is not int or rss < 0
+                or type(process_bytes) is not int or process_bytes < 0
                 or not isinstance(processes, list) or not processes):
             raise MeasurementError("idle memory sample is incomplete")
+        process_total = 0
         process_rss_total = 0
         for row in processes:
             if not isinstance(row, dict):
@@ -254,8 +264,9 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
                     or type(proc_bytes) is not int or proc_bytes < 0
                     or type(proc_rss) is not int or proc_rss < 0):
                 raise MeasurementError("idle memory sample is incomplete")
+            process_total += proc_bytes
             process_rss_total += proc_rss
-        if process_rss_total != rss:
+        if process_rss_total != rss or process_total != process_bytes:
             raise MeasurementError("idle memory sample is incomplete")
         if require_cgroup and (type(cgroup) is not int or cgroup < 0):
             raise MeasurementError("cgroup memory sample is unreadable")
@@ -267,14 +278,27 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
             cgroups.append(cgroup)
         peaks.append(effective)
         rss_peaks.append(rss)
+        process_peaks.append(process_bytes)
+        recorded.append({
+            "checked_bytes": checked,
+            "process_bytes": process_bytes,
+            "rss_bytes": rss,
+            "cgroup_bytes": cgroup,
+            "processes": processes,
+        })
     peak = max(peaks)
-    worst = samples[peaks.index(peak)]
+    peak_worst = recorded[peaks.index(peak)]
     rss_peak = max(rss_peaks)
+    rss_worst = recorded[rss_peaks.index(rss_peak)]
+    process_peak = max(process_peaks)
+    process_worst = recorded[process_peaks.index(process_peak)]
     cgroup_peak = max(cgroups) if cgroups else None
-    exceeded = over_budget(peak, budget) or over_budget(rss_peak, budget)
+    exceeded = over_budget(peak, budget) or over_budget(rss_peak, budget) or over_budget(process_peak, budget)
     return _receipt({
         "schema": "perf-idle-ram/v1", "candidate": candidate, "platform": platform, "binary_sha256": binary_sha256,
-        "processes": worst["processes"], "samples_bytes": peaks, "peak_bytes": peak, "rss_bytes": rss_peak,
+        "processes": rss_worst["processes"], "peak_processes": peak_worst["processes"],
+        "process_peak_processes": process_worst["processes"], "samples": recorded, "samples_bytes": peaks,
+        "peak_bytes": peak, "process_bytes": process_peak, "rss_bytes": rss_peak, "rss_peak_bytes": rss_peak,
         "total_mib": peak / MIB, "cgroup_bytes": cgroup_peak, "cgroup_mib": None if cgroup_peak is None else cgroup_peak / MIB,
     }, exceeded, budget)
 

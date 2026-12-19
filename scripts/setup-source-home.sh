@@ -1800,7 +1800,89 @@ def scan_toml_overrides(text):
         return found
 
     found = []
-    section = ""
+    section = []
+
+    def split_toml_path(value):
+        segments = []
+        index = 0
+        length = len(value)
+        if not value.strip():
+            return None
+        while index < length:
+            while index < length and value[index].isspace():
+                index += 1
+            if index >= length:
+                return None
+            if value[index] in ('"', "'"):
+                quote = value[index]
+                index += 1
+                chars = []
+                escaped = False
+                closed = False
+                while index < length:
+                    ch = value[index]
+                    if quote == '"' and escaped:
+                        chars.append(ch)
+                        escaped = False
+                    elif quote == '"' and ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        closed = True
+                        index += 1
+                        break
+                    else:
+                        chars.append(ch)
+                    index += 1
+                if not closed:
+                    return None
+                segments.append("".join(chars))
+            else:
+                start = index
+                while index < length and value[index] not in ". \t":
+                    index += 1
+                token = value[start:index]
+                if not token:
+                    return None
+                segments.append(token)
+            while index < length and value[index].isspace():
+                index += 1
+            if index >= length:
+                break
+            if value[index] != ".":
+                return None
+            index += 1
+            if index >= length or not value[index:].strip():
+                return None
+        return segments or None
+
+    def flag_path(parts, val_norm):
+        if not parts:
+            return
+        if parts[0] == "profile" and (
+            (len(parts) == 1 and "release" in val_norm)
+            or (len(parts) >= 2 and parts[1] == "release")
+        ):
+            found.append("cargo-config:profile.release")
+        elif parts[0] == "build" and (
+            (len(parts) == 1 and "rustflags" in val_norm) or parts[1:] == ["rustflags"]
+        ):
+            found.append("cargo-config:build.rustflags")
+        elif parts[0] == "build" and (
+            (len(parts) == 1 and "incremental" in val_norm)
+            or (parts[1:] == ["incremental"] and val_norm.lower() != "false")
+        ):
+            found.append("cargo-config:build.incremental")
+        elif parts[0] == "build" and (
+            (len(parts) == 1 and "target" in val_norm) or parts[1:] == ["target"]
+        ):
+            found.append("cargo-config:build.target")
+        elif parts[0] == "target" and (
+            (len(parts) == 1 and "rustflags" in val_norm) or (len(parts) >= 2 and parts[-1] == "rustflags")
+        ):
+            found.append("cargo-config:target.rustflags")
+        elif parts[0] == "unstable":
+            found.append("cargo-config:unstable")
+
     for raw_line in text.splitlines():
         chars = []
         quote = None
@@ -1821,35 +1903,32 @@ def scan_toml_overrides(text):
                 break
             else:
                 chars.append(ch)
+        if quote is not None:
+            return ["cargo-config:unreadable"]
         stripped = "".join(chars).strip()
         if not stripped:
             continue
         if stripped.startswith("["):
-            header = stripped.strip("[]").strip()
-            section = header
-            if header == "profile.release" or header.startswith("profile.release."):
-                found.append("cargo-config:profile.release")
-            elif header == "unstable" or header.startswith("unstable."):
-                found.append("cargo-config:unstable")
+            if stripped.startswith("[["):
+                if not stripped.endswith("]]"):
+                    return ["cargo-config:unreadable"]
+                inner = stripped[2:-2]
+            else:
+                if not stripped.endswith("]"):
+                    return ["cargo-config:unreadable"]
+                inner = stripped[1:-1]
+            section = split_toml_path(inner.strip())
+            if section is None:
+                return ["cargo-config:unreadable"]
+            flag_path(section, "")
             continue
         if "=" not in stripped:
             continue
         key_part, val_part = stripped.split("=", 1)
-        key_norm = key_part.strip().strip('"').strip("'")
-        val_norm = val_part.strip()
-        full = f"{section}.{key_norm}" if section else key_norm
-        if full == "profile.release" or full.startswith("profile.release.") or (full == "profile" and "release" in val_norm):
-            found.append("cargo-config:profile.release")
-        elif full == "build.rustflags" or (full == "build" and "rustflags" in val_norm):
-            found.append("cargo-config:build.rustflags")
-        elif (full == "build.incremental" and val_norm.lower() != "false") or (full == "build" and "incremental" in val_norm):
-            found.append("cargo-config:build.incremental")
-        elif full == "build.target" or (full == "build" and "target" in val_norm):
-            found.append("cargo-config:build.target")
-        elif (section.startswith("target.") and key_norm == "rustflags") or (key_norm.startswith("target.") and key_norm.endswith(".rustflags")) or (full == "target" and "rustflags" in val_norm):
-            found.append("cargo-config:target.rustflags")
-        elif full == "unstable" or full.startswith("unstable."):
-            found.append("cargo-config:unstable")
+        key_parts = split_toml_path(key_part.strip())
+        if key_parts is None:
+            return ["cargo-config:unreadable"]
+        flag_path(section + key_parts, val_part.strip())
     return found
 
 
