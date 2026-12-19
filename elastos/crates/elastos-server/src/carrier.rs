@@ -9833,6 +9833,8 @@ pub struct CarrierProviderInvoker {
     peer_clients: Mutex<BTreeMap<iroh::PublicKey, Arc<CarrierClient>>>,
     ticket_routes: Mutex<BTreeMap<iroh::PublicKey, RememberedPeerTicket<iroh::EndpointAddr>>>,
     ticket_lookup: Option<MemoryLookup>,
+    did_route_resolver:
+        std::sync::Mutex<Option<Arc<dyn crate::did_route_resolver::DidRouteResolver>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -9909,6 +9911,34 @@ impl CarrierProviderInvoker {
     #[cfg(test)]
     async fn retained_peer_count(&self) -> usize {
         self.peer_clients.lock().await.len()
+    }
+
+    pub fn set_did_route_resolver(
+        &self,
+        resolver: Arc<dyn crate::did_route_resolver::DidRouteResolver>,
+    ) {
+        *self
+            .did_route_resolver
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(resolver);
+    }
+
+    fn dial_did_for_peer_route(
+        &self,
+        peer_did: &str,
+    ) -> std::result::Result<String, ProviderError> {
+        let resolver = self
+            .did_route_resolver
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        match resolver {
+            Some(resolver) => resolver
+                .resolve(peer_did)
+                .map(|route| route.device_did)
+                .map_err(ProviderError::Provider),
+            None => Ok(peer_did.to_owned()),
+        }
     }
 }
 
@@ -10086,8 +10116,9 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
                 reply_wait_ms,
                 ..
             } => {
+                let dial_did = self.dial_did_for_peer_route(peer_did)?;
                 peer_route::Route(self)
-                    .invoke_peer_did(peer_did, reply_wait_ms, timeout_secs, invocation, request)
+                    .invoke_peer_did(&dial_did, reply_wait_ms, timeout_secs, invocation, request)
                     .await
             }
         }
@@ -27014,6 +27045,141 @@ pub(crate) mod tests {
             let network = community(true, &[(1, 2), (3, 4), (6, 7)]);
             assert_every_home_keeps_the_hub(&network);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn did_route_resolver_provider_refuses_before_dial() {
+        use crate::did_route_resolver::{
+            tests::contacts::crossed_pair, RuntimeDidRouteResolver, REMOVED_PROFILE_CONTACT,
+        };
+        let (_root, a, b) = crossed_pair().await;
+        let registry = ProviderRegistry::new();
+        let invoker = Arc::new(CarrierProviderInvoker::new());
+        invoker.set_did_route_resolver(Arc::new(RuntimeDidRouteResolver::new(Arc::downgrade(
+            &b.store,
+        ))));
+        registry.set_carrier_invoker(invoker.clone()).await;
+        let did = a.store.local_profile_did();
+        assert_eq!(
+            invoker.dial_did_for_peer_route(did).unwrap(),
+            a.store.local_device_did()
+        );
+        b.service
+            .remove_contact(&b.store, &b.identity.profile, did, crate::auth::now_ts())
+            .await
+            .unwrap();
+        let refused = registry.invoke_provider(peer_did_invocation(did)).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Provider(ref reason)) if reason == REMOVED_PROFILE_CONTACT),
+            "{refused:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_did_peer_route_reaches_the_bound_device_and_refuses_a_removed_contact() {
+        let contact_root = tempfile::tempdir().unwrap();
+        let pair =
+            crate::collaboration_discovery_runtime::tests::direct_peer_pair(contact_root.path())
+                .await;
+        let remote_profile_did = pair.profile_b.document().profile_did.clone();
+        let remote_device_did = crate::crypto::encode_signing_key_did(&pair.key_b);
+        assert_ne!(remote_profile_did, remote_device_did);
+        shutdown_test_carrier_node(pair._node_a).await;
+        shutdown_test_carrier_node(pair._node_b).await;
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let local_registry = Arc::new(ProviderRegistry::new());
+        let remote_registry = Arc::new(ProviderRegistry::new());
+        let remote_requests = Arc::new(StdMutex::new(Vec::new()));
+        remote_registry
+            .register_runtime_provider_target(
+                "collaboration.history",
+                Arc::new(RecordingCarrierContentProvider {
+                    requests: remote_requests.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let local_did = crate::crypto::encode_signing_key_did(&pair.key_a);
+        let local_node = start_isolated_carrier_node_with_registry(
+            &pair.key_a,
+            &local_did,
+            local_dir.path().to_path_buf(),
+            Some(Arc::downgrade(&local_registry)),
+        )
+        .await
+        .unwrap();
+        let remote_node = start_isolated_carrier_node_with_registry(
+            &pair.key_b,
+            &remote_device_did,
+            remote_dir.path().to_path_buf(),
+            Some(Arc::downgrade(&remote_registry)),
+        )
+        .await
+        .unwrap();
+        local_node
+            .memory_lookup
+            .add_endpoint_info(wait_for_direct_endpoint_addr(&remote_node.endpoint).await);
+        let local_invoker = Arc::new(CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+            local_node.endpoint.clone(),
+            Arc::downgrade(&local_registry),
+        ));
+        local_registry
+            .set_carrier_invoker(local_invoker.clone())
+            .await;
+        local_invoker.set_did_route_resolver(Arc::new(
+            crate::did_route_resolver::RuntimeDidRouteResolver::new(Arc::downgrade(&pair.store_a)),
+        ));
+        let invoke = |peer_did: String| {
+            let registry = local_registry.clone();
+            async move {
+                registry
+                    .invoke_provider(ProviderInvocation {
+                        source: "collaboration.history".into(),
+                        target: "collaboration.history".into(),
+                        op: "ping".into(),
+                        request: serde_json::json!({"op":"ping"}),
+                        transfer: ProviderTransfer::Json,
+                        range: None,
+                        progress: None,
+                        transport: ProviderInvocationTransport::Carrier(
+                            ProviderCarrierRoute::PeerDid {
+                                peer_did,
+                                timeout_ms: Some(5_000),
+                                reply_wait_ms: None,
+                            },
+                        ),
+                    })
+                    .await
+            }
+        };
+        let reached = invoke(remote_profile_did.clone()).await;
+        assert!(
+            reached.is_ok(),
+            "Profile DID must reach the bound device {remote_device_did}: {reached:?}"
+        );
+        pair.service_a
+            .remove_contact(
+                &pair.store_a,
+                &pair.profile_a,
+                &remote_profile_did,
+                crate::auth::now_ts(),
+            )
+            .await
+            .unwrap();
+        remote_requests.lock().unwrap().clear();
+        let refused = invoke(remote_profile_did).await;
+        let refused_text = format!("{refused:?}");
+        assert!(
+            refused_text.contains(crate::did_route_resolver::REMOVED_PROFILE_CONTACT),
+            "removed Profile contact refused: {refused_text}"
+        );
+        assert!(remote_requests.lock().unwrap().is_empty());
+        shutdown_test_carrier_node(local_node).await;
+        shutdown_test_carrier_node(remote_node).await;
     }
 }
 
