@@ -384,6 +384,9 @@ export function validateConnectionDisclosures(repoRoot = root) {
   assert.equal(findings.length,0,findings.join('\n'));
 }
 
+const BYTES_PER_MIB = 1024 * 1024;
+const BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB;
+
 function loadStandardAppBundleBudget(repoRoot) {
   const path = "elastos/perf-budgets.json";
   let budgets;
@@ -394,8 +397,20 @@ function loadStandardAppBundleBudget(repoRoot) {
   }
   assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
   const mib = budgets.standard_app_bundle_mib;
-  assert(Number.isInteger(mib) && mib > 0, `${path}: standard_app_bundle_mib must be a positive integer`);
-  return { mib, bytes: mib * 1024 * 1024 };
+  assert(
+    Number.isSafeInteger(mib) && mib > 0,
+    `${path}: standard_app_bundle_mib must be a positive safe integer`,
+  );
+  const bytes = mib * BYTES_PER_MIB;
+  assert(
+    Number.isSafeInteger(bytes),
+    `${path}: standard_app_bundle_mib overflows a byte budget`,
+  );
+  assert(
+    bytes <= BUNDLE_WALK_MAX_TOTAL_BYTES,
+    `${path}: standard_app_bundle_mib (${mib} MiB) exceeds bundle walk byte budget (${BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)`,
+  );
+  return { mib, bytes };
 }
 
 function isBusV2StandardAppBundle(manifest) {
@@ -441,7 +456,7 @@ function inspectStandardAppBundleFile(
       stat = lstatSync(cursor);
     } catch (error) {
       if (error?.code === "ENOENT") {
-        if (allowMissingLeaf) return null;
+        if (allowMissingLeaf && isLeaf) return null;
         assert.fail(`${capsuleDir}: missing standard app bundle file ${relative}`);
       }
       assert.fail(`${capsuleDir}: cannot stat ${relative}: ${error.message}`);
@@ -463,7 +478,9 @@ function inspectStandardAppBundleFile(
 
 function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
   let total = inspectStandardAppBundleFile(repoRoot, capsuleDir, "capsule.json", "manifest").size;
-  total += entryStat.size;
+  if (entryStat !== null) {
+    total += entryStat.size;
+  }
   if (manifest.icon !== undefined) {
     const iconDir = relativePathParts(manifest.icon, "icon", capsuleDir, { trim: true }).join("/");
     for (const size of [32, 64, 128, 256]) {
@@ -478,13 +495,14 @@ function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
   return total;
 }
 
-export function checkProductData(repoRoot = root) {
+export function checkProductData(repoRoot = root, { requireBuiltComponents = false } = {}) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
   const json = (path) => JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
   const budget = loadStandardAppBundleBudget(repoRoot);
   const manifests = {};
   const manifestPaths = [];
+  const unbuiltStandardApps = [];
   for (const base of ["capsules", "elastos/capsules"]) {
     for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
       const path = `${base}/${name}/capsule.json`;
@@ -511,23 +529,26 @@ export function checkProductData(repoRoot = root) {
       }
       if (isBusV2StandardAppBundle(manifest)) {
         const capsuleDir = dirname(path);
-        // Checked-in trees omit gitignored *.wasm; build_cmd and
-        // build-component-capsule.sh own assembly. Skip only a true absence.
-        // A dangling symlink, escaping link, parent symlink, or non-file fails closed.
+        // Checked-in trees omit gitignored *.wasm; pass --require-built-components
+        // for acceptance after building. Even without a built leaf, missing parent
+        // directories, symlinks, and available manifest/icon bytes are enforced.
         const entryStat = inspectStandardAppBundleFile(
           repoRoot,
           capsuleDir,
           manifest.entrypoint,
           "entrypoint",
-          { allowMissingLeaf: true },
+          { allowMissingLeaf: !requireBuiltComponents },
         );
-        if (entryStat !== null) {
-          const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
-          assert(
-            total <= budget.bytes,
-            `${path}: standard app bundle is ${total} bytes; the limit is ${budget.bytes} bytes (${budget.mib} MiB)`,
-          );
-        }
+        if (entryStat === null) unbuiltStandardApps.push(manifest.name);
+        const total = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
+        assert(
+          Number.isSafeInteger(total),
+          `${path}: standard app bundle size overflows byte accounting`,
+        );
+        assert(
+          total <= budget.bytes,
+          `${path}: standard app bundle is ${total} bytes; the limit is ${budget.bytes} bytes (${budget.mib} MiB)`,
+        );
       }
     }
   }
@@ -551,12 +572,35 @@ export function checkProductData(repoRoot = root) {
     same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `Home PWA ${size}px PNG signature`);
     same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `Home PWA ${size}px dimensions`);
   }
-  return { capsules: manifestPaths.length, profiles: Object.keys(components.profiles).length, method_contracts: methodContracts.length };
+  return {
+    capsules: manifestPaths.length,
+    profiles: Object.keys(components.profiles).length,
+    method_contracts: methodContracts.length,
+    unbuilt_standard_apps: unbuiltStandardApps,
+  };
+}
+
+function parseCliArgs(argv) {
+  let repoRoot;
+  let requireBuiltComponents = false;
+  for (const arg of argv) {
+    if (arg === "--require-built-components") {
+      requireBuiltComponents = true;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option: ${arg}`);
+    } else if (repoRoot === undefined) {
+      repoRoot = arg;
+    } else {
+      throw new Error(`unexpected argument: ${arg}`);
+    }
+  }
+  return { repoRoot, requireBuiltComponents };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    console.log(JSON.stringify({ ok: true, ...checkProductData(process.argv[2]) }));
+    const { repoRoot, requireBuiltComponents } = parseCliArgs(process.argv.slice(2));
+    console.log(JSON.stringify({ ok: true, ...checkProductData(repoRoot, { requireBuiltComponents }) }));
   } catch (error) {
     console.error(`[product-data] ${error.message}`);
     process.exitCode = 1;

@@ -150,6 +150,18 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             budget_path.write_text(payload, encoding="utf-8")
             with self.assertRaises(SystemExit):
                 budget.load_budget(self.root)
+        budget_path.write_text(json.dumps({"standard_app_bundle_mib": 65}), encoding="utf-8")
+        with self.assertRaises(SystemExit) as raised:
+            budget.load_budget(self.root)
+        self.assertIn("exceeds bundle walk byte budget", str(raised.exception))
+        budget_path.write_text(
+            json.dumps({"standard_app_bundle_mib": (1 << 64) - 1}), encoding="utf-8"
+        )
+        with self.assertRaises(SystemExit) as raised:
+            budget.load_budget(self.root)
+        self.assertIn("overflows a byte budget", str(raised.exception))
+        budget_path.write_text(json.dumps({"standard_app_bundle_mib": 64}), encoding="utf-8")
+        self.assertEqual(budget.load_budget(self.root), (64, 64 * 1024 * 1024))
         budget_path.unlink()
         with self.assertRaises(SystemExit):
             budget.load_budget(self.root)

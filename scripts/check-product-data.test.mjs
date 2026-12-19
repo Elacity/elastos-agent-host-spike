@@ -528,6 +528,7 @@ test("product data refuses invalid, zero, boolean, missing, or non-object perf-b
       JSON.stringify({ standard_app_bundle_mib: true }),
       JSON.stringify({ standard_app_bundle_mib: 2.5 }),
       JSON.stringify({ standard_app_bundle_mib: "2" }),
+      JSON.stringify({ standard_app_bundle_mib: 1e308 }),
     ]) {
       writeFileSync(budgetPath, payload);
       const result = spawnSync(
@@ -538,6 +539,32 @@ test("product data refuses invalid, zero, boolean, missing, or non-object perf-b
       assert.notEqual(result.status, 0, `expected failure for ${payload}`);
       assert.match(result.stderr, /standard_app_bundle_mib|perf-budgets\.json/);
     }
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: Number.MAX_SAFE_INTEGER }));
+    const overflowing = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(overflowing.status, 0);
+    assert.match(overflowing.stderr, /overflows a byte budget/);
+
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: 65 }));
+    const aboveWalkCap = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(aboveWalkCap.status, 0);
+    assert.match(aboveWalkCap.stderr, /exceeds bundle walk byte budget/);
+
+    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: 64 }));
+    const atWalkCap = spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), fixture],
+      { encoding: "utf8" },
+    );
+    assert.equal(atWalkCap.status, 0, atWalkCap.stderr);
+
     unlinkSync(budgetPath);
     const missing = spawnSync(
       process.execPath,
@@ -603,8 +630,15 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
     result = runCheck();
     assert.equal(result.status, 0, result.stderr);
 
-    // In-capsule directory symlink for icons must fail closed when entrypoint is built.
-    writeFileSync(resolve(nested, "documents.component.wasm"), Buffer.alloc(16));
+    // Missing parent directory must fail closed rather than skipping the check.
+    rmSync(nested, { recursive: true });
+    result = runCheck();
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /missing standard app bundle file/);
+
+    // Restore real nested dir and verify in-capsule directory symlink for icons fails closed
+    // even when the component entrypoint is absent.
+    mkdirSync(nested, { recursive: true });
     const realIcons = resolve(capsuleDir, "real_icons");
     renameSync(resolve(capsuleDir, "icons"), realIcons);
     symlinkSync(realIcons, resolve(capsuleDir, "icons"));
@@ -622,6 +656,50 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
     assert.match(result.stderr, /must not contain empty, '\.' or '\.\.' segments/);
   } finally {
     rmSync(outside, { recursive: true, force: true });
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data measures available bundle bytes when Wasm is absent and enforces --require-built-components", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const wasm = resolve(capsuleDir, "documents.component.wasm");
+    if (existsSync(wasm)) unlinkSync(wasm);
+
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const run = (...args) => spawnSync(process.execPath, [lint, ...args], { encoding: "utf8" });
+
+    // Clean-checkout mode passes within budget and explicitly reports unbuilt standard apps.
+    let result = run(fixture);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).unbuilt_standard_apps, ["documents"]);
+
+    // Acceptance mode fails closed when the built component entrypoint is absent.
+    result = run("--require-built-components", fixture);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /missing standard app bundle file/);
+
+    // Unknown CLI option fails closed.
+    result = run("--unknown-flag", fixture);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /unknown option/);
+
+    // Even without Wasm, icons alone exceeding 2 MiB must fail closed.
+    const icon32Path = resolve(capsuleDir, "icons/icon-32.png");
+    const originalIcon32 = readFileSync(icon32Path);
+    writeFileSync(icon32Path, Buffer.concat([originalIcon32, Buffer.alloc(2 * 1024 * 1024)]));
+    result = run(fixture);
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /2 MiB/);
+
+    // Restore valid icon and provide built Wasm: acceptance mode now passes with none unbuilt.
+    writeFileSync(icon32Path, originalIcon32);
+    writeFileSync(wasm, Buffer.alloc(16));
+    result = run(fixture, "--require-built-components");
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).unbuilt_standard_apps, []);
+  } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
 });

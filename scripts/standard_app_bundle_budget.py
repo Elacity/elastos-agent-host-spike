@@ -10,6 +10,11 @@ import stat
 import sys
 
 
+BYTES_PER_MIB = 1024 * 1024
+BUNDLE_WALK_MAX_TOTAL_BYTES = 64 * BYTES_PER_MIB
+MAX_U64 = (1 << 64) - 1
+
+
 def load_budget(root: pathlib.Path) -> tuple[int, int]:
     path = root / "elastos" / "perf-budgets.json"
     try:
@@ -21,7 +26,15 @@ def load_budget(root: pathlib.Path) -> tuple[int, int]:
     mib = budgets.get("standard_app_bundle_mib")
     if type(mib) is not int or mib <= 0:
         raise SystemExit(f"{path}: standard_app_bundle_mib must be a positive integer")
-    return mib, mib * 1024 * 1024
+    if mib > MAX_U64 // BYTES_PER_MIB:
+        raise SystemExit(f"{path}: standard_app_bundle_mib overflows a byte budget")
+    bytes_limit = mib * BYTES_PER_MIB
+    if bytes_limit > BUNDLE_WALK_MAX_TOTAL_BYTES:
+        raise SystemExit(
+            f"{path}: standard_app_bundle_mib ({mib} MiB) exceeds bundle walk byte budget "
+            f"({BUNDLE_WALK_MAX_TOTAL_BYTES} bytes)"
+        )
+    return mib, bytes_limit
 
 
 def is_standard_app_bundle(manifest: dict) -> bool:

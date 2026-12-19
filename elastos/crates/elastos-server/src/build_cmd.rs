@@ -37,6 +37,7 @@ fn parse_standard_app_bundle_limit(json: &str) -> anyhow::Result<(u64, u64)> {
 fn parse_standard_app_bundle_mib(json: &str) -> anyhow::Result<u64> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|err| anyhow::anyhow!("perf-budgets.json is not valid JSON: {err}"))?;
+    anyhow::ensure!(value.is_object(), "perf-budgets.json must be a JSON object");
     let mib = value
         .get("standard_app_bundle_mib")
         .and_then(|entry| entry.as_u64())
@@ -76,11 +77,15 @@ impl BundleBudget {
         })
     }
 
-    fn charge(&mut self, bytes: u64) -> anyhow::Result<()> {
+    fn add(&mut self, bytes: u64) -> anyhow::Result<()> {
         self.used = self
             .used
             .checked_add(bytes)
             .ok_or_else(|| anyhow::anyhow!("bundle exceeds byte budget"))?;
+        Ok(())
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
         if self.used > self.limit {
             if let Some(mib) = self.mib {
                 anyhow::bail!(
@@ -95,31 +100,43 @@ impl BundleBudget {
     }
 }
 
+fn open_bundle_icons(
+    dir: &Path,
+    manifest: &CapsuleManifest,
+) -> anyhow::Result<Vec<(PathBuf, std::fs::File, u64)>> {
+    use anyhow::Context;
+
+    let Some(icon) = &manifest.icon else {
+        return Ok(Vec::new());
+    };
+    let mut icons = Vec::with_capacity(4);
+    for size in [32, 64, 128, 256] {
+        let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
+        let file = bundle_file(dir, &path, false)
+            .with_context(|| format!("cannot open icon {}", path.display()))?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        icons.push((path, file, meta.len()));
+    }
+    Ok(icons)
+}
+
 fn check_standard_app_bundle_budget(
     dir: &Path,
     manifest: &CapsuleManifest,
     manifest_bytes: &[u8],
     component_bytes: &[u8],
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
-
     if !is_standard_app_bundle_role(&manifest.role) {
         return Ok(());
     }
     let mut budget = BundleBudget::for_role(&manifest.role)?;
-    budget.charge(manifest_bytes.len() as u64)?;
-    budget.charge(component_bytes.len() as u64)?;
-    if let Some(icon) = &manifest.icon {
-        for size in [32, 64, 128, 256] {
-            let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
-            let file = bundle_file(dir, &path, false)
-                .with_context(|| format!("cannot open icon {}", path.display()))?;
-            let meta = file.metadata()?;
-            anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
-            budget.charge(meta.len())?;
-        }
+    budget.add(manifest_bytes.len() as u64)?;
+    budget.add(component_bytes.len() as u64)?;
+    for (_, _, len) in open_bundle_icons(dir, manifest)? {
+        budget.add(len)?;
     }
-    Ok(())
+    budget.check()
 }
 
 pub struct BuildOptions {
@@ -366,31 +383,30 @@ fn assemble_clean_bundle(
     component_bytes: &[u8],
     out_dir: &Path,
 ) -> anyhow::Result<String> {
-    use anyhow::Context;
     use std::io::{Read, Write};
+
+    checked_bundle_path(dir, out_dir)?;
+    let mut budget = BundleBudget::for_role(&manifest.role)?;
+    budget.add(manifest_bytes.len() as u64)?;
+    budget.add(component_bytes.len() as u64)?;
+    let icons = open_bundle_icons(dir, manifest)?;
+    for (_, _, len) in &icons {
+        budget.add(*len)?;
+    }
+    budget.check()?;
 
     let dest = bundle_destination(dir, out_dir)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
-    let mut budget = BundleBudget::for_role(&manifest.role)?;
     for (path, bytes) in [
         ("capsule.json", manifest_bytes),
         (&manifest.entrypoint, component_bytes),
     ] {
-        budget.charge(bytes.len() as u64)?;
         bundle_file(staging.path(), Path::new(path), true)?.write_all(bytes)?;
     }
-    if let Some(icon) = &manifest.icon {
-        for size in [32, 64, 128, 256] {
-            let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
-            let file = bundle_file(dir, &path, false)
-                .with_context(|| format!("cannot open icon {}", path.display()))?;
-            let meta = file.metadata()?;
-            anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
-            budget.charge(meta.len())?;
-            let mut output = bundle_file(staging.path(), &path, true)?;
-            let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut output)?;
-            anyhow::ensure!(copied == meta.len(), "icon size changed during build");
-        }
+    for (path, file, len) in icons {
+        let mut output = bundle_file(staging.path(), &path, true)?;
+        let copied = std::io::copy(&mut file.take(len + 1), &mut output)?;
+        anyhow::ensure!(copied == len, "icon size changed during build");
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
     std::fs::rename(staging.path(), dest)?;
@@ -1616,17 +1632,31 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             }
         }
         let out = project.with_file_name("out-cumulative");
+        let expected_total = manifest_bytes.len() + component.len() + icon_bytes + 3;
+        let expected_line = format!("standard app bundle is {expected_total} bytes");
         let err =
             super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, &component, &out)
                 .expect_err("cumulative standard app bundle over 2 MiB must be refused");
         let err = err.to_string();
         assert!(
-            err.contains("2 MiB"),
-            "refusal must name the 2 MiB standard app bundle limit: {err}"
+            err.contains(&expected_line) && err.contains("2 MiB"),
+            "refusal must report the complete bundle total ({expected_total} bytes) and 2 MiB limit: {err}"
         );
         assert!(
             !out.exists(),
             "oversized cumulative bundle must not be written"
+        );
+        let legacy_err = super::check_standard_app_bundle_budget(
+            &project,
+            &manifest,
+            &manifest_bytes,
+            &component,
+        )
+        .expect_err("legacy budget check must refuse cumulative bundle over 2 MiB")
+        .to_string();
+        assert!(
+            legacy_err.contains(&expected_line) && legacy_err.contains("2 MiB"),
+            "legacy refusal must also report the complete bundle total ({expected_total} bytes): {legacy_err}"
         );
     }
 
@@ -1746,6 +1776,15 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             err.contains("not valid JSON"),
             "invalid JSON must fail closed: {err}"
         );
+        for non_object in ["null", "[]"] {
+            let err = super::parse_standard_app_bundle_mib(non_object)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("must be a JSON object"),
+                "non-object JSON ({non_object}) must fail closed: {err}"
+            );
+        }
         let err = super::parse_standard_app_bundle_mib(
             r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":0,"home_idle_ram_mib":250}"#,
         )
@@ -1785,6 +1824,10 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
         assert!(
             err.contains("exceeds bundle walk byte budget"),
             "budget above walk cap must fail closed: {err}"
+        );
+        assert_eq!(
+            super::parse_standard_app_bundle_limit(r#"{"standard_app_bundle_mib":64}"#).unwrap(),
+            (64 * 1024 * 1024, 64)
         );
         assert_eq!(
             super::parse_standard_app_bundle_limit(super::PERF_BUDGETS_JSON).unwrap(),
