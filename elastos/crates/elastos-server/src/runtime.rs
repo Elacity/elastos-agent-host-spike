@@ -13147,6 +13147,100 @@ pub(crate) mod tests {
         assert_v2_home_cleared(&runtime, &component, &handle).await;
     }
 
+    fn parked_plan_guest() -> Vec<u8> {
+        let resource = "elastos://inspect/submit_agent_plan";
+        let operation = "submit_agent_plan";
+        let len = format!("i32.const {} ;; resource length", resource.len());
+        let mut source = include_str!("../../../tests/fixtures/components/v2-provider-invoke.wat")
+            .replacen("elastos://object/stat", resource, 1)
+            .replacen("i32.const 21 ;; resource length", &len, 1);
+        let anchor = "(data (i32.const 224) \"{\\\"n\\\":1}\")";
+        let planted = format!("{anchor}\n    (data (i32.const 320) \"{operation}\")");
+        source = source
+            .replacen(anchor, &planted, 1)
+            .replacen(
+                "i32.const 72 i32.const 200 i32.store",
+                "i32.const 72 i32.const 320 i32.store",
+                1,
+            )
+            .replacen(
+                "i32.const 76 i32.const 5 i32.store",
+                &format!("i32.const 76 i32.const {} i32.store", operation.len()),
+                1,
+            );
+        wat::parse_str(&source).expect("parked plan guest")
+    }
+
+    /// A stop while a v2 guest is parked in providers.invoke returns the
+    /// closed book as Denied. The Runtime records that end as stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_a_parked_v2_invoke_is_recorded_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        component.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(concat!(
+                    r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"},"#,
+                    r#""audit":"w1","use_spent":true}}"#
+                )
+                .to_string())
+            })
+        }));
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("parked-plan")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component
+            .load_admitted(parked_plan_guest(), manifest)
+            .await
+            .unwrap();
+        let resource = "elastos://inspect/submit_agent_plan";
+        component
+            .testing_hold_grant(&handle.id, "grant-token", resource, "submit_agent_plan")
+            .await;
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: "parked-plan".to_string(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id.clone(),
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
+            .await
+            .expect("the parked invoke reaches the bridge");
+        let ended = runtime
+            .stop_capsule_with_reason(handle.id.as_str(), "user")
+            .await
+            .unwrap()
+            .expect("the capsule is registered");
+        assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
+        assert_eq!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
+    }
+
     /// A start task that panics, with no stop requested, is the guest's failure.
     #[tokio::test]
     async fn a_panic_in_the_v2_start_task_is_recorded_failed() {
