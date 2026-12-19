@@ -73,6 +73,9 @@ use crate::sources::{
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 /// Runtime target for one opaque message addressed by peer DID.
 const DID_MESSAGE_TARGET: &str = "did-message";
+#[path = "carrier_content_stream.rs"]
+mod content_stream;
+pub use content_stream::{receive_content_stream, request_content_stream};
 #[path = "carrier_file.rs"]
 mod file_transfer;
 #[path = "carrier_peer_receive.rs"]
@@ -2714,6 +2717,10 @@ where
             context.hooks.finish(send, true).await?;
             info!("carrier: served file {} ({} bytes)", path, len);
         }
+        "content_stream" => {
+            anyhow::ensure!(line.ends_with('\n'), "Incomplete request");
+            content_stream::serve::<K, S, R, H>(send, source_endpoint_id, &context, &msg).await?;
+        }
         "content_fetch" => {
             // Only nodes that serve publisher content answer this unscoped read.
             if !is_trusted_source_runtime(data_dir) {
@@ -4473,10 +4480,11 @@ pub(crate) async fn carrier_provider_invoke_registry(
                     }
                 }
             }
-            Ok(serde_json::json!({
-                "ok": true,
-                "result": result,
-            }))
+            // Move the provider value into the reply without copying the
+            // whole payload between the admission recheck and the header.
+            let mut answer = serde_json::json!({"ok": true});
+            answer["result"] = result;
+            Ok(answer)
         }
         Err(err) => Ok(carrier_provider_failure_answer(target, &err)),
     }
@@ -17426,6 +17434,156 @@ pub(crate) mod tests {
             .register_sub_provider("ipfs", Arc::new(PinStatusIpfs { pinned: Some(true) }))
             .await
             .unwrap();
+    }
+
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+    struct StreamHooks;
+
+    #[async_trait::async_trait]
+    impl peer_receive::CarrierPeerRequestHooks<u8, WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>
+        for StreamHooks
+    {
+        async fn finish(&self, send: &mut WriteHalf<DuplexStream>, _: bool) -> Result<()> {
+            Ok(send.shutdown().await?)
+        }
+        async fn invoke(
+            &self,
+            registry: Arc<ProviderRegistry>,
+            data_dir: &Path,
+            _: u8,
+            data: &serde_json::Value,
+            transport: &CarrierTransportObservation,
+        ) -> Result<serde_json::Value> {
+            carrier_provider_invoke_registry(
+                &registry,
+                data,
+                transport,
+                CarrierProviderCaller::Peer {
+                    data_dir,
+                    network: None,
+                },
+                None,
+            )
+            .await
+        }
+        async fn serve(
+            &self,
+            _: &peer_receive::CarrierPeerRequestContext<'_, Self>,
+            _: u8,
+            _: CarrierMessage,
+            _: &mut WriteHalf<DuplexStream>,
+            _: ReadHalf<DuplexStream>,
+            _: Vec<u8>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    async fn content_stream_reply(
+        home: &Path,
+        registry: &Arc<ProviderRegistry>,
+        request: serde_json::Value,
+    ) -> Vec<u8> {
+        let (mut client, server) = tokio::io::duplex(256);
+        write_json_line(&mut client, &request).await.unwrap();
+        let (recv, mut send) = tokio::io::split(server);
+        let transport = iroh_transport_observation(&authenticated_test_source_endpoint()).unwrap();
+        let serve = handle_file_stream(
+            &mut send,
+            recv,
+            1,
+            peer_receive::CarrierPeerRequestContext {
+                data_dir: home,
+                provider_registry: Some(Arc::downgrade(registry)),
+                transport: &transport,
+                hooks: &StreamHooks,
+            },
+        );
+        let mut reply = Vec::new();
+        tokio::try_join!(serve, async { Ok(client.read_to_end(&mut reply).await?) }).unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn content_stream_serves_published_cid() {
+        assert_stream_payload(b"published content").await;
+        let bytes: Vec<_> = (0..(2 * 65536 + 1)).map(|n| n as u8).collect();
+        assert_stream_payload(&bytes).await;
+    }
+
+    async fn assert_stream_payload(bytes: &[u8]) {
+        let home = tempfile::tempdir().unwrap();
+        let cid = raw_bytes_cid(bytes);
+        crate::library::publish_cid_for_test(home.path(), &cid);
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider(
+                "content",
+                Arc::new(crate::content::ContentProvider::new(
+                    home.path().to_owned(),
+                    Arc::downgrade(&registry),
+                )),
+            )
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider(
+                "ipfs",
+                Arc::new(WholeFileIpfsBackend {
+                    bytes: bytes.to_vec(),
+                }),
+            )
+            .await
+            .unwrap();
+        let request = serde_json::json!({"op":"content_stream","cid":cid});
+        let reply = content_stream_reply(home.path(), &registry, request.clone()).await;
+        assert_eq!(&reply[..8], &(bytes.len() as u64).to_be_bytes());
+        assert_eq!(&reply[8..], bytes);
+        let mut limited = request;
+        limited["max_bytes"] = 3.into();
+        assert_stream_refusal(&content_stream_reply(home.path(), &registry, limited).await);
+    }
+
+    fn assert_stream_refusal(reply: &[u8]) {
+        assert!(reply.len() <= 16 * 1024 && reply.ends_with(b"\n"));
+        let error: serde_json::Value = serde_json::from_slice(reply).unwrap();
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"], "This Home cannot send the content.");
+    }
+
+    #[tokio::test]
+    async fn content_stream_checks_sharing_before_read_and_before_header() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        registry
+            .register_sub_provider(
+                "content",
+                Arc::new(WithdrawDuringReadContent {
+                    data_dir: home.path().to_owned(),
+                    read: read.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let request = serde_json::json!({"op":"content_stream","cid":FIXTURE_CID,"max_bytes":6});
+        let fetch = || content_stream_reply(home.path(), &registry, request.clone());
+        assert_stream_refusal(&fetch().await);
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(unix)]
+        {
+            crate::library::publish_cid_for_contacts_for_test(
+                home.path(),
+                "publisher",
+                FIXTURE_CID,
+            );
+            assert_stream_refusal(&fetch().await);
+            assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        crate::library::publish_cid_for_test(home.path(), FIXTURE_CID);
+        assert_stream_refusal(&fetch().await);
+        assert!(read.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// Content whose read completes after the owner withdraws the CID.
