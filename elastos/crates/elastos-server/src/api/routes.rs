@@ -472,7 +472,11 @@ pub(crate) async fn resident_frame_picker(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let issue = |uri: &str| runtime.grant_frame_file(&pick.app, &principal, uri);
+    let app = match resolve_app(&runtime, &pick.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
+    let issue = |uri: &str| runtime.grant_frame_file(&app, &principal, uri);
     let input = match &pick.choice {
         FrameFileChoice::Browse { .. } => PickerInput::Browse,
         FrameFileChoice::Cancelled => PickerInput::Cancel,
@@ -482,7 +486,7 @@ pub(crate) async fn resident_frame_picker(
         },
     };
     if let Err(reason) = guests
-        .pick_v2_frame(&principal, &pick.app, pick.revision, &pick.action, input)
+        .pick_v2_frame(&principal, &app, pick.revision, &pick.action, input)
         .await
     {
         return (StatusCode::CONFLICT, reason).into_response();
@@ -1758,6 +1762,79 @@ pub(crate) mod tests {
             r#"{"app":"people","revision":1,"action":"change","value":true}"#,
         ),
     ];
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn picker_resolves_public_names_and_refuses_an_open_stop_ticket() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::bus2_ui::Block;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let person = crate::resource_bridge::BridgePrincipal::for_test("guest");
+        let (handle, _) = runtime
+            .start_local_with_signer(
+                &dir.path().join("people"),
+                vec![],
+                Some(person),
+                Some("people"),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = handle.id.as_str();
+        assert_eq!(wait_v2_status(&runtime, id, true).await.status, "running");
+        let provider = runtime.component_guests().unwrap();
+        provider.testing_store_v2_frame(
+            id,
+            Some("guest"),
+            vec![Block::FilePickerIntent {
+                action: "choose".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            }],
+        );
+        let revision = provider
+            .read_v2_frame(Some("guest"), id)
+            .await
+            .unwrap()
+            .revision;
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, "guest");
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let pick = |target: &str, kind: &str| {
+            let body = serde_json::json!({"app":target,"revision":revision,"action":"choose","choice":{"kind":kind}});
+            let request = Request::post("/api/residents/frame/picker")
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = app.clone();
+            async move { answer_of(router.oneshot(request).await.unwrap()).await }
+        };
+        let named = pick("people", "cancelled").await;
+        let hold = runtime.arm_provider_stop_hold(id);
+        let stopping = runtime.clone();
+        let target = id.to_owned();
+        let stop = tokio::spawn(async move { stopping.stop_capsule_by_id(&target).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .unwrap();
+        let during_stop = pick(id, "browse").await;
+        hold.release_one();
+        assert_eq!(stop.await.unwrap().unwrap().unwrap().status, "stopped");
+        assert_eq!(
+            during_stop,
+            (StatusCode::CONFLICT, "the app is not running".into())
+        );
+        assert_eq!(named, (StatusCode::OK, r#"{"answered":true}"#.into()));
+    }
 
     #[tokio::test]
     async fn people_guest_resolves_only_owned_live_activations() {

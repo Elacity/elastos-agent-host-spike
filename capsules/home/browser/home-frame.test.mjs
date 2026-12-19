@@ -1410,6 +1410,52 @@ for (const outcome of ["cancel", "escape", "select", "stale"]) {
   });
 }
 
+test("Home keeps the picker open for retry or cancel when the capability store is full", async () => {
+  for (const next of ["retry", "cancel"]) {
+    const w = widgets();
+    const sent = [];
+    w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+      action: "attach", disabled: false }], async ({ choice }) => {
+      if (choice.kind === "browse") return { entries: [{ name: "Report.txt", uri: "Report.txt", directory: false }] };
+      sent.push(choice);
+      if (sent.length === 1) {
+        throw Object.assign(new Error("request failed: 409 Conflict the capability store is full"), { status: 409 });
+      }
+    });
+    const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+    await opener.onclick();
+    const choose = w.find((node) => node.textContent === "Report.txt");
+    const dialog = w.find((node) => node.tag === "dialog");
+    await choose.onclick();
+    assert.equal(dialog.open, true);
+    assert.ok(w.find((node) => node.textContent === "Home has reached its permission limit. Try again later or cancel."));
+    const selection = { kind: "selected", uri: "Report.txt" };
+    assert.deepEqual(sent, [selection]);
+    if (next === "retry") await choose.onclick();
+    else await w.find((node) => node.textContent === "Cancel").onclick();
+    assert.deepEqual(sent, [selection, next === "retry" ? selection : { kind: "cancelled" }]);
+    assert.equal(dialog.open, false);
+    assert.equal(w.doc.activeElement, opener);
+  }
+});
+
+test("Home closes the picker when a reply cannot confirm delivery", async () => {
+  for (const [status, reason] of [[503, "the capability store is full"], [409, "the app is not running"]]) {
+    const w = widgets();
+    w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+      action: "attach", disabled: false }], async ({ choice }) => {
+      if (choice.kind === "browse") return { entries: [{ name: "Report.txt", uri: "Report.txt", directory: false }] };
+      throw Object.assign(new Error(reason), { status });
+    });
+    const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+    await opener.onclick();
+    await w.find((node) => node.textContent === "Report.txt").onclick();
+    assert.equal(w.find((node) => node.tag === "dialog").open, false);
+    assert.equal(opener["aria-disabled"], "true");
+    assert.ok(w.find((node) => node.textContent === "Home could not confirm your choice. Open the app again to retry."));
+  }
+});
+
 test("the Home picker browses owner folders and pages without settling the request", async () => {
   const w = widgets();
   const calls = [];

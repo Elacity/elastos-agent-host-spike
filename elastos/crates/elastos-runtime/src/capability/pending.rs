@@ -369,10 +369,36 @@ impl PendingRequestStore {
         issue: impl FnOnce() -> CapabilityToken,
     ) -> Result<CapabilityToken, &'static str> {
         let busy = "the capability store is busy";
+        // Under the delivery gate, take the session index then requests, both without waiting.
         let mut sessions = self.session_requests.try_write().map_err(|_| busy)?;
         let mut requests = self.requests.try_write().map_err(|_| busy)?;
         if requests.len() >= MAX_PENDING_REQUESTS {
-            return Err("the capability store is full");
+            // Match cleanup_expired + cleanup_old(0) at one instant. A grant
+            // outlives its approval timeout. Only the token can expire it.
+            let now = SecureTimestamp::now();
+            requests.retain(|id, row| {
+                let live = match &row.status {
+                    RequestStatus::Pending => !row.expires_at.is_before(&now),
+                    RequestStatus::Granted { token, .. } => {
+                        token.expiry().is_none_or(|expiry| !expiry.is_before(&now))
+                    }
+                    RequestStatus::Denied { .. } | RequestStatus::Expired => false,
+                };
+                if live || row.requested_at.unix_secs >= now.unix_secs {
+                    return true;
+                }
+                // Visit only the removed row's index, bounded by the same 1,024 requests.
+                if let Some(ids) = sessions.get_mut(&row.session_id.0) {
+                    ids.retain(|other| other != id);
+                    if ids.is_empty() {
+                        sessions.remove(&row.session_id.0);
+                    }
+                }
+                false
+            });
+            if requests.len() >= MAX_PENDING_REQUESTS {
+                return Err("the capability store is full");
+            }
         }
         let token = issue();
         let mut row = PendingCapabilityRequest::new_with_reason(
@@ -716,6 +742,149 @@ mod tests {
             .await
             .unwrap()
             .is_pending());
+    }
+
+    #[tokio::test]
+    async fn picker_reclaims_only_stale_rows_and_refuses_over_capacity_before_issue() {
+        let store = create_test_store();
+        let resource = ResourceId::new("localhost://Users/self/Documents/note.md");
+        let live = granted_request(&store, "keep").await;
+        let revoked = granted_request(&store, "keep").await;
+        store
+            .revoke_request_by(&revoked, "revoked", Settler::Shell)
+            .await;
+        let old = SessionId::from_string("old");
+        let expired = store
+            .create_request(old.clone(), resource.clone(), Action::Read)
+            .await;
+        let timed_out = store
+            .create_request(old.clone(), resource.clone(), Action::Read)
+            .await;
+        let lapsed = store
+            .create_request(old, resource.clone(), Action::Read)
+            .await;
+        let token = |expiry| {
+            CapabilityToken::new(
+                "picker".into(),
+                [0; 32],
+                resource.clone(),
+                Action::Read,
+                Default::default(),
+                SecureTimestamp::now(),
+                expiry,
+            )
+        };
+        store
+            .grant_request(
+                lapsed.id.as_str(),
+                token(Some(SecureTimestamp::at(1))),
+                GrantDuration::Session,
+            )
+            .await
+            .unwrap();
+        let active = store
+            .create_request(
+                SessionId::from_string("keep"),
+                resource.clone(),
+                Action::Read,
+            )
+            .await;
+        store
+            .grant_request(
+                active.id.as_str(),
+                token(Some(SecureTimestamp::after_hours(1))),
+                GrantDuration::Session,
+            )
+            .await
+            .unwrap();
+        {
+            let mut rows = store.requests.write().await;
+            for row in rows.values_mut() {
+                row.requested_at = SecureTimestamp::at(1);
+                row.expires_at = SecureTimestamp::at(1);
+            }
+            rows.get_mut(expired.id.as_str()).unwrap().status = RequestStatus::Expired;
+        }
+        // A later timestamp models a clock rollback. Cleanup must preserve that decision.
+        let recent = granted_request(&store, "keep").await;
+        store
+            .revoke_request_by(&recent, "revoked", Settler::Shell)
+            .await;
+        store
+            .requests
+            .write()
+            .await
+            .get_mut(&recent)
+            .unwrap()
+            .requested_at = SecureTimestamp::at(u64::MAX);
+        for n in 7..MAX_PENDING_REQUESTS {
+            let session = SessionId::from_string(format!("fill-{}", n / MAX_PENDING_PER_SESSION));
+            store
+                .create_request(session, resource.clone(), Action::Read)
+                .await;
+        }
+        assert_eq!(store.list_requests().await.len(), MAX_PENDING_REQUESTS);
+        let issued = std::cell::Cell::new(0);
+        let pick = || {
+            store.record_approved_session_grant(
+                SessionId::from_string("picker"),
+                resource.clone(),
+                Action::Read,
+                "Chosen file".into(),
+                || {
+                    issued.set(issued.get() + 1);
+                    token(None)
+                },
+            )
+        };
+        let first = pick().unwrap();
+        assert!(store.get_request(&live).await.unwrap().is_granted());
+        for id in [&revoked, &expired.id.0, &timed_out.id.0, &lapsed.id.0] {
+            assert!(store.get_request(id).await.is_none());
+        }
+        let sessions = store.session_requests.read().await;
+        assert!(!sessions.contains_key("old"));
+        assert_eq!(sessions["keep"], [live, active.id.0, recent]);
+        let picked = &sessions["picker"];
+        assert_eq!(picked.len(), 1);
+        let row = store.get_request(&picked[0]).await.unwrap();
+        assert_eq!(row.granted_token().unwrap().id(), first.id());
+        assert!(matches!(
+            row.status,
+            RequestStatus::Granted {
+                duration: GrantDuration::Session,
+                ..
+            }
+        ));
+        assert_eq!(row.reason, "Chosen file");
+        drop(sessions);
+        for _ in 1..4 {
+            pick().unwrap();
+        }
+        assert_eq!(pick().unwrap_err(), "the capability store is full");
+        assert_eq!(issued.get(), 4);
+        assert_eq!(store.list_requests().await.len(), MAX_PENDING_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn picker_refuses_busy_indexes_before_issue_and_releases_the_first_lock() {
+        let store = create_test_store();
+        let pick = || {
+            store.record_approved_session_grant(
+                SessionId::from_string("picker"),
+                ResourceId::new("localhost://file"),
+                Action::Read,
+                String::new(),
+                || panic!("issued during contention"),
+            )
+        };
+        let sessions = store.session_requests.write().await;
+        assert_eq!(pick().unwrap_err(), "the capability store is busy");
+        drop(sessions);
+        let requests = store.requests.write().await;
+        assert_eq!(pick().unwrap_err(), "the capability store is busy");
+        assert!(store.session_requests.try_write().unwrap().is_empty());
+        assert!(requests.is_empty());
     }
 
     #[tokio::test]

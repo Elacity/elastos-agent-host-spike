@@ -1083,6 +1083,44 @@ impl ComponentProvider {
         );
     }
 
+    /// Exercise the guest read path against a running activation's book and Runtime bridge.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_picker_read(
+        &self,
+        id: &CapsuleId,
+        grant: &str,
+        resource: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let principal = self.bridge_principal(id).await.unwrap();
+        let mut state = ComponentState::new(None, id.0.clone(), principal);
+        {
+            let instances = self.instances.read().await;
+            let instance = &instances[id];
+            state.sealed = instance.sealed;
+            state.grants = instance.grants.clone();
+            state.stop_requested = instance.stop_requested.clone();
+            state.cancel_requested = instance.cancel_requested.clone();
+        }
+        state.reads = self.read_budget.clone();
+        state.async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
+        let request = v2::elastos::bus::types::InvokeRequest {
+            operation: "read".into(),
+            resource: resource.into(),
+            grant: Some(grant.into()),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        let describe = |error| match error {
+            V2BusError::Denied(reason) => format!("denied: {reason}"),
+            other => format!("{other:?}"),
+        };
+        let pending = state.begin_read(&request, false).map_err(describe)?;
+        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+        state
+            .finish_read(pending, raw)
+            .map(|read| read.bytes)
+            .map_err(describe)
+    }
+
     #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn testing_open_read(
         &self,

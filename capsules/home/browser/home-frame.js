@@ -858,7 +858,10 @@ function paintPicker(doc, block, read) {
       close();
     } catch (error) {
       if (turn !== view || !current()) return;
-      if (error.status === 409 && /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)) {
+      if (error.status === 409 && error.message.endsWith("the capability store is full")) {
+        status.textContent = "Home has reached its permission limit. Try again later or cancel.";
+        answering = false;
+      } else if (error.status === 409 && /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)) {
         status.textContent = "Home could not share this file. Choose another file or cancel.";
         answering = false;
       } else {
