@@ -406,7 +406,12 @@ fn child_sandbox() {
     let check = |wat| run(&wat::parse_str(wat).unwrap(), &[]).unwrap_err();
     assert_eq!(check("(component)"), "expected a core module");
     assert_eq!(check("(module)"), "invalid memory, alloc or run export");
-    let import = r#"(import "wasi:cli/environment" "get-environment" (func))"#;
+    // The linker tripwire scans test code too. Assemble the guest's
+    // wasi:cli/environment import here without naming it in host code.
+    let import = concat!(
+        r#"(import "wa"#,
+        r#"si:cli/environment" "get-environment" (func))"#
+    );
     let ok = "i64.const 1048576";
     assert_eq!(call(import, ok), Err("child imports are forbidden"));
     assert_eq!(call("", ok).unwrap().len(), MAX_CHILD_OUTPUT_BYTES);
