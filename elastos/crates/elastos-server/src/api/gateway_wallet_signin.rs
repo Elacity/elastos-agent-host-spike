@@ -158,6 +158,8 @@ pub(super) async fn method_complete(
         // Removing a method revokes the sessions it signed in; their person's
         // cached frame shells go before any later step can fail.
         if result["status"] == "removed" {
+            #[cfg(unix)]
+            crate::home_key_custody::check_sessions(&state.data_dir, Some(&a.principal_id));
             super::drop_frame_shells_for(&a.principal_id).await;
         }
         gateway_walletconnect::retire_inactive_attempts(&state).await?;
@@ -289,6 +291,8 @@ pub(super) async fn cancel(
         // Cancelling a committed sign-in revokes its session; that person's
         // cached frame shells go before any later step can fail.
         if let Some(principal) = revoked {
+            #[cfg(unix)]
+            crate::home_key_custody::check_sessions(&state.data_dir, Some(&principal));
             super::drop_frame_shells_for(&principal).await;
         }
         gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await?;

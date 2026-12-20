@@ -1210,7 +1210,7 @@ pub(crate) fn admit_staged_provider(
         return Ok(None);
     }
     let admitted = admit_bundle_manifest(bundle)?;
-    if admitted.kind != BundleKind::Provider {
+    if !admitted.kind.is_installable_provider() {
         return Err(misplaced(admitted.kind, Some(BundleKind::Provider)));
     }
     Ok(Some(admitted))
@@ -1837,6 +1837,9 @@ pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 2] = ["provides", "authority"];
 pub enum BundleKind {
     /// An admitted native provider, held inert until installation is supported.
     Provider,
+    /// A signed in-process connection library (`elastos.carrier-library/v1`).
+    /// Staged for owner review; never started as a stdio child or capsule.
+    CarrierLibrary,
     /// An app component of the one contract: the only kind that runs.
     Program,
     /// Passive content: bytes that are described. It pins its viewer.
@@ -1845,10 +1848,18 @@ pub enum BundleKind {
     Page,
 }
 
+impl BundleKind {
+    /// Provider and connection-library bundles share the install/stage path.
+    pub(crate) fn is_installable_provider(self) -> bool {
+        matches!(self, Self::Provider | Self::CarrierLibrary)
+    }
+}
+
 /// How a refusal names a kind.
 pub fn kind_word(kind: BundleKind) -> &'static str {
     match kind {
         BundleKind::Provider => "a provider",
+        BundleKind::CarrierLibrary => "a library provider",
         BundleKind::Program => "a program",
         BundleKind::Content => "content",
         BundleKind::Page => "a page",
@@ -1961,10 +1972,15 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         .pins()
         .to_vec();
     let manifest = ordinary_manifest(bytes).map_err(|error| invalid(error.to_string()))?;
-    let native_provider = manifest.role == CapsuleRole::Provider
+    let carrier_library = manifest.role == CapsuleRole::Provider
+        && manifest.capsule_type == CapsuleType::NativeProvider
+        && manifest.execution == Some(CapsuleExecution::NativeProvider)
+        && manifest.runtime_abi == Some(CapsuleRuntimeAbi::CarrierLibraryV1);
+    let stdio_provider = manifest.role == CapsuleRole::Provider
         && manifest.capsule_type == CapsuleType::NativeProvider
         && manifest.execution == Some(CapsuleExecution::NativeProvider)
         && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ProviderStdioV1);
+    let native_provider = carrier_library || stdio_provider;
     if is_provider && !native_provider {
         return Err(BundleRefusal::NotAComponent(
             "provider shape is not native-provider".into(),
@@ -2007,6 +2023,14 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
                  <name> matching [a-z][a-z0-9-]{{0,62}}"
             )));
         }
+        // A stdio child must not squat on the home-connection claim. Only a
+        // signed `elastos.carrier-library/v1` library may provide it.
+        if stdio_provider && provides_is_carrier(provides) {
+            return Err(BundleRefusal::NotAComponent(
+                "elastos://carrier requires runtime_abi elastos.carrier-library/v1, not elastos.provider-stdio/v1"
+                    .into(),
+            ));
+        }
         let scheme = provides
             .strip_prefix("elastos://")
             .map(|rest| rest.strip_suffix("/*").unwrap_or(rest))
@@ -2022,7 +2046,11 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
                 )));
             }
         }
-        BundleKind::Provider
+        if carrier_library {
+            BundleKind::CarrierLibrary
+        } else {
+            BundleKind::Provider
+        }
     } else if manifest.role == CapsuleRole::Content {
         let mut active = manifest.active_fields().into_iter();
         if let Some(field) = active.find(|field| *field != "requires") {
@@ -2069,20 +2097,17 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Content | BundleKind::Page => walked
             .map(|it| (it.path.clone(), it.content.clone()))
             .collect(),
-        BundleKind::Program | BundleKind::Provider => BTreeMap::new(),
+        BundleKind::Program | BundleKind::Provider | BundleKind::CarrierLibrary => BTreeMap::new(),
     };
+    let installable = kind.is_installable_provider();
     let surface = BundleAuthoritySurface {
         needs: manifest.asks.clone(),
-        provides: (kind == BundleKind::Provider)
-            .then(|| manifest.provides.clone())
-            .flatten(),
-        authority: (kind == BundleKind::Provider)
-            .then(|| manifest.authority.clone())
-            .flatten(),
+        provides: installable.then(|| manifest.provides.clone()).flatten(),
+        authority: installable.then(|| manifest.authority.clone()).flatten(),
     };
     Ok(AdmittedBundle {
         surface,
-        component: if kind == BundleKind::Provider {
+        component: if installable {
             Vec::new()
         } else {
             component.to_vec()

@@ -174,6 +174,113 @@ mod tests {
             .with_state(state)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_uses_configured_home_on_both_server_routers() {
+        use crate::api::server::{build_router, ServerConfig};
+        use elastos_runtime::capability::{
+            CapabilityManager, CapabilityStore, PendingRequestStore,
+        };
+        use elastos_runtime::primitives::metrics::MetricsManager;
+
+        if !crate::binaries::run_isolated(
+            "api::handlers::attach::tests::attach_uses_configured_home_on_both_server_routers",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_DATA_HOME", home.path().join("default"));
+        std::env::remove_var("ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR");
+        let dir = tempfile::tempdir().unwrap();
+        let default = crate::sources::default_data_dir();
+        assert!(default.starts_with(home.path()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&default)
+            .unwrap();
+        assert!(!crate::api::auth_gateway::owner_setup_completed(&default).unwrap());
+        let mut auth = crate::auth::AuthState::default();
+        auth.owner_setup_completed_at = Some(1);
+        crate::auth::save_auth_state(dir.path(), &auth, None).unwrap();
+        for agents_only in [false, true] {
+            let storage =
+                elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                    .await
+                    .unwrap();
+            let audit = Arc::new(AuditLog::new());
+            let store = Arc::new(CapabilityStore::new());
+            let app = build_router(ServerConfig {
+                runtime: Arc::new(crate::runtime::Runtime::with_providers_and_component(
+                    Arc::new(storage),
+                    vec![],
+                    None,
+                )),
+                session_registry: Arc::new(SessionRegistry::new(audit.clone())),
+                capability_manager: Arc::new(CapabilityManager::new(
+                    store.clone(),
+                    audit.clone(),
+                    Arc::new(MetricsManager::new()),
+                )),
+                capability_store: store,
+                pending_store: Arc::new(PendingRequestStore::new(audit.clone())),
+                audit_log: Some(audit),
+                namespace_store: None,
+                provider_registry: None,
+                identity_state: None,
+                docs_dir: None,
+                addr: "127.0.0.1:0".into(),
+                capsule_dir: None,
+                data_dir: Some(dir.path().into()),
+                local_apps_dir: None,
+                tls_config: None,
+                supervisor: None,
+                ready_tx: None,
+                attach_secret: Some("test-secret".into()),
+                host_helpers: vec![],
+                agents_only,
+                listener: None,
+            })
+            .unwrap();
+            for principal in [
+                "",
+                "person:local:unknown",
+                "person:other",
+                "device:did:x",
+                "agent:v2:x",
+                "other",
+            ] {
+                let expected = if principal.is_empty() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                let body = serde_json::json!({
+                    "secret":"test-secret",
+                    "scope":"shell",
+                    "principal":principal
+                });
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/auth/attach")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "agents_only={agents_only} principal={principal}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn attach_returns_token_for_valid_secret() {
         let app = test_router("test-secret-123");

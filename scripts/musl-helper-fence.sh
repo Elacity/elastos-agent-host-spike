@@ -9,7 +9,7 @@
 # are synchronous, and a Tokio timer does not interrupt them.
 #
 # There is no outer timeout re-exec. The wall clock is MUSL_FENCE_LIMIT
-# (default 39m, under the 40m step). Each command gets min(its cap, remaining
+# (default 64m, under the 65m step). Each command gets min(its cap, remaining
 # wall clock). A deadline signals the command's whole session: the leader's
 # process group plus every process whose session id is the leader's pid, so a
 # child that called setpgid cannot survive. Output goes to a file rather than
@@ -290,6 +290,18 @@ run_with_budget() {
   run_bounded "${use}s" "$what" "$@"
 }
 
+# The host test start runs under GNU `timeout` inside run_with_budget. `timeout`
+# exits 124 (TERM) or 137 (KILL after --kill-after) when the start limit fires,
+# and run_bounded reads 124 as the step deadline. Report the start limit as 122
+# so the two deadlines stay apart. Call as: bash -c "$start_under" <secs> <cmd>...
+START_TIMEOUT_STATUS=122
+start_under='timeout --kill-after=20s "$0" "$@" || { s=$?; case "$s" in 124|137) exit 122 ;; esac; exit "$s"; }'
+
+# The default wall clock (MUSL_FENCE_LIMIT overrides it). Keep it under the
+# workflow step's timeout-minutes, so this script names the command that ran
+# out before GitHub kills the step.
+FENCE_DEFAULT_LIMIT=64m
+
 # A failing command inside $(...) does not stop the script under set -e.
 # Return the build's own status so a timeout or a cargo error cannot fall
 # through to a binary left by an earlier step.
@@ -349,9 +361,11 @@ if [[ "${1:-}" == "--self-test" ]]; then
       exit 1
       ;;
   esac
-  got="$(limit_to_seconds 39m)" || exit 1
-  if [[ "$got" -ne 2340 ]]; then
-    echo "musl helper fence: self-test 39m was ${got}s" >&2
+  # The default wall clock. The arm64 runner failed three times at 39m while
+  # still compiling (19 Dec); 64m stays a minute under the 65m step.
+  got="$(limit_to_seconds "$FENCE_DEFAULT_LIMIT")" || exit 1
+  if [[ "$got" -ne 3840 ]]; then
+    echo "musl helper fence: self-test default ${FENCE_DEFAULT_LIMIT} was ${got}s, not 3840s" >&2
     exit 1
   fi
   got="$(limit_to_seconds 180s)" || exit 1
@@ -634,6 +648,26 @@ EOF
     rm -f "$log"
     exit 1
   fi
+  # The start limit is not the step deadline: a `timeout` that fires (124, or
+  # 137 after --kill-after) is reported as 122, without the budget message.
+  shims="$(mktemp -d)"
+  printf '#!/bin/sh\nexit "$START_STATUS"\n' > "$shims/timeout"
+  chmod 755 "$shims/timeout"
+  FENCE_LIMIT=30s
+  FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  for pair in 124:122 137:122 0:0 7:7; do
+    status=0
+    SECONDS=0
+    START_STATUS="${pair%%:*}" PATH="$shims:$PATH" \
+      run_with_budget 30s "self-test start" bash -c "$start_under" 600 true >"$log" 2>&1 || status=$?
+    if [[ "$status" -ne "${pair#*:}" ]] || grep -q "did not finish within" "$log"; then
+      echo "musl helper fence: self-test start limit $pair gave status $status" >&2
+      cat "$log" >&2
+      rm -rf "$shims" "$log"
+      exit 1
+    fi
+  done
+  rm -rf "$shims"
   rm -f "$log"
   exit 0
 fi
@@ -646,8 +680,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 # Under the workflow step timeout, so this message is printed before GitHub
-# kills the step. The default 39m leaves a minute inside the 40m step.
-FENCE_LIMIT="${MUSL_FENCE_LIMIT:-39m}"
+# kills the step. FENCE_DEFAULT_LIMIT leaves a minute inside the 65m step.
+FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"
 FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
 SECONDS=0
 
@@ -662,11 +696,18 @@ for binary in "$localhost" "$object" "$chain"; do
   fi
 done
 
+# Compile under the remaining wall clock, then bound the start. `send_raw`
+# waits forever when a helper never answers. Nested deadlines, inner first:
+# the host-test runner is 180s with --kill-after=5s; the start timeout is
+# 600s with --kill-after=20s; both sit inside the 39m step wall clock.
+# `timeout` signals the cargo process group, and a deadline here also kills
+# the command's whole session, so a wedged test cannot outlive this bound.
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 limit=180s
 status=0
 (
+  set -euo pipefail
   cd "$root/elastos"
   export ELASTOS_MUSL_HELPER_FENCE=1 ELASTOS_MUSL_LOCALHOST="$localhost"
   export ELASTOS_MUSL_OBJECT="$object" ELASTOS_MUSL_CHAIN="$chain"
@@ -675,10 +716,18 @@ status=0
   host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
   export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
   echo "musl helper fence: building host test ($limit execution limit)"
+  # The caller captures this subshell's status with ||, so errexit is inactive.
+  run_with_budget 39m "host test compile for $target" \
+    cargo test --locked -p elastos-server --lib --no-run || exit $?
+  echo "musl helper fence: bounding the start at 600s" >&2
   run_with_budget 39m "host test compile and run for $target" \
+    bash -c "$start_under" 600 \
     cargo test --locked -p elastos-server --lib -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
 ) >"$log" 2>&1 || status=$?
 # A regular file, not a pipe: a rustc or helper left behind by a killed cargo
 # cannot hold this step open after its deadline. Show what was written.
 cat "$log"
+if [ "$status" -eq "$START_TIMEOUT_STATUS" ]; then
+  echo "musl helper fence: the start exceeded 600s and was killed" >&2
+fi
 host_test_result "$status" "$log" "$limit" "$target"

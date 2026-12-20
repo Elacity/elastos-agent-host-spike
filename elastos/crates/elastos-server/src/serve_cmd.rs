@@ -11,24 +11,6 @@ use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
 use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::{bootstrap, session};
 
-/// A shell that fails verification is skipped. Plain `elastos serve` keeps
-/// serving. A missing binary is not a verification failure; the caller logs
-/// that separately.
-fn skip_unverified_shell(
-    verified: anyhow::Result<elastos_server::setup::verified_executable::VerifiedExecutable>,
-) -> Option<elastos_server::setup::verified_executable::VerifiedExecutable> {
-    match verified {
-        Ok(prepared) => Some(prepared),
-        Err(error) => {
-            tracing::warn!(
-                "Skipping shell capsule due to verification failure: {}",
-                error
-            );
-            None
-        }
-    }
-}
-
 #[rustfmt::skip]
 fn refuse_bounded_v2(manifest: &elastos_common::CapsuleManifest) -> anyhow::Result<()> {
     if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
@@ -407,11 +389,6 @@ pub async fn run_serve(
         return crate::serve_web_capsule(runtime, folders, &addr, false, None).await;
     }
 
-    let shell_binary = crate::find_installed_provider_binary("shell");
-    let shell = shell_binary
-        .as_ref()
-        .map(|path| crate::setup::verify_installed_component_start(&data_dir, "shell", path))
-        .and_then(skip_unverified_shell);
     let infra = crate::setup_server_infrastructure(&runtime).await?;
     let collaboration_context = infra.collaboration_context.clone();
     let mut collaboration_service = infra.collaboration_service;
@@ -446,41 +423,8 @@ pub async fn run_serve(
         .create_session(session::SessionType::Capsule, None)
         .await;
 
-    let _shell_child = if let Some(prepared) = shell {
-        let api_url = format!("http://{}", addr);
-        let (mut command, shell_mode) = shell_capsule_command(
-            prepared.exec_path(),
-            &api_url,
-            &shell_session.token,
-            std::env::var("ELASTOS_SHELL_MODE").ok(),
-        );
-        prepared.attach_tokio(&mut command, false)?;
-        match command.spawn() {
-            Ok(child) => {
-                tracing::info!(
-                    "Spawned shell capsule (PID {}, mode={})",
-                    child.id().unwrap_or(0),
-                    shell_mode
-                );
-                Some(child)
-            }
-            Err(e) => {
-                tracing::warn!("Failed to spawn shell capsule: {}", e);
-                None
-            }
-        }
-    } else {
-        if shell_binary.is_none() {
-            tracing::info!("Shell capsule not found, skipping spawn");
-        }
-        None
-    };
-
     println!("ElastOS Runtime");
     println!("  Capsule  localhost-provider  {}", infra.provider_cid);
-    if let Some(ref cid) = infra.shell_cid {
-        println!("  Capsule  shell           {}", cid);
-    }
     println!("  API:     http://{}", addr);
     // A piped stdout is block-buffered. Bind first; apply() prints the health
     // or refusal line when the file check finishes.
@@ -637,42 +581,7 @@ pub async fn run_serve(
     Ok(())
 }
 
-/// The command that starts the shell capsule for a server's own API, and the
-/// decision mode it runs in. `requested_mode` is `ELASTOS_SHELL_MODE`.
-///
-/// The shell gets the terminal only for an explicit `cli`; otherwise its stdin
-/// is a pipe, so without a requested mode the shell's own default (no TTY)
-/// is `agent`: grants come only from the policy file. Pass `agent` explicitly so
-/// the logged mode is the one the shell runs. Any explicit mode, including
-/// `auto` for development, is passed through unchanged.
-pub(crate) fn shell_capsule_command(
-    shell_path: &std::path::Path,
-    api_url: &str,
-    token: &str,
-    requested_mode: Option<String>,
-) -> (tokio::process::Command, String) {
-    let mode = requested_mode
-        .filter(|mode| !mode.is_empty())
-        .unwrap_or_else(|| "agent".into());
-    let stdin = if mode == "cli" {
-        std::process::Stdio::inherit()
-    } else {
-        std::process::Stdio::piped()
-    };
-    let mut command = tokio::process::Command::new(shell_path);
-    command
-        .env("ELASTOS_API", api_url)
-        .env("ELASTOS_TOKEN", token)
-        .env("ELASTOS_SHELL_MODE", &mode)
-        .stdin(stdin)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true);
-    (command, mode)
-}
-
-/// The first VM capsule gets the same Capsule session the supervisor gives every
-/// capsule other than the shell. Its token is readable inside the guest.
+/// The first VM gets a Capsule session just like every supervised guest.
 #[cfg(any(unix, test))]
 async fn create_initial_vm_session(
     registry: &session::SessionRegistry,
@@ -718,54 +627,14 @@ fn current_binary_sha256() -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn plain_serve_skips_an_optional_shell_whose_verification_fails() {
-        let run_serve = include_str!("serve_cmd.rs")
-            .split_once("pub async fn run_serve(")
-            .unwrap()
-            .1
-            .split_once("\npub(crate) fn ")
-            .unwrap()
-            .0;
-        let shell = run_serve
-            .find("find_installed_provider_binary(\"shell\")")
-            .expect("plain serve looks up the shell");
-        let after_shell = &run_serve[shell..];
-        let between = &after_shell[..after_shell
-            .find("setup_server_infrastructure")
-            .expect("plain serve still starts")];
-        assert!(between.contains("verify_installed_component_start("));
-        assert!(between.contains("and_then(skip_unverified_shell)"));
-        assert!(!between.contains(".transpose()") && !between.contains('?'));
-
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path();
-        let binary = data.join("shell");
-        std::fs::write(&binary, b"not a release binary").unwrap();
-        let verified =
-            elastos_server::setup::verify_installed_component_start(data, "shell", &binary);
-        assert!(verified.is_err(), "an untrusted shell does not verify");
-        assert!(
-            skip_unverified_shell(verified).is_none(),
-            "verification failure must skip the shell and keep serving"
-        );
-
-        #[cfg(unix)]
-        {
-            std::fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
-            let verified =
-                elastos_server::setup::verify_installed_component_start(data, "shell", &binary)
-                    .expect("dev_mode starts the source shell unchecked");
-            assert!(skip_unverified_shell(Ok(verified)).is_some());
-        }
-    }
-
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::{middleware as axum_middleware, routing::post, Router};
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_server::api::middleware::{auth_middleware, shell_only_middleware, ApiState};
     use tower::ServiceExt;
+
+    const VM_MANIFEST: &str = include_str!("../../../capsules/localhost-provider/capsule.json");
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1108,8 +977,7 @@ mod tests {
         let outside = dir.path().join("outside.ext4");
         std::fs::write(&outside, b"outside image").unwrap();
         std::os::unix::fs::symlink(&outside, capsule.join("rootfs.ext4")).unwrap();
-        let manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(VM_MANIFEST).unwrap();
 
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
@@ -1240,45 +1108,6 @@ mod tests {
         );
     }
 
-    fn shell_env(command: &tokio::process::Command, key: &str) -> Option<String> {
-        command
-            .as_std()
-            .get_envs()
-            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
-            .and_then(|(_, value)| value)
-            .map(|value| value.to_string_lossy().into_owned())
-    }
-
-    #[test]
-    fn spawned_shell_without_a_requested_mode_runs_agent_not_auto() {
-        let shell = std::path::Path::new("/nonexistent/shell");
-        for requested in [None, Some(String::new())] {
-            let (command, mode) =
-                shell_capsule_command(shell, "http://127.0.0.1:1", "tok", requested.clone());
-            assert_eq!(mode, "agent", "{requested:?}");
-            assert_eq!(
-                shell_env(&command, "ELASTOS_SHELL_MODE").as_deref(),
-                Some("agent"),
-                "{requested:?}"
-            );
-        }
-        for explicit in ["auto", "cli", "agent"] {
-            let (command, mode) =
-                shell_capsule_command(shell, "http://127.0.0.1:1", "tok", Some(explicit.into()));
-            assert_eq!(mode, explicit);
-            assert_eq!(
-                shell_env(&command, "ELASTOS_SHELL_MODE").as_deref(),
-                Some(explicit)
-            );
-        }
-        let (command, _) = shell_capsule_command(shell, "http://127.0.0.1:1", "tok", None);
-        assert_eq!(
-            shell_env(&command, "ELASTOS_API").as_deref(),
-            Some("http://127.0.0.1:1")
-        );
-        assert_eq!(shell_env(&command, "ELASTOS_TOKEN").as_deref(), Some("tok"));
-    }
-
     #[test]
     fn serve_refuses_a_v2_resident_before_admitted_wasm_start() {
         let source =
@@ -1298,7 +1127,7 @@ mod tests {
             .contains("BOUNDED_V2_REFUSAL"));
         assert!(after.contains("exited"));
         let mut manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
+            serde_json::from_str(VM_MANIFEST).unwrap();
         assert!(refuse_bounded_v2(&manifest).is_ok());
         manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
         let err = refuse_bounded_v2(&manifest).unwrap_err().to_string();
