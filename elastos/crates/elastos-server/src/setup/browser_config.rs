@@ -34,9 +34,16 @@ pub fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
 
 /// Upgrade only the generated flat sockets in memory. Owner routes stay intact.
 pub fn upgrade_local_exit_paths(data: &Path, config: &mut serde_json::Value) {
-    let platform = super::detect_platform();
+    upgrade_local_exit_paths_for_platform(data, &super::detect_platform(), config);
+}
+
+pub(crate) fn upgrade_local_exit_paths_for_platform(
+    data: &Path,
+    platform: &str,
+    config: &mut serde_json::Value,
+) {
     let upgrade = |value: &mut serde_json::Value, role| {
-        let path = runtime_socket_path(data, &platform, role);
+        let path = runtime_socket_path(data, platform, role);
         let old = path.parent().unwrap().with_extension("sock");
         if value.as_str() == old.to_str() {
             *value = serde_json::json!(path);
@@ -1041,6 +1048,23 @@ mod tests {
                     Some(Path::new("/tmp"))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn local_exit_upgrade_uses_the_requested_platform() {
+        let data = Path::new("/tmp/Home");
+        for platform in ["darwin-arm64", "linux-arm64"] {
+            let relay = runtime_socket_path(data, platform, "exit-relay");
+            let old = relay.parent().unwrap().with_extension("sock");
+            let mut config = serde_json::json!({"backends":[
+                {"id":"source-home-browser-exit","relay_ipc":{"path":old}}
+            ]});
+            upgrade_local_exit_paths_for_platform(data, platform, &mut config);
+            assert_eq!(
+                config["backends"][0]["relay_ipc"]["path"],
+                serde_json::json!(relay)
+            );
         }
     }
 

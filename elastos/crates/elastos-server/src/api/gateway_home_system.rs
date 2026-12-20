@@ -4798,7 +4798,7 @@ pub(in crate::api::gateway) fn home_services_refresh_exit_config(
     config: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let mut config = config.clone();
-    crate::setup::upgrade_local_exit_paths(data_dir, &mut config);
+    crate::setup::upgrade_local_exit_paths_for_platform(data_dir, platform, &mut config);
     let walletconnect = crate::setup::walletconnect::local_exit(data_dir, platform);
     let browser_running = walletconnect.is_some()
         && tokio::runtime::Handle::current().block_on(

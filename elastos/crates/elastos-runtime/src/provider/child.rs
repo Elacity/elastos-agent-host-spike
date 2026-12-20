@@ -821,7 +821,7 @@ int main(int argc, char **argv) {
         let mut spec = fixture.spec();
         spec.provider = RuntimeProviderId::Model;
         spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
-        spec.root = inputs.root();
+        spec.root = Some(inputs.root());
         spec.model = Some(&inputs);
         spec.args.push(CString::new("stay").unwrap());
         let mut child = start(spec).unwrap();
