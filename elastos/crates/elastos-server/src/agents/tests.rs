@@ -2631,6 +2631,50 @@ fn create_stores_the_signing_key_when_the_data_dir_is_world_readable() {
     assert!(!text.contains("signing_seed_hex"));
 }
 
+/// Create must refuse a sequence that cannot rise, and must do so before it
+/// mints `signing-key.json`. On the parent, `after.sequence += 1` panics in
+/// checked builds after the key is already on disk.
+#[test]
+fn create_refuses_sequence_overflow_before_minting_signing_key() {
+    let home = Home::new();
+    turn_on(&home);
+    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    records["sequence"] = json!(u64::MAX);
+    if let Some(audit) = records.get_mut("last_audit").and_then(Value::as_object_mut) {
+        audit.insert("sequence".to_string(), json!(u64::MAX));
+    }
+    home.plant(&records);
+    let before = home.agent_bytes();
+    assert_eq!(
+        refusal_of(create_as(
+            &home,
+            &home.caller(),
+            "request-sequence-overflow"
+        )),
+        BAD_SEQUENCE
+    );
+    assert_eq!(
+        home.agent_bytes(),
+        before,
+        "overflow must leave the agent file unchanged"
+    );
+    assert!(
+        !home.path().join("UsersAI").exists(),
+        "overflow must not mint a signing key"
+    );
+
+    records["sequence"] = json!(u64::MAX - 1);
+    if let Some(audit) = records.get_mut("last_audit").and_then(Value::as_object_mut) {
+        audit.insert("sequence".to_string(), json!(u64::MAX - 1));
+    }
+    home.plant(&records);
+    let created = create_one(&home, "request-sequence-max-minus-one");
+    let file = loaded(&home);
+    assert_eq!(file.sequence, u64::MAX);
+    assert_eq!(file.agents.len(), 1);
+    assert!(signing_key_file(&home, &created.agent_id).is_file());
+}
+
 #[test]
 fn create_syncs_signing_key_directory_chain_before_committing_record() {
     let home = Home::new();

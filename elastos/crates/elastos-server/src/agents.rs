@@ -1843,6 +1843,11 @@ fn create_in_any_build(
     if live >= MAX_LIVE_AGENTS_PER_OWNER {
         return refused(AT_THE_LIMIT);
     }
+    // Raise the sequence before minting so an overflow cannot leave an
+    // orphaned signing key. The charge path already uses checked_add.
+    let Some(next_sequence) = opened.file.sequence.checked_add(1) else {
+        return refused(BAD_SEQUENCE);
+    };
     // The wrap reads the owner's key. A root-key change holds this same lock
     // until its store returns, so the key read here is the key that store left.
     #[cfg(all(test, unix))]
@@ -1901,7 +1906,7 @@ fn create_in_any_build(
         agent_did: Some(agent_did),
     };
     let mut after = opened.file.clone();
-    after.sequence += 1;
+    after.sequence = next_sequence;
     after.agents.push(agent.clone());
     let subject = agent.record.principal_id.as_str();
     if let Err(err) = write(
