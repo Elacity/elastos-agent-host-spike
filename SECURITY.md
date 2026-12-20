@@ -331,7 +331,7 @@ bytes, whether it sees it while reading, while handling the previous request
 or while writing that request's reply; if not, the bridge answers and
 closes. Only a guest with nothing buffered between frames is left to wait
 without a deadline; the bridge then holds its 8 KiB read buffer but no frame
-buffer. Reply writes, including the timeout envelope, stop after 15 seconds.
+buffer.
 
 An incomplete host-process service reply (`WireIncludingNewline`,
 `UseFrameDeadline`, `FailImmediately`, 15 seconds, 1 MiB of wire bytes)

@@ -2497,10 +2497,6 @@ pub async fn spawn_resource_bridge(
 #[cfg(unix)]
 const GUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Reply writes cannot outlive this bound, including the timeout envelope.
-#[cfg(unix)]
-const GUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-
 #[cfg(unix)]
 fn guest_policy(frame_timeout: Duration) -> FramePolicy {
     FramePolicy {
@@ -2622,12 +2618,8 @@ async fn write_guest_reply<W: AsyncWrite + Send>(
     writer: &mut W,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    elastos_common::bounded_line::write_all_timeout::<TokioRt, _>(
-        writer,
-        bytes,
-        GUEST_WRITE_TIMEOUT,
-    )
-    .await
+    writer.write_all(bytes).await?;
+    writer.flush().await
 }
 
 #[cfg(unix)]
@@ -3224,7 +3216,6 @@ mod guest_frame_tests {
         assert_eq!(policy.frame_timeout, GUEST_FRAME_TIMEOUT);
         assert_eq!(policy.idle_policy, IdlePolicy::WaitWithoutDeadline);
         assert_eq!(policy.oversize_policy, OversizePolicy::DrainToNewline);
-        assert_eq!(GUEST_WRITE_TIMEOUT, Duration::from_secs(15));
     }
 
     #[tokio::test]
@@ -3315,45 +3306,6 @@ mod guest_frame_tests {
         let reply: serde_json::Value =
             serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
         assert_eq!(reply["id"], 7);
-    }
-
-    #[tokio::test]
-    async fn guest_frame_stalled_reply_write_times_out() {
-        struct PendingWrite;
-        impl tokio::io::AsyncWrite for PendingWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                _buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                Poll::Pending
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Pending
-            }
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        let start = Instant::now();
-        tokio::time::timeout(
-            GUEST_WRITE_TIMEOUT + Duration::from_secs(3),
-            serve_guest_frames(REQUEST, PendingWrite, &None, SHORT),
-        )
-        .await
-        .expect("stalled guest write must close");
-        let elapsed = start.elapsed();
-        assert!(elapsed >= GUEST_WRITE_TIMEOUT, "{elapsed:?}");
-        assert!(
-            elapsed < GUEST_WRITE_TIMEOUT + Duration::from_secs(3),
-            "{elapsed:?}"
-        );
     }
 
     #[tokio::test]

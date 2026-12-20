@@ -2163,8 +2163,10 @@ mod tests {
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = std::sync::mpsc::channel();
         let poll_thread = std::thread::spawn(move || {
+            // pthread_t is `*mut c_void` on musl, which is not Send. Carry the
+            // bits across the channel; pthread_kill takes the same bits back.
             tid_tx
-                .send(unsafe { libc::pthread_self() })
+                .send(unsafe { libc::pthread_self() as usize })
                 .expect("poll thread id");
             let _ = out_tx.send(poll_fd(fd, libc::POLLIN, None));
         });
@@ -2174,7 +2176,7 @@ mod tests {
         let killer = std::thread::spawn(move || {
             while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
                 unsafe {
-                    libc::pthread_kill(tid, libc::SIGUSR1);
+                    libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
