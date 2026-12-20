@@ -456,10 +456,16 @@ pub struct RecoveryKitV1 {
     pub instructions: Vec<String>,
 }
 
-impl Drop for RecoveryKitV1 {
-    fn drop(&mut self) {
+impl RecoveryKitV1 {
+    fn wipe_secrets(&mut self) {
         wipe_secret_string(&mut self.recovery_phrase);
         wipe_secret_string(&mut self.wrapped_data_key);
+    }
+}
+
+impl Drop for RecoveryKitV1 {
+    fn drop(&mut self) {
+        self.wipe_secrets();
         #[cfg(test)]
         RECOVERY_KIT_DROPS.with(|count| count.set(count.get() + 1));
     }
@@ -1819,12 +1825,11 @@ mod tests {
             created_at: 1,
             instructions: Vec::new(),
         };
-        let mut kit = std::mem::ManuallyDrop::new(kit);
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut kit);
-        }
-        assert_eq!(RECOVERY_KIT_DROPS.with(|count| count.get()), 1);
+        let mut kit = kit;
+        kit.wipe_secrets();
         assert!(kit.recovery_phrase.is_empty());
         assert!(kit.wrapped_data_key.is_empty());
+        drop(kit);
+        assert_eq!(RECOVERY_KIT_DROPS.with(|count| count.get()), 1);
     }
 }

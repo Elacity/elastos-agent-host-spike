@@ -562,7 +562,7 @@ mod tests {
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[test]
-    fn restored_plaintext_makes_status_report_locked() {
+    fn restored_plaintext_beside_envelope_is_a_custody_error() {
         use std::io::Write;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -578,7 +578,20 @@ mod tests {
             .unwrap()
             .write_all(&[9; 32])
             .unwrap();
-        assert!(!run("status", ""));
+        let refused = security_command(
+            dir.to_owned(),
+            "status".into(),
+            zeroize::Zeroizing::new(String::new()),
+        )
+        .unwrap_err();
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        assert!(
+            refused
+                .1
+                .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE),
+            "{}",
+            refused.1
+        );
         assert!(crate::HomeKeyVault::is_unlocked(dir));
         crate::HomeKeyVault::lock(dir);
     }
@@ -853,13 +866,51 @@ mod tests {
         if let Some(parent) = auth.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(&auth, b"{").unwrap();
-        assert!(security_command(
+        std::fs::write(
+            &auth,
+            br#"{
+              "schema":"elastos.auth.state/v1",
+              "challenges":[],
+              "principals":[],
+              "sessions":[],
+              "principal_root_protections":[],
+              "audit":[],
+              "audit_chain":[],
+              "audit_chain_state":{
+                "schema":"elastos.audit.chain-state/v1",
+                "activated_at":1,
+                "head_sequence":0,
+                "head_hash":"00",
+                "signer_did":"did:key:invalid",
+                "signature":"00"
+              },
+              "guest_registration_enabled":false
+            }"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&auth).unwrap()).unwrap();
+        let refused = security_command(
             tampered.path().to_owned(),
             "wrap-keys".into(),
             zeroize::Zeroizing::new("twelve chars".into()),
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            refused.1.contains("audit"),
+            "wrap-keys must refuse a parseable failed audit chain, got {}",
+            refused.1
+        );
+        assert!(
+            !refused.1.contains("failed to parse"),
+            "the fixture must parse, got {}",
+            refused.1
+        );
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]

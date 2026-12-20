@@ -102,18 +102,22 @@ pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
     } else {
         false
     };
-    if plain && wrapped {
-        return Err(HomeLockedError.into());
-    }
     if wrapped {
         let envelope = Envelope::read(&enc, PURPOSE).map_err(|error| custody(error.to_string()))?;
         envelope
             .validate_structure()
             .map_err(|error| custody(error.to_string()))?;
         if HomeKeyVault::is_unlocked(dir) {
+            if plain {
+                return Err(custody(
+                    crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE,
+                ));
+            }
             let key = HomeKeyVault::wrapped_archive_key(dir, &enc)?;
             return Ok(HomeKeyState::Unlocked(key));
         }
+        // Locked Home with both files is interrupted migration. Startup stays
+        // locked; unlock opens the envelope and finishes the unlink.
         return Ok(HomeKeyState::LockedWrapped(EnvelopeSummary { path: enc }));
     }
     if plain {
@@ -137,9 +141,6 @@ pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
 
 fn open_unlocked_archive_key(dir: &Path) -> Result<Key> {
     ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
-    if !HomeKeyVault::is_unlocked(dir) {
-        return Err(HomeLockedError.into());
-    }
     match HomeKeyVault::inspect(dir)? {
         HomeKeyState::Unlocked(key) => Ok(key),
         HomeKeyState::FreshUninitialized
@@ -355,7 +356,15 @@ fn check_locked_attach(wrapped: bool) -> Result<()> {
         assert_no_archive_key_files(home.path())?;
     }
     assert!(write_secret_bytes_atomic(&plain, &[7; 32]).is_err());
-    assert!(result.is_err_and(|e| e.is::<HomeLockedError>()));
+    let error = result.unwrap_err();
+    if wrapped {
+        assert!(
+            !error.is::<HomeLockedError>(),
+            "an invalid envelope is a custody error, got {error}"
+        );
+    } else {
+        assert!(error.is::<HomeLockedError>(), "{error}");
+    }
     assert!(protection.protectors[0].archive.is_none());
     Ok(())
 }
@@ -395,7 +404,12 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
         unlock(phrase).unwrap_err().to_string(),
         "interrupted after rename"
     );
-    assert!(enc.exists() && !HomeKeyVault::is_unlocked(dir));
+    assert!(enc.exists() && plain.exists() && !HomeKeyVault::is_unlocked(dir));
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        crate::home_key_custody::HomeKeyState::LockedWrapped(_)
+    ));
     unlock(phrase)?;
     assert!(HomeKeyVault::is_unlocked(&dir.join(".")));
     assert!(!plain.exists() && enc.metadata()?.permissions().mode() & 0o7777 == 0o600);
@@ -403,8 +417,17 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     held.read_exact(&mut *retained)?;
     assert!(retained == Key::default());
     open_new_secret_file(&plain)?.write_all(&[1; 32])?;
-    assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
-    assert!(load_existing_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    let restored = load_or_create_recovery_archive_key(dir).unwrap_err();
+    assert!(
+        restored
+            .to_string()
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE),
+        "{restored}"
+    );
+    assert!(load_existing_recovery_archive_key(dir)
+        .unwrap_err()
+        .to_string()
+        .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE));
     HomeKeyVault::lock(dir);
     let error = load_or_create_recovery_archive_key(dir).err().unwrap();
     assert!(error.is::<HomeLockedError>());
@@ -448,8 +471,16 @@ fn restored_plaintext_beside_wrapped_key_keeps_home_locked() -> Result<()> {
     let plain = recovery_archive_key_path(dir)?;
     open_new_secret_file(&plain)?.write_all(&[9; 32])?;
     let error = load_or_create_recovery_archive_key(dir).err().unwrap();
-    assert!(error.is::<HomeLockedError>());
-    assert!(load_existing_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    assert!(
+        error
+            .to_string()
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE),
+        "{error}"
+    );
+    assert!(load_existing_recovery_archive_key(dir)
+        .unwrap_err()
+        .to_string()
+        .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE));
     assert!(HomeKeyVault::inspect(dir).is_err());
     assert_archive_loaders_refuse(dir)?;
     assert_ne!(&original[..], &[9; 32]);

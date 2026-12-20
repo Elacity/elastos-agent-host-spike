@@ -571,6 +571,11 @@ fn inspect_agrees_with_status_readiness_loaders_and_object_line() -> Result<()> 
     assert_eq!(list_reply(dir)["status"], "ok");
 
     fs::set_permissions(&enc, fs::Permissions::from_mode(0o644))?;
+    let locked_loader = load_or_create_recovery_archive_key(dir).unwrap_err();
+    assert!(
+        !locked_loader.is::<HomeLockedError>(),
+        "locked loaders must inspect custody, got {locked_loader}"
+    );
     assert!(HomeKeyVault::inspect(dir).is_err());
     assert!(status(dir).is_err());
     assert!(crate::gateway_cmd::verify_ready_after_prepare(dir).is_err());

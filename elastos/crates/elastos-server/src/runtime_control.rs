@@ -58,9 +58,7 @@ pub fn serve_is_subordinate_runtime() -> bool {
             .is_some_and(|kind| {
                 matches!(
                     kind.as_str(),
-                    RUNTIME_KIND_MANAGED_IDENTITY
-                        | RUNTIME_KIND_MANAGED_CHAT
-                        | RUNTIME_KIND_MANAGED_HOME
+                    RUNTIME_KIND_MANAGED_IDENTITY | RUNTIME_KIND_MANAGED_CHAT
                 )
             })
 }
@@ -1238,6 +1236,24 @@ pub async fn running_home_key_holders(data_dir: &Path) -> anyhow::Result<Vec<Run
             CoordProbe::InvalidCustody(_) | CoordProbe::Unreachable { .. } => {
                 anyhow::bail!(
                     "Home's {name} process is running but did not answer. Try again, or restart Home."
+                );
+            }
+        }
+    }
+    // A gateway or operator holder owns Home. Probe standalone managed-home
+    // only when neither of those processes is present.
+    if holders.is_empty() {
+        match probe_runtime_coords(
+            &home_runtime_coord_path(data_dir),
+            Some(RUNTIME_KIND_MANAGED_HOME),
+        )
+        .await
+        {
+            CoordProbe::Absent | CoordProbe::StaleRemoved | CoordProbe::OtherKind(_) => {}
+            CoordProbe::Ready(coords) => holders.push(coords),
+            CoordProbe::InvalidCustody(_) | CoordProbe::Unreachable { .. } => {
+                anyhow::bail!(
+                    "Home's managed-home process is running but did not answer. Try again, or restart Home."
                 );
             }
         }
@@ -3755,12 +3771,20 @@ mod tests {
         let mut home = live_gateway_coords(&up, "secret");
         home.runtime_kind = RUNTIME_KIND_MANAGED_HOME.to_string();
         write_runtime_coords(&home_runtime_coord_path(dir.path()), &home).unwrap();
+        assert_eq!(
+            running_home_key_holders(dir.path()).await.unwrap().len(),
+            1,
+            "a standalone managed-home is a Home key holder"
+        );
+        std::fs::remove_file(home_runtime_coord_path(dir.path())).unwrap();
+        write_runtime_coords(&chat_runtime_coord_path(dir.path()), &chat).unwrap();
+        write_runtime_coords(&identity_runtime_coord_path(dir.path()), &identity).unwrap();
         assert!(
             running_home_key_holders(dir.path())
                 .await
                 .unwrap()
                 .is_empty(),
-            "subordinate runtimes are not Home key holders"
+            "managed chat and identity are not Home key holders"
         );
         write_runtime_coords(
             &gateway_runtime_coord_path(dir.path()),
@@ -3879,10 +3903,11 @@ mod tests {
             home.runtime_kind = RUNTIME_KIND_MANAGED_HOME.to_string();
             write_runtime_coords(&home_runtime_coord_path(dir.path()), &home).unwrap();
             let _env = ScopedCoordsEnv::set(home_runtime_coord_path(dir.path()));
-            assert!(running_home_key_holders(dir.path())
-                .await
-                .unwrap()
-                .is_empty());
+            assert_eq!(
+                running_home_key_holders(dir.path()).await.unwrap().len(),
+                1,
+                "standalone managed-home is discovered from its own coordinate file"
+            );
             let mut operator = live_gateway_coords(&up, "secret");
             operator.runtime_kind = RUNTIME_KIND_OPERATOR.to_string();
             write_runtime_coords(
@@ -3898,14 +3923,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn subordinate_runtime_kinds_are_not_host_owners() {
-        for kind in [
-            RUNTIME_KIND_MANAGED_CHAT,
-            RUNTIME_KIND_MANAGED_IDENTITY,
-            RUNTIME_KIND_MANAGED_HOME,
-        ] {
+        for kind in [RUNTIME_KIND_MANAGED_CHAT, RUNTIME_KIND_MANAGED_IDENTITY] {
             let _kind = EnvRestore::set("ELASTOS_RUNTIME_KIND", kind);
             assert!(serve_is_subordinate_runtime(), "{kind}");
         }
+        let _home = EnvRestore::set("ELASTOS_RUNTIME_KIND", RUNTIME_KIND_MANAGED_HOME);
+        assert!(
+            !serve_is_subordinate_runtime(),
+            "standalone managed-home owns the host lock"
+        );
+        drop(_home);
         let _allow = EnvRestore::set("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
         assert!(serve_is_subordinate_runtime());
     }

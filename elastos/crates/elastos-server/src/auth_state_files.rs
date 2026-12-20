@@ -209,6 +209,11 @@ pub(crate) const RECOVERY_ARCHIVE_KEY_MISSING: &str = "the recovery archive key 
 pub(crate) const RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS: &str =
     "the recovery archive key permissions are unsafe";
 
+/// A leftover plaintext archive key sits beside the wrapped envelope.
+#[cfg(unix)]
+pub(crate) const RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE: &str =
+    "a plaintext recovery archive key is present beside the wrapped key";
+
 fn auth_sign_in_family(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

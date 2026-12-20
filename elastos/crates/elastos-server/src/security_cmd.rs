@@ -193,6 +193,24 @@ async fn post_running_home_security(
 }
 
 #[cfg(unix)]
+struct PassphraseRequestBody(zeroize::Zeroizing<Vec<u8>>);
+
+#[cfg(all(test, unix))]
+static PASSPHRASE_OWNER_BODY_POSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+impl AsRef<[u8]> for PassphraseRequestBody {
+    fn as_ref(&self) -> &[u8] {
+        #[cfg(test)]
+        if self.0.as_slice() == b"r18-owner-body" {
+            PASSPHRASE_OWNER_BODY_POSTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.0.as_slice()
+    }
+}
+
+#[cfg(unix)]
 async fn post_one_home_security(
     client: &reqwest::Client,
     coords: &elastos_server::runtime_control::RuntimeCoords,
@@ -202,10 +220,13 @@ async fn post_one_home_security(
     use elastos_server::runtime_control::attach_to_runtime;
     let tokens = attach_to_runtime(coords).await?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url)?;
+    let body = axum::body::Bytes::from_owner(PassphraseRequestBody(zeroize::Zeroizing::new(
+        passphrase.as_bytes().to_vec(),
+    )));
     let response = client
         .post(base.join(&format!("api/security/{action}"))?)
         .header("Authorization", format!("Bearer {}", tokens.shell_token))
-        .body(passphrase.as_bytes().to_vec())
+        .body(body)
         .send()
         .await?;
     if !response.status().is_success() {
@@ -519,8 +540,7 @@ mod tests {
         let (gateway_coords, _, gateway_locks) =
             holder_fault(StatusCode::OK, false, StatusCode::OK).await;
         write_runtime_coords(&gateway, &gateway_coords).unwrap();
-        let (mut operator, _, operator_locks) =
-            holder_fault(StatusCode::INTERNAL_SERVER_ERROR, false, StatusCode::OK).await;
+        let (mut operator, operator_locks) = holder_drop_on_security().await;
         operator.runtime_kind = "operator".into();
         write_runtime_coords(&dir.path().join("runtime-coords.json"), &operator).unwrap();
         let error = post_running_home_security(
@@ -531,9 +551,113 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("Home declined unlock"), "{error}");
+        assert!(
+            !error.contains("Home declined unlock"),
+            "transport drop must not look like HTTP 500: {error}"
+        );
         assert_eq!(gateway_locks.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(operator_locks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    async fn holder_drop_on_security() -> (
+        RuntimeCoords,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let lock_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lock_seen = lock_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let lock_seen = lock_seen.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    if request.starts_with("GET /api/health") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                            .await;
+                    } else if request.contains("POST /api/auth/attach") {
+                        let body = r#"{"token":"shell"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                    } else if request.contains("POST /api/security/lock") {
+                        lock_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 5\r\n\r\nfalse",
+                            )
+                            .await;
+                    } else {
+                        drop(socket);
+                    }
+                });
+            }
+        });
+        let coords = serde_json::json!({ "api_url": api_url, "attach_secret": "secret",
+            "pid": std::process::id(), "runtime_kind": "operator" });
+        (serde_json::from_value(coords).unwrap(), lock_hits)
+    }
+
+    #[tokio::test]
+    async fn cli_unlock_posts_the_exact_passphrase_through_running_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen_body = seen.clone();
+        let app = Router::new()
+            .route("/api/health", routing::get(|| async { StatusCode::OK }))
+            .route(
+                "/api/auth/attach",
+                routing::post(|| async { Json(serde_json::json!({ "token": "shell" })) }),
+            )
+            .route(
+                "/api/security/:action",
+                routing::post(move |body: axum::body::Bytes| {
+                    let seen_body = seen_body.clone();
+                    async move {
+                        *seen_body.lock().unwrap() = body.to_vec();
+                        Json(true)
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let coords = serde_json::json!({ "api_url": api_url, "attach_secret": "secret",
+            "pid": std::process::id(), "runtime_kind": "gateway" });
+        write_runtime_coords(
+            &dir.path().join("gateway-runtime-coords.json"),
+            &serde_json::from_value(coords).unwrap(),
+        )
+        .unwrap();
+        let parsed = home_passphrase_from_stdin_line("  twelve chars  \r\n").unwrap();
+        assert!(post_running_home_security(dir.path(), "unlock", parsed)
+            .await
+            .unwrap());
+        assert_eq!(&*seen.lock().unwrap(), b"  twelve chars  ");
+        let parsed = home_passphrase_from_stdin_line("twelve chars\r\r\n").unwrap();
+        assert!(post_running_home_security(dir.path(), "unlock", parsed)
+            .await
+            .unwrap());
+        assert_eq!(&*seen.lock().unwrap(), b"twelve chars\r");
+        PASSPHRASE_OWNER_BODY_POSTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let parsed = home_passphrase_from_stdin_line("r18-owner-body\n").unwrap();
+        assert!(post_running_home_security(dir.path(), "unlock", parsed)
+            .await
+            .unwrap());
+        assert_eq!(&*seen.lock().unwrap(), b"r18-owner-body");
+        assert!(
+            PASSPHRASE_OWNER_BODY_POSTED.load(std::sync::atomic::Ordering::SeqCst),
+            "unlock must send the passphrase from the zeroizing request owner"
+        );
     }
 
     #[tokio::test]

@@ -1170,7 +1170,7 @@ pub(crate) mod tests {
         }
         let _restore = RestoreKind(std::env::var_os("ELASTOS_RUNTIME_KIND"));
         use tower::ServiceExt;
-        for kind in ["managed-chat", "managed-identity", "managed-home"] {
+        for kind in ["managed-chat", "managed-identity"] {
             std::env::set_var("ELASTOS_RUNTIME_KIND", kind);
             let storage = Arc::new(
                 elastos_storage::providers::LocalFSProvider::new(
@@ -1227,6 +1227,59 @@ pub(crate) mod tests {
                 "{kind} mounted Home security"
             );
         }
+        std::env::set_var("ELASTOS_RUNTIME_KIND", "managed-home");
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-home"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "standalone managed-home must mount Home security"
+        );
         std::env::remove_var("ELASTOS_RUNTIME_KIND");
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-host"))
