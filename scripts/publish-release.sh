@@ -685,24 +685,47 @@ PY
 }
 
 component_icon_dir() {
-    python3 - "$1" <<'PY'
+    python3 - "$@" <<'PY'
 import json
 from pathlib import Path, PureWindowsPath
 import sys
 
-root = Path(sys.argv[1]).resolve(strict=True)
+name, capsule, *sizes = sys.argv[1:]
+root = Path(capsule).resolve(strict=True)
 manifest = json.loads((root / "capsule.json").read_text(encoding="utf-8"))
 if "icon" not in manifest:
     sys.exit(0)
+
+def invalid_directory(reason):
+    # Keep Archive Manager's existing directory refusal.
+    if name == "archive-manager":
+        sys.exit("Invalid component icon directory")
+    sys.exit(f"Error: {name} component icon {reason}")
+
 icon = manifest["icon"]
-if (not isinstance(icon, str) or not icon.strip() or PureWindowsPath(icon).drive
-        or any(part in ("", ".", "..") for part in icon.split("/"))
-        or any(c in "\\?#[]" or ord(c) < 32 for c in icon)):
-    sys.exit("Invalid component icon directory")
-directory = root / icon
-if (not directory.is_dir() or directory.resolve() != directory
-        or any(entry.is_symlink() for entry in directory.rglob("*"))):
-    sys.exit("Invalid component icon directory")
+if not isinstance(icon, str):
+    invalid_directory("must be a directory string")
+raw = icon
+icon = icon.strip().rstrip("/")
+if (".." in icon or PureWindowsPath(icon).drive or any(c in icon for c in "\\?#[]")
+        or not raw.isprintable() or any(part in ("", ".") for part in icon.split("/"))):
+    invalid_directory("must be a relative directory path with valid segments")
+directory = root
+for part in Path(icon).parts:
+    directory /= part
+    if directory.is_symlink():
+        invalid_directory(f"path contains a symbolic link: {icon}")
+if not directory.is_dir() or directory.resolve() != directory:
+    invalid_directory(f"directory missing: {icon}")
+for entry in directory.rglob("*"):
+    if entry.is_symlink():
+        invalid_directory(f"path contains a symbolic link: {entry.relative_to(root)}")
+for size in sizes:
+    file = directory / f"icon-{size}.png"
+    if file.is_symlink():
+        sys.exit(f"Error: {name} component icon path contains a symbolic link: {icon}/{file.name}")
+    if not file.is_file():
+        sys.exit(f"Error: {name} component icon missing: {icon}/{file.name}")
 print(icon)
 PY
 }
@@ -711,7 +734,7 @@ stage_wasm_capsule() {
     local capsule_name="$1"
     local capsule_dir="$2"
     local dest="$3"
-    local entrypoint runtime_abi built_wasm candidates candidate icon_dir=""
+    local entrypoint runtime_abi built_wasm candidates candidate icon_dir="" size
 
     entrypoint=$(capsule_manifest_field "$capsule_name" "entrypoint")
     [[ -n "$entrypoint" ]] || die "${capsule_name} capsule manifest missing entrypoint"
@@ -725,7 +748,9 @@ stage_wasm_capsule() {
     fi
 
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
-        icon_dir=$(component_icon_dir "$capsule_dir") || return
+        # Validate the same capsule-relative files that Home serves, before building.
+        local icon_sizes=(32 64 128 256)
+        icon_dir=$(component_icon_dir "$capsule_name" "$capsule_dir" "${icon_sizes[@]}") || return
         ensure_rust_target_installed "wasm32-unknown-unknown" || return
         info "  Building ${capsule_name} Component..." >&2
         scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
@@ -751,8 +776,12 @@ stage_wasm_capsule() {
         mkdir -p "${dest}/browser" || return
         copy_clean_capsule_tree "${capsule_dir}/browser" "${dest}/browser" || return
     fi
-    if [[ -n "$icon_dir" ]]; then
-        copy_clean_capsule_tree "${capsule_dir}/${icon_dir}" "${dest}/${icon_dir}" || return
+    if [[ -n "$icon_dir" && "$icon_dir" != browser && "$icon_dir" != browser/* ]]; then
+        mkdir -p "${dest}/${icon_dir}" || return
+        for size in "${icon_sizes[@]}"; do
+            copy_release_source_file "${capsule_dir}/${icon_dir}/icon-${size}.png" \
+                "${dest}/${icon_dir}/icon-${size}.png" || return
+        done
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -d "${capsule_dir}/vendor" ]]; then
         copy_clean_capsule_tree "${capsule_dir}/vendor" "${dest}/vendor" || return

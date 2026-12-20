@@ -187,6 +187,8 @@ stage_wasm_capsule "$3" "capsules/$3" stage
                 asset = Path(icon or "icons") / "icon-32.png"
                 (capsule / asset).parent.mkdir(parents=True)
                 (capsule / asset).write_bytes(b"selected icon")
+                for size in (64, 128, 256):
+                    (capsule / asset.with_name(f"icon-{size}.png")).write_bytes(str(size).encode())
                 status, error = self.stage_component(root, name, {"icon": icon} if icon else {})
                 self.assertEqual(status, 0, error)
                 stage = root / "stage"
@@ -195,6 +197,9 @@ stage_wasm_capsule "$3" "capsules/$3" stage
                 if icon:
                     self.assertTrue((stage / asset).is_file(), asset)
                     self.assertEqual((stage / asset).read_bytes(), b"selected icon")
+                    for size in (64, 128, 256):
+                        self.assertEqual((stage / asset.with_name(f"icon-{size}.png")).read_bytes(),
+                                         str(size).encode())
                 else:
                     self.assertFalse((stage / "icons").exists())
 
