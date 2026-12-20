@@ -14938,6 +14938,7 @@ fn main() {
         assert!(browser_local_exit_relay_path(&whitespace).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn browser_local_exit_replace_existing_socket_refuses_regular_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -14945,13 +14946,15 @@ fn main() {
         std::fs::write(&relay_path, b"not a socket").unwrap();
 
         let err = check_existing_browser_local_exit_socket(&relay_path).unwrap_err();
-        assert!(
-            err.to_string().contains("not a Unix socket")
-                || err
-                    .to_string()
-                    .contains("replace_existing_socket is only supported")
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "refusing to remove browser-local-exit relay_ipc_path because it is not a Unix socket: {}",
+                relay_path.display()
+            )
         );
         assert!(relay_path.exists());
+        assert_eq!(std::fs::read(&relay_path).unwrap(), b"not a socket");
     }
 
     /// Bindable socket paths must stay under `SUN_LEN`, which `tempfile::tempdir`
