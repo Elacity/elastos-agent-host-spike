@@ -2547,6 +2547,136 @@ async fn cancelling_a_committed_wallet_signin_drops_the_persons_frame_shells() {
     );
 }
 
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+fn unlock_prepared_home(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    elastos_identity::load_or_create_did(dir).unwrap();
+    crate::HomeKeyVault::unlock_with_kek(
+        dir,
+        zeroize::Zeroizing::new("test Home passphrase".to_string()),
+    )
+    .unwrap();
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+async fn sign_out_owner(app: &Router, token: &str) -> StatusCode {
+    app.clone()
+        .oneshot(
+            super::test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+async fn wallet_signin_completion(
+    app: &Router,
+    f: &wallet_fixture::Fixture,
+) -> (String, String, String) {
+    let (status, begun) = call(
+        app,
+        "/api/auth/wallet/signin/begin",
+        None,
+        Some(json!({
+            "connector": "wallet-metamask",
+            "address": f.address,
+            "chain_id": 20,
+            "browser_secret": BROWSER
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begun}");
+    let begun: auth::BeginResult = serde_json::from_value(begun).unwrap();
+    let completion = wallet_fixture::completion(f, &begun);
+    let (status, session) = call(
+        app,
+        "/api/auth/wallet/signin/complete",
+        None,
+        Some(json!({
+            "ceremony_id": completion.ceremony_id,
+            "browser_secret": completion.browser_secret,
+            "signature": completion.signature,
+            "signature_type": completion.signature_type
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    (
+        session["home_token"].as_str().unwrap().to_string(),
+        session["session_id"].as_str().unwrap().to_string(),
+        completion.ceremony_id,
+    )
+}
+
+/// Removing the wallet method that holds the last owner session locks Home
+/// in that request. The session watcher is not the lock.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn removing_the_last_wallet_method_locks_home_immediately() {
+    let f = wallet_fixture::fixture();
+    unlock_prepared_home(f.data.path());
+    let token =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor).unwrap();
+    let app = gateway_router(test_state(f.data.path()));
+    let method = change(&app, &token, &f, "add", "", "wallet-metamask").await;
+    let id = method["proof_binding_id"].as_str().unwrap().to_string();
+    let (wallet_token, _, _) = wallet_signin_completion(&app, &f).await;
+    assert_eq!(sign_out_owner(&app, &token).await, StatusCode::OK);
+    assert!(
+        crate::HomeKeyVault::is_unlocked(f.data.path()),
+        "the wallet owner session keeps Home open after the passkey signs out"
+    );
+    let removed = change(&app, &wallet_token, &f, "remove", &id, "wallet-metamask").await;
+    assert_eq!(removed["status"], "removed", "{removed}");
+    assert!(
+        !crate::HomeKeyVault::is_unlocked(f.data.path()),
+        "removing the last wallet owner left Home unlocked"
+    );
+}
+
+/// Cancelling a committed wallet sign-in that is the last owner session locks
+/// Home in that request. The session watcher is not the lock.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn cancelling_the_last_wallet_signin_locks_home_immediately() {
+    let f = wallet_fixture::fixture();
+    unlock_prepared_home(f.data.path());
+    let token =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor).unwrap();
+    let app = gateway_router(test_state(f.data.path()));
+    change(&app, &token, &f, "add", "", "wallet-metamask").await;
+    let (_wallet_token, session_id, ceremony_id) = wallet_signin_completion(&app, &f).await;
+    assert_eq!(sign_out_owner(&app, &token).await, StatusCode::OK);
+    assert!(
+        crate::HomeKeyVault::is_unlocked(f.data.path()),
+        "the wallet owner session keeps Home open after the passkey signs out"
+    );
+    let (status, result) = call(
+        &app,
+        "/api/auth/wallet/cancel",
+        None,
+        Some(json!({
+            "ceremony_id": ceremony_id,
+            "browser_secret": BROWSER
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(crate::auth::load_active_session_grant(f.data.path(), &session_id, now_ts()).is_err());
+    assert!(
+        !crate::HomeKeyVault::is_unlocked(f.data.path()),
+        "cancelling the last wallet owner left Home unlocked"
+    );
+}
+
 /// The frame-shell drop sits at the auth commit, not in each route. A session
 /// revoked by the bare auth call, with no gateway route around it, still takes
 /// the cached frame shell it was handed, and a shell handed to a live session

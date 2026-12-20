@@ -239,19 +239,19 @@ fn places() -> Vec<Place> {
             1,
             "Carrier network router; outside capsule start",
         ),
-        // Releases keep shell host-only until older updaters accept its capsule metadata.
+        // Both serve paths retired the shell process. Keep the signed starts at zero.
         place(
             "elastos-server/src/main.rs",
             "serve_web_capsule",
             "spawn()".to_string(),
-            1,
+            0,
             "CID+DID for the signed host-only shell executable",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "spawn()".to_string(),
-            1,
+            0,
             "CID+DID for the signed host-only shell executable",
         ),
         place(

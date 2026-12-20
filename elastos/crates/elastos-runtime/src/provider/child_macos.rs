@@ -624,6 +624,17 @@ pub(super) fn watch() -> Result<(), String> {
                 libc::close(fd);
             }
         }
+        let core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::chdir(c"/".as_ptr()) } != 0
+            || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
+        {
+            unsafe {
+                libc::_exit(127);
+            }
+        }
         let _ = command.exec();
         unsafe {
             libc::_exit(127);

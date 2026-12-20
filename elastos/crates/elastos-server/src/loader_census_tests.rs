@@ -61,6 +61,40 @@ fn managed_runtime_checks() -> &'static str {
     }
 }
 
+// The shell helper and both signed launches have left the production list.
+// Keep their original authority rows and reject any return of these calls.
+fn retired_shell_rows() -> [Row; 3] {
+    [
+        row(
+            "elastos-server/src/main.rs",
+            "serve_web_capsule",
+            "spawn()",
+            "host process",
+            "CID+DID",
+            "CORE-1 S7",
+            0,
+        ),
+        row(
+            "elastos-server/src/serve_cmd.rs",
+            "run_serve",
+            "spawn()",
+            "host process",
+            "CID+DID",
+            "CORE-1 S7",
+            0,
+        ),
+        row(
+            "elastos-server/src/serve_cmd.rs",
+            "shell_capsule_command",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            0,
+        ),
+    ]
+}
+
 fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     let mut listed = vec![
@@ -487,17 +521,6 @@ fn rows() -> Vec<Row> {
             "P2-8",
             2,
         ),
-        // Older updaters reject shell capsule metadata. Published releases
-        // keep shell host-only, so this start checks the signed executable row.
-        row(
-            "elastos-server/src/main.rs",
-            "serve_web_capsule",
-            "spawn()",
-            "host process",
-            "CID+DID",
-            "CORE-1 S7",
-            1,
-        ),
         row(
             "elastos-server/src/page_launch.rs",
             "start_and_fill",
@@ -784,7 +807,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime_control.rs",
-            "ensure_managed_runtime",
+            "managed_runtime_command",
             "command",
             "host process",
             managed_runtime_checks(),
@@ -818,16 +841,6 @@ fn rows() -> Vec<Row> {
             "P2-2",
             1,
         ),
-        // Like serve_web_capsule, this checks the signed host-only shell executable.
-        row(
-            "elastos-server/src/serve_cmd.rs",
-            "run_serve",
-            "spawn()",
-            "host process",
-            "CID+DID",
-            "CORE-1 S7",
-            1,
-        ),
         row(
             "elastos-server/src/serve_cmd.rs",
             "load_serve_microvm",
@@ -843,15 +856,6 @@ fn rows() -> Vec<Row> {
             "vm_provider.start",
             "MicroVM folder",
             "CID+DID+closure",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/serve_cmd.rs",
-            "shell_capsule_command",
-            "command",
-            "host process",
-            "none",
             "P2-8",
             1,
         ),
@@ -1391,7 +1395,7 @@ fn every_executable_loader_has_an_authority_row() {
     }
     let found = found(&sources);
     let mut listed = BTreeSet::new();
-    for row in rows() {
+    for row in rows().into_iter().chain(retired_shell_rows()) {
         assert!(matches!(
             row.check_id,
             "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4" | "CORE-1 S7"
@@ -1898,7 +1902,9 @@ fn binds() -> Vec<Bind> {
         call: String::new(),
         needle: "admit_pinned_closure(".to_owned(),
     }];
-    for row in rows() {
+    // Both serve paths still reach the release pins through provider setup.
+    // Keep their admission checks even though their shell spawn counts are zero.
+    for row in rows().into_iter().chain(retired_shell_rows()) {
         if row.check_id == "CORE-1 S7"
             || (row.checks == "CID+DID+closure"
                 && row.function != "start_loaded"

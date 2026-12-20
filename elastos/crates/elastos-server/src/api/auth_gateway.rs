@@ -1148,6 +1148,8 @@ pub async fn revoke_session(
             if auth_data_dir != state.data_dir {
                 let _ = crate::auth::revoke_session_grant(&state.data_dir, &session_id, now);
             }
+            #[cfg(unix)]
+            crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
             let _ = crate::auth::append_audit_event(
                 &auth_data_dir,
                 audit_event(AuditEventInput {
@@ -1217,6 +1219,8 @@ fn sign_out_session_inner(
             ..AuditEventInput::default()
         }),
     );
+    #[cfg(unix)]
+    crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
     let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
@@ -1632,6 +1636,8 @@ async fn passkey_revoke_scoped_inner(
     )?;
     drop(gate);
     drop(manager);
+    #[cfg(unix)]
+    crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
@@ -4303,13 +4309,6 @@ pub(crate) fn agent_key_open(
     let root = crate::auth::principal_stored_localhost_root(Some(data_dir), owner_id).ok()?;
     let owner = crate::auth::load_principal_root_protection(data_dir, owner_id, &root).ok()??;
     let archive = recovery_archive_from_protection(&owner)?;
-    let path =
-        elastos_common::localhost::rooted_localhost_fs_path(data_dir, "ElastOS/System/Auth")?
-            .join("recovery-archive.key");
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() != 32 {
-        return None;
-    }
     let kit = crate::auth::recovery_kit_from_archive(data_dir, archive).ok()?;
     crate::auth::verify_recovery_kit_material(&kit).ok()?;
     if kit.principal_id != owner.principal_id
@@ -4713,7 +4712,7 @@ async fn passkey_register_complete_inner(
         crate::auth::now_ts(),
     )? {
         drop(manager);
-        super::gateway::remove_device_launch_grant(&state.data_dir);
+        super::gateway::retire_device_launch_grant(&state.data_dir);
         record_passkey_added_from(
             &state.data_dir,
             headers,
@@ -5708,7 +5707,13 @@ fn passkey_response_for_grant(
     let principal =
         crate::auth::load_principal_for_proof_binding(&state.data_dir, &grant.proof_binding_id)?;
     if let Some(name) = crate::auth::confirmed_initial_profile_name(&state.data_dir, &grant)? {
-        initialize_local_profile(state, &principal, &grant.session_id, &name)?;
+        // Sign-in lets the owner approve an unlock. Profile initialization
+        // can resume at the next sign-in. Other setup errors still propagate.
+        match initialize_local_profile(state, &principal, &grant.session_id, &name) {
+            #[cfg(unix)]
+            Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {}
+            result => result?,
+        }
     }
     let home_token =
         issue_home_launch_token_for_auth_grant(&state.data_dir, HOME_CAPSULE_ID, &grant)?;
@@ -7309,6 +7314,130 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn owner_registration_clears_claim_and_retires_device_grant() {
+        use super::super::gateway::{
+            issue_local_runtime_home_launch_token, require_carried_home_launch_token,
+        };
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+
+        for tls in [false, true] {
+            let root = local_profile_fixture_root();
+            let dir = root.path();
+            let _auth = super::super::gateway::set_test_home_launch_auth_data_dir(dir);
+            let token = issue_local_runtime_home_launch_token(dir, HOME_CAPSULE_ID).unwrap();
+            let path = elastos_common::localhost::rooted_localhost_fs_path(
+                dir,
+                "ElastOS/System/device-launch-grant.json",
+            )
+            .unwrap();
+            let stale = std::fs::read(&path).unwrap();
+            let state = test_gateway_state(dir);
+            let app = Router::new()
+                .route(
+                    "/api/auth/passkey/register/begin",
+                    post(passkey_register_begin),
+                )
+                .route(
+                    "/api/auth/passkey/register/complete",
+                    post(passkey_register_complete),
+                )
+                .with_state(state.clone());
+            let (rp, origin) = if tls {
+                ("home.example", "https://home.example")
+            } else {
+                ("localhost", "http://localhost:61180")
+            };
+            let request = |step: &str, body: Value| {
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/auth/passkey/register/{step}"))
+                    .header("host", rp)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            let intent = json!({"purpose":"create","public_name":"Alice"});
+            let mut begin = request("begin", json!({"intent":intent}));
+            if tls {
+                let secret = crate::auth::arm_owner_enrollment(dir, origin, rp, 300).unwrap();
+                begin
+                    .headers_mut()
+                    .insert(OWNER_CLAIM_HEADER, secret.as_str().parse().unwrap());
+            }
+            let begin = app.clone().oneshot(begin).await.unwrap();
+            assert_eq!(begin.status(), StatusCode::OK);
+            let cookie = begin.headers()[SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let begin: Value =
+                serde_json::from_slice(&to_bytes(begin.into_body(), 65536).await.unwrap()).unwrap();
+            let response = crate::auth::owner_attestation_for_test(
+                begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+                rp,
+                origin,
+            );
+            let mut complete = request(
+                "complete",
+                json!({
+                    "ceremony_id":begin["ceremony_id"], "response":response, "intent":intent
+                }),
+            );
+            complete
+                .headers_mut()
+                .insert("cookie", cookie.parse().unwrap());
+            let session =
+                super::super::gateway::home_session_cookie_name(complete.headers()).unwrap();
+            let done = app.oneshot(complete).await.unwrap();
+            assert_eq!(done.status(), StatusCode::OK);
+            let cookies: Vec<_> = done
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|c| c.to_str().unwrap())
+                .collect();
+            assert!(cookies
+                .iter()
+                .any(|c| c.starts_with(&session) && !c.contains("Max-Age=0")));
+            assert!(cookies.iter().any(|c| c.starts_with(
+                "elastos-owner-claim=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/api/auth"
+            )));
+            let name = cookie.split_once('=').unwrap().0;
+            assert_eq!(name.starts_with("__Host-"), tls);
+            assert!(cookies.iter().any(|c| c.starts_with(&format!("{name}=;"))
+                && c.contains("Max-Age=0")
+                && c.split("; ").any(|s| s == "Path=/")
+                && c.contains("Secure") == tls));
+            let status = passkey_status(State(state)).await;
+            let status: Value =
+                serde_json::from_slice(&to_bytes(status.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(status["setup_completed"], true);
+            assert_eq!(status["owner_enrollment_armed"], false);
+            assert!(!path.exists());
+            for app in [HOME_CAPSULE_ID, "home-cli"] {
+                let err = issue_local_runtime_home_launch_token(dir, app).unwrap_err();
+                assert!(err.to_string().contains("--cli-launch-token"));
+                assert!(!path.exists());
+            }
+            std::fs::write(&path, stale).unwrap();
+            assert!(require_carried_home_launch_token(dir, &token, &[HOME_CAPSULE_ID]).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn attach_secret_refuses_enrolled_owner_and_owned_person() {
         use crate::api::server;
         use crate::runtime_control::{write_runtime_coords, RuntimeCoords};
@@ -7332,8 +7461,17 @@ mod tests {
             config.agents_only = agents_only;
             let app = server::build_router(config).unwrap();
             let request = |principal: &str, proof: Option<&str>| {
-                let body = json!({"secret":saved.attach_secret,"scope":"shell","principal":principal,"home_token":proof});
-                guided_owner_http(&app, "/api/auth/attach", "", body)
+                guided_owner_http(
+                    &app,
+                    "/api/auth/attach",
+                    "",
+                    json!({
+                        "secret": saved.attach_secret,
+                        "scope": "shell",
+                        "principal": principal,
+                        "home_token": proof,
+                    }),
+                )
             };
             for name in [id, "person:other", "device:did:x", "agent:v2:x", "other"] {
                 assert_eq!(request(name, None).await.0, StatusCode::FORBIDDEN);
@@ -7348,6 +7486,27 @@ mod tests {
                 assert_eq!(request("", Some(&token)).await.0, StatusCode::FORBIDDEN);
             }
         }
+        // An enrolled human can also have a legacy ID outside the person namespace.
+        let mut config = server::tests::server_config(&root).await;
+        config.data_dir = Some(dir.into());
+        config.attach_secret = Some(coords.attach_secret.clone());
+        let app = server::build_router(config).unwrap();
+        let fresh = local_profile_fixture_root();
+        let _fresh_auth = super::super::gateway::set_test_home_launch_auth_data_dir(fresh.path());
+        let guest = crate::auth::store_test_human_principal(fresh.path(), "legacy:guest");
+        let (status, _, _) = guided_owner_http(
+            &app,
+            "/api/auth/attach",
+            "",
+            json!({
+                "secret": saved.attach_secret,
+                "scope": "shell",
+                "principal": guest.principal_id,
+                "home_token": serde_json::Value::Null,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[cfg(unix)]
@@ -11212,6 +11371,81 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn locked_guided_owner_signs_in_reads_summary_and_unlocks() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let state = test_gateway_state(dir);
+        let (credential, first) = local_profile_owner_grant(dir);
+        passkey_response_for_grant(&state, first).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        crate::HomeKeyVault::lock(dir);
+        let grant = local_profile_sign_in(dir, &credential);
+        let response = passkey_response_for_grant(&state, grant).unwrap();
+        let mut headers = home_token_headers(&response.home_token);
+        headers.insert("host", HeaderValue::from_static("localhost"));
+        headers.insert("origin", HeaderValue::from_static("http://localhost"));
+        let verified = passkey_verified_response(dir, &headers, response);
+        let cookie = verified.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let app = super::super::gateway::gateway_router(state);
+        for (path, body) in [
+            ("/api/apps/home/summary", ""),
+            (
+                "/api/home/cli-mint/waiting",
+                r#"{"schema":"elastos.home.cli-mint.waiting/v1"}"#,
+            ),
+            (
+                "/api/auth/home/unlock",
+                r#"{"passphrase":"test Home passphrase"}"#,
+            ),
+            ("/api/apps/home/summary", ""),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .method(if body.is_empty() { "GET" } else { "POST" })
+                        .header("host", "localhost")
+                        .header("origin", "http://localhost")
+                        .header("referer", "http://localhost/home/")
+                        .header("sec-fetch-site", "same-origin")
+                        .header("cookie", cookie)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            if body.is_empty() {
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+                    .await
+                    .unwrap();
+                let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(summary["authority"]["signed_in"], true);
+                assert_eq!(
+                    summary["identity"]["profile"].is_object(),
+                    crate::HomeKeyVault::is_unlocked(dir)
+                );
+            } else {
+                assert_eq!(
+                    crate::HomeKeyVault::is_unlocked(dir),
+                    path.ends_with("/unlock")
+                );
+            }
+        }
+        crate::HomeKeyVault::lock(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_profile_setup_resumes_with_current_grant_after_interruption() {
@@ -12791,6 +13025,8 @@ mod tests {
             HeaderValue::from_str(&approval).unwrap(),
         );
 
+        #[cfg(feature = "passphrase-unlock")]
+        crate::HomeKeyVault::unlock_for_test(temp.path()).unwrap();
         let (response, clear_cookie) = passkey_revoke_scoped_inner(
             &state,
             &headers,
@@ -12803,6 +13039,8 @@ mod tests {
         .await
         .unwrap();
 
+        #[cfg(feature = "passphrase-unlock")]
+        assert!(!crate::HomeKeyVault::is_unlocked(temp.path()));
         assert_eq!(response.status, "revoked");
         assert_eq!(response.proof_binding_id, grant.proof_binding_id);
         assert!(clear_cookie);
