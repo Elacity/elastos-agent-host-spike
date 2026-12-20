@@ -1,4 +1,4 @@
-//! Capsule scaffolding commands (`elastos init`).
+//! Capsule scaffolding commands (`elastos init` and `elastos capsule init`).
 
 use std::path::Path;
 
@@ -71,6 +71,11 @@ pub fn init_bus2_capsule(name: &str) -> anyhow::Result<()> {
     init_component_capsule(name, true)
 }
 
+/// Create a Bus v2 project under the selected parent directory.
+pub fn init_bus2_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> {
+    init_component_capsule_in(parent, name, true)
+}
+
 fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
     init_component_capsule_in(Path::new("."), name, bus2)
 }
@@ -116,7 +121,12 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     }
     println!("Created capsule '{}'", name);
     println!();
-    println!("  cd {}", name);
+    if parent == Path::new(".") {
+        println!("  cd {name}");
+    } else {
+        let path = crate::install_transaction::shell_quote(&dir.to_string_lossy());
+        println!("  cd -- {path}");
+    }
     if bus2 {
         println!("{}", bus2_launch_instructions());
     } else {
