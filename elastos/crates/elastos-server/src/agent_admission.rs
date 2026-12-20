@@ -303,27 +303,19 @@ pub(crate) fn admit_launch(
     if stored.record.localhost_root != root {
         return Err(Refused("agent record's root is not the root its id owns".to_string()).into());
     }
-    let actor_did = crate::agents::agent_did_for_principal(data_dir, agent_id)?
-        .filter(|did| stored.agent_did.as_deref() == Some(did.as_str()))
-        .ok_or_else(|| anyhow::Error::from(Refused(NO_SIGNING_KEY.to_string())))?;
     // One verified admission path. Signing is a separate helper and is
     // tested on its own, so deleting this verifier fails admission.
     #[cfg(unix)]
-    {
+    let actor_did = {
         let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
             data_dir,
             &stored.protection,
         )?);
-        let verified_did =
-            crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?;
-        if verified_did != actor_did {
-            return Err(Refused(NO_SIGNING_KEY.to_string()).into());
-        }
-    }
+        crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?
+    };
     #[cfg(not(unix))]
-    {
+    let actor_did =
         crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &[0u8; 32])?;
-    }
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),

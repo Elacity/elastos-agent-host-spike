@@ -8713,11 +8713,25 @@ pub(crate) mod tests {
     }
 
     /// Admission verifies the sealed key. Launch does not open the key again.
-    /// A missing bundle still refuses the launch.
+    /// A missing bundle still refuses the launch. With agents off the launch
+    /// is refused by name before any record is read.
     #[cfg(unix)]
     #[tokio::test]
     async fn admit_agent_launch_refuses_a_missing_signing_key() {
-        if crate::agents::require_build().is_err() {
+        if !crate::agents::build_allows() {
+            let dir = tempfile::tempdir().unwrap();
+            let capsule_dir = write_test_capsule(dir.path(), "missing-signing-key");
+            let walked =
+                crate::agent_admission::walk_launch(&capsule_dir).expect("the capsule walks");
+            let error = admit_agent_launch(
+                Some(dir.path()),
+                walked,
+                Some("person:local:a5-owner"),
+                "agent:v2:cccccccccccccccccccccccccccccccc",
+            )
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::BAD_REQUEST);
+            assert_eq!(error.1, crate::agents::FEATURE_OFF);
             return;
         }
         let home = ProbeLaunch::new(&["a"]).await;

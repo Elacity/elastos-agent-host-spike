@@ -2434,8 +2434,8 @@ pub(crate) fn set_active(
     Ok(shown)
 }
 
-/// The recorded DID for one agent id. `admit_launch` checks it against the
-/// stored agent record; Unit 4's DID resolver uses the same lookup.
+/// The recorded DID for one agent id. Unit 4's principal DID resolver uses
+/// this lookup without mutating or inventing keys.
 pub(crate) fn agent_did_for_principal(
     data_dir: &Path,
     agent_id: &str,
@@ -2448,6 +2448,12 @@ pub(crate) fn agent_did_for_principal(
         .find(|agent| agent.record.principal_id == agent_id)
         .and_then(|agent| agent.agent_did.clone()))
 }
+
+// Unit 4's principal DID resolver calls this lookup. Keeping the signature
+// referenced prevents a dead-code warning in production builds before Unit 4
+// lands, without using an allow attribute.
+type AgentDidForPrincipal = fn(&Path, &str) -> anyhow::Result<Option<String>>;
+const _: AgentDidForPrincipal = agent_did_for_principal;
 
 /// One stored agent of `owner_id`, for a launch. Every gate applies before a
 /// record leaves this module: the build, the Home's stored choice, a stored
