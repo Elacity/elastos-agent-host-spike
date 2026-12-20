@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 
 use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
+use crate::bundle_revocation::load_revocations;
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
 use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
@@ -2433,7 +2434,6 @@ mod verified_bundle {
 
     use elastos_bundle_identity::{CheckedBundle, LabCid};
     use elastos_common::CapsuleManifest;
-    use elastos_runtime::signature::SignatureVerifier;
 
     use crate::bundle_admission::{
         self, AcceptedSignature, AdmittedBundle, BundleKind, BundleRefusal,
@@ -2457,7 +2457,7 @@ mod verified_bundle {
             bundle: &CheckedBundle,
             asked: &LabCid,
             signature: &Path,
-            trust: &SignatureVerifier,
+            (trust, revocations): bundle_admission::BundleTrust<'_>,
         ) -> std::result::Result<(Self, AcceptedSignature), BundleRefusal> {
             if bundle.cid() != *asked {
                 return Err(BundleRefusal::CidMismatch {
@@ -2466,6 +2466,7 @@ mod verified_bundle {
                 });
             }
             let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
+            bundle_admission::check_bundle_not_revoked(revocations, asked, &accepted.signer_did)?;
             let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
             if admitted.kind == BundleKind::Program {
                 crate::component::validate_component_imports_for_manifest(
@@ -3115,6 +3116,19 @@ impl Runtime {
         self.trust_now().await
     }
 
+    pub(crate) fn revocation_trust_dir(
+        &self,
+        data: Option<&Path>,
+    ) -> std::result::Result<PathBuf, BundleRefusal> {
+        let reload = self.trust_reload.read().unwrap_or_else(|e| e.into_inner());
+        reload
+            .as_ref()
+            .map(|r| r.trust_dir.as_path())
+            .or(data)
+            .map(shared_home_bundle_and_trust_dir)
+            .ok_or_else(|| BundleRefusal::Store("Home trust directory unavailable".into()))
+    }
+
     /// Check a bundle's signature file against the keys this Home trusts:
     /// the same verifier, with the same keys, as every other admission here.
     pub async fn check_bundle_signature(
@@ -3123,7 +3137,10 @@ impl Runtime {
         cid: &LabCid,
     ) -> std::result::Result<AcceptedSignature, BundleRefusal> {
         let verifier = self.trust_now().await;
-        bundle_admission::check_bundle_signature(file, cid, &verifier)
+        let accepted = bundle_admission::check_bundle_signature(file, cid, &verifier)?;
+        let set = load_revocations(&self.revocation_trust_dir(None)?)?;
+        bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
+        Ok(accepted)
     }
 
     /// Admit a folder against this Home's release or bundle trust, and return
@@ -3207,6 +3224,7 @@ impl Runtime {
                 }
             }
             let admitted = admit_capsule(
+                &bundle_store,
                 CapsuleSource::ReleaseFolder(path),
                 AdmissionPolicy::Release {
                     pins: &pins,
@@ -3226,6 +3244,7 @@ impl Runtime {
         }
         let trust = self.trust_now().await;
         let admitted = admit_capsule(
+            &bundle_store,
             CapsuleSource::Folder(path),
             AdmissionPolicy::Trusted {
                 trust: &trust,
@@ -3261,9 +3280,12 @@ impl Runtime {
     > {
         let trust = self.trust_now().await;
         let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
+        let set = load_revocations(&self.revocation_trust_dir(Some(store))?)?;
+        bundle_admission::check_bundle_not_revoked(&set, bundle.cid(), &accepted.signer_did)?;
         let provider = bundle_admission::admit_staged_provider(bundle)?;
         bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
-        bundle_admission::close_staged_bundle(bundle, report, &trust, budget, store).await?;
+        bundle_admission::close_staged_bundle(bundle, report, (&trust, &set), budget, store)
+            .await?;
         Ok((accepted, provider))
     }
 
@@ -5007,6 +5029,13 @@ impl Runtime {
             )
             .await?
         };
+        let bundle_cid = admitted_cid.or_else(|| folder_cid.as_ref().map(FolderIdentity::cid_text));
+        if let (Signer::Key { did }, Some(cid)) = (&signer, &bundle_cid) {
+            self.revocation_trust_dir(folder_data_dir.as_deref())
+                .and_then(|dir| load_revocations(&dir))
+                .and_then(|set| bundle_admission::check_bundle_not_revoked(&set, cid, did))
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+        }
         // A release folder resolves its dependencies against the installed release.
         // Other folder starts keep the pinned-bundle admission rule.
         #[cfg(unix)]
@@ -5179,12 +5208,8 @@ impl Runtime {
         };
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
-            self.bind_component_context(
-                &handle,
-                admitted_cid.or_else(|| folder_cid.as_ref().map(FolderIdentity::cid_text)),
-                folder_data_dir.as_deref(),
-            )
-            .await?;
+            self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
+                .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
             } else if let (Some((principal, message)), Some(component)) =
@@ -5340,38 +5365,51 @@ impl Runtime {
         let recorded = data_dir
             .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
             .is_some_and(|recorded| recorded == cid.to_string());
-        if !recorded {
-            match data_dir {
-                Some(data_dir) if self.by_cid_slot_accepts(data_dir, cid).await => {}
-                _ => {
-                    return Err(ElastosError::InvalidManifest(format!(
-                        "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
-                        manifest.name, cid
-                    )))
-                }
-            }
+        if recorded {
+            return Ok(());
+        }
+        let accepted = match data_dir {
+            Some(data_dir) => self
+                .by_cid_slot_accepts(data_dir, cid)
+                .await
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+            None => false,
+        };
+        if !accepted {
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
+                manifest.name, cid
+            )));
         }
         Ok(())
     }
 
     /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
     /// bytes recompute to it and whose signature passes this Home's check.
-    async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> bool {
+    async fn by_cid_slot_accepts(
+        &self,
+        data_dir: &Path,
+        cid: &LabCid,
+    ) -> std::result::Result<bool, BundleRefusal> {
         let store_dir = shared_home_bundle_and_trust_dir(data_dir);
         let slot = bundle_admission::bundle_slot(&store_dir, cid);
         let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
-            return false;
+            return Ok(false);
         };
         if bundle.cid() != *cid {
-            return false;
+            return Ok(false);
         }
         let verifier = self.trust_now().await;
-        bundle_admission::check_bundle_signature(
+        let Ok(accepted) = bundle_admission::check_bundle_signature(
             &bundle_admission::bundle_signature_path(&store_dir, cid),
             cid,
             &verifier,
-        )
-        .is_ok()
+        ) else {
+            return Ok(false);
+        };
+        let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
+        Ok(true)
     }
 
     /// Start the bundle that the Home at `data_dir` holds under the name
@@ -5477,8 +5515,10 @@ impl Runtime {
         // already-running residents of a revoked publisher is the tracked KT3
         // follow-up.
         let trust = self.trust_now().await;
+        let revocations = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        let view = (&*trust, &revocations);
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
-            self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
+            self.admit_closure_member(data_dir, &asked, view, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the
@@ -5540,9 +5580,8 @@ impl Runtime {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
-            let (mut member, _) = {
-                self.admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)?
-            };
+            let (mut member, _) =
+                self.admit_closure_member(data_dir, &pinned, view, &mut left, &mut after_walk)?;
             if member.manifest().name != name {
                 return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
@@ -5805,7 +5844,7 @@ impl Runtime {
         &self,
         data_dir: &Path,
         asked: &LabCid,
-        trust: &SignatureVerifier,
+        view: bundle_admission::BundleTrust<'_>,
         left: &mut Budget,
         after_walk: &mut impl FnMut(&LabCid),
     ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
@@ -5815,7 +5854,7 @@ impl Runtime {
         // again. A start walks this folder only and admits each pin itself.
         let walked = bundle_admission::verify_bundle_closure(
             &slot,
-            trust,
+            view.0,
             *left,
             None,
             bundle_admission::RequirementRelease::UnpinnedRefused,
@@ -5827,7 +5866,7 @@ impl Runtime {
         left.max_entries = left.max_entries.saturating_sub(report.entries);
         left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
         let signature = bundle_admission::bundle_signature_path(data_dir, asked);
-        VerifiedBundle::check(&bundle, asked, &signature, trust)
+        VerifiedBundle::check(&bundle, asked, &signature, view)
     }
 
     /// Test only: whether who is trusted could be replaced at this moment.
@@ -9555,6 +9594,37 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(dir.join("app.component.wasm"), &component).unwrap();
         component
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_refuses_a_revoked_recorded_folder() -> anyhow::Result<()> {
+        let (runtime, home) = component_runtime().await;
+        let publisher = crate::bundle_admission::tests::key(92);
+        runtime
+            .configure_capsule_admission(
+                home.path(),
+                &[hex::encode(publisher.verifying_key().to_bytes())],
+                false,
+            )
+            .await?;
+        let folder = home.path().join("recorded");
+        signed_component_folder(&folder, "recorded", &publisher);
+        crate::setup::write_install_cid(home.path(), &folder, &folder)?;
+        let cid = crate::setup::recorded_install_cid(home.path(), &folder).unwrap();
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        crate::bundle_revocation::record_revocations(home.path(), &[notice])?;
+        let error = runtime
+            .run_local(&folder, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bundle_revoked") && error.contains(&cid),
+            "{error}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+        Ok(())
     }
 
     /// A folder start has no pin field, so its closure is the root alone:
