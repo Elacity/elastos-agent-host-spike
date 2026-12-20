@@ -101,59 +101,70 @@ async fn yield_until_cleanup_obligation_count(state: &GatewayState, expected: us
     );
 }
 
-// Keep this paused clock under the test's explicit control while other test
-// runtimes hold the shared Browser registry lock. An idle runtime would otherwise
-// advance lifecycle deadlines during those unrelated lock waits.
-//
-// The hang guard is a real-time bound on a background thread. Nested deadlines:
-// product call timeout is 30 seconds of paused Tokio time, advanced only by the
-// test; this hang guard is 600 seconds of real time and only stops a stuck test.
-// The inner product deadline is the one the test drives. A busy machine can wait
-// on the registry lock for longer than two minutes, so the hang guard stays well
-// above that wait.
+// Tokio inhibits automatic time advances while a blocking task is active.
+// Park one task on a channel instead of polling while another test holds the
+// registry lock. The product deadline is 30s of manually advanced Tokio time.
+// The outer 600s real guard allows registry waits longer than two minutes.
+const MANUAL_TEST_CLOCK_HANG_GUARD: Duration = Duration::from_secs(600);
+
 async fn with_manual_test_clock(test: impl std::future::Future<Output = ()>) {
-    const HANG_GUARD: Duration = Duration::from_secs(600);
-    let hung = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hung_flag = hung.clone();
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    let guard = std::thread::spawn(move || match done_rx.recv_timeout(HANG_GUARD) {
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            hung_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-    tokio::select! {
-        biased;
-        () = test => {}
-        () = async {
-            loop {
-                if hung.load(std::sync::atomic::Ordering::SeqCst) {
-                    panic!(
-                        "manual-clock Browser test exceeded its {}-second hang guard",
-                        HANG_GUARD.as_secs()
-                    );
-                }
-                tokio::task::yield_now().await;
-            }
-        } => {}
-    }
-    let _ = done_tx.send(());
-    let _ = guard.join();
+    with_manual_test_clock_guarded(MANUAL_TEST_CLOCK_HANG_GUARD, test).await;
 }
 
-// A busy full-suite run can keep a manual-clock wait on the shared Browser
-// registry for longer than two minutes. The wait must follow the stall, not a
-// short wall-clock window.
-#[cfg(unix)]
+async fn with_manual_test_clock_guarded(
+    hang_guard: Duration,
+    test: impl std::future::Future<Output = ()>,
+) {
+    // Dropping the only sender also releases the task on panic or cancellation.
+    let (done, receiver) = std::sync::mpsc::sync_channel::<()>(0);
+    let mut guard = tokio::task::spawn_blocking(move || receiver.recv_timeout(hang_guard));
+    let result = tokio::select! {
+        biased;
+        result = &mut guard => result,
+        () = test => {
+            drop(done);
+            guard.await
+        }
+    };
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = result.expect("join hang guard") {
+        panic!("manual-clock Browser test exceeded its {hang_guard:?} hang guard");
+    }
+}
+
+// Pin the real bound independently. The 125-second stall is entirely virtual.
 #[tokio::test(start_paused = true)]
 async fn manual_clock_reconciliation_wait_survives_a_stall_past_two_minutes() {
+    assert_eq!(MANUAL_TEST_CLOCK_HANG_GUARD, Duration::from_secs(600));
+    let start = tokio::time::Instant::now();
     with_manual_test_clock(async {
-        tokio::task::spawn_blocking(|| {
-            std::thread::sleep(Duration::from_secs(125));
-        })
-        .await
-        .expect("stall task");
+        tokio::time::advance(Duration::from_secs(125)).await;
     })
+    .await;
+    assert_eq!(start.elapsed(), Duration::from_secs(125));
+}
+
+// Use a running clock here so the outer 30s deadline can cancel a broken
+// guard. Only the injected 20ms real deadline may produce the expected panic.
+#[tokio::test]
+#[should_panic(expected = "manual-clock Browser test exceeded its 20ms hang guard")]
+async fn manual_clock_hang_guard_panics_when_the_test_does_not_finish() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        with_manual_test_clock_guarded(Duration::from_millis(20), std::future::pending()),
+    )
+    .await
+    .expect("the guard did not signal a stuck test");
+}
+
+// An idle runtime would advance directly to the 30s product deadline.
+// It must stay paused until the injected 20ms real guard fires.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "manual-clock Browser test exceeded its 20ms hang guard")]
+async fn manual_clock_keeps_an_idle_product_timer_paused() {
+    with_manual_test_clock_guarded(
+        Duration::from_millis(20),
+        tokio::time::sleep(BROWSER_LAUNCH_RECONCILIATION_CALL_TIMEOUT),
+    )
     .await;
 }
 
