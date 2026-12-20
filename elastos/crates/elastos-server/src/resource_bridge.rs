@@ -19,7 +19,7 @@ use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
     build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, resource_for_grant, resource_for_token, service_name,
+    provider_operation_action, resource_for_grant, resource_for_token, service_parts,
     WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
@@ -57,16 +57,31 @@ pub const LAUNCH_NAMES: &str = "elastos://launch/";
 
 /// Only the launch owner can answer a request under either spelling.
 pub(crate) fn is_launch_name(resource: &str) -> bool {
-    service_name(resource).is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+    service_parts(resource)
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("launch"))
 }
 
-pub(crate) const BROWSER_APPROVAL: &str =
+const BROWSER_APPROVAL: &str =
     "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
 
-pub(crate) fn asks_for_browser_internet(resource: &str) -> bool {
-    ResourceId::new("localhost://browser/internet").matches(&ResourceId::new(
-        canonicalize_resource_uri(resource).into_owned(),
-    ))
+fn asks_for_browser_internet(resource: &str) -> bool {
+    let mut parts = service_parts(resource);
+    parts
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("browser"))
+        && matches!(parts.next(), Some("internet" | "*"))
+        && parts.next().is_none()
+}
+
+pub(crate) fn capability_request_refusal(resource: &str) -> Option<(&'static str, &'static str)> {
+    if resource.starts_with("localhost://") && service_parts(resource).next() == Some("*") {
+        return Some((
+            "invalid_resource",
+            "Choose a local file root or a specific provider.",
+        ));
+    }
+    asks_for_browser_internet(resource).then_some(("browser_internet_denied", BROWSER_APPROVAL))
 }
 
 /// The bridge's one answer where no launch binds the name for the caller.
@@ -4459,12 +4474,8 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
-                if asks_for_browser_internet(resource) {
-                    return Ok(bridge_error_envelope(
-                        id,
-                        "browser_internet_denied",
-                        BROWSER_APPROVAL,
-                    ));
+                if let Some((code, message)) = capability_request_refusal(resource) {
+                    return Ok(bridge_error_envelope(id, code, message));
                 }
                 let auth_dir = principal_data_dir(ctx.data_dir.as_deref());
                 let scoped_resource = match scope_current_user_alias(
@@ -5084,12 +5095,8 @@ pub async fn handle_remote_request_with_audit_dir(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
-            if asks_for_browser_internet(resource) {
-                return Ok(bridge_error_envelope(
-                    id,
-                    "browser_internet_denied",
-                    BROWSER_APPROVAL,
-                ));
+            if let Some((code, message)) = capability_request_refusal(resource) {
+                return Ok(bridge_error_envelope(id, code, message));
             }
             // Nor is a launch name ever sent on to be put to the shell.
             if is_launch_name(resource) {
@@ -6458,6 +6465,31 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn ns1_only_browser_permission_uses_browser_consent() {
+        for scheme in ["localhost", "elastos"] {
+            for target in [
+                "*",
+                "browser",
+                "browsers/*",
+                "browserApp/*",
+                "browser/settings",
+                "browser/internet/extra",
+                "browser/../internet",
+                "other/browser/internet",
+                "browser?x/internet",
+                "browser#x/internet",
+                "[::1]/internet",
+                "",
+                ".",
+                "..",
+            ] {
+                let uri = format!("{scheme}://{target}");
+                assert!(!asks_for_browser_internet(&uri), "{uri}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ns1_restricted_requests_stay_off_both_bridges() {
         let mut ctx = bridge_context();
@@ -6472,8 +6504,17 @@ pub(crate) mod tests {
         for (uri, code) in [
             ("localhost://launch/content/*", "not_found"),
             ("localhost://wallet/*", "generic_wallet_denied"),
+            ("localhost://*", "invalid_resource"),
+            ("localhost://./*", "invalid_resource"),
             ("localhost://browser/internet", "browser_internet_denied"),
             ("elastos://browser/internet", "browser_internet_denied"),
+            ("elastos://./browser/internet", "browser_internet_denied"),
+            ("elastos:///browser/internet", "browser_internet_denied"),
+            ("elastos://./browser/*", "browser_internet_denied"),
+            (
+                "localhost:///./Browser//./internet",
+                "browser_internet_denied",
+            ),
         ] {
             let line = launch_request(uri, "read");
             let remote = handle_remote_request(

@@ -523,12 +523,21 @@ fn own_rest<'a>(resource: &'a str, root: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-// Display and approval use the same boundary. Only a parsed local service
-// can skip the folder check for a localhost request.
+// Display and approval accept the same service authorities under either
+// spelling. File roots always go through the agent's own folder check.
 fn agent_service(resource: &str) -> bool {
-    resource.starts_with("elastos://")
-        || elastos_common::localhost::parse_local_service_uri(resource)
-            .is_some_and(|(_, path)| !path.split('/').any(|part| part == ".."))
+    use elastos_common::localhost::{
+        canonicalize_resource_uri, parse_local_service_uri, ELASTOS_NETWORK_NAMES,
+    };
+    if resource.split(['/', '?', '#']).any(|part| part == "..") {
+        return false;
+    }
+    let canonical = canonicalize_resource_uri(resource);
+    parse_local_service_uri(&canonical).is_some()
+        || canonical
+            .strip_prefix("elastos://")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|name| ELASTOS_NETWORK_NAMES.contains(&name))
 }
 
 fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Option<String> {
@@ -1481,7 +1490,7 @@ async fn answer_agent_ask(
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
         decide_capability(&coords, request_id, false).await?;
-        anyhow::bail!("a path outside the agent's own folder is not pending");
+        anyhow::bail!("This request cannot be approved. Choose a service or a file in the agent's own folder.");
     }
     // One answer at a time, so two approvals of one ask mint one grant.
     #[cfg(test)]
@@ -2021,6 +2030,11 @@ mod tests {
         for uri in [
             "localhost://inspect/submit_agent_plan",
             "localhost://model/a: b🌍",
+            "elastos://model/a: b🌍",
+            "elastos://peer/messages",
+            "elastos://chain/esc/status",
+            "elastos://content/sha256:0123456789abcdef",
+            "elastos://models/list",
         ] {
             let mut notes = HomeNotificationsSummary::default();
             let agents = [agent("owner-a")];
@@ -2041,6 +2055,26 @@ mod tests {
             "localhost://[::1]/a",
             "localhost://chain/a",
             "localhost://model/../Users/a",
+            "elastos://model/../Users/a",
+            "elastos://model/..",
+            "elastos://model/..?q",
+            "localhost://model/..#part",
+            "elastos://users/secret",
+            "elastos://CHAIN/esc",
+            "elastos://chainApp/a",
+            "elastos://exit:bad/a",
+            "elastos://peer/../UsersAI/other",
+            "elastos://UsersAI/other",
+            "elastos://uSeRs/file",
+            "elastos://./inspect/x",
+            "elastos:///inspect/x",
+            "elastos://*",
+            "elastos://",
+            "elastos://[::1]/x",
+            "elastos://MODEL/x",
+            "elastos://myModel/x",
+            "elastos://model?x",
+            "elastos://model#x",
             "localhost:///inspect/x",
             "localhost://",
             "localhost://UsersAI/notes/./x",

@@ -37,7 +37,8 @@ pub(in crate::api::gateway) fn browser_provider_resource_call(
             format!("invalid Browser provider resource: {err}"),
         )
     })?;
-    if resource != expected_resource {
+    // Compare exact scopes and keep the caller's spelling in Browser diagnostics.
+    if resource != elastos_common::localhost::canonicalize_resource_uri(&expected_resource) {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
@@ -48,7 +49,7 @@ pub(in crate::api::gateway) fn browser_provider_resource_call(
     request["op"] = serde_json::Value::String(operation.to_string());
     Ok(BrowserProviderResourceCall {
         scheme,
-        resource,
+        resource: expected_resource,
         request,
     })
 }

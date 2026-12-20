@@ -259,6 +259,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ns1_built_inspect_uri_reaches_the_registered_provider() {
+        use elastos_runtime::provider::{ProviderError, ResourceAction};
+        let registry = Arc::new(ProviderRegistry::new());
+        let source = CatalogInspectSource::new(
+            Default::default(),
+            Arc::downgrade(&registry),
+            Default::default(),
+        );
+        let provider = Arc::new(InspectProvider::new(Arc::new(source)));
+        registry
+            .register_sub_provider("inspect", provider)
+            .await
+            .unwrap();
+        let built =
+            crate::provider_resource::build_capability_resource("inspect", "capsules", &json!({}))
+                .unwrap();
+        for uri in ["elastos://inspect/capsules", &built] {
+            let registration = registry.registration_for_uri(uri).await;
+            assert_eq!(
+                registration.map(|row| row.provider).as_deref(),
+                Some("inspect"),
+                "{uri}"
+            );
+            // Inspect only accepts raw calls. Its own answer proves the URI reached it.
+            let result = registry.route(uri, "app", ResourceAction::Read, None).await;
+            assert!(
+                matches!(&result, Err(ProviderError::Provider(message)) if message == "inspect provider supports raw runtime calls"),
+                "{uri}: {result:?}"
+            );
+        }
+    }
+
     #[test]
     fn ns1_provided_scheme_accepts_local_and_legacy_names() {
         let mut manifest = model_manifest();

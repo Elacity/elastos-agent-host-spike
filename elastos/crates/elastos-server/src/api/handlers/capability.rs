@@ -139,12 +139,12 @@ pub async fn request_capability(
         ));
     }
 
-    if crate::resource_bridge::asks_for_browser_internet(&input.resource) {
+    if let Some((_, reason)) = crate::resource_bridge::capability_request_refusal(&input.resource) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".into(),
             request_id: None,
             token: None,
-            reason: Some(crate::resource_bridge::BROWSER_APPROVAL.into()),
+            reason: Some(reason.into()),
         }));
     }
     if is_system_only_backend_resource(&input.resource) {
@@ -1189,6 +1189,61 @@ mod tests {
                 .await
                 .unwrap();
             assert_ne!(id, ask(&session, repeat, "write").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_plan_card_grant_authorizes_the_canonical_submit() {
+        let local = "localhost://inspect/submit_agent_plan";
+        let legacy = "elastos://inspect/submit_agent_plan";
+        for (first, repeat) in [(legacy, local), (local, legacy)] {
+            let state = test_state();
+            let session = Session::new_capsule("planner".into());
+            let ask = async |uri: &str| {
+                create_request_retiring(
+                    &state.pending_store,
+                    &state.capability_manager,
+                    None,
+                    session.id.clone(),
+                    ResourceId::new(uri),
+                    Action::Write,
+                    "Plan".into(),
+                )
+                .await
+            };
+            let card = ask(first).await;
+            assert_eq!(
+                card.id == ask(repeat).await.id,
+                crate::agents::build_allows()
+            );
+            let id = card.id.to_string();
+            let granted = grant_request(
+                State(state.clone()),
+                Extension(Session::new_shell("home".into())),
+                Json(GrantRequestInput {
+                    request_id: id.clone(),
+                    duration: "once".into(),
+                    rationale: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert!(granted.success);
+            let row = state.pending_store.get_request(&id).await.unwrap();
+            let token = row.granted_token().unwrap();
+            assert_eq!(token.resource().as_str(), first);
+            state
+                .capability_manager
+                .validate(
+                    token,
+                    session.id.as_str(),
+                    Action::Write,
+                    &ResourceId::new(local),
+                    None,
+                )
+                .await
+                .unwrap();
         }
     }
 
@@ -2513,11 +2568,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ns1_local_wildcard_requests_need_a_specific_target() {
+        let state = test_state();
+        for resource in ["localhost://*", "localhost:///./*", "localhost://*?x"] {
+            let result = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "read".into(),
+                    reason: String::new(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(result.status, "denied", "{resource}");
+            assert_eq!(
+                result.reason.as_deref(),
+                Some("Choose a local file root or a specific provider.")
+            );
+            assert!(result.request_id.is_none() && result.token.is_none());
+        }
+        assert!(state.pending_store.list_pending().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn ns1_browser_permission_stays_in_inbox() {
         let state = test_state();
         for resource in [
             "localhost://browser/internet",
             "elastos://browser/./internet",
+            "elastos://./browser/internet",
+            "elastos:///browser/internet",
+            "elastos://./browser/*",
+            "localhost://BROWSER/internet?tab",
+            "localhost://./BrOwSeR/*#fragment",
             "localhost://browser/*",
         ] {
             let result = request_capability(

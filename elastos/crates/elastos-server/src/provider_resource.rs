@@ -844,22 +844,24 @@ fn wallet_resource(op: &str) -> Result<String, String> {
     }
 }
 
-/// Check reserved names even when the caller added empty or dot segments.
-pub(crate) fn service_name(resource: &str) -> Option<&str> {
+/// Identify reserved names before parsing a grant. Ignore empty and dot
+/// segments, but keep parent segments and stop at a query or fragment.
+pub(crate) fn service_parts(resource: &str) -> impl Iterator<Item = &str> {
     let path = resource
         .strip_prefix("localhost://")
-        .or_else(|| resource.strip_prefix("elastos://"))?;
+        .or_else(|| resource.strip_prefix("elastos://"))
+        .unwrap_or_default();
     path.split(['?', '#'])
-        .next()?
+        .next()
+        .unwrap_or_default()
         .split('/')
-        .find(|part| !part.is_empty() && *part != ".")
+        .filter(|part| !part.is_empty() && *part != ".")
 }
 
 fn wallet_uri(resource: &str) -> Option<std::borrow::Cow<'_, str>> {
     let uri = canonicalize_resource_uri(resource);
-    service_name(&uri)?
-        .eq_ignore_ascii_case("wallet")
-        .then_some(uri)
+    let wallet = service_parts(&uri).next()?.eq_ignore_ascii_case("wallet");
+    wallet.then_some(uri)
 }
 
 pub fn is_wallet_resource(resource: &str) -> bool {
