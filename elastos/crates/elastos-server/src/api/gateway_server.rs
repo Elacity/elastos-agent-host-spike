@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use elastos_runtime::provider::ProviderRegistry;
 use tokio::net::TcpListener;
 
-use super::{gateway_router_with_api_url, GatewayState, GATEWAY_VERSION};
+use super::{gateway_routes, GatewayState, GATEWAY_VERSION};
 
 #[derive(Clone, Default)]
 pub struct GatewayCollaborationContext {
@@ -94,7 +94,7 @@ pub(crate) async fn start_gateway_server_with_ready(
     .await
 }
 
-pub(super) async fn start_gateway_server_with_shutdown(
+pub(crate) async fn start_gateway_server_with_shutdown(
     addr: &str,
     provider_registry: Option<Arc<ProviderRegistry>>,
     collaboration: GatewayCollaborationContext,
@@ -172,7 +172,14 @@ pub(super) async fn start_gateway_server_with_shutdown(
         }
     }
     let home_url = format!("{gateway_api_url}/home/");
-    let app = gateway_router_with_api_url(state, gateway_api_url);
+    #[cfg(unix)]
+    let key_tasks = crate::api::home_lock_gateway::KeyTasks::default();
+    let app = gateway_routes(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        key_tasks.clone(),
+    );
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {
@@ -247,6 +254,8 @@ pub(super) async fn start_gateway_server_with_shutdown(
         .handle(connections.clone())
         .serve(app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::pin!(server);
+    #[cfg(unix)]
+    let idle = tokio::spawn(crate::home_key_custody::watch_sessions(data_dir.clone()));
     let serve_result = tokio::select! {
         result = &mut server => result,
         _ = shutdown => {
@@ -256,6 +265,8 @@ pub(super) async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
+    #[cfg(unix)]
+    idle.abort();
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
@@ -269,6 +280,8 @@ pub(super) async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    #[cfg(unix)]
+    key_tasks.lock_on_shutdown(&data_dir).await;
     update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;
@@ -411,7 +424,8 @@ fn another_live_gateway_owner(data_dir: &std::path::Path) -> bool {
     }
 }
 
-fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+pub(crate) fn shutdown_signal(
+) -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

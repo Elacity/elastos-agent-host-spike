@@ -42,7 +42,6 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) identity_state: Option<api::handlers::identity::IdentityState>,
     pub(crate) tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     pub(crate) provider_cid: String,
-    pub(crate) shell_cid: Option<String>,
     pub(crate) host_helpers: Vec<api::server::HostHelperProcess>,
     pub(crate) carrier_service: Option<elastos_server::carrier::CarrierRuntimeService>,
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
@@ -2623,17 +2622,6 @@ async fn setup_server_infrastructure_impl(
         }
     };
 
-    let shell_cid = crate::find_installed_provider_binary("shell").and_then(|path| {
-        std::fs::read(&path).ok().map(|bytes| {
-            let cid = format!(
-                "sha256:{}",
-                hex::encode(elastos_runtime::signature::hash_content(&bytes))
-            );
-            tracing::info!("shell capsule {} from {}", cid, path.display());
-            cid
-        })
-    });
-
     let approved_provider_runtime = if let Some(runtime) = runtime {
         elastos_server::provider_install::start_all_approved_providers(
             runtime,
@@ -2673,7 +2661,6 @@ async fn setup_server_infrastructure_impl(
         identity_state,
         tls_config,
         provider_cid,
-        shell_cid,
         host_helpers: managed_host_processes,
         carrier_service,
         collaboration_context,
