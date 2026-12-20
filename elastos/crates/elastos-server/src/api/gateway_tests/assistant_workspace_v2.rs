@@ -191,6 +191,129 @@ mod component {
             .take()
     }
 
+    // Give the component the actual grant and JSON. The host receives its
+    // serialized request unchanged, including the token the bridge verifies.
+    async fn guest_put(ctx: &BridgeContext, auth: &std::path::Path, body: Value) -> String {
+        use elastos_compute::{providers::ComponentProvider, ComputeProvider, ResidentLifecycle};
+        let token = ctx
+            .capability_manager
+            .grant(
+                &ctx.capsule_id,
+                ResourceId::new(URI),
+                Action::Write,
+                TokenConstraints::default(),
+                None,
+            )
+            .to_base64()
+            .unwrap();
+        let json = body.to_string();
+        let source =
+            include_str!("../../../../../tests/fixtures/components/v2-provider-invoke.wat")
+                .replace("elastos://object/stat", URI)
+                .replace(
+                    "i32.const 21 ;; resource length",
+                    &format!("i32.const {}", URI.len()),
+                )
+                .replace(
+                    r#"(data (i32.const 200) "write")"#,
+                    r#"(data (i32.const 200) "put")"#,
+                )
+                .replace("i32.const 76 i32.const 5", "i32.const 76 i32.const 3")
+                .replace("i32.const 84 i32.const 208", "i32.const 84 i32.const 4096")
+                .replace(
+                    "i32.const 88 i32.const 11",
+                    &format!("i32.const 88 i32.const {}", token.len()),
+                )
+                .replace(
+                    "i32.const 224 i32.const 7",
+                    &format!("i32.const 65536 i32.const {}", json.len()),
+                )
+                .replace(
+                    r#"(memory (export "memory") 1)"#,
+                    &format!(
+                        r#"(memory (export "memory") 40)
+                   (data (i32.const 4096) "{token}")
+                   (data (i32.const 65536) {json:?})"#
+                    ),
+                );
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        let provider = ComponentProvider::new();
+        let ctx = ctx.clone();
+        let auth = auth.to_owned();
+        provider.set_bus_hostcall_async(Arc::new(move |line, _, _| {
+            let ctx = ctx.clone();
+            let auth = auth.clone();
+            Box::pin(async move {
+                // The test's launch directory is thread-local to the guest worker.
+                let _guard = set_test_home_launch_auth_data_dir(&auth);
+                handle_component_resource_request(line, ctx)
+                    .await
+                    .map(|answer| answer.to_string())
+                    .map_err(|e| e.to_string())
+            })
+        }));
+        let guest = provider
+            .load_admitted(wat::parse_str(source).unwrap(), manifest)
+            .await
+            .unwrap();
+        provider
+            .testing_hold_grant(&guest.id, &token, URI, "put")
+            .await;
+        let mut resident = provider.start_resident(&guest).await.unwrap();
+        // The guest drains and calls the bridge in two successive 2 s waits.
+        let result = tokio::time::timeout(Duration::from_secs(10), resident.ended()).await;
+        provider.stop(&guest).await.unwrap();
+        result.expect("workspace guest deadline").to_string()
+    }
+
+    #[tokio::test]
+    async fn workspace_guest_saves_two_mib_and_rejects_stale_revision() {
+        let fixture = Fixture::new();
+        let dir = fixture.dir.path();
+        let ctx = bridge(dir, &fixture.principal);
+        let initial = invoke(&ctx, "get", json!({})).await;
+        let data = &initial["result"]["data"];
+        let doc = json!({"draft":"a".repeat(2 * 1024 * 1024), "Session: one 😀":{"opaque":[{"name":"A: B"}]}});
+        assert_eq!(
+            guest_put(&ctx, dir, adopt(data, doc.clone())).await,
+            "returned"
+        );
+        assert_bounded_eq!(fixture.read(NEW_OBJECT)["document"], doc);
+        let before = std::fs::read(fixture.location(NEW_OBJECT).1).unwrap();
+        let stale = guest_put(&ctx, dir, adopt(data, json!({"draft":"overwrite"}))).await;
+        assert!(
+            stale.contains(r#"Conflict("assistant_workspace_revision_conflict: "#),
+            "{stale}"
+        );
+        assert!(std::fs::read(fixture.location(NEW_OBJECT).1).unwrap() == before);
+    }
+
+    #[tokio::test]
+    async fn workspace_guest_is_denied_when_protection_is_held_elsewhere() {
+        use super::super::r8d_passkey_rows::{passkey_person, KEPT_ELSEWHERE, PERSON};
+        let person = passkey_person("assistant");
+        let ctx = bridge(person.child.path(), PERSON);
+        let read = invoke(&ctx, "get", json!({})).await;
+        let body = adopt(&read["result"]["data"], json!({}));
+        let denied = guest_put(&ctx, person.parent.path(), body).await;
+        assert!(
+            denied.ends_with(&format!(
+                r#"Denied("protected_record_kept_elsewhere: {KEPT_ELSEWHERE}")"#
+            )),
+            "{denied}"
+        );
+        person.assert_child_holds_only(&[
+            "ElastOS/System/Auth/auth-state.json",
+            "ElastOS/System/Auth/auth-state.json.lock",
+            "ElastOS/System/Auth/audit-chain-required.json",
+        ]);
+    }
+
     #[tokio::test]
     async fn managed_home_child_uses_the_gateway_workspace() {
         const CHILD: &str = "ELASTOS_TEST_WORKSPACE_CHILD_PRINCIPAL";

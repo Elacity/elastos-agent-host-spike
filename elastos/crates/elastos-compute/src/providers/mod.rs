@@ -27,12 +27,13 @@ pub type BridgeHostcall =
 
 /// v2 awaits this on the guest runtime. Dropping the future is the timeout.
 pub type BridgeHostcallAsync = Arc<
-    dyn Fn(
-            &str,
+    dyn for<'line> Fn(
+            &'line str,
             &str,
             Option<&str>,
-        ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>>
-        + Send
+        ) -> Pin<
+            Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'line>,
+        > + Send
         + Sync,
 >;
 
