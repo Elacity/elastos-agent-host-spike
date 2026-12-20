@@ -248,6 +248,10 @@ fn added_rights(new: &BundleAuthoritySurface, old: &BundleAuthoritySurface) -> V
     entries
 }
 
+pub(crate) fn split_ask_entry(ask: &str) -> Option<(&str, &str)> {
+    ask.strip_suffix(')')?.rsplit_once(" (")
+}
+
 fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
     let mut delta = new.clone();
     if new.scheme == old.scheme {
@@ -258,9 +262,9 @@ fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
         .asks
         .iter()
         .filter_map(|ask| {
-            let (resource, actions) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+            let (resource, actions) = split_ask_entry(ask)?;
             let prior = old.asks.iter().find_map(|ask| {
-                let (r, a) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+                let (r, a) = split_ask_entry(ask)?;
                 (r == resource).then_some(a)
             });
             let added: Vec<_> = actions

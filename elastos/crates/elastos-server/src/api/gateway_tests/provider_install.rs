@@ -134,7 +134,7 @@ async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     assert_eq!(
         cards[0]["body"],
         format!(
-            "This provider offers the example service.\nIt can run: get.\nRead the network/photos/* service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"
+            "This provider offers the example service.\nSupported operations: get.\nRead all of the network/photos service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"
         )
     );
     assert_eq!(cards[0]["request_binding"], request);
@@ -435,15 +435,11 @@ async fn provider_install_operations_cannot_create_extra_fact_labels() {
         "An operation created a false authority fact: {body}"
     );
     assert!(
-        body.contains("It can run: get\\nRights: none\\r\\nPublisher: attacker."),
+        body.contains("Supported operations: get\\nRights: none\\r\\nPublisher: attacker."),
         "operation controls must stay on one escaped line: {body}"
     );
-    assert!(
-        !body
-            .lines()
-            .any(|line| line.starts_with("Rights:") || line.starts_with("Publisher: attacker")),
-        "operation newlines must not forge fact labels: {body}"
-    );
+    let forged = |l: &str| l.starts_with("Rights:") || l.starts_with("Publisher: attacker");
+    assert!(!body.lines().any(forged), "forged fact label: {body}");
     assert_eq!(cards[0]["request_binding"]["operations"][0], operation);
 }
 

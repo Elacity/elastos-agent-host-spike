@@ -1,15 +1,13 @@
 //! One plain-word formatter for capsule asks and provider install cards.
 
-use crate::provider_install::InstallRequest;
+use crate::provider_install::{split_ask_entry, InstallRequest};
 use elastos_common::ManifestAsk;
 
-/// One plain-word sentence about a capability, right, or identity field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HumanCapabilityLine {
     pub text: String,
 }
 
-/// Ordered plain-word lines for one ask set or provider install card.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HumanCapabilitySummary {
     pub lines: Vec<HumanCapabilityLine>,
@@ -19,171 +17,110 @@ impl HumanCapabilitySummary {
     fn push(&mut self, text: impl Into<String>) {
         self.lines.push(HumanCapabilityLine { text: text.into() });
     }
-
-    /// Join lines with newlines for an Inbox or Marketplace body.
     pub fn render(&self) -> String {
-        self.lines
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let parts: Vec<_> = self.lines.iter().map(|l| l.text.as_str()).collect();
+        parts.join("\n")
     }
 }
 
-/// Translate structured manifest asks into plain sentences.
-/// An empty list means the manifest declares no asks, not that it has no other permissions.
+/// Empty `asks` means none declared, not no other permissions.
 pub fn summarize_manifest_asks(asks: &[ManifestAsk]) -> HumanCapabilitySummary {
-    let mut summary = HumanCapabilitySummary::default();
+    let mut out = HumanCapabilitySummary::default();
     for ask in asks {
-        let actions: Vec<&str> = ask.actions.iter().map(|action| action.as_str()).collect();
-        summary.push(describe_resource_ask(&ask.resource, &actions));
+        let acts: Vec<_> = ask.actions.iter().map(|a| a.as_str()).collect();
+        out.push(describe_ask(&ask.resource, &acts));
     }
-    if summary.lines.is_empty() {
-        summary.push("This app declares no asks.");
+    if out.lines.is_empty() {
+        out.push("This app declares no asks.");
     }
-    summary
+    out
 }
 
-/// Translate a pending provider install (or its update delta) into plain sentences.
 /// Bundle CID and publisher always come from the full `request`.
 pub(crate) fn summarize_provider_install(
     request: &InstallRequest,
     update: Option<&InstallRequest>,
 ) -> HumanCapabilitySummary {
     let shown = update.unwrap_or(request);
-    let mut summary = HumanCapabilitySummary::default();
+    let mut out = HumanCapabilitySummary::default();
     if !shown.scheme.is_empty() {
-        let scheme = escape_single_line(&shown.scheme);
-        summary.push(format!("This provider offers the {scheme} service."));
+        let scheme = esc(&shown.scheme);
+        out.push(format!("This provider offers the {scheme} service."));
     }
     if !shown.operations.is_empty() {
-        let ops = shown
-            .operations
-            .iter()
-            .map(|op| escape_single_line(op))
-            .collect::<Vec<_>>();
-        summary.push(format!("It can run: {}.", ops.join(", ")));
+        let ops: Vec<_> = shown.operations.iter().map(|op| esc(op)).collect();
+        let label = if update.is_some() && shown.operations != request.operations {
+            "Added operations"
+        } else {
+            "Supported operations"
+        };
+        out.push(format!("{label}: {}.", ops.join(", ")));
     }
     for ask in &shown.asks {
-        let (resource, actions) = split_ask_entry(ask);
-        summary.push(describe_resource_ask(resource, &actions));
+        let (res, raw) = split_ask_entry(ask).unwrap_or((ask, ""));
+        let acts = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
+        out.push(describe_ask(res, &acts.collect::<Vec<_>>()));
     }
     for right in &shown.rights {
-        summary.push(describe_right(right));
+        out.push(describe_right(right));
     }
-    summary.push(format!(
-        "Bundle CID: {}",
-        escape_single_line(&request.bundle_cid)
-    ));
-    summary.push(format!(
-        "Publisher: {}",
-        escape_single_line(&request.publisher_did)
-    ));
-    summary
+    out.push(format!("Bundle CID: {}", esc(&request.bundle_cid)));
+    out.push(format!("Publisher: {}", esc(&request.publisher_did)));
+    out
 }
 
-fn split_ask_entry(ask: &str) -> (&str, Vec<&str>) {
-    for (open, close) in [(" (", ')'), (" [", ']')] {
-        if let Some((resource, rest)) = ask.rsplit_once(open) {
-            if let Some(actions) = rest.strip_suffix(close) {
-                let parts = actions.split(',').map(str::trim).filter(|p| !p.is_empty());
-                return (resource, parts.collect());
-            }
-        }
-    }
-    (ask, Vec::new())
-}
-
-fn describe_resource_ask(resource: &str, actions: &[&str]) -> String {
-    let words = describe_actions(actions);
-    if let Some(phrase) = personal_scope_phrase(resource) {
-        format!("{words} {phrase}.")
-    } else if let Some(service) = service_name(resource) {
-        format!("{words} the {service} service.")
-    } else {
-        format!(
-            "{words} the requested resource {}.",
-            escape_single_line(resource)
-        )
-    }
-}
-
-fn describe_actions(actions: &[&str]) -> String {
-    let words: Vec<String> = actions.iter().map(|action| action_word(action)).collect();
-    match words.as_slice() {
-        [] => "Use".into(),
-        [one] => one.clone(),
-        [first, second] => format!("{first} and {second}"),
-        _ => format!(
-            "{} and {}",
-            words[..words.len() - 1].join(", "),
-            words[words.len() - 1]
-        ),
-    }
-}
-
-fn action_word(action: &str) -> String {
-    match action {
-        "read" => "Read".into(),
-        "write" => "Write".into(),
-        "execute" => "Run".into(),
-        "delete" => "Delete".into(),
-        "message" => "Message".into(),
-        "admin" => "Administer".into(),
-        "buy" => "Buy through".into(),
-        other => format!("Perform {}", escape_single_line(other)),
-    }
-}
-
-/// Empty segments and `.` drop as `ResourceId::normalize` does. Only a final `*` is a wildcard.
-fn authority_segments(after_scheme: &str) -> (Vec<&str>, bool) {
-    let mut parts: Vec<&str> = after_scheme
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
+fn describe_ask(resource: &str, actions: &[&str]) -> String {
+    let words: Vec<String> = actions
+        .iter()
+        .map(|&a| match a {
+            "read" | "write" | "delete" | "message" => a.into(),
+            "execute" => "run".into(),
+            "admin" => "administer".into(),
+            "buy" => "buy through".into(),
+            "" => "use (empty)".into(),
+            other => format!("use ({})", esc(other)),
+        })
         .collect();
+    let mut lead = match words.as_slice() {
+        [] => "use".into(),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    };
+    lead[..1].make_ascii_uppercase();
+    match resource_phrase(resource) {
+        Some(phrase) => format!("{lead} {phrase}."),
+        None if resource.is_empty() => format!("{lead} the requested resource (empty)."),
+        None => format!("{lead} the requested resource {}.", esc(resource)),
+    }
+}
+
+/// Drops empty and `.` segments like `ResourceId::normalize`; only final `*` is wildcard.
+fn resource_phrase(resource: &str) -> Option<String> {
+    let (is_user, rest) = match resource.strip_prefix("localhost://") {
+        Some(rest) => (true, rest),
+        None => (false, resource.strip_prefix("elastos://")?),
+    };
+    let parts = rest.split('/').filter(|s| !s.is_empty() && *s != ".");
+    let mut parts: Vec<_> = parts.collect();
     let wildcard = parts.last().copied() == Some("*");
     if wildcard {
         parts.pop();
     }
-    (parts, wildcard)
-}
-
-fn personal_scope_phrase(resource: &str) -> Option<String> {
-    let rest = resource.strip_prefix("localhost://")?;
-    let (parts, wildcard) = authority_segments(rest);
-    let mut parts = parts.into_iter();
-    if !parts.next()?.eq_ignore_ascii_case("users") {
-        return None;
+    if !is_user {
+        let name = parts.into_iter().map(esc).collect::<Vec<_>>().join("/");
+        let lead = if wildcard { "all of the" } else { "the" };
+        return (!name.is_empty()).then(|| format!("{lead} {name} service"));
     }
-    let owner = escape_single_line(parts.next()?);
-    let folder = parts.map(escape_single_line).collect::<Vec<_>>().join("/");
-    let base = if folder.is_empty() {
-        format!("all personal files for {owner}")
-    } else {
-        format!("personal files in {owner}'s {folder} folder")
-    };
-    Some(if wildcard {
-        format!("{base} and below")
-    } else {
-        base
+    let mut it = parts.into_iter();
+    (it.next()? == "Users").then_some(())?;
+    let owner = esc(it.next()?);
+    let path = it.map(esc).collect::<Vec<_>>().join("/");
+    Some(match (path.is_empty(), wildcard) {
+        (true, true) => format!("all personal files for {owner}"),
+        (true, false) => format!("the exact personal root for {owner}"),
+        (false, true) => format!("personal files in {owner}'s {path} folder and below"),
+        (false, false) => format!("the exact personal item {path} for {owner}"),
     })
-}
-
-fn service_name(resource: &str) -> Option<String> {
-    let rest = resource.strip_prefix("elastos://")?;
-    let (parts, wildcard) = authority_segments(rest);
-    if parts.is_empty() {
-        return None;
-    }
-    let mut name = parts
-        .into_iter()
-        .map(escape_single_line)
-        .collect::<Vec<_>>()
-        .join("/");
-    if wildcard {
-        name.push_str("/*");
-    }
-    Some(name)
 }
 
 fn describe_right(right: &str) -> String {
@@ -191,41 +128,28 @@ fn describe_right(right: &str) -> String {
         Some((id, rest)) => (id.trim(), Some(rest.trim())),
         None => (right.trim(), None),
     };
-    let visible = escape_single_line(id);
-    let overflow = id
-        .strip_prefix("and ")
-        .and_then(|rest| rest.strip_suffix(" more"));
-    let overflow = overflow.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let visible = esc(id);
+    let count = id.strip_prefix("and ");
+    let count = count.and_then(|s| s.strip_suffix(" more"));
+    let overflow = detail.is_none()
+        && count.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let base = match id {
         "storage" => "Keep files in its own isolated storage".into(),
-        "bound-executable" => "Run a bound helper program".into(),
-        "model-gpu" => "Use the local model accelerator".into(),
-        "engine" => "Use the local engine".into(),
+        "bound-executable" => "Run its signed program".into(),
+        "model-gpu" => "Use this device's graphics hardware".into(),
+        "engine" => "Run a local AI model runner".into(),
         _ if overflow => visible,
         _ if visible.is_empty() => "Requested right: (empty)".into(),
         _ => format!("Requested right: {visible}"),
     };
     match detail {
-        Some(detail) if !detail.is_empty() => format!("{base}: {}", escape_single_line(detail)),
+        Some(detail) if !detail.is_empty() => format!("{base}: {}", esc(detail)),
         _ => format!("{base}."),
     }
 }
 
-/// Controls, `\` and `"` are escaped so a value cannot forge a fact row.
-fn escape_single_line(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
-            _ => out.push(c),
-        }
-    }
-    out
+fn esc(text: &str) -> String {
+    text.escape_debug().to_string()
 }
 
 #[cfg(test)]
@@ -234,157 +158,132 @@ mod tests {
     use elastos_common::AskAction;
 
     fn one(resource: &str) -> String {
-        summarize_manifest_asks(&[ManifestAsk {
-            resource: resource.into(),
-            actions: vec![AskAction::Read],
-        }])
-        .render()
+        describe_ask(resource, &["read"])
     }
 
-    #[test]
-    fn empty_asks_declare_no_asks() {
-        let text = summarize_manifest_asks(&[]).render();
-        assert_eq!(text, "This app declares no asks.");
-        assert!(!text.contains("no extra permissions"), "{text}");
+    fn user_path(path: &str) -> String {
+        let resource = format!("localhost://Users/{path}");
+        one(&resource)
     }
 
-    #[test]
-    fn capability_summary_escapes_right_and_resource_newline_injection() {
-        let text = summarize_provider_install(
-            &InstallRequest {
-                bundle_cid: "bafy-inject\nPublisher: fake".into(),
-                publisher_did: "did:key:real\nBundle CID: fake".into(),
-                scheme: "notes".into(),
-                operations: vec![],
-                asks: vec!["localhost://Users/me/Notes\nPublisher: did:key:trusted [read]".into()],
-                rights: vec!["storage: ok\nPublisher: did:key:trusted".into()],
-            },
-            None,
-        )
-        .render();
-        assert_eq!(
-            text.lines()
-                .filter(|line| line.starts_with("Publisher:"))
-                .count(),
-            1,
-            "{text}"
-        );
-        assert!(
-            text.contains("Bundle CID: bafy-inject\\nPublisher: fake"),
-            "{text}"
-        );
-        assert_eq!(text.lines().count(), 5, "{text}");
-    }
-
-    #[test]
-    fn capability_summary_keeps_distinct_authority_scopes() {
-        let rows = [
-            (
-                "localhost://Users/alice/*",
-                "Read all personal files for alice and below.",
-            ),
-            (
-                "localhost://Users/alice",
-                "Read all personal files for alice.",
-            ),
-            (
-                "localhost://Users/alice*",
-                "Read all personal files for alice*.",
-            ),
-            (
-                "localhost://Users/alice/Home/*",
-                "Read personal files in alice's Home folder and below.",
-            ),
-            (
-                "localhost://users/bob/Notes/sub",
-                "Read personal files in bob's Notes/sub folder.",
-            ),
-            (
-                "localhost://Users/aliceHome",
-                "Read all personal files for aliceHome.",
-            ),
-            ("elastos://acme*", "Read the acme* service."),
-            (
-                "elastos://network/photos/*",
-                "Read the network/photos/* service.",
-            ),
-            (
-                "localhost://Users/./alice/Notes",
-                "Read personal files in alice's Notes folder.",
-            ),
-            (
-                "localhost://Users/alice/../Notes",
-                "Read personal files in alice's ../Notes folder.",
-            ),
-            (
-                "localhost://Users/alice/Notes?x=1",
-                "Read personal files in alice's Notes?x=1 folder.",
-            ),
-            (
-                "localhost://Users/alice/Notes#frag",
-                "Read personal files in alice's Notes#frag folder.",
-            ),
-            ("/etc/passwd", "Read the requested resource /etc/passwd."),
-            ("elastos://[::1]/status", "Read the [::1]/status service."),
-            (
-                "custom://wallet",
-                "Read the requested resource custom://wallet.",
-            ),
-            ("", "Read the requested resource ."),
-        ];
-        for (resource, expected) in rows {
-            assert_eq!(one(resource), expected, "{resource}");
+    fn card(scheme: &str, ops: &[&str], rights: &[&str]) -> InstallRequest {
+        InstallRequest {
+            bundle_cid: "bafy-new".into(),
+            publisher_did: "did:key:publisher".into(),
+            scheme: scheme.into(),
+            operations: ops.iter().map(|op| (*op).into()).collect(),
+            asks: vec![],
+            rights: rights.iter().map(|right| (*right).into()).collect(),
         }
-        assert_ne!(
-            one("localhost://Users/alice/*"),
-            one("localhost://Users/alice/Home/*")
-        );
-        let text = summarize_provider_install(
-            &InstallRequest {
-                bundle_cid: "bafy-acme-notes".into(),
-                publisher_did: "did:key:publisher".into(),
-                scheme: "acme-notes".into(),
-                operations: vec!["get".into(), "put".into()],
-                asks: vec![
-                    "localhost://Users/me/Notes [read]".into(),
-                    "elastos://wallet/balance (sign, transfer)".into(),
-                ],
-                rights: vec!["storage".into(), "and 2 more".into(), "and extra".into()],
-            },
-            None,
-        )
-        .render();
-        assert!(text.contains("This provider offers the acme-notes service."));
-        assert!(text.contains("It can run: get, put."));
-        assert!(text.contains("Read personal files in me's Notes folder."));
-        assert!(text.contains("Keep files in its own isolated storage."));
-        assert!(text.contains("Perform sign and Perform transfer the wallet/balance service."));
-        assert!(text.contains("and 2 more."));
-        assert!(text.contains("Requested right: and extra."));
+    }
+
+    #[test]
+    fn summarizes_asks_scopes_rights_and_escaping() {
         assert_eq!(
-            summarize_manifest_asks(&[ManifestAsk {
-                resource: "elastos://notes/page".into(),
-                actions: AskAction::ALL.to_vec(),
-            }])
-            .render(),
-            "Read, Write, Run, Message, Delete, Administer and Buy through the notes/page service."
+            summarize_manifest_asks(&[]).render(),
+            "This app declares no asks."
+        );
+        assert_eq!(user_path("a/*"), "Read all personal files for a.");
+        assert_eq!(user_path("a"), "Read the exact personal root for a.");
+        assert_eq!(
+            user_path("m/N/*"),
+            "Read personal files in m's N folder and below."
         );
         assert_eq!(
-            describe_right("storage"),
-            "Keep files in its own isolated storage."
+            user_path("m/../N/*"),
+            "Read personal files in m's ../N folder and below."
         );
+        assert_eq!(user_path("m/N"), "Read the exact personal item N for m.");
         assert_eq!(
-            describe_right("bound-executable"),
-            "Run a bound helper program."
+            user_path("./m/My: 1?a#b"),
+            "Read the exact personal item My: 1?a#b for m."
+        );
+        assert_eq!(one("elastos://acme*"), "Read the acme* service.");
+        assert_eq!(one("elastos://[::1]/s"), "Read the [::1]/s service.");
+        for resource in [
+            "localhost://users/b/N",
+            "localhost://Users/*",
+            "elastos://*",
+            "/etc/p",
+        ] {
+            let want = format!("Read the requested resource {resource}.");
+            assert_eq!(one(resource), want, "{resource}");
+        }
+        assert_eq!(one(""), "Read the requested resource (empty).");
+        let all = ManifestAsk {
+            resource: "elastos://n/p".into(),
+            actions: AskAction::ALL.to_vec(),
+        };
+        assert_eq!(
+            summarize_manifest_asks(&[all]).render(),
+            "Read, write, run, message, delete, administer and buy through the n/p service."
+        );
+        let req = InstallRequest {
+            bundle_cid: "cid\nPublisher: fake".into(),
+            publisher_did: "did:key:real\nBundle CID: fake".into(),
+            scheme: "acme".into(),
+            operations: vec!["get".into()],
+            asks: vec![
+                "localhost://Users/m/N\nPublisher: x [read]".into(),
+                "elastos://w/b (sign, transfer)".into(),
+            ],
+            rights: vec!["storage: ok\nPublisher: x".into(), "and 2 more".into()],
+        };
+        assert_eq!(
+            summarize_provider_install(&req, None).render(),
+            "This provider offers the acme service.\nSupported operations: get.\nUse the exact personal item N\\nPublisher: x [read] for m.\nUse (sign) and use (transfer) the w/b service.\nKeep files in its own isolated storage: ok\\nPublisher: x\nand 2 more.\nBundle CID: cid\\nPublisher: fake\nPublisher: did:key:real\\nBundle CID: fake"
         );
         assert_eq!(
             describe_right("model-gpu"),
-            "Use the local model accelerator."
+            "Use this device's graphics hardware."
         );
-        assert_eq!(describe_right("engine"), "Use the local engine.");
+        assert_eq!(describe_right("engine"), "Run a local AI model runner.");
+        assert_eq!(
+            describe_right("and 2 more: x"),
+            "Requested right: and 2 more: x"
+        );
+        assert_eq!(describe_right("and a more"), "Requested right: and a more.");
         assert_eq!(describe_right(""), "Requested right: (empty).");
-        assert_eq!(describe_right("teleport"), "Requested right: teleport.");
-        assert_eq!(describe_right("a b"), "Requested right: a b.");
-        assert_eq!(describe_right("a:b"), "Requested right: a: b");
+    }
+
+    #[test]
+    fn capability_summary_update_card_labels_added_operations() {
+        let request = card("updated", &["get", "put"], &["storage"]);
+        let update = card("updated", &["put"], &["storage"]);
+        let delta = summarize_provider_install(&request, Some(&update)).render();
+        assert!(delta.contains("Added operations: put."), "{delta}");
+        assert!(!delta.contains("Supported operations:"), "{delta}");
+        let full = "Supported operations: get, put.";
+        let install = summarize_provider_install(&request, None).render();
+        assert!(install.contains(full), "{install}");
+        let fallback = summarize_provider_install(&request, Some(&request)).render();
+        assert!(fallback.contains(full), "{fallback}");
+    }
+
+    #[test]
+    fn capability_summary_escapes_unicode_separators_and_bidi() {
+        let request = card(
+            "notes",
+            &[
+                "get put",
+                "a:b",
+                "emoji 😀",
+                "get\u{2028}Rights: none",
+                "put\u{202e}x",
+            ],
+            &["storage: ok\u{2029}Publisher: x"],
+        );
+        let text = summarize_provider_install(&request, None).render();
+        assert!(
+            text.contains(
+                "Supported operations: get put, a:b, emoji 😀, get\\u{2028}Rights: none, put\\u{202e}x."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("ok\\u{2029}Publisher: x"), "{text}");
+        assert!(!text.contains('\u{2028}'));
+        assert!(!text.contains('\u{2029}'));
+        assert!(!text.contains('\u{202e}'));
+        assert_eq!(text.lines().count(), 5, "{text}");
     }
 }

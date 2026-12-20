@@ -6682,7 +6682,7 @@ async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_ci
     assert_eq!(
         cards[0].2,
         format!(
-            "This provider offers the example service.\nIt can run: get, put.\nRead and Write the test/bus/probe service.\nRun a bound helper program.\nKeep files in its own isolated storage.\nBundle CID: {cid}\nPublisher: {signer}"
+            "This provider offers the example service.\nSupported operations: get, put.\nRead and write the test/bus/probe service.\nRun its signed program.\nKeep files in its own isolated storage.\nBundle CID: {cid}\nPublisher: {signer}"
         )
     );
     assert!(!cards[0].2.contains("HOSTILE"));
@@ -7251,7 +7251,7 @@ int main(void) {
         assert_eq!(card["title"], "Update updated");
         assert!(
             card["body"].as_str().unwrap().starts_with(
-                "This provider offers the updated service.\nIt can run: put.\nKeep files in its own isolated storage:"
+                "This provider offers the updated service.\nAdded operations: put.\nKeep files in its own isolated storage:"
             ),
             "{card}"
         );
@@ -7313,12 +7313,12 @@ int main(void) {
         let body = card["body"].as_str().unwrap();
         assert!(
             body.starts_with(
-                "This provider offers the updated service.\nIt can run: put.\nKeep files in its own isolated storage:"
+                "This provider offers the updated service.\nAdded operations: put.\nKeep files in its own isolated storage:"
             ),
             "poll walked the bundle instead of using the stored delta card: {card}"
         );
         assert!(!body.contains("Update details could not be read"), "{card}");
-        assert!(!body.contains("bound helper program"), "{card}");
+        assert!(!body.contains("Run its signed program"), "{card}");
         // Removing the stored card exercises the legacy unreadable-bundle fallback.
         install::with_store(&home.data(), false, |s| {
             s.update_cards.remove(&new);
@@ -7595,14 +7595,14 @@ int main(void) {
         assert_eq!(card["title"], "Update updated");
         assert!(
             card["body"].as_str().unwrap().starts_with(
-                "This provider offers the updated service.\nIt can run: put.\nKeep files in its own isolated storage:"
+                "This provider offers the updated service.\nAdded operations: put.\nKeep files in its own isolated storage:"
             ),
             "{card}"
         );
         assert!(!card["body"]
             .as_str()
             .unwrap()
-            .contains("bound helper program"));
+            .contains("Run its signed program"));
         approve(&home, &new).await;
         crate::test_support::on_provider_runtime(install::start_all_approved_providers(
             &home.runtime,

@@ -2077,17 +2077,17 @@ mod tests {
     async fn provider_install_inbox_card_uses_human_readable_capability_summary() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path();
-        let request = crate::provider_install::InstallRequest {
+        let req = crate::provider_install::InstallRequest {
             bundle_cid: "bafy-acme-notes".into(),
             publisher_did: "did:key:publisher".into(),
             scheme: "acme-notes".into(),
             operations: vec!["get".into(), "put".into()],
-            asks: vec!["localhost://Users/me/Notes [read]".into()],
+            asks: vec!["elastos://network/notes/* (read)".into()],
             rights: vec!["storage".into()],
         };
-        crate::provider_install::plant_pending_install_for_test(dir, request);
+        crate::provider_install::plant_pending_install_for_test(dir, req);
         let now = crate::auth::now_ts();
-        let principal = crate::auth::upsert_principal_for_binding_as_role(
+        let p = crate::auth::upsert_principal_for_binding_as_role(
             dir,
             elastos_runtime::auth::ProofBinding::passkey_webauthn(
                 elastos_runtime::auth::PasskeyWebAuthnBinding {
@@ -2109,19 +2109,15 @@ mod tests {
         .unwrap();
         let cards = inbox_request_entries_for_test(
             dir,
-            &principal.principal_id,
-            Some(&principal.proof_binding_id),
+            &p.principal_id,
+            Some(&p.proof_binding_id),
             crate::auth::PrincipalKind::Human,
         )
         .await;
-        let body = cards
-            .into_iter()
-            .find(|card| card.1 == "provider_install_request")
-            .expect("provider install card")
-            .2;
+        let card = cards.iter().find(|c| c.1 == "provider_install_request");
         assert_eq!(
-            body,
-            "This provider offers the acme-notes service.\nIt can run: get, put.\nRead personal files in me's Notes folder.\nKeep files in its own isolated storage.\nBundle CID: bafy-acme-notes\nPublisher: did:key:publisher"
+            card.expect("provider install card").2,
+            "This provider offers the acme-notes service.\nSupported operations: get, put.\nRead all of the network/notes service.\nKeep files in its own isolated storage.\nBundle CID: bafy-acme-notes\nPublisher: did:key:publisher"
         );
     }
 }
