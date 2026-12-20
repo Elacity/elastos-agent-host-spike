@@ -98,8 +98,12 @@ impl CapabilityStore {
                         path.join("epoch").display(),
                         e
                     );
+                    // Keep memory with the published epoch so a later persist
+                    // cannot write the old value back. Do not return the new
+                    // epoch: directory sync failed, so the write is not durable.
+                    // Unit 2 returns this persistence error from a fallible API.
                     self.epoch.store(new_epoch, Ordering::SeqCst);
-                    return new_epoch;
+                    return new_epoch.saturating_sub(1);
                 }
                 tracing::error!(
                     "CRITICAL: Failed to persist epoch to {}: {}. Epoch advance aborted.",
@@ -228,7 +232,10 @@ impl CapabilityStore {
                 for line in content.lines() {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
-                        continue;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "capability revoked_tokens entry is blank",
+                        ));
                     }
                     let bytes = hex::decode(trimmed).map_err(|_| {
                         std::io::Error::new(
@@ -469,7 +476,12 @@ fn open_state_file(path: &Path) -> std::io::Result<Option<fs::File>> {
     }
     match options.open(path) {
         Ok(file) => {
-            let meta = file.metadata()?;
+            let meta = file.metadata().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("capability state unreadable: {e}"),
+                )
+            })?;
             if !meta.is_file() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -593,6 +605,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn persistence_reports_a_failed_revocation_list_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -646,6 +659,7 @@ mod tests {
         assert!(store.is_token_revoked(&token_id).await);
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn test_persistence() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -806,6 +820,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn with_persistence_refuses_blank_revoked_tokens() {
+        for body in [
+            "\n",
+            "   \n",
+            "00112233445566778899aabbccddeeff\n\nffeeddccbbaa99887766554433221100\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("revoked_tokens"), body).unwrap();
+            let Err(err) = CapabilityStore::with_persistence(dir.path()).await else {
+                panic!("a blank revoked_tokens record must fail closed: {body:?}");
+            };
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "{body:?}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "capability revoked_tokens entry is blank",
+                "{body:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_persistence_accepts_empty_and_ordinary_revoked_tokens() {
+        let empty = tempfile::tempdir().unwrap();
+        fs::write(empty.path().join("revoked_tokens"), "").unwrap();
+        let store = CapabilityStore::with_persistence(empty.path())
+            .await
+            .expect("an empty revoked_tokens file is an empty set");
+        let token_id = TokenId::from_bytes([
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
+        assert!(!store.is_token_revoked(&token_id).await);
+
+        let ordinary = tempfile::tempdir().unwrap();
+        fs::write(
+            ordinary.path().join("revoked_tokens"),
+            "00112233445566778899AABBCCDDEEFF\n",
+        )
+        .unwrap();
+        let store = CapabilityStore::with_persistence(ordinary.path())
+            .await
+            .expect("mixed-case hex with a trailing newline must load");
+        assert!(store.is_token_revoked(&token_id).await);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn advance_epoch_refuses_epoch_tmp_symlink_and_leaves_target() {
@@ -872,6 +936,7 @@ mod tests {
     /// Opening the store directory after the rename can leave epoch `1` on disk
     /// while `advance_epoch` still returns `0`. Injected open failure must abort
     /// before rename, so this fails if that open moves after rename.
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn advance_epoch_leaves_epoch_untouched_when_directory_cannot_be_opened() {
         let dir = tempfile::tempdir().unwrap();
@@ -893,6 +958,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn persist_leaves_epoch_untouched_when_directory_cannot_be_opened() {
         let dir = tempfile::tempdir().unwrap();
@@ -917,6 +983,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
     #[test]
     fn open_epoch_directory_succeeds_for_a_real_store_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -925,6 +992,8 @@ mod tests {
 
     /// After rename the new epoch is on disk. A directory-sync error must not
     /// leave memory behind, or a later persist writes the old epoch back.
+    /// Returning the new epoch would report a write that is not durable.
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn advance_epoch_keeps_published_epoch_when_directory_sync_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -946,8 +1015,8 @@ mod tests {
             "memory must keep the published epoch when directory sync fails"
         );
         assert_eq!(
-            returned, 1,
-            "advance_epoch must return the published epoch when directory sync fails"
+            returned, 0,
+            "advance_epoch must not report success when directory sync fails"
         );
         store.persist().await.unwrap();
         assert_eq!(
@@ -959,6 +1028,46 @@ mod tests {
         assert_eq!(loaded.current_epoch(), 1);
     }
 
+    #[cfg(not(any(unix, windows)))]
+    #[test]
+    fn open_epoch_directory_refuses_unsupported_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = open_epoch_directory(dir.path())
+            .expect_err("an unsupported platform must refuse directory open");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            err.to_string(),
+            "capability epoch directory sync is not supported on this platform"
+        );
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    #[tokio::test]
+    async fn epoch_write_refuses_unsupported_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(
+            store.advance_epoch(),
+            0,
+            "an unsupported platform must abort the epoch advance"
+        );
+        assert_eq!(store.current_epoch(), 0);
+        assert!(
+            !dir.path().join("epoch").exists(),
+            "epoch must stay unpublished when directory sync is unsupported"
+        );
+        let err = store
+            .persist()
+            .await
+            .expect_err("persist must refuse an unsupported directory sync");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            err.to_string(),
+            "capability epoch directory sync is not supported on this platform"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn persist_refuses_to_lower_a_published_epoch() {
         let dir = tempfile::tempdir().unwrap();
@@ -1012,6 +1121,7 @@ mod tests {
         assert!(pulled.is_empty(), "epoch bytes reached the fifo: {pulled}");
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn concurrent_advance_epoch_calls_keep_every_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -1038,6 +1148,7 @@ mod tests {
         assert_eq!(loaded.current_epoch(), 2, "disk must keep both advances");
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn persist_does_not_regress_a_concurrent_advance() {
         for _ in 0..8 {
