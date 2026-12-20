@@ -9,7 +9,7 @@ use elastos_common::{
 use elastos_module_record::{ModuleDependency, MAX_DEPENDENCIES};
 use sha2::{Digest, Sha256};
 
-pub(crate) mod encode;
+mod encode;
 #[path = "../../../tools/componentize/src/sign.rs"]
 mod sign;
 
@@ -196,7 +196,7 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_SHARE_READ: u32 = 1;
 
-        // Keep directories open without write/delete sharing until the icon is open.
+        // Keep directories open without write/delete sharing until the file is open.
         // Inspect each handle itself, including any reparse point at the leaf.
         let mut parts = entry_parts(path)?;
         let leaf = parts.pop().expect("entry_parts requires a file name");
@@ -212,7 +212,7 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
             let parent = options.open(&cursor)?;
             anyhow::ensure!(
                 entry_kind(&parent.metadata()?) == EntryKind::Directory,
-                "invalid icon directory {}",
+                "invalid bundle directory {}",
                 cursor.display()
             );
             parents.push(parent);
@@ -942,7 +942,7 @@ fn signing_seed(path: &Path) -> anyhow::Result<sign::SecretSeed> {
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()),
         "choose a regular signing key file"
     );
-    sign::read_seed_file(path).map_err(|_| anyhow::anyhow!("cannot read a 32-byte signing key"))
+    sign::read_seed_file(path)
 }
 
 fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
@@ -2509,13 +2509,21 @@ fail("unexpected cargo command " + command)
             fs::create_dir(dir.join("modules")).unwrap();
             let bytes = b"\0asm\x01\0\0\0";
             fs::write(&helper, bytes).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
             let build = |out: &Path| {
-                super::run_with_options(super::BuildOptions {
-                    dir: dir.clone(),
-                    out: Some(out.to_owned()),
-                    json: true,
-                    sign_key_file: None,
-                })
+                use clap::Parser;
+                let cli = crate::Cli::try_parse_from([
+                    "elastos",
+                    "capsule",
+                    "build",
+                    dir.to_str().unwrap(),
+                    "--out",
+                    out.to_str().unwrap(),
+                    "--json",
+                ])?;
+                runtime.block_on(crate::run_cli(cli))
             };
             build(&out).unwrap();
             let copy = out.join("modules/helper.wasm");
@@ -2535,6 +2543,20 @@ fail("unexpected cargo command " + command)
                 super::bundle_file(&dir, Path::new("modules/helper.wasm"), false).unwrap_err();
             assert_eq!(err.downcast_ref(), Some(&nix::errno::Errno::ELOOP));
         });
+    }
+
+    #[cfg(all(windows, not(elastos_unsupported_os_check)))]
+    #[test]
+    fn bundle_file_names_a_non_directory_module_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("modules");
+        std::fs::write(&parent, []).unwrap();
+        let err =
+            super::bundle_file(root.path(), Path::new("modules/helper.wasm"), false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("invalid bundle directory {}", parent.display())
+        );
     }
 
     #[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
@@ -2647,8 +2669,10 @@ fail("unexpected cargo command " + command)
             };
             let key = dir.with_file_name("private key: 🔒");
             refuse(Some(key.clone()), "choose a regular signing key file");
-            fs::write(&key, [0; 33]).unwrap();
-            refuse(Some(key), "cannot read a 32-byte signing key");
+            for size in [31, 33] {
+                fs::write(&key, vec![0; size]).unwrap();
+                refuse(Some(key.clone()), "signing key file must be 32 bytes");
+            }
             std::os::unix::fs::symlink("src", &root).unwrap();
             refuse(None, "modules must be a directory without links");
             fs::remove_file(&root).unwrap();

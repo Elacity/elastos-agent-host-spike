@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 mod tests {
     use std::path::Path;
     use std::process::Command;
@@ -21,7 +21,10 @@ from pathlib import Path
 # and the real componentizer built for this test, even with an empty cache.
 scratch = tempfile.TemporaryDirectory()
 os.chdir(scratch.name)
-os.environ["CARGO_HOME"] = str(Path("cargo-home").absolute())
+cargo_home = Path("Cargo Homes: 🔧").absolute()
+Path("cache").mkdir()
+cargo_home.symlink_to("cache")
+os.environ["CARGO_HOME"] = str(cargo_home)
 os.environ["CARGO_TARGET_DIR"] = str(Path("target").absolute())
 os.environ["CARGO_BUILD_BUILD_DIR"] = str(Path("build").absolute())
 os.environ.pop("COMPONENT_CAPSULE_OUT_DIR", None)
@@ -129,7 +132,7 @@ for dep in modules.iterdir():
 with leaf.open("wb") as f:
     f.truncate(64 * 1024 * 1024 + 1)
 build("bundle exceeds byte budget")
-for path in (alias.absolute(), alias.resolve()):
+for path in (alias.absolute(), alias.resolve(), cargo_home, cargo_home.resolve()):
     leaf.write_bytes(os.fsencode(path))
     build("module first contains an unremapped host path")
 leaf.unlink()

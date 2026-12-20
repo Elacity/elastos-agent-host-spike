@@ -130,7 +130,7 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
 fi
 if [[ -n "$sign_file" ]]; then
     # Sign a bounded snapshot. Only validated names enter the argument list.
-    module_names="$(python3 - "$MANIFEST" "$BUILD_ROOT" "$ROOT" "$HOME" "$RUST_SYSROOT" <<'PY'
+    module_names="$(python3 - "$MANIFEST" "$BUILD_ROOT" "$ROOT" "$HOME" "$RUST_SYSROOT" "${CARGO_HOME:-$HOME/.cargo}" <<'PY'
 import json, os, pathlib, re, stat, sys
 
 manifest = pathlib.Path(sys.argv[1])

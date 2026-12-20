@@ -3,8 +3,6 @@
 use elastos_server::binaries::checked_native_provider;
 
 mod build_cmd;
-#[cfg(test)]
-use build_cmd::encode;
 mod capsule_cmd;
 mod capsule_publish_cmd;
 mod chat_cmd;

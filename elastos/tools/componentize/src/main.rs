@@ -360,6 +360,7 @@ mod tests {
         assert!(err.contains("duplicate --sign-key-file"), "got: {err}");
     }
 
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
     fn run_signs_the_emitted_component_and_a_changed_byte_is_refused() {
         let dir =

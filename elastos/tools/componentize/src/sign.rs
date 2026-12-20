@@ -180,7 +180,6 @@ pub(crate) fn sign_validated_wasm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     use elastos_module_record::{
         canonical_payload_bytes, canonical_record_bytes, content_sha256, encode_lower_hex,
@@ -648,7 +647,7 @@ mod tests {
     fn signed_component_verifies_and_a_changed_byte_is_refused_by_name() {
         let (key, did) = creator(7);
         let core = b"\0asm\x01\0\0\0";
-        let component = crate::encode::componentize_core(core, None).unwrap();
+        let component = super::super::encode::componentize_core(core, None).unwrap();
         let dep = b"left-bytes".to_vec();
         let deps = [ModuleDependency {
             name: "left",
@@ -718,10 +717,11 @@ mod tests {
     #[test]
     fn signed_bus_v2_component_round_trips_through_the_record() {
         let (key, did) = creator(3);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm");
-        let component = fs_read(&path);
-        let signed = sign_validated_wasm(&key.to_bytes(), "bus-v2", &component, &[]).unwrap();
+        let component = include_bytes!(
+            "../../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
+        )
+        .as_slice();
+        let signed = sign_validated_wasm(&key.to_bytes(), "bus-v2", component, &[]).unwrap();
         let (module, record) = split_module_record(&signed.wasm).unwrap();
         assert_eq!(module, component);
         verify_module_record(record, &module, &[], &[&did]).unwrap();
@@ -740,20 +740,14 @@ mod tests {
         let (_key, did) = creator(7);
         let signed = sign_validated_wasm(&[7u8; 32], "demo", b"\0asm\x01\0\0\0", &[]).unwrap();
         let expected = encode_lower_hex(&signed.wasm);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/module-record-guest/signed-demo.wasm.txt");
-        let committed = std::fs::read_to_string(&path).unwrap_or_default();
+        let committed =
+            include_str!("../../../tests/fixtures/module-record-guest/signed-demo.wasm.txt");
         assert_eq!(
             committed.trim(),
             expected,
-            "{} must hold the signed module for creator {did}",
-            path.display()
+            "signed-demo.wasm.txt must hold the signed module for creator {did}"
         );
         verify_signed_wasm(&signed.wasm, &[], &[&did]).unwrap();
-    }
-
-    fn fs_read(path: &Path) -> Vec<u8> {
-        std::fs::read(path).unwrap()
     }
 
     #[test]
@@ -794,6 +788,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
     fn seed_file_must_be_exactly_32_bytes() {
         let dir =
