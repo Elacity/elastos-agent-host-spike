@@ -389,16 +389,49 @@ async fn request_capability_on_component_bridge_refuses_direct_addressing() {
             "{resource} must leave the pending store empty"
         );
     }
-    let control = handle_component_resource_request(
-        &capability_line(7, "elastos://peer/list_peers"),
-        ctx.clone(),
-    )
-    .await
-    .expect("bridge returns a JSON envelope");
-    assert_eq!(
-        ctx.pending_store.list_pending().await.len(),
-        1,
-        "valid peer capability request must create one pending record: {control}"
+    // Observe the pending record while the request is active, then settle it.
+    // Awaiting the request with no actor waits for the 30 s approval timeout.
+    // Inner wait is 2 s; the bridge poll interval is 100 ms. Deleting this
+    // settle path fails `request_capability_on_component_bridge_refuses_direct_addressing`.
+    let pending = ctx.pending_store.clone();
+    let control_ctx = ctx.clone();
+    let started = std::time::Instant::now();
+    let task = tokio::spawn(async move {
+        handle_component_resource_request(
+            &capability_line(7, "elastos://peer/list_peers"),
+            control_ctx,
+        )
+        .await
+    });
+    let deadline = started + std::time::Duration::from_secs(2);
+    let request_id = loop {
+        if let Some(request) = pending.list_pending().await.first() {
+            break request.id.as_str().to_string();
+        }
+        if task.is_finished() || std::time::Instant::now() >= deadline {
+            panic!("valid peer capability request must create one pending record");
+        }
+        tokio::task::yield_now().await;
+    };
+    pending
+        .deny_request_by(
+            &request_id,
+            "tripwire control done",
+            elastos_runtime::capability::pending::Settler::Shell,
+        )
+        .await
+        .expect("deny control request");
+    let control = task
+        .await
+        .expect("control task")
+        .expect("bridge returns a JSON envelope");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "capability control must settle without waiting for the approval timeout: {control}"
+    );
+    assert!(
+        pending.list_pending().await.is_empty(),
+        "denied control must leave the pending store empty: {control}"
     );
 }
 
@@ -507,7 +540,7 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
     }
     let control = handle_component_resource_request(
         &peer_invoke_line_with_token(3, "elastos://peer/list_peers", &peer_token),
-        ctx,
+        ctx.clone(),
     )
     .await
     .expect("bridge returns a JSON envelope");
@@ -515,6 +548,29 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         peer.calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "authorized control request must increment the peer counter: {control}"
+    );
+    assert_eq!(
+        carrier.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "peer control must not increment the carrier counter: {control}"
+    );
+    // Carrier resource dispatch belongs to unit 6. Prove the registered
+    // fixture counter through the registry. Deleting this control fails
+    // `counting_carrier_provider_increments_when_dispatched`.
+    let dispatched = ctx
+        .provider_registry
+        .send_raw("carrier", &serde_json::json!({ "op": "tripwire-control" }))
+        .await
+        .expect("registered carrier fixture must accept a raw dispatch");
+    assert_eq!(
+        dispatched["status"].as_str(),
+        Some("ok"),
+        "carrier fixture dispatch: {dispatched}"
+    );
+    assert_eq!(
+        carrier.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "carrier fixture counter must increment on dispatch: {dispatched}"
     );
 }
 
@@ -2729,11 +2785,19 @@ fn census_panics_on_unparsed_use() {
 }
 
 /// Every `.rs` file under `path` (a file or a folder), by a plain directory
-/// walk that does not depend on the module walk. A symlinked folder panics:
-/// this walk follows nothing clever.
+/// walk that does not depend on the module walk. A missing optional tree is
+/// skipped. Any other inspection error panics. A symlinked folder panics:
+/// this walk follows nothing clever. Deleting the inspection panic fails
+/// `census_disk_walk_panics_when_inspection_fails`.
 fn rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
+    collect_rust_files_on_disk(path, out, true);
+}
+
+fn collect_rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>, missing_ok: bool) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if missing_ok && err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("inspect {}: {err}", path.display()),
     };
     if meta.file_type().is_symlink() && path.is_dir() {
         panic!("symlinked folder in a census tree: {}", path.display());
@@ -2743,12 +2807,51 @@ fn rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>) {
             fs::read_dir(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
         for entry in entries {
             let entry = entry.unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            rust_files_on_disk(&entry.path(), out);
+            collect_rust_files_on_disk(&entry.path(), out, false);
         }
     } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
         out.insert(
             fs::canonicalize(path).unwrap_or_else(|err| panic!("{}: {err}", path.display())),
         );
+    }
+}
+
+/// True when `path` cannot name an existing file: missing, a non-directory
+/// prefix, or a spelling the OS refuses as a file name. Permission and I/O
+/// errors stay inspection failures.
+fn candidate_path_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::InvalidFilename
+            | std::io::ErrorKind::InvalidInput
+    ) || matches!(err.raw_os_error(), Some(36) | Some(63))
+}
+
+/// Canonical path of an existing entry. A missing path is `None`. Any other
+/// inspection or canonicalization error panics. Deleting the canonicalize
+/// panic fails `census_reference_collector_panics_when_canonicalize_fails`.
+fn canonical_existing_path(path: &Path) -> Option<PathBuf> {
+    canonical_inspected_path(path, false)
+}
+
+/// Like `canonical_existing_path`, but a decoded string that cannot be a
+/// file name is absent rather than a census fault. A long ordinary literal
+/// must still pass `census_sources_cover_every_file_on_disk`.
+fn canonical_referenced_path(path: &Path) -> Option<PathBuf> {
+    canonical_inspected_path(path, true)
+}
+
+fn canonical_inspected_path(path: &Path, absent_unusable: bool) -> Option<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Some(
+            fs::canonicalize(path)
+                .unwrap_or_else(|err| panic!("canonicalize {}: {err}", path.display())),
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) if absent_unusable && candidate_path_absent(&err) => None,
+        Err(err) => panic!("inspect {}: {err}", path.display()),
     }
 }
 
@@ -2775,10 +2878,8 @@ fn production_referenced_paths(
             }
             for root in [parent, crate_root.as_path(), base] {
                 let candidate = root.join(&normalized);
-                if candidate.exists() {
-                    if let Ok(canonical) = fs::canonicalize(&candidate) {
-                        found.insert(canonical);
-                    }
+                if let Some(canonical) = canonical_referenced_path(&candidate) {
+                    found.insert(canonical);
                 }
             }
         }
@@ -2786,8 +2887,10 @@ fn production_referenced_paths(
     found
 }
 
-fn canonical_of(base: &Path, file: &str) -> Option<PathBuf> {
-    fs::canonicalize(base.join(file)).ok()
+fn canonical_of(base: &Path, file: &str) -> PathBuf {
+    let path = base.join(file);
+    canonical_existing_path(&path)
+        .unwrap_or_else(|| panic!("missing census file {}", path.display()))
 }
 
 /// Fail with every path the census cannot account for:
@@ -2828,9 +2931,7 @@ fn assert_census_complete(
     let mut gaps = Vec::new();
     for file in &on_disk {
         let in_production = reached.contains_key(file);
-        let named = canonical_of(&base, file)
-            .map(|path| referenced.contains(&path))
-            .unwrap_or(true);
+        let named = referenced.contains(&canonical_of(&base, file));
         let test_only = !in_production && declared.contains_key(file) && !named;
         let seen = in_production || test_only;
         if !seen && !pins.contains(file.as_str()) {
@@ -2843,9 +2944,7 @@ fn assert_census_complete(
         }
     }
     for file in pins {
-        let named = canonical_of(&base, file)
-            .map(|path| referenced.contains(&path))
-            .unwrap_or(false);
+        let named = referenced.contains(&canonical_of(&base, file));
         let needs_pin = on_disk.contains(file)
             && !reached.contains_key(file)
             && (!declared.contains_key(file) || named);
@@ -3589,5 +3688,141 @@ fn census_completeness_rejects_symlink_to_production_named_file() {
     assert!(
         failed.is_err(),
         "a production symlink to hidden.rs must keep that file unreached"
+    );
+}
+
+/// A missing optional census tree is skipped. An existing `.rs` file is kept.
+/// Failing-first: `census_disk_walk_skips_missing_optional_directory`.
+#[test]
+fn census_disk_walk_skips_missing_optional_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut out = BTreeSet::new();
+    rust_files_on_disk(&dir.path().join("component"), &mut out);
+    assert!(
+        out.is_empty(),
+        "a missing optional directory must add no files, got {out:?}"
+    );
+    fs::write(dir.path().join("kept.rs"), "pub fn quiet() {}\n").expect("write kept.rs");
+    rust_files_on_disk(dir.path(), &mut out);
+    assert_eq!(
+        out.len(),
+        1,
+        "an existing source file must still be collected, got {out:?}"
+    );
+}
+
+#[cfg(unix)]
+struct RestoreUnixMode {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreUnixMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// An existing entry that cannot be inspected fails closed.
+/// Failing-first: `census_disk_walk_panics_when_inspection_fails`.
+#[cfg(unix)]
+#[test]
+fn census_disk_walk_panics_when_inspection_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).expect("mkdir locked");
+    let file = locked.join("hidden.rs");
+    fs::write(&file, "pub fn quiet() {}\n").expect("write hidden.rs");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod locked");
+    let _restore = RestoreUnixMode {
+        path: locked.clone(),
+    };
+    let failed = std::panic::catch_unwind(|| {
+        let mut out = BTreeSet::new();
+        rust_files_on_disk(&file, &mut out);
+    });
+    let message = panic_message(failed.expect_err("an unreadable census entry must panic"));
+    assert!(
+        message.contains("inspect"),
+        "inspection failure must name inspect, got {message}"
+    );
+}
+
+/// A referenced path that exists but cannot be canonicalized fails closed.
+/// Failing-first: `census_reference_collector_panics_when_canonicalize_fails`.
+#[cfg(unix)]
+#[test]
+fn census_reference_collector_panics_when_canonicalize_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(src.join("lib.rs"), "const LOAD: &str = \"dangling.rs\";\n").expect("write lib.rs");
+    std::os::unix::fs::symlink("missing.rs", src.join("dangling.rs")).expect("dangling symlink");
+    let reached = production_sources_from(dir.path(), vec![src.join("lib.rs")]);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        production_referenced_paths(dir.path(), &reached)
+    }));
+    let message = panic_message(failed.expect_err("a dangling production path must panic"));
+    assert!(
+        message.contains("canonicalize"),
+        "canonicalize failure must name canonicalize, got {message}"
+    );
+}
+
+/// The registered Carrier fixture counter increments on a raw dispatch.
+/// Carrier resource_invoke stays unit 6. Failing-first:
+/// `counting_carrier_provider_increments_when_dispatched`.
+#[tokio::test]
+async fn counting_carrier_provider_increments_when_dispatched() {
+    let (ctx, peer, carrier) = counting_bridge_context().await;
+    assert_eq!(
+        carrier.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "carrier counter starts at zero"
+    );
+    let dispatched = ctx
+        .provider_registry
+        .send_raw("carrier", &serde_json::json!({ "op": "tripwire-control" }))
+        .await
+        .expect("registered carrier fixture must accept a raw dispatch");
+    assert_eq!(
+        dispatched["status"].as_str(),
+        Some("ok"),
+        "carrier fixture dispatch: {dispatched}"
+    );
+    assert_eq!(
+        carrier.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "carrier fixture counter must increment on dispatch: {dispatched}"
+    );
+    assert_eq!(
+        peer.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "carrier dispatch must not increment the peer counter"
+    );
+}
+
+/// A decoded string that is too long to be a file name is not a census path.
+/// Failing-first: `census_reference_collector_skips_unusable_path_spellings`.
+#[test]
+fn census_reference_collector_skips_unusable_path_spellings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    let too_long = "a".repeat(300);
+    fs::write(
+        src.join("lib.rs"),
+        format!("const NOTE: &str = \"{too_long}\";\nconst LOAD: &str = \"kept.rs\";\n"),
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("kept.rs"), "pub fn quiet() {}\n").expect("write kept.rs");
+    let reached = production_sources_from(dir.path(), vec![src.join("lib.rs")]);
+    let referenced = production_referenced_paths(dir.path(), &reached);
+    let kept = fs::canonicalize(src.join("kept.rs")).expect("kept.rs");
+    assert!(
+        referenced.contains(&kept),
+        "an ordinary existing file name must still be collected, got {referenced:?}"
     );
 }

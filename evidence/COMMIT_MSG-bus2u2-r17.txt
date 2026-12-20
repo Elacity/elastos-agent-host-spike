@@ -1,0 +1,18 @@
+test(bus2): fail closed on census inspection errors and prove the carrier counter
+
+The completeness disk walk panics when an existing entry cannot be
+inspected, and still skips a missing optional tree. The reference
+collector panics when an existing path cannot be canonicalized, while
+ordinary over-long string literals stay non-paths. The Carrier fixture
+counter is proved by a registry dispatch, without unit 6 production
+routing. The capability control observes the pending record and settles
+it instead of waiting for the approval timeout.
+
+Failing-first tests:
+`census_disk_walk_panics_when_inspection_fails`,
+`census_reference_collector_panics_when_canonicalize_fails`,
+`counting_carrier_provider_increments_when_dispatched`,
+`request_capability_on_component_bridge_refuses_direct_addressing`.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>
