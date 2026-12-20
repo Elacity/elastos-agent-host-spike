@@ -3509,6 +3509,66 @@ def cli_process_executable(pid):
     return os.readlink(f"/proc/{pid}/exe")
 
 
+def cli_home_temp_dir():
+    # cli_environment clears TMPDIR. Give Runtime and proc_pidpath the same physical root.
+    return Path(tempfile.gettempdir()).resolve(strict=True)
+
+
+def cli_executable_matches(pid, installed, binding):
+    """Signed macOS starts use VerifiedExecutable copies. Legacy starts run in place."""
+    try:
+        observed = cli_process_executable(pid)
+        if observed == str(installed):
+            return True
+        if sys.platform != "darwin":
+            return False
+        root = cli_home_temp_dir()
+        if not re.fullmatch(re.escape(str(root)) + r"/elastos-exec-[A-Za-z0-9]{6}/executable", observed):
+            return False
+        directory = Path(observed).parent
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        parent = os.open(directory, flags | os.O_DIRECTORY)
+        try:
+            info = os.fstat(parent)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                return False
+
+            def opened(name):
+                return os.fdopen(os.open(name, flags, dir_fd=parent), "rb")
+
+            def unchanged(before, path):
+                after = path.lstat()
+                return (os.path.samestat(before, after) and before.st_size == after.st_size
+                        and before.st_ctime_ns == after.st_ctime_ns)
+
+            with opened("executable") as image, opened(".exec-copy.lock") as lock:
+                executable, marker = os.fstat(image.fileno()), os.fstat(lock.fileno())
+                for entry, mode in ((executable, 0o500), (marker, 0o600)):
+                    if not (stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid()
+                            and entry.st_nlink == 1 and stat.S_IMODE(entry.st_mode) == mode):
+                        return False
+                # Read at most the inventoried release size, even if the file grows.
+                if executable.st_size != binding["bytes"]:
+                    return False
+                sha = hashlib.sha256()
+                chunk = 1024 * 1024
+                for offset in range(0, executable.st_size, chunk):
+                    sha.update(image.read(min(chunk, executable.st_size - offset)))
+                if sha.hexdigest() != binding["sha256"]:
+                    return False
+                # Runtime holds a shared lock. Probe once without waiting or retaining a lock.
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return (unchanged(info, directory) and unchanged(executable, Path(observed))
+                            and unchanged(marker, directory / ".exec-copy.lock"))
+                return False
+        finally:
+            os.close(parent)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def cli_private_json(path, limit=256 * 1024, private=True):
     """A Home record the observer reads. Private records are exactly 0600; the host lock
     (private=False) follows the person's umask and must only be closed to others' writes."""
@@ -3629,7 +3689,8 @@ def cli_home_identity_detail(pid, status, controller, host, sample_ns, executabl
 
 def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False):
     directory = home_path / CLI_DATA
-    expected = manifest["files"][manifest["publications"][release]["binary"]]["sha256"]
+    binding = manifest["files"][manifest["publications"][release]["binary"]]
+    expected = binding["sha256"]
     controller = directory / "update-controller/runtime"
     receipt_path = directory / "update-controller/receipt.json"
     receipt = cli_private_json(receipt_path)
@@ -3654,12 +3715,13 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     sample_ns["host"] = time.time_ns()
     host_identity = cli_process_identity(status["host_pid"])
     controller_matches = host_matches = None  # An earlier mismatch leaves the executable check untested.
-    if not (controller_identity is not None and controller_identity["group"] == process.pid
+    if (controller_identity is not None and controller_identity["group"] == process.pid
             and status["controller_pid"] == process.pid and status["controller_start"] == controller_identity["start"]
             and host_identity is not None and host_identity["parent"] == process.pid
-            and host_identity["group"] == host_identity["pid"]
-            and (controller_matches := cli_process_executable(process.pid) == str(controller))
-            and (host_matches := cli_process_executable(host_identity["pid"]) == str(home_path / ".local/bin/elastos"))):
+            and host_identity["group"] == host_identity["pid"]):
+        controller_matches = cli_executable_matches(process.pid, controller, binding)
+        host_matches = cli_executable_matches(host_identity["pid"], home_path / ".local/bin/elastos", binding)
+    if not (controller_matches and host_matches):
         detail = cli_home_identity_detail(process.pid, status, controller_identity, host_identity, sample_ns,
                                           {"controller": controller_matches, "host": host_matches}, release)
         raise ValueError("controller or owned Home child identity differs: " + detail)
@@ -3785,6 +3847,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         cli_port_released(value)
     env = cli_environment(home_path)
     env["ELASTOS_CARRIER_MDNS"] = "0"
+    if sys.platform == "darwin":
+        env["TMPDIR"] = str(cli_home_temp_dir())
     opener = cli_path(directory, CLI_OPENER)
     binding = manifest["files"][manifest["consumer"]["files"][CLI_OPENER]]
     info = opener.lstat()
@@ -4012,10 +4076,10 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     status_path = home_path / CLI_DATA / "update-controller/status.json"
     coords_path = home_path / CLI_DATA / "gateway-runtime-coords.json"
     source = lambda: source_for_home(home_path)["installed_version"]  # noqa: E731
-    shas = {name: manifest["files"][manifest["publications"][name]["binary"]]["sha256"] for name in ("old", "new", CLI_SYSTEM_PHASE)}
+    binaries = {name: manifest["files"][manifest["publications"][name]["binary"]] for name in ("old", "new", CLI_SYSTEM_PHASE)}
     # Updates replace the installed executable while its processes are owned.
     for path in (binary, home_path / CLI_DATA / "update-controller/runtime"):
-        processes.roots[str(path)] = set(shas.values())
+        processes.roots[str(path)] = {binding["sha256"] for binding in binaries.values()}
 
     def reached(stage, seconds, message):
         deadline = time.monotonic() + seconds
@@ -4025,7 +4089,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
              message + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
 
     def installed(release):
-        return digest(binary) == shas[release] and source() == manifest[release]["version"]
+        return digest(binary) == binaries[release]["sha256"] and source() == manifest[release]["version"]
 
     reached("up-to-date", 240, "installed Home sign-up or up-to-date System state failed")
     observe_data("before")
@@ -4050,7 +4114,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     published_host = cli_process_identity(published["host_pid"]) if published.get("host_pid") else None
     need(published["phase"] == "updated" and published["current_version"] == manifest["new"]["version"]
          and installed("new") and published_host is not None
-         and cli_process_executable(published_host["pid"]) == str(binary),
+         and cli_executable_matches(published_host["pid"], binary, binaries["new"]),
          "the published release's System did not restart Home on the new release")
     processes.observe_providers(published_host["pid"])
     cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
@@ -4105,7 +4169,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     host = cli_process_identity(status["host_pid"]) if status.get("host_pid") else None
     need(status["phase"] == "updated" and status["current_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
          and installed(CLI_SYSTEM_PHASE) and host is not None
-         and cli_process_executable(host["pid"]) == str(binary), "controller did not restart Home on the next release")
+         and cli_executable_matches(host["pid"], binary, binaries[CLI_SYSTEM_PHASE]), "controller did not restart Home on the next release")
     processes.observe_providers(host["pid"])
     stages = ("up-to-date", "new-offer", "updated", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")

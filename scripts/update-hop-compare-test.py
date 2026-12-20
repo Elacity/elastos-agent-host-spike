@@ -2175,6 +2175,172 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
                 path.write_bytes(original)
 
+    @contextlib.contextmanager
+    def private_exec_copy(self, root, suffix, content=b"old"):
+        directory = root / ("elastos-exec-" + suffix)
+        directory.mkdir(mode=0o700, parents=True)
+        image = directory / "executable"
+        image.write_bytes(content)
+        image.chmod(0o500)
+        lock = directory / ".exec-copy.lock"
+        with lock.open("xb") as stream:
+            lock.chmod(0o600)
+            observer.fcntl.flock(stream, observer.fcntl.LOCK_SH | observer.fcntl.LOCK_NB)
+            yield image, stream
+
+    def test_initial_home_accepts_held_macos_controller_and_host_copies(self):
+        home, _, process, status, identities, _, response = self.initial_home_fixture()
+        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        root = self.root / "Temp space: 🍎"
+        alias = self.root / "alias"
+        alias.symlink_to(root)
+        with self.private_exec_copy(root, "Aa1bB2") as (controller, _), \
+             self.private_exec_copy(root, "Xx8yY9") as (host, _), \
+             patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(alias)), \
+             patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect={45001: str(controller), 45002: str(host)}.get), \
+             patch.object(observer, "cli_census", return_value=[]), patch.object(observer, "lock_state", return_value="held"), \
+             patch.object(observer, "cli_home_response", side_effect=response):
+            proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+        self.assertTrue(proof["authenticated_health"])
+        manager.observe_providers.assert_called_once_with(45002)
+
+    def test_initial_home_refuses_invalid_private_copy_before_attach(self):
+        home, _, process, status, identities, installed, _ = self.initial_home_fixture()
+        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        paths = dict(installed)
+
+        def refused(pid, path):
+            paths[pid] = str(path)
+            with self.assertRaisesRegex(ValueError, "^controller or owned Home child identity differs: ") as error:
+                observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+            self.assertNotIn(str(self.root), str(error.exception))
+            detail = json.loads(str(error.exception).split(": ", 1)[1])
+            self.assertEqual(detail["executable_matches"], {"controller": pid != 45001, "host": pid != 45002})
+            paths[pid] = installed[pid]
+
+        with patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+             patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect=paths.get), \
+             patch.object(observer, "cli_census", return_value=[]), patch.object(observer, "cli_home_response") as attach:
+            with self.private_exec_copy(self.root, "ABC123", b"bad") as (image, _):
+                refused(45001, image)
+                refused(45002, image)
+            with self.private_exec_copy(self.root, "abc124", b"old!") as (image, _):
+                refused(45002, image)
+            with self.private_exec_copy(self.root / "foreign", "AbC125") as (image, _):
+                refused(45002, image)
+                link = self.root / image.parent.name
+                link.symlink_to(image.parent)
+                refused(45002, link / image.name)
+            for suffix in ("", "12345", "1234567", "abc_12", "é12345", "abc?12", "abc#12"):
+                with self.subTest(suffix=suffix), self.private_exec_copy(self.root, suffix) as (image, _):
+                    refused(45002, image)
+            with self.private_exec_copy(self.root, "AbC126") as (image, stream):
+                lock = Path(stream.name)
+                with patch.object(sys, "platform", "linux"):
+                    refused(45002, image)
+                with patch.object(observer, "cli_process_executable", side_effect=[ValueError("private"), str(image)]):
+                    refused(45001, installed[45001])
+                binding = self.manifest["files"][self.manifest["publications"]["old"]["binary"]]
+                with patch.dict(binding, bytes=image.stat().st_size - 1):
+                    refused(45002, image)
+                for path in ("", "::1", "EXECUTABLE", "Executable", "executables", "execUtable",
+                             "executable?", "executable#", "/executable", "./executable", "../elastos-exec-AbC126/executable"):
+                    refused(45002, str(image.parent) + "/" + path)
+                for path, mode in ((image.parent, 0o755), (image, 0o700), (lock, 0o644)):
+                    original = path.stat().st_mode
+                    path.chmod(mode)
+                    refused(45002, image)
+                    path.chmod(original)
+                real_fstat = os.fstat
+                for path in (image.parent, image, lock):
+                    def foreign_owner(fd):
+                        info = real_fstat(fd)
+                        if info.st_ino == path.stat().st_ino:
+                            return SimpleNamespace(st_uid=info.st_uid + 1, st_mode=info.st_mode,
+                                                   st_nlink=info.st_nlink, st_size=info.st_size,
+                                                   st_ino=info.st_ino, st_dev=info.st_dev)
+                        return info
+                    with self.subTest(owner=path.name), patch.object(os, "fstat", side_effect=foreign_owner):
+                        refused(45002, image)
+                real_flock = observer.fcntl.flock
+                def replace_during_probe(fd, flags):
+                    replacement = image.with_suffix(".replacement")
+                    shutil.copy(image, replacement)
+                    replacement.replace(image)
+                    return real_flock(fd, flags)
+                with patch.object(observer.fcntl, "flock", side_effect=replace_during_probe):
+                    refused(45002, image)
+                def grow_during_probe(fd, flags):
+                    image.chmod(0o700)
+                    image.write_bytes(b"old!")
+                    image.chmod(0o500)
+                    return real_flock(fd, flags)
+                with patch.object(observer.fcntl, "flock", side_effect=grow_during_probe):
+                    refused(45002, image)
+                image.chmod(0o700)
+                image.write_bytes(b"old")
+                image.chmod(0o500)
+                for path in (image, lock):
+                    other = path.with_suffix(".other")
+                    os.link(path, other)
+                    refused(45002, image)
+                    path.unlink()
+                    path.symlink_to(other)
+                    refused(45002, image)
+                    path.unlink()
+                    other.rename(path)
+                observer.fcntl.flock(stream, observer.fcntl.LOCK_UN)
+                refused(45002, image)
+                lock.unlink()
+                refused(45002, image)
+            attach.assert_not_called()
+            manager.observe_providers.assert_not_called()
+            self.assertEqual(manager.roots, {})
+
+    def test_system_restarts_match_each_macos_copy_to_its_release(self):
+        home, directory, _, _, identities, installed, _ = self.initial_home_fixture()
+        binary = Path(installed[45002])
+        self.manifest["next"] = {"version": "3.0.1"}
+        self.manifest["publications"]["next"] = {"binary": self.add("next-bin", b"next")}
+        runtime_log = directory / "update-controller/runtime.log"
+        runtime_log.touch()
+        stage = self.root / "home-system"
+        browser = SimpleNamespace(poll=lambda: None)
+        def spawn(*args):
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "updated", "data-cutover",
+                         "refused", "installer-required", "post-update-item", "tampered-offer", "installer-offer",
+                         "next-offer", "next-updated"):
+                observer.write(stage / (name + ".json"), {})
+            return browser
+        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn, observe_providers=unittest.mock.Mock())
+        def observe(release):
+            if release in ("cutover", "next"):
+                binary.write_bytes(b"new" if release == "cutover" else b"next")
+                runtime_log.write_text("did-provider capsule from fixture")
+        def record(path):
+            if path.name != "status.json":
+                return {"pid": 45002, "generation": "same"}
+            return next(records)
+        records = iter([{"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002},
+                        {"phase": "failed"}, {"phase": "failed", "message": observer.CLI_INSTALL_COMMAND},
+                        {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}])
+        with self.private_exec_copy(self.root, "new123", b"new") as (new, _), \
+             self.private_exec_copy(self.root, "nxt123", b"next") as (following, _), \
+             patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+             patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), patch.object(shutil, "which", return_value="node"), \
+             patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect=[str(new), str(following)]) as samples, \
+             patch.object(observer, "cli_private_json", side_effect=record), patch.object(observer, "cli_verify_setup_support"), \
+             patch.object(observer, "cli_home_snapshot", return_value={}), patch.object(observer, "files", return_value={}), \
+             patch.object(observer, "cli_install_gateway"), patch.object(observer, "source_for_home", side_effect=lambda home:
+                 {"installed_version": self.manifest[binary.read_text()]["version"]}):
+            proof, _ = observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
+                                                        self.root, observe, lambda: None)
+        self.assertEqual(proof["host"], identities[45002])
+        self.assertEqual(samples.call_args_list, [unittest.mock.call(45002)] * 2)
+
     def test_initial_home_reports_wrong_parent_before_stop(self):
         home, directory, process, _, identities, _, _ = self.initial_home_fixture()
         identities[45002]["parent"] = 999
@@ -2249,7 +2415,7 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertEqual(detail["expected"]["controller_pid"],
                                  "invalid" if fault == "private pid" else reported["controller_pid"])
                 if fault.endswith("executable"):
-                    self.assertEqual(detail["executable_matches"], {"controller": False, "host": None}
+                    self.assertEqual(detail["executable_matches"], {"controller": False, "host": True}
                                      if fault == "controller executable" else {"controller": True, "host": False})
 
     def test_initial_home_bounds_identity_failure_tree(self):
@@ -2354,6 +2520,8 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(argv[1:], ["home", "--browser"])
         self.assertEqual(env["PATH"].split(":")[0], str(directory / "fixture-tools"))
         self.assertEqual(env["ELASTOS_CARRIER_MDNS"], "0")
+        if sys.platform == "darwin":
+            self.assertEqual(env.get("TMPDIR"), str(Path(tempfile.gettempdir()).resolve()))
 
     def test_initial_home_refuses_foreign_consumed_authority_before_spawn(self):
         home, directory, _, _, _, _, _ = self.initial_home_fixture()
