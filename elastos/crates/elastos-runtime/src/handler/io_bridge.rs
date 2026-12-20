@@ -35,19 +35,20 @@ enum BoundedLine {
     Io,
 }
 
-/// Readers that can wait with a deadline implement wait_readable.
-/// Others never block, so the default wait returns at once.
+/// Every reader states how it waits until `deadline`; there is no default,
+/// so a blocking reader cannot skip the deadline by accident.
 pub trait FrameSource: Send {
     fn buffered_len(&self) -> usize {
         0
     }
-    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
-        let _ = deadline;
-        Ok(())
-    }
+    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()>;
 }
 
-impl<T: AsRef<[u8]> + Send> FrameSource for std::io::Cursor<T> {}
+impl<T: AsRef<[u8]> + Send> FrameSource for std::io::Cursor<T> {
+    fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+        Ok(()) // In memory: never blocks.
+    }
+}
 
 impl<R: std::io::Read + FrameSource> FrameSource for std::io::BufReader<R> {
     fn buffered_len(&self) -> usize {
@@ -288,6 +289,10 @@ fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return BoundedLine::Timeout,
             Err(_) => return BoundedLine::Io,
         };
+        // A read that finished after the deadline is not accepted.
+        if Instant::now() >= deadline {
+            return BoundedLine::Timeout;
+        }
         let step = step_bounded_line(&mut buf, &mut pending_cr, available);
         match step {
             LineStep::More(consume) => reader.consume(consume),
@@ -740,7 +745,11 @@ mod tests {
                 Ok(buf.len())
             }
         }
-        impl FrameSource for CountingBufReader {}
+        impl FrameSource for CountingBufReader {
+            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         impl tokio::io::AsyncRead for CountingBufReader {
             fn poll_read(
                 self: std::pin::Pin<&mut Self>,
@@ -847,7 +856,11 @@ mod tests {
                 Ok(take)
             }
         }
-        impl FrameSource for InterruptedOnce {}
+        impl FrameSource for InterruptedOnce {
+            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         impl tokio::io::AsyncRead for InterruptedOnce {
             fn poll_read(
                 mut self: std::pin::Pin<&mut Self>,
@@ -1053,7 +1066,11 @@ mod tests {
                 }
             }
         }
-        impl FrameSource for OneByte {}
+        impl FrameSource for OneByte {
+            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         let split = format!("{frame}\r\n");
         let mut split_out = Vec::new();
         bridge
@@ -1231,6 +1248,34 @@ mod tests {
             }
             other => panic!("expected request_timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn frame_limit_sync_rejects_frame_finished_after_deadline() {
+        // The wait returns at once, then the read itself outlasts the deadline.
+        struct SlowRead(Option<&'static [u8]>);
+        impl std::io::Read for SlowRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(payload) = self.0.take() else {
+                    return Ok(0);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                buf[..payload.len()].copy_from_slice(payload);
+                Ok(payload.len())
+            }
+        }
+        impl FrameSource for SlowRead {
+            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut reader = BufReader::new(SlowRead(Some(b"{\"id\":1}\n")));
+        let deadline = Instant::now() + std::time::Duration::from_millis(100);
+        let frame = read_bounded_line(&mut reader, deadline);
+        assert!(
+            matches!(frame, BoundedLine::Timeout),
+            "frame finished after the deadline was accepted"
+        );
     }
 
     #[tokio::test]

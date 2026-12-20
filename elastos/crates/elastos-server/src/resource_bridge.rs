@@ -2483,61 +2483,335 @@ pub async fn spawn_resource_bridge(
             "Resource microVM bridge: bidirectional connection accepted for {}",
             socket_display
         );
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
+        let (reader, writer) = stream.into_split();
+        serve_guest_frames(reader, writer, &ctx, GUEST_FRAME_TIMEOUT).await;
+        tracing::info!("Resource bridge closed for {}", socket_display);
+    });
 
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => break, // EOF — guest shut down
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!("Resource bridge read error: {}", e);
-                    break;
-                }
+    Ok(())
+}
+
+/// Time a guest has to finish a frame once its first byte arrives. The wait
+/// for that first byte is not limited: an idle guest holds no frame memory.
+#[cfg(unix)]
+const GUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(unix)]
+enum GuestFrame {
+    Line,
+    TooLarge,
+    Timeout,
+    Closed,
+}
+
+/// Read one frame into `line`, newline included, never storing more than
+/// MAX_RESOURCE_FRAME_BYTES. A longer frame is dropped up to its newline
+/// without being stored. One deadline covers the whole frame, so a slow or
+/// silent guest cannot extend it, and a read that ends after it is refused.
+#[cfg(unix)]
+async fn read_guest_frame(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    frame_timeout: Duration,
+) -> GuestFrame {
+    line.clear();
+    let mut too_large = false;
+    let mut deadline = None;
+    loop {
+        let read = match deadline {
+            None => reader.fill_buf().await,
+            Some(at) => match tokio::time::timeout_at(at, reader.fill_buf()).await {
+                Ok(read) => read,
+                Err(_) => return GuestFrame::Timeout,
+            },
+        };
+        let buf = match read {
+            Ok(buf) if !buf.is_empty() => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return GuestFrame::Closed,
+        };
+        let at = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + frame_timeout);
+        if tokio::time::Instant::now() >= at {
+            return GuestFrame::Timeout;
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(buf.len(), |i| i + 1);
+        if line.len().saturating_add(take) > MAX_RESOURCE_FRAME_BYTES {
+            too_large = true;
+            *line = Vec::new();
+        }
+        if !too_large {
+            let need = line.len() + take;
+            if need > line.capacity() {
+                let cap = need.next_power_of_two().min(MAX_RESOURCE_FRAME_BYTES);
+                line.reserve_exact(cap - line.len());
             }
+            line.extend_from_slice(&buf[..take]);
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return if too_large {
+                GuestFrame::TooLarge
+            } else {
+                GuestFrame::Line
+            };
+        }
+    }
+}
 
-            if line.len() > MAX_RESOURCE_FRAME_BYTES {
-                tracing::warn!(
-                    "Resource bridge: oversized line ({} bytes), dropping",
-                    line.len()
-                );
+#[cfg(unix)]
+async fn serve_guest_frames(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    ctx: &Option<BridgeContext>,
+    frame_timeout: Duration,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut frame = Vec::new();
+    loop {
+        let line = match read_guest_frame(&mut reader, &mut frame, frame_timeout).await {
+            GuestFrame::Line => match std::str::from_utf8(&frame) {
+                Ok(line) => line,
+                Err(_) => break,
+            },
+            GuestFrame::TooLarge => {
+                tracing::warn!("Resource bridge: oversized frame dropped");
                 let error = serialize_bridge_response(request_too_large_envelope());
                 let _ = writer.write_all(&error).await;
                 let _ = writer.flush().await;
                 continue;
             }
-
-            let response = match handle_request(&line, &ctx).await {
-                Ok(resp) => {
-                    tracing::debug!(
-                        "[serial-bridge] handled request id={}",
-                        resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
-                    );
-                    resp
-                }
-                Err(e) => {
-                    tracing::warn!("[serial-bridge] error: {}", e);
-                    serde_json::json!({
-                        "id": 0,
-                        "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
-                    })
-                }
-            };
-
-            let bytes = serialize_bridge_response(response);
-            if writer.write_all(&bytes).await.is_err() {
+            GuestFrame::Timeout => {
+                tracing::warn!("Resource bridge: frame not finished in time, closing");
+                let error = serialize_bridge_response(bridge_error_envelope(
+                    0,
+                    "request_timeout",
+                    "resource frame was not finished in time",
+                ));
+                let _ = writer.write_all(&error).await;
+                let _ = writer.flush().await;
                 break;
             }
-            if writer.flush().await.is_err() {
-                break;
+            GuestFrame::Closed => break,
+        };
+
+        let response = match handle_request(line, ctx).await {
+            Ok(resp) => {
+                tracing::debug!(
+                    "[serial-bridge] handled request id={}",
+                    resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
+                );
+                resp
             }
+            Err(e) => {
+                tracing::warn!("[serial-bridge] error: {}", e);
+                serde_json::json!({
+                    "id": 0,
+                    "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
+                })
+            }
+        };
+
+        let bytes = serialize_bridge_response(response);
+        if writer.write_all(&bytes).await.is_err() {
+            break;
         }
-        tracing::info!("Resource bridge closed for {}", socket_display);
-    });
+        if writer.flush().await.is_err() {
+            break;
+        }
+    }
+}
 
-    Ok(())
+#[cfg(all(test, unix))]
+mod guest_frame_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    const SHORT: Duration = Duration::from_millis(300);
+
+    /// Always Ready: each read sleeps, then returns the next chunk, then `fill`
+    /// bytes forever once the chunks run out (or EOF when `fill` is None).
+    struct ReadyReader {
+        chunks: std::collections::VecDeque<&'static [u8]>,
+        fill: Option<u8>,
+        pause: Duration,
+        total: usize,
+    }
+
+    impl tokio::io::AsyncRead for ReadyReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::thread::sleep(self.pause);
+            let n = match (self.chunks.pop_front(), self.fill) {
+                (Some(chunk), _) => {
+                    buf.put_slice(chunk);
+                    chunk.len()
+                }
+                (None, Some(byte)) => {
+                    let n = buf.remaining();
+                    buf.initialize_unfilled().fill(byte);
+                    buf.advance(n);
+                    n
+                }
+                (None, None) => 0,
+            };
+            self.total += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn read_with(
+        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+        line: &mut Vec<u8>,
+    ) -> GuestFrame {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_frame(reader, line, SHORT),
+        )
+        .await
+        .expect("frame read must end at its own deadline")
+    }
+
+    #[tokio::test]
+    async fn guest_frame_refuses_one_byte_over_without_storing_it() {
+        let mut input = vec![b'a'; MAX_RESOURCE_FRAME_BYTES - 1];
+        input.push(b'\n');
+        input.extend(vec![b'b'; MAX_RESOURCE_FRAME_BYTES]);
+        input.extend(b"\nok\n");
+        let mut reader = BufReader::new(input.as_slice());
+        let mut line = Vec::new();
+        assert!(matches!(
+            read_with(&mut reader, &mut line).await,
+            GuestFrame::Line
+        ));
+        assert_eq!(line.len(), MAX_RESOURCE_FRAME_BYTES);
+        let over = read_with(&mut reader, &mut line).await;
+        assert!(matches!(over, GuestFrame::TooLarge));
+        assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
+        assert!(matches!(
+            read_with(&mut reader, &mut line).await,
+            GuestFrame::Line
+        ));
+        assert_eq!(line, b"ok\n");
+    }
+
+    #[tokio::test]
+    async fn guest_frame_endless_line_stays_bounded_and_times_out() {
+        let source = ReadyReader {
+            chunks: Default::default(),
+            fill: Some(b'x'),
+            pause: Duration::from_millis(1),
+            total: 0,
+        };
+        let mut reader = BufReader::with_capacity(8192, source);
+        let mut line = Vec::new();
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_frame(&mut reader, &mut line, Duration::from_secs(1)),
+        )
+        .await
+        .expect("an always-ready reader must still meet the deadline");
+        assert!(matches!(frame, GuestFrame::Timeout));
+        assert!(reader.get_ref().total > MAX_RESOURCE_FRAME_BYTES);
+        assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_silent_peer_times_out() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(b"{\"id\":1").await.unwrap();
+        let mut reader = BufReader::new(rx);
+        let mut line = Vec::new();
+        let start = Instant::now();
+        let frame = read_with(&mut reader, &mut line).await;
+        let elapsed = start.elapsed();
+        assert!(matches!(frame, GuestFrame::Timeout));
+        assert!(elapsed >= SHORT, "timed out too soon: {elapsed:?}");
+        assert!(elapsed < SHORT * 5, "timed out too late: {elapsed:?}");
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_trickle_cannot_extend_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let trickle = tokio::spawn(async move {
+            for _ in 0..60 {
+                if tx.write_all(b"a").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut reader = BufReader::new(rx);
+        let mut line = Vec::new();
+        let start = Instant::now();
+        let frame = read_with(&mut reader, &mut line).await;
+        let elapsed = start.elapsed();
+        drop(reader);
+        trickle.await.unwrap();
+        assert!(matches!(frame, GuestFrame::Timeout));
+        assert!(
+            elapsed < SHORT * 3,
+            "trickle extended the deadline: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_frame_finished_after_deadline_is_refused() {
+        // Each chunk takes 200 ms and the reader never returns Pending, so the
+        // newline lands after the 300 ms frame deadline.
+        let source = ReadyReader {
+            chunks: [&b"{"[..], &b"}"[..], &b"\n"[..]].into_iter().collect(),
+            fill: None,
+            pause: Duration::from_millis(200),
+            total: 0,
+        };
+        let mut reader = BufReader::new(source);
+        let mut line = Vec::new();
+        let frame = read_with(&mut reader, &mut line).await;
+        assert!(matches!(frame, GuestFrame::Timeout));
+    }
+
+    #[tokio::test]
+    async fn guest_bridge_answers_oversize_serves_next_then_closes_on_timeout() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(1 << 16);
+        let feed = tokio::spawn(async move {
+            let big = "x".repeat(MAX_RESOURCE_FRAME_BYTES);
+            tx.write_all(big.as_bytes()).await.unwrap();
+            tx.write_all(b"\n").await.unwrap();
+            let next =
+                r#"{"id":7,"request":{"type":"launch_capsule","cid":"QmExample","config":{}}}"#;
+            tx.write_all(next.as_bytes()).await.unwrap();
+            tx.write_all(b"\n{\"id\":8").await.unwrap();
+            tx
+        });
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut out, &None, SHORT),
+        )
+        .await
+        .expect("bridge must close a stalled frame");
+        drop(feed.await.unwrap());
+        let replies: Vec<serde_json::Value> = out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[0]["response"]["code"], "request_too_large");
+        assert_eq!(replies[1]["id"], 7);
+        assert_eq!(replies[1]["response"]["code"], "not_capsule_kernel_abi");
+        assert_eq!(replies[2]["response"]["code"], "request_timeout");
+    }
 }
 
 #[cfg(windows)]

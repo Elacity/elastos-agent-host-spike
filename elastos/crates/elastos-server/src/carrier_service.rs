@@ -47,6 +47,10 @@ fn read_bounded_line_from<R: BufRead>(
                 return Err(ProviderError::Provider(msg));
             }
         };
+        // A read that finished after the deadline is not accepted.
+        if Instant::now() >= deadline {
+            return Err(ChildIo::timed_out());
+        }
         if buf.is_empty() {
             let reason = if line.is_empty() {
                 "service closed stdout"
@@ -594,7 +598,7 @@ printf '%s\n' '{"status":"ok"}'
         )
     }
 
-    async fn check_frame_refusal(script: &[u8], expected: &str) {
+    async fn check_frame_refusal(script: &[u8], expected: &str) -> std::time::Duration {
         let (_root, data) = home();
         let binary = install_signed(&data, script);
         let pid_file = data.join("pid");
@@ -623,6 +627,7 @@ printf '%s\n' '{"status":"ok"}'
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+        elapsed
     }
 
     #[tokio::test]
@@ -641,7 +646,7 @@ exec sleep 21
 
     #[tokio::test]
     async fn frame_limit_times_out_during_partial_reply() {
-        check_frame_refusal(
+        let elapsed = check_frame_refusal(
             br#"#!/bin/sh
 echo $$ > "$REQUESTS"
 read -r init
@@ -653,6 +658,32 @@ exec sleep 21
             "timed out",
         )
         .await;
+        assert!(
+            elapsed >= super::CARRIER_SERVICE_READ_TIMEOUT,
+            "timed out too soon: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn frame_limit_rejects_reply_finished_after_deadline() {
+        // The wait returns at once, then the read itself outlasts the deadline.
+        struct SlowRead(Option<&'static [u8]>);
+        impl std::io::Read for SlowRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(payload) = self.0.take() else {
+                    return Ok(0);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                buf[..payload.len()].copy_from_slice(payload);
+                Ok(payload.len())
+            }
+        }
+        let mut r = std::io::BufReader::new(SlowRead(Some(b"{\"status\":\"ok\"}\n")));
+        let mut line = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let res = super::read_bounded_line_from(&mut r, &mut line, deadline, |_, _| Ok(()));
+        let error = res.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]

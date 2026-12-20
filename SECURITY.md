@@ -313,14 +313,19 @@ old `carrier_bridge.rs` has been removed.
 
 ### I/O bridge line reads are bounded while reading
 
-**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`, `elastos/crates/elastos-server/src/carrier_service.rs`
+**Files:** `elastos/crates/elastos-server/src/resource_bridge.rs`, `elastos/crates/elastos-server/src/carrier_service.rs`, `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
 **Status:** Fixed
 
-The I/O bridge and the host-process carrier service stop a line once it
-passes 1 MiB, without buffering the rest of the stream. An incomplete
-carrier reply times out after 15 seconds, and Runtime then kills and reaps
-that child. An incomplete I/O-bridge frame times out after 15 seconds on
-both the sync and async readers, and the sync reader stops at that deadline.
+Each of these readers stops a line once it passes 1 MiB, without storing the
+rest of the stream, and refuses a line that finishes after its deadline.
+The microVM resource bridge drops an oversized frame up to its newline and
+answers it; once a frame's first byte arrives, the whole frame must arrive
+within 60 seconds or the bridge answers and closes. An idle guest between
+frames holds no frame memory and is not timed out. An incomplete host-process
+service reply times out after 15 seconds, and Runtime then kills and reaps
+that child; that service runs only on macOS and Linux. The runtime-control
+I/O bridge (`CapsuleIoBridge`) is built only in tests today; its sync and
+async readers time out an incomplete frame after 15 seconds.
 
 ### Carrier and operator peer reads
 
