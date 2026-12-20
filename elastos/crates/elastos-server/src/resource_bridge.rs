@@ -14538,7 +14538,55 @@ fn after() {
     /// exist on the unit parent, so it compiles there and fails by assertion.
     #[tokio::test]
     async fn peer_uri_with_ip_literal_is_refused_before_provider() {
+        #[derive(Default)]
+        struct CountingPeerProvider {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for CountingPeerProvider {
+            async fn handle(
+                &self,
+                _request: ResourceRequest,
+            ) -> Result<ResourceResponse, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ProviderError::Provider(
+                    "raw peer fixture does not implement ResourceRequest".to_string(),
+                ))
+            }
+
+            fn schemes(&self) -> Vec<&'static str> {
+                vec!["peer"]
+            }
+
+            fn name(&self) -> &'static str {
+                "counting-peer"
+            }
+
+            async fn send_raw(
+                &self,
+                _request: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "status": "ok",
+                    "data": {
+                        "peers": []
+                    }
+                }))
+            }
+        }
+
         const REFUSAL: &str = "direct TCP/IP or URL addressing is refused; address peers by DID";
+        let peer_provider = Arc::new(CountingPeerProvider::default());
+        let mut ctx = bridge_context();
+        ctx.provider_registry
+            .register_sub_provider("peer", peer_provider.clone())
+            .await
+            .expect("register counting peer sub-provider");
+        ctx.manifest_capabilities = any_action(vec!["elastos://peer/*".to_string()]);
+        let token = bridge_token(&ctx, "elastos://peer/*", Action::Message);
+
         for (id, uri) in [
             (1u64, "elastos://peer/127.0.0.1:8080"),
             (2u64, "elastos://peer/[::1]:443"),
@@ -14549,16 +14597,19 @@ fn after() {
                     "type": "resource_invoke",
                     "uri": uri,
                     "operation": "list_peers",
-                    "token": "unused",
+                    "token": &token,
                     "body": {}
                 }
             })
             .to_string();
-            let mut ctx = bridge_context();
-            ctx.manifest_capabilities = any_action(vec!["elastos://peer/*".to_string()]);
-            let response = handle_component_resource_request(&line, ctx)
+            let response = handle_component_resource_request(&line, ctx.clone())
                 .await
                 .expect("bridge returns a JSON envelope");
+            assert_eq!(
+                peer_provider.calls.load(Ordering::SeqCst),
+                0,
+                "uri {uri} must not reach the peer provider, got {response}"
+            );
             let message = response["response"]["message"].as_str().unwrap_or("");
             assert!(
                 message.contains(REFUSAL),
@@ -14570,5 +14621,35 @@ fn after() {
                 "{response}"
             );
         }
+
+        let control_line = serde_json::json!({
+            "id": 3u64,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://peer/list_peers",
+                "operation": "list_peers",
+                "token": &token,
+                "body": {}
+            }
+        })
+        .to_string();
+        let control = handle_component_resource_request(&control_line, ctx)
+            .await
+            .expect("bridge returns a JSON envelope");
+        assert_eq!(
+            control["response"]["type"].as_str(),
+            Some("resource_result"),
+            "authorized control request must succeed: {control}"
+        );
+        assert_eq!(
+            control["response"]["result"]["status"].as_str(),
+            Some("ok"),
+            "authorized control request must reach the peer provider: {control}"
+        );
+        assert_eq!(
+            peer_provider.calls.load(Ordering::SeqCst),
+            1,
+            "authorized control request must increment the provider call counter"
+        );
     }
 }
