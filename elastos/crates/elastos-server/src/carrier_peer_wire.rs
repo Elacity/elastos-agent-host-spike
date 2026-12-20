@@ -263,10 +263,12 @@ async fn transfer_file(
         let mut receipt = Vec::new();
         let cap = if nonce.is_some() { 4096 } else { 0 };
         timeout(IDLE_TIMEOUT, recv.take(cap + 1).read_to_end(&mut receipt)).await??;
-        if nonce.is_none() {
-            anyhow::ensure!(receipt.is_empty(), "Content exceeds its declared size");
+        // A holder can finish the file without signing it. Check the CID
+        // before classifying the missing countersignature.
+        if receipt.is_empty() {
             return Ok((result, None));
         }
+        anyhow::ensure!(nonce.is_some(), "Content exceeds its declared size");
         anyhow::ensure!(
             receipt.len() <= 4096 && receipt.ends_with(b"\n"),
             "Invalid file receipt."
@@ -637,6 +639,59 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "The reply exceeds 131072 bytes.");
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_preserves_file_for_cid_verification() {
+        let cid = super::super::tests::raw_bytes_cid(b"shared");
+        let nonce = serde_json::json!({"serve_nonce":"1234567890abcdef1234567890abcdef"});
+        for (bytes, valid) in [(b"shared", true), (b"other!", false)] {
+            let mut frame = (bytes.len() as u64).to_be_bytes().to_vec();
+            frame.extend_from_slice(bytes);
+            let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            let mut sent = Vec::new();
+            let ((size, digest), receipt) =
+                transfer_file(&mut sent, &mut frame.as_slice(), &mut file, &cid, 6, &nonce)
+                    .await
+                    .unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(request["serve_nonce"], nonce["serve_nonce"]);
+            assert_eq!(size, 6);
+            assert!(receipt.is_none());
+            let verified = crate::content::verified_peer_file(&cid, file, digest)
+                .await
+                .unwrap();
+            assert_eq!(verified.is_some(), valid);
+        }
+    }
+
+    #[tokio::test]
+    async fn nonempty_receipt_requires_a_complete_line() {
+        let nonce = serde_json::json!({"serve_nonce":"1234567890abcdef1234567890abcdef"});
+        let mut frame = 0u64.to_be_bytes().to_vec();
+        frame.extend_from_slice(b"{}");
+        let read = transfer_file(
+            &mut Vec::new(),
+            &mut frame.as_slice(),
+            &mut Vec::new(),
+            "testfile",
+            1,
+            &nonce,
+        )
+        .await;
+        assert_eq!(read.unwrap_err().to_string(), "Invalid file receipt.");
+        frame.push(b'\n');
+        let (_, receipt) = transfer_file(
+            &mut Vec::new(),
+            &mut frame.as_slice(),
+            &mut Vec::new(),
+            "testfile",
+            1,
+            &nonce,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt, Some(serde_json::json!({})));
     }
 
     #[tokio::test]

@@ -263,6 +263,8 @@ enum Request {
         path: String, // absolute filesystem path
         #[serde(default = "default_true")]
         pin: bool,
+        #[serde(default, rename = "_runtime_invocation")]
+        _runtime_invocation: Option<serde_json::Value>,
     },
     AddDirectory {
         files: Vec<DirFile>,
@@ -882,7 +884,7 @@ impl IpfsProvider {
                 pin,
                 ..
             } => self.add_bytes(&data, &filename, pin),
-            Request::AddPath { path, pin } => self.add_path(&path, pin),
+            Request::AddPath { path, pin, .. } => self.add_path(&path, pin),
             Request::AddDirectory {
                 files,
                 pin,
@@ -5445,6 +5447,62 @@ mod tests {
             }
             _ => panic!("Expected AddBytes"),
         }
+    }
+
+    #[test]
+    fn add_path_accepts_staged_import_envelope_and_legacy_request() {
+        let path = "/tmp/Files: shared 🌎";
+        let mut request = serde_json::json!({"op":"add_path", "path":path});
+        let legacy = parse_request(&request.to_string()).unwrap();
+        assert!(
+            matches!(legacy, Request::AddPath { path: actual, pin: true, .. } if actual == path)
+        );
+
+        request["pin"] = false.into();
+        request["_runtime_invocation"] = serde_json::json!({
+            "schema":"elastos.provider.invocation/v1", "source":"content-provider",
+            "target":"ipfs", "op":"add_path", "transfer":"json",
+            "transport":"runtime-local-provider-plane", "carrier":null,
+            "capability":"provider:content-provider->ipfs:add_path",
+            "range":null, "progress":null, "abi":{
+                "schema":"elastos.provider.transfer-abi/v1", "transfer":"json",
+                "transport":"runtime-local-provider-plane", "range_supported":false,
+                "progress_supported":false, "progress_mode":"none", "transport_native_stream":false,
+                "backpressure":"not_applicable", "cancel_supported":false
+            }
+        });
+        let staged = parse_request(&request.to_string()).unwrap();
+        assert!(
+            matches!(staged, Request::AddPath { path: actual, pin: false, .. } if actual == path)
+        );
+
+        request["extra"] = true.into();
+        let error = parse_request(&request.to_string()).unwrap_err();
+        assert!(matches!(error, Response::Error { code, message }
+            if code == "parse_error" && message.contains("unknown field `extra`")));
+    }
+
+    #[test]
+    fn staged_import_sends_file_unpinned_through_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("release.tar.gz");
+        let payload = b"shared file bytes";
+        fs::write(&path, payload).unwrap();
+        let request = serde_json::json!({
+            "op":"add_path", "path":path, "pin":false,
+            "_runtime_invocation":{"schema":"elastos.provider.invocation/v1", "op":"add_path"}
+        });
+        let staged = parse_request(&request.to_string()).unwrap();
+        let (port, server) = add_http_fixture(200, ADD_PATH_RESPONSE);
+        let mut provider = bounded_cat_fixture_provider(root.path(), port);
+        let response = provider.handle(staged);
+        let (headers, body) = server.join().unwrap();
+        assert!(headers.starts_with("POST /api/v0/add?pin=false HTTP/1.1\r\n"));
+        assert!(body.windows(payload.len()).any(|part| part == payload));
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"status":"ok", "data":{"cid":"QmStreamedFixture"}})
+        );
     }
 
     #[test]
