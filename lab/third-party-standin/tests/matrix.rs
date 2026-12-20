@@ -218,6 +218,8 @@ fn hook1_registration_and_provides_sites_are_the_known_set_today() {
         }),
         "CapsuleManifest::validate reads provides"
     );
+    // CapsuleManifest::validate_execution_metadata reads .provides to limit
+    // Carrier libraries to elastos://carrier or elastos://carrier/*.
     // admit_module_record and manifest_bytes_are_carrier read .provides
     // to decide the Carrier record check.
     expect_sites("registration", sites_json(&registrations));

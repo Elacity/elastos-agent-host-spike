@@ -7554,16 +7554,17 @@ pub(crate) mod tests {
             expected_counts(&[("elastos-server/src/runtime.rs", 1)]),
             "BridgePrincipal::from_admission callers"
         );
-        // The accessors: routes read the typed launcher for agent admission
-        // and audit, plus `resident_launch`'s audit-owner read; Runtime reads
-        // and unwraps it once at each typed-principal boundary (`run_signer`
-        // and `start_resident_by_bundle_observed`); supervisor reads it at its
-        // own boundary. Definitions are excluded.
+        // Routes read the typed launcher for agent admission and audit, plus
+        // `resident_launch`'s audit-owner read. `run_signer` reads it for the
+        // agent check and again in `LaunchInput::Selector` to bind delivery
+        // to the admitted person for both new and reused residents.
+        // `start_resident_by_bundle_observed` and supervisor each read it once.
+        // The two Runtime conversions below stay at the launch boundaries.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
                 ("elastos-server/src/api/routes.rs", 3),
-                ("elastos-server/src/runtime.rs", 2),
+                ("elastos-server/src/runtime.rs", 3),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "principal_str uses"
