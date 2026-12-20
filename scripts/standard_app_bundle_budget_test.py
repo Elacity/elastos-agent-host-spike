@@ -280,6 +280,17 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 budget.check_capsule(self.capsule, self.root, entry)
 
+        # perf1u1-r14 finding 4: U+FEFF is not whitespace in this gate.
+        manifest["icon"] = "\uFEFFicons"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(SystemExit) as raised:
+            budget.check_capsule(self.capsule, self.root, entry)
+        self.assertIn("missing standard app bundle file", str(raised.exception))
+        bom_icons = self.capsule / "\uFEFFicons"
+        shutil.copytree(self.capsule / "icons", bom_icons)
+        budget.check_capsule(self.capsule, self.root, entry)
+        shutil.rmtree(bom_icons)
+
         manifest["icon"] = "icons"
         manifest["entrypoint"] = "./documents.component.wasm"
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -1293,6 +1304,141 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertNotEqual(refused_incomplete.returncode, 0)
         self.assertIn("must be a Bus v2 standard app bundle", refused_incomplete.stderr)
 
+    def test_release_root_accepts_an_in_budget_manifest_over_1_mib(self) -> None:
+        # perf1u1-r14 finding 2: archive_manifest must use the existing 64 MiB
+        # capsule.json admission limit, then apply the 2 MiB bundle budget to
+        # the combined bytes. A padded in-budget Documents manifest is valid.
+        self.assertEqual(budget.MAX_ARCHIVE_MANIFEST_BYTES, 64 * 1024 * 1024)
+        manifest_path = self.capsule / "capsule.json"
+        original = manifest_path.read_bytes()
+        padded = original + (b" " * (1024 * 1024 + 1))
+        self.assertGreater(len(padded), 1024 * 1024)
+        manifest_path.write_bytes(padded)
+        entry = self.capsule / "documents.component.wasm"
+        entry.write_bytes(b"ok")
+        total = (
+            manifest_path.stat().st_size
+            + entry.stat().st_size
+            + sum(
+                (self.capsule / "icons" / f"icon-{size}.png").stat().st_size
+                for size in (32, 64, 128, 256)
+            )
+        )
+        self.assertLessEqual(total, 2 * 1024 * 1024)
+        staging = self._release_staging({})
+        archive = staging / "artifacts" / "documents.tar.gz"
+        self._write_documents_archive(archive, b"ok")
+        ok = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("measured standard app archive documents.tar.gz", ok.stdout)
+
+        over_limit = original + (b" " * (64 * 1024 * 1024 + 1 - len(original)))
+        self.assertEqual(len(over_limit), 64 * 1024 * 1024 + 1)
+        manifest_path.write_bytes(over_limit)
+        self._write_documents_archive(archive, b"ok")
+        refused = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("capsule.json", refused.stderr)
+
+    def _builder_reads_manifest_once_before_cargo(self, script: str) -> None:
+        cargo = script.index('"$CARGO_BIN" build')
+        before = script[:cargo]
+        if "MANIFEST_SHA256=\"$(python3" in before:
+            raise AssertionError(
+                "component builder hashes capsule.json in a second read before Cargo"
+            )
+        if before.count("hashlib.sha256(") != 2:
+            raise AssertionError(
+                "component builder must hash the WIT file and the same manifest bytes"
+            )
+        if "print(f\"{normalized_entrypoint}\\t{contract}\\t{digest}\")" not in before:
+            raise AssertionError(
+                "component builder must print entrypoint, contract and digest from one read"
+            )
+
+    def test_build_component_capsule_reads_manifest_once_before_cargo(self) -> None:
+        # perf1u1-r14 finding 3: entrypoint, contract and digest come from one
+        # byte buffer. The existing drift test covers changes during Cargo only.
+        script = (ROOT / "scripts" / "build-component-capsule.sh").read_text(encoding="utf-8")
+        self._builder_reads_manifest_once_before_cargo(script)
+
+        digest_print = 'print(f"{normalized_entrypoint}\\t{contract}\\t{digest}")'
+        entry_assign = "ENTRYPOINT=\"${BUILD_META%%$'\\t'*}\""
+        self.assertIn(digest_print, script)
+        self.assertIn(entry_assign, script)
+        self.assertIn("hashlib.sha256(raw).hexdigest()", script)
+        self.assertIn("hashlib.sha256(wit_path.read_bytes()).hexdigest()", script)
+
+        two_reads = script.replace(digest_print, 'print(f"{normalized_entrypoint}\\t{contract}")', 1)
+        two_reads = two_reads.replace(
+            entry_assign,
+            'MANIFEST_SHA256="$(python3 - "$MANIFEST" "$ROOT" <<\'PY\'\nprint("deadbeef")\nPY\n)"\n'
+            + entry_assign,
+            1,
+        )
+        self.assertIn('MANIFEST_SHA256="$(python3', two_reads)
+        with self.assertRaises(AssertionError) as raised:
+            self._builder_reads_manifest_once_before_cargo(two_reads)
+        self.assertIn("second read", str(raised.exception))
+
+        missing_digest = script.replace(digest_print, 'print(f"{normalized_entrypoint}\\t{contract}")', 1)
+        self.assertNotIn(digest_print, missing_digest)
+        with self.assertRaises(AssertionError) as raised:
+            self._builder_reads_manifest_once_before_cargo(missing_digest)
+        self.assertIn("one read", str(raised.exception))
+
+        missing_hash = script.replace(
+            'digest = hashlib.sha256(raw).hexdigest()',
+            'digest = "0" * 64',
+            1,
+        )
+        cargo = missing_hash.index('"$CARGO_BIN" build')
+        self.assertNotIn("hashlib.sha256(raw).hexdigest()", missing_hash[:cargo])
+        with self.assertRaises(AssertionError) as raised:
+            self._builder_reads_manifest_once_before_cargo(missing_hash)
+        self.assertIn("same manifest bytes", str(raised.exception))
+
+    def test_build_component_capsule_refuses_a_non_hex_manifest_digest(self) -> None:
+        # Guard for the SHA-256 parse after the single capsule.json read.
+        script = (ROOT / "scripts" / "build-component-capsule.sh").read_text(encoding="utf-8")
+        start = script.index('ENTRYPOINT="${BUILD_META%%')
+        end = script.index("# Production builds write beside the sources.")
+        block = script[start:end]
+        refused = subprocess.run(
+            [
+                "/bin/bash",
+                "-c",
+                "set -euo pipefail\n"
+                "BUILD_META=$'documents.component.wasm\\telastos:bus@2.0.0\\tnot-a-digest'\n"
+                + block,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(
+            "capsule.json digest from the component builder is not a SHA-256 hex digest",
+            refused.stderr,
+        )
+        digest = "a" * 64
+        accepted = subprocess.run(
+            [
+                "/bin/bash",
+                "-c",
+                "set -euo pipefail\n"
+                f"BUILD_META=$'documents.component.wasm\\telastos:bus@2.0.0\\t{digest}'\n"
+                + block
+                + 'printf \'%s\\n\' "$MANIFEST_SHA256"\n',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(accepted.stdout.strip(), "a" * 64)
+
 
 if __name__ == "__main__":
     unittest.main()
+

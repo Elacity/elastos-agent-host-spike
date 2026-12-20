@@ -802,6 +802,113 @@ function copyProductionGateScripts(fixture) {
   }
 }
 
+function addStandardAppClone(fixture, name) {
+  const src = resolve(fixture, "capsules/documents");
+  const dest = resolve(fixture, "capsules", name);
+  mkdirSync(dest, { recursive: true });
+  const manifest = JSON.parse(readFileSync(resolve(src, "capsule.json"), "utf8"));
+  manifest.name = name;
+  manifest.entrypoint = `${name}.component.wasm`;
+  writeFileSync(resolve(dest, "capsule.json"), JSON.stringify(manifest, null, 2));
+  mkdirSync(resolve(dest, "icons"), { recursive: true });
+  for (const size of [32, 64, 128, 256]) {
+    copyFileSync(resolve(src, "icons", `icon-${size}.png`), resolve(dest, "icons", `icon-${size}.png`));
+  }
+  return dest;
+}
+
+test("product data source-gate refuses a partial standard app measurement", { skip: process.platform === "win32" ? "Windows has no /bin/bash" : false }, () => {
+  // perf1u1-r14 finding 1: a clean checkout may omit every gitignored component.
+  // Once any standard app is built, a missing sibling component must refuse.
+  const fixture = realpathSync(dataFixture());
+  try {
+    copyProductionGateScripts(fixture);
+    const notesDir = addStandardAppClone(fixture, "notes");
+    const documentsWasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    const notesWasm = resolve(notesDir, "notes.component.wasm");
+    if (existsSync(documentsWasm)) unlinkSync(documentsWasm);
+    if (existsSync(notesWasm)) unlinkSync(notesWasm);
+
+    const sourceGate = extractProductionBlock(
+      readFileSync(resolve(root, "scripts/test-source-gate.sh"), "utf8"),
+      "product_json=\"$(node scripts/check-product-data.mjs)\"",
+      "node scripts/run-node-tests.mjs scripts/check-product-data.test.mjs",
+      "scripts/test-source-gate.sh",
+    );
+    const runGate = () => spawnSync(
+      "/bin/bash",
+      ["-c", `set -euo pipefail\n${sourceGate}`],
+      { encoding: "utf8", cwd: fixture },
+    );
+    const runCheck = (...args) => spawnSync(
+      process.execPath,
+      [resolve(fixture, "scripts/check-product-data.mjs"), ...args, fixture],
+      { encoding: "utf8" },
+    );
+
+    const clean = runGate();
+    assert.equal(clean.status, 0, `clean checkout must pass: ${clean.stderr}`);
+    const cleanJson = runCheck();
+    assert.equal(cleanJson.status, 0, cleanJson.stderr);
+    assert.deepEqual(JSON.parse(cleanJson.stdout).unbuilt_standard_apps.sort(), ["documents", "notes"]);
+
+    writeFileSync(documentsWasm, Buffer.alloc(16));
+    const partialGate = runGate();
+    assert.notEqual(partialGate.status, 0, "source-gate must refuse a partial standard app measurement");
+    assert.match(partialGate.stderr, /missing standard app bundle file/);
+    const partialCheck = runCheck();
+    assert.notEqual(partialCheck.status, 0, "product data must refuse a partial standard app measurement");
+    assert.match(partialCheck.stderr, /missing standard app bundle file/);
+
+    writeFileSync(notesWasm, Buffer.alloc(16));
+    const built = runGate();
+    assert.equal(built.status, 0, `complete measurement must pass: ${built.stderr}`);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data keeps a leading U+FEFF in a declared icon path", () => {
+  // perf1u1-r14 finding 4: JavaScript trim() strips U+FEFF; Python and Rust do not.
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const wasm = resolve(capsuleDir, "documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (!existsSync(wasm)) writeFileSync(wasm, Buffer.alloc(16));
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const runCheck = () => spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), "--require-built-components", fixture],
+      { encoding: "utf8" },
+    );
+
+    manifest.icon = "  icons  ";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    let result = runCheck();
+    assert.equal(result.status, 0, `spaced icon path must still pass: ${result.stderr}`);
+
+    manifest.icon = "\uFEFFicons";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    result = runCheck();
+    assert.notEqual(result.status, 0, "U+FEFF icon path must not resolve to icons");
+    assert.match(result.stderr, /missing standard app bundle file|missing 32px icon/);
+
+    mkdirSync(resolve(capsuleDir, "\uFEFFicons"), { recursive: true });
+    for (const size of [32, 64, 128, 256]) {
+      copyFileSync(
+        resolve(capsuleDir, "icons", `icon-${size}.png`),
+        resolve(capsuleDir, "\uFEFFicons", `icon-${size}.png`),
+      );
+    }
+    result = runCheck();
+    assert.equal(result.status, 0, `declared U+FEFF icon directory must pass: ${result.stderr}`);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("product data production checks require built standard app components after a build", { skip: process.platform === "win32" ? "Windows has no /bin/bash" : false }, () => {
   const fixture = realpathSync(dataFixture());
   try {

@@ -553,7 +553,9 @@ def check_archive(archive: pathlib.Path, root: pathlib.Path) -> None:
             check_capsule(dest_root / capsule_name, root, require_standard_app=True)
 
 
-MAX_ARCHIVE_MANIFEST_BYTES = 1024 * 1024
+# Same admission limit as elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES.
+# The 2 MiB standard app bundle budget then applies to the combined bytes.
+MAX_ARCHIVE_MANIFEST_BYTES = BUNDLE_WALK_MAX_TOTAL_BYTES
 
 
 def archive_manifest(archive: pathlib.Path) -> dict | None:

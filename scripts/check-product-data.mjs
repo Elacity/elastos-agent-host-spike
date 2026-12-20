@@ -634,10 +634,25 @@ function isBusV2StandardAppBundle(manifest) {
     && manifest.bus_contract === "elastos:bus@2.0.0";
 }
 
+// Match Python str.strip() and Rust str::trim(): Unicode whitespace, not U+FEFF.
+// JavaScript String.prototype.trim() also strips U+FEFF, which would measure a
+// different directory from the other two gates.
+function trimStandardBundlePath(raw) {
+  let start = 0;
+  let end = raw.length;
+  const isTrim = (index) => {
+    const ch = raw[index];
+    return ch !== "\uFEFF" && ch.trim() === "";
+  };
+  while (start < end && isTrim(start)) start += 1;
+  while (end > start && isTrim(end - 1)) end -= 1;
+  return raw.slice(start, end);
+}
+
 function relativePathParts(raw, field, label, { trim = false } = {}) {
   assert(typeof raw === "string", `${label}: standard app bundle ${field} must be a string path`);
-  const value = trim ? raw.trim() : raw;
-  assert(value.trim().length > 0, `${label}: standard app bundle ${field} must not be empty`);
+  const value = trim ? trimStandardBundlePath(raw) : raw;
+  assert(trimStandardBundlePath(value).length > 0, `${label}: standard app bundle ${field} must not be empty`);
   assert(
     !isAbsolute(value) && !win32.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.includes("\0"),
     `${label}: standard app bundle ${field} must be a relative path`,
@@ -756,6 +771,7 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
   const manifests = {};
   const manifestPaths = [];
   const unbuiltStandardApps = [];
+  const standardApps = [];
   for (const base of ["capsules", "elastos/capsules"]) {
     for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
       const path = `${base}/${name}/capsule.json`;
@@ -775,6 +791,7 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
       if (manifest.execution === "web-projection") assert(existsSync(resolve(repoRoot, dirname(path), manifest.entrypoint)), `${path}: missing entrypoint`);
       let verifiedIconRoot = null;
       if (isBusV2StandardAppBundle(manifest)) {
+        standardApps.push(manifest.name);
         const capsuleDir = dirname(path);
         // Inspect declared bundle files (regular-file/no-symlink checks) and
         // enforce the byte budget before PNG validation reads icon contents, so
@@ -818,6 +835,18 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
       }
     }
   }
+  // A clean checkout omits every gitignored component. Once any standard app is
+  // built, a missing sibling is a partial measurement and refuses.
+  // Guarded by: product data source-gate refuses a partial standard app measurement
+  if (
+    !requireBuiltComponents
+    && unbuiltStandardApps.length > 0
+    && unbuiltStandardApps.length < standardApps.length
+  ) {
+    assert.fail(
+      `${unbuiltStandardApps.join(", ")}: missing standard app bundle file`,
+    );
+  }
   validateContracts(manifests);
   validateWalletViewAssets(repoRoot);
   const components = json("components.json");
@@ -843,6 +872,7 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
     profiles: Object.keys(components.profiles).length,
     method_contracts: methodContracts.length,
     unbuilt_standard_apps: unbuiltStandardApps,
+    standard_apps: standardApps,
   };
 }
 

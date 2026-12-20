@@ -15,19 +15,24 @@ product_data() {
   python3 scripts/check-carrier-vendor-test.py
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
-  # Clean checkouts omit gitignored *.wasm. Keep that check, then measure every
-  # standard app bundle once a build has written the component files.
+  # Clean checkouts omit gitignored *.wasm. Keep that check. Once any standard
+  # app component is present, require a complete measurement of every standard
+  # app, including a partial tree with one missing component.
+  # Guarded by: product data source-gate refuses a partial standard app measurement
   product_json="$(node scripts/check-product-data.mjs)"
   printf '%s\n' "$product_json"
-  unbuilt="$(printf '%s\n' "$product_json" | python3 -c '
+  counts="$(printf '%s\n' "$product_json" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-apps = data.get("unbuilt_standard_apps")
-if not isinstance(apps, list):
-    raise SystemExit("product-data: unbuilt_standard_apps missing")
-print(len(apps))
+unbuilt = data.get("unbuilt_standard_apps")
+standard = data.get("standard_apps")
+if not isinstance(unbuilt, list) or not isinstance(standard, list):
+    raise SystemExit("product-data: standard_apps or unbuilt_standard_apps missing")
+print("%d %d" % (len(unbuilt), len(standard)))
 ')"
-  if [[ "$unbuilt" == "0" ]]; then
+  unbuilt="${counts%% *}"
+  standard="${counts#* }"
+  if [[ "$unbuilt" != "$standard" ]]; then
     node scripts/check-product-data.mjs --require-built-components
   fi
   node scripts/run-node-tests.mjs scripts/check-product-data.test.mjs

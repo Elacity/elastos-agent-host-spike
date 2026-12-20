@@ -36,7 +36,16 @@ def reject_duplicates(pairs):
     return result
 
 
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicates)
+sys.path.insert(0, str(root / "scripts"))
+import standard_app_bundle_budget as budget
+
+raw = budget.read_regular_file(manifest_path, f"{manifest_path}: capsule.json")
+digest = hashlib.sha256(raw).hexdigest()
+try:
+    manifest_text = raw.decode("utf-8")
+except UnicodeDecodeError as err:
+    raise SystemExit(f"{manifest_path}: cannot read capsule.json: {err}") from err
+manifest = json.loads(manifest_text, object_pairs_hook=reject_duplicates)
 if not isinstance(manifest, dict):
     raise SystemExit("manifest must be a JSON object")
 
@@ -95,28 +104,20 @@ declared = manifest.get("wit_world_sha256")
 if declared != wit_hash:
     raise SystemExit(f"manifest wit_world_sha256 {declared!r} does not match {wit_hash} for {contract}")
 
-print(f"{normalized_entrypoint}\t{contract}")
+print(f"{normalized_entrypoint}\t{contract}\t{digest}")
 
 PY
 )"
+# Entrypoint, contract and digest come from the same capsule.json bytes.
+# Guarded by test_build_component_capsule_reads_manifest_once_before_cargo.
 ENTRYPOINT="${BUILD_META%%$'\t'*}"
-BUS_CONTRACT="${BUILD_META#*$'\t'}"
-
-# Snapshot the manifest bytes the entrypoint above was read from. Cargo can
-# rewrite capsule.json, so the bytes that ship must be these same bytes.
-MANIFEST_SHA256="$(python3 - "$MANIFEST" "$ROOT" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-sys.path.insert(0, str(pathlib.Path(sys.argv[2]) / "scripts"))
-import standard_app_bundle_budget as budget
-
-path = pathlib.Path(sys.argv[1])
-raw = budget.read_regular_file(path, f"{path}: capsule.json")
-print(hashlib.sha256(raw).hexdigest())
-PY
-)"
+BUILD_META_REST="${BUILD_META#*$'\t'}"
+BUS_CONTRACT="${BUILD_META_REST%%$'\t'*}"
+MANIFEST_SHA256="${BUILD_META_REST#*$'\t'}"
+[[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "capsule.json digest from the component builder is not a SHA-256 hex digest" >&2
+    exit 1
+}
 
 # Production builds write beside the sources. A test sets this so `cargo test`
 # can componentize without rewriting the source tree.
