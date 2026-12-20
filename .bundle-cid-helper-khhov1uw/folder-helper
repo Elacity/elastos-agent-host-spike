@@ -1,7 +1,0 @@
-#!/Library/Developer/CommandLineTools/usr/bin/python3
-import base64, hashlib, json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-files = [(str(p.relative_to(root)), p.read_bytes().hex()) for p in sorted(root.rglob('*')) if p.is_file()]
-digest = hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).digest()
-print('b' + base64.b32encode(bytes.fromhex('01551220') + digest).decode().lower().rstrip('='))

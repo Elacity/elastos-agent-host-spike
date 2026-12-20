@@ -12016,6 +12016,12 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
         let grant = verify_grant(data, grant_raw, &["bus-viewer"]).unwrap();
         assert_eq!(grant.launch_context.selected_resource, "sample-note");
         assert_eq!(grant.launch_context.executable_actor, "bus-viewer");
+        let mut grant_headers = HeaderMap::new();
+        grant_headers.insert("x-elastos-home-token", grant_raw.parse().unwrap());
+        let validated =
+            require_internal_shell_launch_grant_principal(data, &grant_headers, &["bus-viewer"])
+                .expect("bound content grant validates");
+        assert_eq!(validated.1.as_deref(), Some("sample-note"));
         // A managed child Runtime has a data dir of its own holding only the
         // Home identity; the installed capsules stay in the parent Home's.
         let child = managed_runtime_child_dir(data);
@@ -12083,6 +12089,24 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
                     continue;
                 }
             };
+            // Runtime also refuses a bad selection. The grant validator must
+            // refuse it on its own, or removing that check would stay green.
+            let mut grant_headers = HeaderMap::new();
+            grant_headers.insert("x-elastos-home-token", bad_grant.parse().unwrap());
+            let grant_refused = require_internal_shell_launch_grant_principal(
+                data,
+                &grant_headers,
+                &["bus-viewer"],
+            );
+            let Err(grant_refused) = grant_refused else {
+                panic!("{bad} grant accepted");
+            };
+            assert!(
+                grant_refused
+                    .to_string()
+                    .contains("bound_content_launch_mismatch"),
+                "{bad} {grant_refused}"
+            );
             let bad_req = json!({"path": viewer_dir, "launch_grant": bad_grant});
             let refused = real_runtime_launch(&rt, child.path(), bad_req).await;
             let Err(refused) = refused else {
@@ -12860,6 +12884,300 @@ async fn installed_legacy_viewer_missing_content_is_not_restored_on_capsule_open
     assert_eq!(recovered["output"]["route"], "");
     assert!(bus_content.is_file());
     assert_eq!(runtime.launch_requests.lock().await.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bus_v2_viewer_grant_validator_refuses_unbound_content_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let wasm = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
+    ));
+    install_bus_v2_component(data, "bus-viewer", "viewer", Some(wasm));
+    write_test_viewer_capsule(data, "sample-note", "bus-viewer", "note.md", "Sample note");
+    // Source-mode Home lets the unsigned fixture pass the viewer closure check
+    // that bound-content discovery requires.
+    let _state = test_state(data);
+    let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID]).unwrap();
+    let good = issue_home_projection_launch_token_with_context(
+        data,
+        "sample-note",
+        "bus-viewer",
+        &context,
+    )
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-elastos-home-token", good.parse().unwrap());
+    let validated =
+        require_internal_shell_launch_grant_principal(data, &headers, &["bus-viewer"]).unwrap();
+    assert_eq!(validated.1.as_deref(), Some("sample-note"));
+
+    for bad in [
+        "Sample-Note",
+        "sampleNote",
+        "sample-notes",
+        "sample-note?x",
+        "sample-note#x",
+        ".",
+        "..",
+        "sample-note/../bus-viewer",
+        "gba-ucity",
+        "::1",
+        "",
+        " ",
+    ] {
+        let issued =
+            issue_home_projection_launch_token_with_context(data, bad, "bus-viewer", &context);
+        let bad_grant = match issued {
+            Ok(grant) => grant,
+            Err(err) => {
+                let err = err.to_string();
+                assert!(
+                    err.contains("invalid Runtime launch context"),
+                    "{bad:?} {err}"
+                );
+                continue;
+            }
+        };
+        headers.insert("x-elastos-home-token", bad_grant.parse().unwrap());
+        let refused =
+            require_internal_shell_launch_grant_principal(data, &headers, &["bus-viewer"]);
+        let Err(refused) = refused else {
+            panic!("{bad:?} grant accepted");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "bound_content_launch_mismatch",
+            "{bad:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_bus_v2_viewer_is_not_replaced_by_signed_legacy_web_viewer() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+    use crate::setup::release_closure_tests::transport;
+
+    let exe = std::env::current_exe().unwrap();
+    let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
+    let data = fixture.data.clone();
+    let data = data.as_path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", None);
+    write_test_browser_capsule(
+        data,
+        "shift-viewer",
+        "viewer",
+        "Signed legacy viewer",
+        Some("<!doctype html><title>Signed Legacy Viewer</title>"),
+    );
+    let viewer_manifest_path = data.join("capsules/shift-viewer/capsule.json");
+    let mut viewer_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&viewer_manifest_path).unwrap()).unwrap();
+    viewer_manifest["type"] = json!("web-projection");
+    viewer_manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["execution"] = json!("web-projection");
+    viewer_manifest["projections"] = json!(["web"]);
+    viewer_manifest["entrypoint"] = json!("browser/index.html");
+    std::fs::write(
+        &viewer_manifest_path,
+        serde_json::to_vec_pretty(&viewer_manifest).unwrap(),
+    )
+    .unwrap();
+    write_test_viewer_capsule(data, "shift-note", "shift-viewer", "note.md", "Shift note");
+    install_bus_v2_component(data, "bus-viewer", "viewer", Some(b"\0asm"));
+    write_test_viewer_capsule(data, "bus-note", "bus-viewer", "note.md", "Bus note");
+    install_shell_open_interfaces(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[
+            HOME_GUI_SHELL_ID,
+            HOME_CLI_SHELL_ID,
+            "shift-viewer",
+            "shift-note",
+            "bus-viewer",
+            "bus-note",
+        ],
+    );
+    fixture.bind_components_with_records(true);
+    let served = signed_capsule_transport_files(data);
+
+    // Disk now holds a stale Bus v2 component; the signed archive is still the
+    // legacy web viewer of the same name. Keep components.json so the signed
+    // release identity stays in place.
+    let viewer_dir = data.join("capsules/shift-viewer");
+    std::fs::create_dir_all(viewer_dir.join("browser")).unwrap();
+    std::fs::write(
+        viewer_dir.join("browser/index.html"),
+        "<!doctype html>stale",
+    )
+    .unwrap();
+    let stale_bus_v2 = json!({
+        "schema": "elastos.capsule/v1",
+        "name": "shift-viewer",
+        "version": "0.1.0",
+        "author": "elastos",
+        "role": "viewer",
+        "type": "wasm",
+        "runtime_abi": "elastos.component/v1",
+        "execution": "component",
+        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "entrypoint": "shift-viewer.component.wasm"
+    });
+    std::fs::write(viewer_dir.join("capsule.json"), stale_bus_v2.to_string()).unwrap();
+    std::fs::write(viewer_dir.join("shift-viewer.component.wasm"), b"\0asm").unwrap();
+    let _ = std::fs::remove_file(viewer_dir.join(".elastos-cid"));
+    let _ = std::fs::remove_file(viewer_dir.join(".elastos-artifact-sha256"));
+    let stale_manifest: Value = serde_json::from_slice(
+        &std::fs::read(data.join("capsules/shift-viewer/capsule.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_manifest["execution"], "component");
+    assert_eq!(
+        stale_manifest["bus_contract"],
+        elastos_common::ELASTOS_BUS_V2_CONTRACT
+    );
+    assert!(home_launch_target(data, "shift-viewer").is_none());
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == "shift-viewer")
+        .expect("stale Bus v2 viewer remains installed in the catalog");
+    assert!(row.installed);
+    assert!(!row.launchable);
+    assert_eq!(
+        row.execution.as_ref(),
+        Some(&elastos_common::CapsuleExecution::Component)
+    );
+    assert!(crate::api::browser_capsules::is_typed_frame_contract(
+        row.runtime_abi.as_ref(),
+        row.bus_contract.as_deref(),
+    ));
+    assert!(crate::setup::capsule_component_has_release_identity(
+        data,
+        "shift-viewer"
+    ));
+
+    let bus_wasm = data.join("capsules/bus-viewer/bus-viewer.component.wasm");
+    std::fs::remove_file(&bus_wasm).unwrap();
+    let _ = std::fs::remove_file(data.join("capsules/bus-viewer/.elastos-cid"));
+    let _ = std::fs::remove_file(data.join("capsules/bus-viewer/.elastos-artifact-sha256"));
+    assert!(home_launch_target(data, "bus-viewer").is_none());
+
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "stale-bus-v2-no-legacy-replace").await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+    let token = granted_home_app_token(data);
+    let origin = "http://localhost:61180";
+
+    for (shell, iface) in [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ] {
+        let shell_token = shell_capsule_open_token(data, &owner, shell);
+        let before = sigs(data);
+        let (st, opened) = transport::FILES
+            .scope(
+                served.clone(),
+                invoke_shell_open_with_token(&app, &shell_token, shell, iface, "shift-viewer"),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {opened}");
+        assert_eq!(opened["code"], "target_not_launchable", "{shell} {opened}");
+        assert_eq!(sigs(data), before, "{shell} signed a token");
+        let live: Value = serde_json::from_slice(
+            &std::fs::read(data.join("capsules/shift-viewer/capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            live["execution"], "component",
+            "{shell} replaced the viewer"
+        );
+        assert_ne!(
+            opened["output"]["attach_kind"], "iframe",
+            "{shell} {opened}"
+        );
+        assert!(home_launch_target(data, "shift-viewer").is_none());
+    }
+
+    let before = sigs(data);
+    let (st, launched) = transport::FILES
+        .scope(
+            served.clone(),
+            home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &token,
+                origin,
+                json!({"target": "shift-viewer"}),
+            ),
+        )
+        .await;
+    assert_ne!(st, StatusCode::OK, "{launched}");
+    assert_eq!(sigs(data), before, "home launch signed a token");
+    let live: Value = serde_json::from_slice(
+        &std::fs::read(data.join("capsules/shift-viewer/capsule.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        live["execution"], "component",
+        "home launch replaced the viewer"
+    );
+    assert_ne!(launched["attach_kind"], "iframe", "{launched}");
+
+    let shell_token = shell_capsule_open_token(data, &owner, HOME_GUI_SHELL_ID);
+    let before = sigs(data);
+    let (st, opened_note) = transport::FILES
+        .scope(
+            served.clone(),
+            invoke_shell_open_with_token(
+                &app,
+                &shell_token,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                "shift-note",
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{opened_note}");
+    assert_eq!(
+        opened_note["code"], "target_not_launchable",
+        "{opened_note}"
+    );
+    assert_eq!(sigs(data), before);
+    let live: Value = serde_json::from_slice(
+        &std::fs::read(data.join("capsules/shift-viewer/capsule.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live["execution"], "component");
+
+    // A stale Bus v2 viewer whose signed archive is still Bus v2 recovers.
+    let gui_token = shell_capsule_open_token(data, &owner, HOME_GUI_SHELL_ID);
+    let (st, recovered) = transport::FILES
+        .scope(
+            served,
+            invoke_shell_open_with_token(
+                &app,
+                &gui_token,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                "bus-viewer",
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["output"]["attach_kind"], "component");
+    assert_eq!(recovered["output"]["route"], "");
+    assert!(bus_wasm.is_file());
+    assert!(!runtime.launch_requests.lock().await.is_empty());
 }
 
 #[cfg(unix)]

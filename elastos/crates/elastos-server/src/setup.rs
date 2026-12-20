@@ -1866,11 +1866,68 @@ impl std::fmt::Display for ViewerRecoveryRequiresBusV2 {
 
 impl std::error::Error for ViewerRecoveryRequiresBusV2 {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeLaunchRecoveryContract {
+    Unrestricted,
+    BusV2Viewer,
+    BusV2Component,
+}
+
+fn installed_home_launch_recovery_contract(dest: &Path, name: &str) -> HomeLaunchRecoveryContract {
+    let Ok(bytes) = elastos_common::capsule_manifest_file::read(&dest.join("capsule.json")) else {
+        return HomeLaunchRecoveryContract::Unrestricted;
+    };
+    let Ok(manifest) = crate::bundle_admission::ordinary_manifest(&bytes) else {
+        return HomeLaunchRecoveryContract::Unrestricted;
+    };
+    if manifest.validate().is_err() || manifest.name != name {
+        return HomeLaunchRecoveryContract::Unrestricted;
+    }
+    if crate::api::browser_capsules::is_bus_v2_content_viewer_manifest(&manifest) {
+        HomeLaunchRecoveryContract::BusV2Viewer
+    } else if crate::api::browser_capsules::is_bus_v2_component_manifest(&manifest) {
+        HomeLaunchRecoveryContract::BusV2Component
+    } else {
+        HomeLaunchRecoveryContract::Unrestricted
+    }
+}
+
+fn unpacked_manifest_matches_recovery_contract(
+    extracted: &Path,
+    name: &str,
+    contract: HomeLaunchRecoveryContract,
+) -> bool {
+    let Ok(bytes) = elastos_common::capsule_manifest_file::read(&extracted.join("capsule.json"))
+    else {
+        return false;
+    };
+    let Ok(manifest) = crate::bundle_admission::ordinary_manifest(&bytes) else {
+        return false;
+    };
+    if manifest.validate().is_err() || manifest.name != name {
+        return false;
+    }
+    match contract {
+        HomeLaunchRecoveryContract::Unrestricted => true,
+        HomeLaunchRecoveryContract::BusV2Viewer => {
+            crate::api::browser_capsules::is_bus_v2_content_viewer_manifest(&manifest)
+        }
+        HomeLaunchRecoveryContract::BusV2Component => {
+            crate::api::browser_capsules::is_bus_v2_component_manifest(&manifest)
+        }
+    }
+}
+
 pub(crate) async fn ensure_capsule_component_for_home_launch(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<CapsuleComponentEnsure> {
-    ensure_capsule_component_for_home_launch_with_contract(data_dir, name, false).await
+    ensure_capsule_component_for_home_launch_with_contract(
+        data_dir,
+        name,
+        HomeLaunchRecoveryContract::Unrestricted,
+    )
+    .await
 }
 
 /// Recover a missing signed viewer only when its unpacked manifest declares a
@@ -1880,13 +1937,18 @@ pub(crate) async fn ensure_bus_v2_viewer_for_home_launch(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<CapsuleComponentEnsure> {
-    ensure_capsule_component_for_home_launch_with_contract(data_dir, name, true).await
+    ensure_capsule_component_for_home_launch_with_contract(
+        data_dir,
+        name,
+        HomeLaunchRecoveryContract::BusV2Viewer,
+    )
+    .await
 }
 
 async fn ensure_capsule_component_for_home_launch_with_contract(
     data_dir: &Path,
     name: &str,
-    require_bus_v2_viewer: bool,
+    require_contract: HomeLaunchRecoveryContract,
 ) -> anyhow::Result<CapsuleComponentEnsure> {
     let name = name.trim();
     if name.is_empty() {
@@ -1981,12 +2043,28 @@ async fn ensure_capsule_component_for_home_launch_with_contract(
     let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)
         .map_err(capsule_admission_error)?;
     let dest = data_dir.join(install_path);
+    // A stale Bus v2 install keeps its contract: recovery inspects the signed
+    // replacement before any swap, so a legacy web viewer cannot take its place.
+    let mut contract = require_contract;
+    if dest.is_dir() {
+        match installed_home_launch_recovery_contract(&dest, name) {
+            HomeLaunchRecoveryContract::BusV2Viewer => {
+                contract = HomeLaunchRecoveryContract::BusV2Viewer;
+            }
+            HomeLaunchRecoveryContract::BusV2Component
+                if contract == HomeLaunchRecoveryContract::Unrestricted =>
+            {
+                contract = HomeLaunchRecoveryContract::BusV2Component;
+            }
+            _ => {}
+        }
+    }
     match download_component_with_contract(
         data_dir,
         &row,
         &dest,
         FirstPartyCarrierContext::Runtime,
-        require_bus_v2_viewer,
+        contract,
     )
     .await
     {
@@ -6108,8 +6186,14 @@ pub(crate) async fn install_first_party_component_via_carrier(
     dest: &Path,
     context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
-    install_first_party_component_via_carrier_with_contract(data_dir, row, dest, context, false)
-        .await
+    install_first_party_component_via_carrier_with_contract(
+        data_dir,
+        row,
+        dest,
+        context,
+        HomeLaunchRecoveryContract::Unrestricted,
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -6118,7 +6202,7 @@ async fn install_first_party_component_via_carrier_with_contract(
     row: &crate::capsule_record::AdmittedRow,
     dest: &Path,
     context: FirstPartyCarrierContext,
-    require_bus_v2_viewer: bool,
+    contract: HomeLaunchRecoveryContract,
 ) -> anyhow::Result<()> {
     let (name, platform_info) = (row.name(), row.info());
     require_component_not_model(name, dest)?;
@@ -6142,7 +6226,7 @@ async fn install_first_party_component_via_carrier_with_contract(
 
     let is_model = dest.extension().map(|e| e == "gguf").unwrap_or(false);
     let is_tarball = is_release_tarball(release_path, platform_info);
-    if require_bus_v2_viewer && !is_tarball {
+    if contract != HomeLaunchRecoveryContract::Unrestricted && !is_tarball {
         return Err(ViewerRecoveryRequiresBusV2.into());
     }
 
@@ -6156,7 +6240,7 @@ async fn install_first_party_component_via_carrier_with_contract(
             dest,
             row,
             Some(&fetch),
-            require_bus_v2_viewer,
+            contract,
         )
         .await?;
     } else {
@@ -6216,7 +6300,7 @@ async fn install_first_party_component_via_carrier_with_contract(
     row: &crate::capsule_record::AdmittedRow,
     dest: &Path,
     context: FirstPartyCarrierContext,
-    _require_bus_v2_viewer: bool,
+    _contract: HomeLaunchRecoveryContract,
 ) -> anyhow::Result<()> {
     install_first_party_component_via_carrier(data_dir, row, dest, context).await
 }
@@ -6237,7 +6321,7 @@ async fn install_first_party_component_via_carrier_with_contract(
     row: &crate::capsule_record::AdmittedRow,
     dest: &Path,
     context: FirstPartyCarrierContext,
-    _require_bus_v2_viewer: bool,
+    _contract: HomeLaunchRecoveryContract,
 ) -> anyhow::Result<()> {
     install_first_party_component_via_carrier(data_dir, row, dest, context).await
 }
@@ -6248,7 +6332,14 @@ async fn download_component(
     dest: &Path,
     carrier_context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
-    download_component_with_contract(data_dir, row, dest, carrier_context, false).await
+    download_component_with_contract(
+        data_dir,
+        row,
+        dest,
+        carrier_context,
+        HomeLaunchRecoveryContract::Unrestricted,
+    )
+    .await
 }
 
 async fn download_component_with_contract(
@@ -6256,7 +6347,7 @@ async fn download_component_with_contract(
     row: &crate::capsule_record::AdmittedRow,
     dest: &Path,
     carrier_context: FirstPartyCarrierContext,
-    require_bus_v2_viewer: bool,
+    contract: HomeLaunchRecoveryContract,
 ) -> anyhow::Result<()> {
     let (name, platform_info) = (row.name(), row.info());
     require_component_not_model(name, dest)?;
@@ -6288,7 +6379,7 @@ async fn download_component_with_contract(
         row,
         dest,
         carrier_context,
-        require_bus_v2_viewer,
+        contract,
     )
     .await
     .map_err(|err| {
@@ -7601,7 +7692,16 @@ async fn extract_release_tarball(
     row: &crate::capsule_record::AdmittedRow,
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
-    extract_release_tarball_with_contract(data_dir, store, data, dest, row, fetch, false).await
+    extract_release_tarball_with_contract(
+        data_dir,
+        store,
+        data,
+        dest,
+        row,
+        fetch,
+        HomeLaunchRecoveryContract::Unrestricted,
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -7612,7 +7712,7 @@ async fn extract_release_tarball_with_contract(
     dest: &Path,
     row: &crate::capsule_record::AdmittedRow,
     fetch: Option<&crate::update::FetchFn>,
-    require_bus_v2_viewer: bool,
+    contract: HomeLaunchRecoveryContract,
 ) -> anyhow::Result<()> {
     // Source Homes fetch admitted artifacts by release path; a CID selects
     // transport identity, not the byte budget for a size-and-digest checked
@@ -7634,21 +7734,11 @@ async fn extract_release_tarball_with_contract(
         judge_host_destination(data_dir, dest, row, pins)?;
     }
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
-    if require_bus_v2_viewer {
-        let is_bus_v2 = extracted.is_dir()
-            && elastos_common::capsule_manifest_file::read(&extracted.join("capsule.json"))
-                .ok()
-                .and_then(|bytes| crate::bundle_admission::ordinary_manifest(&bytes).ok())
-                .is_some_and(|manifest| {
-                    manifest.validate().is_ok()
-                        && manifest.name == row.name()
-                        && crate::api::browser_capsules::is_bus_v2_content_viewer_manifest(
-                            &manifest,
-                        )
-                });
-        if !is_bus_v2 {
-            return Err(ViewerRecoveryRequiresBusV2.into());
-        }
+    if contract != HomeLaunchRecoveryContract::Unrestricted
+        && !(extracted.is_dir()
+            && unpacked_manifest_matches_recovery_contract(&extracted, row.name(), contract))
+    {
+        return Err(ViewerRecoveryRequiresBusV2.into());
     }
     // Inputs without a declared size and checksum keep the file-byte walk.
     let legacy =

@@ -706,16 +706,21 @@ pub(crate) fn resolve_viewer_bound_capsule(
     viewer_bound_capsule(data_dir, &candidate, manifest, viewer, &viewer_manifest)
 }
 
+/// True when `manifest` is a Bus v2 component with the typed frame contract.
+pub(crate) fn is_bus_v2_component_manifest(manifest: &CapsuleManifest) -> bool {
+    manifest.is_component_capsule()
+        && is_typed_frame_contract(
+            manifest.runtime_abi.as_ref(),
+            manifest.bus_contract.as_deref(),
+        )
+}
+
 /// True when `manifest` is a Bus v2 component viewer that opens bound content
 /// capsules. Documents opens authorized library URIs instead.
 pub(crate) fn is_bus_v2_content_viewer_manifest(manifest: &CapsuleManifest) -> bool {
     manifest.role == CapsuleRole::Viewer
         && manifest.name != "documents"
-        && manifest.is_component_capsule()
-        && is_typed_frame_contract(
-            manifest.runtime_abi.as_ref(),
-            manifest.bus_contract.as_deref(),
-        )
+        && is_bus_v2_component_manifest(manifest)
 }
 
 /// True when `name` is an installed Bus v2 component viewer that opens bound
