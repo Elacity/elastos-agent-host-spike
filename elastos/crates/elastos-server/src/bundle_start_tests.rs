@@ -237,6 +237,7 @@ impl Home {
 /// The resource the bus fixture component reads, and the one the asks of the
 /// rows below name.
 const PROBE: &str = "elastos://test/bus/probe";
+const PROBE_GRANT: &str = "localhost://test/bus/probe";
 
 /// A Home whose bridge is the real resource bridge, not the recording handler
 /// above: the same Runtime, ComponentProvider and provider registry as
@@ -414,7 +415,7 @@ impl RealBridge {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), PROBE);
+        assert_eq!(pending.resource.as_str(), PROBE_GRANT);
         assert_eq!(pending.action, Action::Read);
         assert!(
             self.provider.requests.lock().await.is_empty(),
@@ -5685,7 +5686,7 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
         "a signature grants nothing: the audit log has a capability_grant {grants:?}"
     );
     assert_eq!(pending.len(), 1, "the core files one request: {pending:?}");
-    assert_eq!(pending[0]["resource"], PROBE);
+    assert_eq!(pending[0]["resource"], PROBE_GRANT);
     assert_eq!(pending[0]["action"], "read");
     assert_ne!(
         pending[0]["session_id"].as_str(),
@@ -5776,7 +5777,7 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
         "the live view lists the shell's one grant: {view:?}"
     );
     assert_eq!(view[0]["session_id"], session);
-    assert_eq!(view[0]["resource"], PROBE);
+    assert_eq!(view[0]["resource"], PROBE_GRANT);
     assert_eq!(view[0]["action"], "read");
     let seen = home.bridge.provider.requests.lock().await.clone();
     assert_eq!(seen.len(), 1, "the provider sees one read: {seen:?}");
@@ -11788,7 +11789,10 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
     })
     .await
     .expect("asking v2 resident must file its pending capability request");
-    assert_eq!(pending.resource.as_str(), ask_resource);
+    assert_eq!(
+        pending.resource.as_str(),
+        "localhost://conformance/bus-v2-fixture"
+    );
     assert_eq!(pending.action, Action::Read);
     assert_eq!(
         bridge.runtime.ceiling_of(asking.id.as_str()),

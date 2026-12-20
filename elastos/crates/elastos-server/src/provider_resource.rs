@@ -8,12 +8,45 @@
 //! and the action map both read that table. Webspace reads the same actions.
 
 use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTPUT};
-use elastos_common::localhost::rooted_localhost_uri;
-use elastos_runtime::capability::Action;
+use elastos_common::localhost::{
+    canonicalize_resource_uri, parse_local_service_uri, rooted_localhost_uri,
+};
+use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
+
+/// Match the provider's operation in the signed grant's spelling. Only an
+/// explicit local service can change schemes. The signed scope stays intact.
+pub(crate) fn resource_for_grant(resource: &str, grant: &ResourceId) -> Option<ResourceId> {
+    let target = canonicalize_resource_uri(resource);
+    if parse_local_service_uri(&target).is_some() {
+        let scope = canonicalize_resource_uri(grant.as_str());
+        parse_local_service_uri(&scope)?;
+        if scope != grant.as_str() {
+            let path = target.strip_prefix("localhost://")?;
+            return Some(ResourceId::new(format!("elastos://{path}")));
+        }
+    }
+    Some(ResourceId::new(target.into_owned()))
+}
+
+/// Record a scope refusal before dispatch. Runtime audits the remaining
+/// requests when it validates the original token.
+pub(crate) fn resource_for_token(
+    resource: &str,
+    token: &CapabilityToken,
+    caller: &str,
+    manager: &CapabilityManager,
+) -> Option<ResourceId> {
+    let id = resource_for_grant(resource, token.resource());
+    if id.is_none() {
+        let audit = manager.audit_log();
+        audit.capability_use(token.id(), caller, token.resource(), token.action(), false);
+    }
+    id
+}
 
 /// Build the capability resource string for a provider request.
 ///
@@ -804,21 +837,36 @@ fn wallet_resource(op: &str) -> Result<String, String> {
     }
 }
 
+/// Identify reserved names before parsing a grant. Ignore empty and dot
+/// segments, but keep parent segments and stop at a query or fragment.
+pub(crate) fn service_parts(resource: &str) -> impl Iterator<Item = &str> {
+    let path = resource
+        .strip_prefix("localhost://")
+        .or_else(|| resource.strip_prefix("elastos://"))
+        .unwrap_or_default();
+    path.split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+}
+
 pub fn is_wallet_resource(resource: &str) -> bool {
-    resource
-        .strip_prefix("elastos://")
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        == Some("wallet")
+    service_parts(resource)
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("wallet"))
 }
 
 pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Result<(), String> {
     if !is_wallet_resource(resource)
-        || (resource == WALLET_STATUS_RESOURCE && action == Action::Read)
+        || (action == Action::Read
+            && canonicalize_resource_uri(resource)
+                == canonicalize_resource_uri(WALLET_STATUS_RESOURCE))
     {
         return Ok(());
     }
     Err(
-        "generic Wallet access is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+        "Apps can only read Wallet status at localhost://wallet/meta/status. Use the private Runtime Wallet Bus for other operations."
             .to_string(),
     )
 }

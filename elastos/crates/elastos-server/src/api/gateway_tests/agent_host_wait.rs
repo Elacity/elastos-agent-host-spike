@@ -142,7 +142,7 @@ async fn deny_model_asks(store: &elastos_runtime::capability::pending::PendingRe
             .list_pending()
             .await
             .into_iter()
-            .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
+            .find(|pending| pending.resource.as_str().starts_with("localhost://model/"))
         {
             store
                 .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)

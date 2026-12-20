@@ -11,7 +11,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use elastos_common::localhost::{is_supported_resource_scheme, is_system_only_backend_resource};
+use elastos_common::localhost::{
+    canonicalize_resource_uri, is_supported_resource_scheme, is_system_only_backend_resource,
+};
 use elastos_runtime::capability::{
     pending::{PendingCapabilityRequest, PendingRequestStore, MAX_PENDING_REQUESTS},
     Action, CapabilityManager, CapabilityStore, GrantDuration, PolicyEvaluator, PolicyOutcome,
@@ -130,25 +132,19 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    if input
-        .resource
-        .starts_with(crate::resource_bridge::LAUNCH_NAMES)
-    {
+    if crate::resource_bridge::is_launch_name(&input.resource) {
         return Err((
             StatusCode::NOT_FOUND,
             "no content launch binds this name".to_string(),
         ));
     }
 
-    if input.resource == "elastos://browser/internet" {
+    if let Some((_, reason)) = crate::resource_bridge::capability_request_refusal(&input.resource) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".into(),
             request_id: None,
             token: None,
-            reason: Some(
-                "An admin of this Home can allow Browser to use the internet from its request in Inbox."
-                    .into(),
-            ),
+            reason: Some(reason.into()),
         }));
     }
     if is_system_only_backend_resource(&input.resource) {
@@ -586,7 +582,7 @@ pub async fn create_request_retiring(
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
                 && request.session_id.as_str() == session_id.as_str()
-                && request.resource.as_str() == resource.as_str()
+                && plan_submit_reuses_its_card(&request.resource)
                 && request.action == action
         }) {
             return existing;
@@ -599,7 +595,8 @@ pub async fn create_request_retiring(
 /// One plan submit keeps one live card. A denied or expired row is not
 /// pending, so the next submit is new. Any other ask is a new request.
 fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
-    crate::agents::build_allows() && resource.as_str() == "elastos://inspect/submit_agent_plan"
+    crate::agents::build_allows()
+        && canonicalize_resource_uri(resource.as_str()) == "localhost://inspect/submit_agent_plan"
 }
 
 /// At capacity, settle each granted record whose token can no longer
@@ -1112,6 +1109,70 @@ mod tests {
                 assert!(result.token.is_none());
             }
         }
+    }
+
+    async fn service_ask(
+        state: &CapabilityState,
+        session: &Session,
+        resource: &str,
+        action: &str,
+    ) -> RequestCapabilityOutput {
+        let input = RequestCapabilityInput {
+            resource: resource.into(),
+            action: action.into(),
+            reason: "test".into(),
+        };
+        let result = request_capability(
+            State(state.clone()),
+            Extension(session.clone()),
+            Json(input),
+        );
+        result.await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn ns1_http_checks_local_approval_names() {
+        let state = test_state();
+        let session = Session::new_capsule("browser".into());
+        for resource in [
+            "localhost://browser/internet",
+            "elastos://browser/*",
+            "localhost://browser/./internet",
+            "localhost:///./BrOwSeR//internet?x",
+            "elastos://BROWSER/internet#x",
+        ] {
+            let output = service_ask(&state, &session, resource, "execute").await;
+            assert_eq!(output.status, "denied", "{resource}");
+            assert_eq!(output.reason.as_deref(), Some("An admin of this Home can allow Browser to use the internet from its request in Inbox."));
+            assert!(output.request_id.is_none() && output.token.is_none());
+        }
+        assert!(state.pending_store.list_requests().await.is_empty());
+        for resource in [
+            "localhost://wallet/meta/status",
+            "localhost://browser/pages/page/input",
+            "elastos://launches/file",
+            "localhost://browsers/internet",
+            "localhost://model/offers",
+        ] {
+            let reply = service_ask(&state, &session, resource, "read").await;
+            assert_eq!(reply.status, "pending", "{resource}");
+            let id = reply.request_id.unwrap();
+            let request = state.pending_store.get_request(&id).await.unwrap();
+            assert_eq!(request.resource.as_str(), resource);
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_plan_request_reuses_the_same_card_across_names() {
+        let state = test_state();
+        let session = Session::new_capsule("agent".into());
+        for scheme in ["elastos", "localhost", "localhost"] {
+            let uri = format!("{scheme}://inspect/submit_agent_plan");
+            let reply = service_ask(&state, &session, &uri, "write").await;
+            assert_eq!(reply.status, "pending");
+        }
+        let count = if crate::agents::build_allows() { 1 } else { 3 };
+        assert_eq!(state.pending_store.list_pending().await.len(), count);
     }
 
     #[tokio::test]
@@ -2407,6 +2468,10 @@ mod tests {
     async fn a_launch_name_is_never_put_to_the_shell() {
         let state = test_state();
         for (resource, action) in [
+            ("localhost://launch/page-1/file", "read"),
+            ("localhost://./LAUNCH#x", "read"),
+            ("elastos:///LaUnCh?x", "read"),
+            ("elastos://launch/page-1/file", "read"),
             ("elastos://launch/content/*", "read"),
             ("elastos://launch/content/images/01.png", "read"),
             ("elastos://launch/output/playlist.json", "write"),
@@ -2493,6 +2558,10 @@ mod tests {
     async fn generic_wallet_capability_requests_fail_before_pending() {
         let state = test_state();
         for (resource, action) in [
+            ("localhost://wallet/meta/status", "write"),
+            ("localhost://wallet/*", "read"),
+            ("localhost://./WaLlEt/meta/status", "read"),
+            ("elastos://WALLET?x", "read"),
             ("elastos://wallet/*", "read"),
             ("elastos://wallet/account/list", "read"),
             ("elastos://wallet/proof/challenge", "read"),

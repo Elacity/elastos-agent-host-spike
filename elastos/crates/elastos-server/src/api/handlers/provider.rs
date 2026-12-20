@@ -14,10 +14,10 @@ use serde_json::Value;
 
 use crate::provider_resource::{
     agents_area_refusal, build_capability_resource, ensure_generic_wallet_capability,
-    in_agents_area, provider_operation_action,
+    in_agents_area, provider_operation_action, resource_for_token,
 };
 use crate::resource_bridge::reject_localhost_user_area_path;
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken};
 use elastos_runtime::provider::{ProviderError, ProviderRegistry};
 use elastos_runtime::session::Session;
 
@@ -378,7 +378,13 @@ async fn enforce_capability(
         )
     })?;
 
-    let resource_id = ResourceId::new(resource);
+    let scoped = resource_for_token(resource, &token, session.id.as_str(), cap_mgr);
+    let resource_id = scoped.ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "This capability must name a provider.".to_string(),
+        )
+    })?;
 
     // The token must grant this operation's required right.
     cap_mgr
@@ -411,7 +417,9 @@ mod tests {
     use axum::routing::post;
     use axum::Extension;
     use axum::Router;
-    use elastos_runtime::capability::{CapabilityManager, CapabilityStore, TokenConstraints};
+    use elastos_runtime::capability::{
+        CapabilityManager, CapabilityStore, ResourceId, TokenConstraints,
+    };
     use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
     use elastos_runtime::provider::{
         Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
@@ -1598,6 +1606,31 @@ mod tests {
                 ..
             } if capsule_id == session.id.as_str()
         )));
+
+        let caller = session.id.as_str();
+        let offers = "elastos://model/offers";
+        let local = "localhost://model/offers";
+        let denied = Some(StatusCode::FORBIDDEN);
+        for (scope, uri, status) in [
+            (local, offers, None),
+            (local, "elastos://model/runs", denied),
+            ("elastos://*", offers, denied),
+            ("localhost://*", local, denied),
+        ] {
+            let grant = ResourceId::new(scope);
+            let service =
+                capability_manager.grant(caller, grant, Action::Read, Default::default(), None);
+            let encoded = service.to_base64().unwrap().parse().unwrap();
+            headers.insert("X-Capability-Token", encoded);
+            let result = enforce_capability(&state, &session, &headers, uri, Action::Read).await;
+            assert_eq!(result.as_ref().err().map(|e| e.0), status, "{scope}");
+            if scope.ends_with("://*") {
+                assert_eq!(
+                    result.unwrap_err().1,
+                    "This capability must name a provider."
+                );
+            }
+        }
     }
 
     #[tokio::test]
