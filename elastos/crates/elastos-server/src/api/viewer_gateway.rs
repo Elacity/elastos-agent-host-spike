@@ -895,6 +895,9 @@ async fn viewer_launch_read(
     plain: bool,
 ) -> Response {
     let not_found = || (StatusCode::NOT_FOUND, "not_found").into_response();
+    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(viewer) {
+        return crate::api::browser_capsules::removed_web_projection_response(removed);
+    }
     let Ok((id, _content_name, _binding, token, context)) =
         require_launch_bound_token(data_dir, headers, viewer, false)
     else {
@@ -967,6 +970,90 @@ pub(super) async fn kept_launch_from_runtime(
         return None;
     }
     answer.bytes().await.ok().map(|bytes| bytes.to_vec())
+}
+
+/// A kept page file, refused when the Runtime names a removed projection or
+/// does not name the page at all.
+pub(super) async fn kept_launch_page_from_runtime(
+    data_dir: &FsPath,
+    id: &str,
+    path: &str,
+) -> Result<Vec<u8>, Response> {
+    let not_found = || (StatusCode::NOT_FOUND, "not_found").into_response();
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        return Err(not_found());
+    };
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| not_found())?;
+    let shell =
+        gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
+            .await
+            .map_err(|_| not_found())?;
+    let mut url = reqwest::Url::parse(&coords.api_url).map_err(|_| not_found())?;
+    url.path_segments_mut()
+        .map_err(|_| not_found())?
+        .extend(["api", "launch", id, "page"])
+        .extend(path.split('/'));
+    let answer = client
+        .get(url)
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {shell}"))
+        .send()
+        .await
+        .map_err(|_| not_found())?;
+    let status = answer.status();
+    let mut page_headers = answer.headers().get_all("x-elastos-launch-page").iter();
+    let first_page = page_headers
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let mut extra_pages = Vec::new();
+    for value in page_headers {
+        extra_pages.push(value.to_str().ok().map(str::to_string));
+    }
+    let bytes = answer.bytes().await.map_err(|_| not_found())?;
+    for candidate in first_page
+        .as_deref()
+        .into_iter()
+        .chain(extra_pages.iter().filter_map(Option::as_deref))
+    {
+        if let Some(removed) =
+            crate::api::browser_capsules::removed_web_projection_name(candidate.trim())
+        {
+            return Err(crate::api::browser_capsules::removed_web_projection_response(removed));
+        }
+    }
+    if status != reqwest::StatusCode::OK {
+        if let Ok(body) = std::str::from_utf8(&bytes) {
+            if let Some(removed) = body.strip_prefix("web_projection_removed: ") {
+                if let Some(name) =
+                    crate::api::browser_capsules::removed_web_projection_name(removed)
+                {
+                    return Err(
+                        crate::api::browser_capsules::removed_web_projection_response(name),
+                    );
+                }
+            }
+        }
+        return Err(not_found());
+    }
+    // An older Runtime that does not name a single plain page cannot be
+    // trusted to keep a removed projection off this route.
+    if !extra_pages.is_empty() || !first_page.as_deref().is_some_and(valid_launch_page_name) {
+        return Err(not_found());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn valid_launch_page_name(page: &str) -> bool {
+    !page.is_empty()
+        && !page.contains('/')
+        && !page.contains('?')
+        && !page.contains('#')
+        && !page.chars().any(char::is_whitespace)
+        && crate::page_launch::plain_content_path(page)
 }
 
 /// `POST /api/home/launch/content` with `{cid}`.
@@ -1068,6 +1155,10 @@ pub async fn home_launch_content(
         Ok(opened) => opened,
         Err((status, refusal)) => return (status, refusal).into_response(),
     };
+    // An older Runtime can still name a removed page. Refuse before minting.
+    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(&opened.page) {
+        return crate::api::browser_capsules::removed_web_projection_response(removed);
+    }
     let token = match issue_launch_page_token(
         &state.data_dir,
         &opened.id,
@@ -1140,9 +1231,7 @@ async fn open_at_runtime(
     // Only an answer of the right shape is used for a token and an address: a
     // launch id of 32 hex, one plain page name, a plain entrypoint path.
     let launch_id = opened.id.len() == 32 && opened.id.bytes().all(|byte| byte.is_ascii_hexdigit());
-    let page = !opened.page.is_empty()
-        && !opened.page.contains('/')
-        && crate::page_launch::plain_content_path(&opened.page);
+    let page = valid_launch_page_name(&opened.page);
     let content_name = !opened.content_name.is_empty()
         && !opened.content_name.contains('/')
         && !opened.content_name.contains("..")

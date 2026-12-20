@@ -591,3 +591,159 @@ async fn the_page_of_a_kept_launch_is_served_under_the_app_policy() {
         "the Runtime is not asked for a bad path"
     );
 }
+
+/// An older Runtime can still open a kept launch whose page is a removed web
+/// projection, or answer a kept page without naming the page header. The
+/// gateway refuses every such answer, mints no token, and serves none of the
+/// page bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_refuses_a_runtime_page_that_names_a_removed_projection() {
+    use super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(dir.path(), bus, "launch-open-removed").await;
+    let cookie = home_cookie(&authority);
+
+    for cid in ["bafy-removed", "bafy-removed-mixed", "bafy-removed-upper"] {
+        let before = sigs(dir.path());
+        let (status, body) = open(&app, cid, Some(&cookie), None).await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (StatusCode::NOT_FOUND, "web_projection_removed: documents"),
+            "{cid}"
+        );
+        // `open_at_runtime` signs one shell grant to ask Runtime, and must not
+        // sign a second (page) token after Runtime answers a removed page.
+        assert_eq!(sigs(dir.path()), before + 1, "{cid} minted a page token");
+    }
+
+    for cid in [
+        "bafy-removed-padded",
+        "bafy-removed-query",
+        "bafy-removed-frag",
+    ] {
+        let before = sigs(dir.path());
+        let (status, body) = open(&app, cid, Some(&cookie), None).await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (StatusCode::BAD_GATEWAY, "runtime open answered oddly"),
+            "{cid}"
+        );
+        assert_eq!(sigs(dir.path()), before + 1, "{cid} minted a page token");
+    }
+
+    let before = sigs(dir.path());
+    let sibling = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/launch/open")
+                .header(COOKIE, cookie.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"cid":"bafy-removed"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sibling.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        axum::body::to_bytes(sibling.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"web_projection_removed: documents"
+    );
+    assert_eq!(sigs(dir.path()), before + 1, "sibling minted a page token");
+
+    for (launch_id, expected) in [
+        (
+            "efefefefefefefefefefefefefefefef",
+            b"web_projection_removed: documents".as_slice(),
+        ),
+        (
+            "ecececececececececececececececec",
+            b"web_projection_removed: documents".as_slice(),
+        ),
+        (
+            "e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9",
+            b"web_projection_removed: documents".as_slice(),
+        ),
+        (
+            "eaeaeaeaeaeaeaeaeaeaeaeaeaeaeaea",
+            b"web_projection_removed: documents".as_slice(),
+        ),
+        // Older Runtime returning 200 OK without `x-elastos-launch-page` or
+        // with an empty/invalid page header must be refused fail-closed.
+        ("dededededededededededededededede", b"not_found".as_slice()),
+        ("ebebebebebebebebebebebebebebebeb", b"not_found".as_slice()),
+    ] {
+        let page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/launch/{launch_id}/page/browser/index.html"))
+                    .header(HOST, "localhost:61180")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::NOT_FOUND, "{launch_id}");
+        assert_eq!(
+            axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            expected,
+            "{launch_id}"
+        );
+    }
+
+    // Launch-read admission takes only a page token bound to that viewer.
+    // Mint one so the request reaches the handler that names the removed page.
+    let context = local_home_launch_token_context(dir.path()).unwrap();
+    let launch = "ef".repeat(16);
+    let binding = "cd".repeat(16);
+    for page in ["documents", "Documents", "DOCUMENTS"] {
+        let token = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            &format!("elastos://launch/{launch}/photo-set/{binding}"),
+            page,
+            &context,
+        )
+        .unwrap();
+        for uri in [
+            format!("/api/viewers/{page}/launch/content/note.md"),
+            format!("/api/viewers/{page}/launch/output/playlist.json"),
+        ] {
+            let viewer = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(HOST, "localhost:61180")
+                        .header("origin", "null")
+                        .header("x-elastos-home-token", token.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(viewer.status(), StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(
+                axum::body::to_bytes(viewer.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"web_projection_removed: documents",
+                "{uri}"
+            );
+        }
+    }
+    let _ = runtime;
+}

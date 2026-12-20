@@ -235,6 +235,7 @@ pub(crate) use gateway_home_system::{
     authorize_home_engine_preparation_cancellation, authorize_home_service_engine,
     authorize_home_service_exit, carrier_sender_did_is_contact_of, sync_runtime_services_mailboxes,
 };
+pub(in crate::api) use gateway_home_terminal::home_terminal_policy_allows;
 use gateway_home_terminal::*;
 #[cfg(test)]
 pub(super) use gateway_home_token::agent_launch_grants_minted_for_test;

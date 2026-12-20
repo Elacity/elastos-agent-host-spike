@@ -5162,9 +5162,31 @@ async fn a_kept_launch_serves_the_page_its_content_pins() {
             (status, body.to_vec())
         }
     };
+    let served = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/launch/{id}/page/{ENTRYPOINT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
     assert_eq!(
-        ask(format!("/api/launch/{id}/page/{ENTRYPOINT}")).await,
-        (StatusCode::OK, b"a page".to_vec())
+        served
+            .headers()
+            .get("x-elastos-launch-page")
+            .and_then(|value| value.to_str().ok()),
+        Some("page"),
+        "the Runtime names the kept page so the gateway can refuse a removed one"
+    );
+    assert_eq!(
+        axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"a page"
     );
     assert_eq!(
         ask(format!("/api/launch/{id}/page/x%2F..%2Fcapsule.json")).await,

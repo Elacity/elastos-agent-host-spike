@@ -13388,6 +13388,26 @@ async fn stale_bus_v2_content_recovery_refuses_signed_legacy_viewer_binding() {
         (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
         (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
     ] {
+        // Home launch can restore the original Bus v2 viewer. Reset so each
+        // capsule.open independently proves the missing-viewer case.
+        if data.join("capsules/bus-viewer").exists() {
+            std::fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
+        }
+        let mut live: Value =
+            serde_json::from_slice(&std::fs::read(content_dir.join("capsule.json")).unwrap())
+                .unwrap();
+        live["viewer"] = json!("bus-viewer");
+        std::fs::write(
+            content_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&live).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(content_dir.join("note.md"));
+        let _ = std::fs::remove_file(content_dir.join(".elastos-cid"));
+        let _ = std::fs::remove_file(content_dir.join(".elastos-artifact-sha256"));
+        assert!(!data.join("capsules/bus-viewer").exists());
+        assert!(home_launch_target(data, "shift-note").is_none());
+
         let shell_token = shell_capsule_open_token(data, &owner, shell);
         let before = sigs(data);
         let (st, opened) = transport::FILES
@@ -13849,6 +13869,170 @@ async fn test_home_active_shell_without_developer_mode_resets_terminal_to_deskto
         .await
         .unwrap();
     assert_eq!(selected.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bus_v2_home_cli_stays_launchable_without_developer_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", Some(b"\0asm"));
+    install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", Some(b"\0asm"));
+    install_shell_open_interfaces(data);
+    assert!(
+        !home_terminal_policy_allows(data),
+        "the fixture keeps host developer mode off"
+    );
+
+    let target = home_launch_target(data, HOME_CLI_SHELL_ID)
+        .expect("direct Home launch admits a Bus v2 home-cli shell");
+    assert_eq!(target.attach_kind, "component");
+    assert!(target.route.is_empty());
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == HOME_CLI_SHELL_ID)
+        .expect("Bus v2 home-cli remains installed");
+    assert!(
+        row.launchable,
+        "catalog must use the same Bus v2 home-cli eligibility as direct launch"
+    );
+
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "bus-v2-home-cli-eligible").await;
+    let app = gateway_router(state);
+    let authority = passkey_authority_with_name(data, Some("admin"));
+    let origin = "http://localhost:61180";
+
+    let (status, payload) = home_test_get_json(
+        &app,
+        "/api/apps/home/summary",
+        &authority.home_token,
+        origin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert!(
+        payload["active_shell"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["name"] == HOME_CLI_SHELL_ID
+                && candidate["launchable"] == true),
+        "{payload}"
+    );
+
+    let selected = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", origin)
+                .method("POST")
+                .uri("/api/apps/home/active-shell")
+                .header("x-elastos-home-token", authority.home_token.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"active":"home-cli"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), StatusCode::OK);
+
+    let (st, launched) = home_test_post_json(
+        &app,
+        "/api/apps/home/launch",
+        &authority.home_token,
+        origin,
+        json!({"target": HOME_CLI_SHELL_ID}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{launched}");
+    assert_eq!(launched["attach_kind"], "component", "{launched}");
+    assert_eq!(launched["route"], "", "{launched}");
+
+    let (st, opened) = invoke_shell_open(
+        &app,
+        data,
+        &authority,
+        HOME_GUI_SHELL_ID,
+        "elastos.shell.gui",
+        HOME_CLI_SHELL_ID,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{opened}");
+    assert_eq!(opened["output"]["attach_kind"], "component", "{opened}");
+    assert_eq!(opened["output"]["route"], "", "{opened}");
+
+    let cli_token = app_token_for_authority(data, HOME_CLI_SHELL_ID, &authority);
+    let contract = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/home-cli/terminal/contract")
+                .header("x-elastos-home-token", cli_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(contract.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(contract.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        b"Web terminal requires host developer mode and closed guest registration."
+    );
+    assert!(!runtime.launch_requests.lock().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_home_cli_direct_launch_requires_developer_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state(data);
+    install_shell_open_interfaces(data);
+    assert!(
+        !home_terminal_policy_allows(data),
+        "the fixture keeps host developer mode off"
+    );
+    assert!(
+        home_launch_target(data, HOME_CLI_SHELL_ID).is_none(),
+        "direct Home launch must refuse the legacy Terminal view without developer mode"
+    );
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == HOME_CLI_SHELL_ID)
+        .expect("legacy home-cli remains installed");
+    assert!(!row.launchable);
+
+    let app = gateway_router(state);
+    let authority = passkey_authority_with_name(data, Some("admin"));
+    let origin = "http://localhost:61180";
+    let (st, launched) = home_test_post_json(
+        &app,
+        "/api/apps/home/launch",
+        &authority.home_token,
+        origin,
+        json!({"target": HOME_CLI_SHELL_ID}),
+    )
+    .await;
+    assert_ne!(st, StatusCode::OK, "{launched}");
+
+    let (st, opened) = invoke_shell_open(
+        &app,
+        data,
+        &authority,
+        HOME_GUI_SHELL_ID,
+        "elastos.shell.gui",
+        HOME_CLI_SHELL_ID,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{opened}");
+    assert_eq!(opened["code"], "target_not_launchable", "{opened}");
 }
 
 #[cfg(unix)]

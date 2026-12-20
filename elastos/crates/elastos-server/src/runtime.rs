@@ -5443,10 +5443,12 @@ impl Runtime {
             let page = member.kind() == BundleKind::Page;
             let name = &member.manifest().name;
             // A removed web projection answers before any other check of the page.
-            if page
-                && crate::api::browser_capsules::REMOVED_WEB_PROJECTIONS.contains(&name.as_str())
-            {
-                return Err(BundleRefusal::WebProjectionRemoved(name.clone()));
+            if page {
+                if let Some(removed) =
+                    crate::api::browser_capsules::removed_web_projection_name(name)
+                {
+                    return Err(BundleRefusal::WebProjectionRemoved(removed.to_string()));
+                }
             }
             let pins = member.take_pins();
             if page {

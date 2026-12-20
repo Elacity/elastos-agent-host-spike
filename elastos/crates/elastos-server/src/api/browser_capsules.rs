@@ -13,10 +13,25 @@ use super::capsule_inventory::{
 };
 use super::gateway::{
     capsule_icon_variants, capsule_is_offered, content_type, request_uses_tls, validate_file_path,
-    GatewayState, HOME_CAPSULE_ID, HOME_ROUTE,
+    GatewayState, HOME_CAPSULE_ID, HOME_CLI_SHELL_ID, HOME_ROUTE,
 };
 
 pub(crate) const REMOVED_WEB_PROJECTIONS: &[&str] = &["documents"];
+
+/// Canonical removed-projection name, matching mixed-case Runtime answers.
+pub(crate) fn removed_web_projection_name(name: &str) -> Option<&'static str> {
+    REMOVED_WEB_PROJECTIONS
+        .iter()
+        .copied()
+        .find(|removed| removed.eq_ignore_ascii_case(name))
+}
+
+/// Bus v2 `home-cli` is a typed-frame shell. The legacy Terminal view stays
+/// behind host developer mode. Host terminal execution is gated separately.
+pub(crate) fn home_cli_shell_is_launchable(data_dir: &Path, typed_frame: bool) -> bool {
+    typed_frame || super::gateway::home_terminal_policy_allows(data_dir)
+}
+
 const BROWSER_CAPSULE_CACHE_CONTROL: &str = "no-store";
 const BROWSER_VERSIONED_ASSET_CACHE_CONTROL: &str = "private, max-age=60, must-revalidate";
 const BROWSER_CAPSULE_COOP: &str = "same-origin";
@@ -422,10 +437,10 @@ pub async fn serve_launch_page(
     if !launch_id || !crate::page_launch::plain_content_path(&path) {
         return not_found();
     }
-    let read =
-        super::viewer_gateway::kept_launch_from_runtime(&state.data_dir, &id, None, "page", &path);
-    let Some(bytes) = read.await else {
-        return not_found();
+    let read = super::viewer_gateway::kept_launch_page_from_runtime(&state.data_dir, &id, &path);
+    let bytes = match read.await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
     let is_document = matches!(
         content_type(&path),
@@ -613,6 +628,11 @@ pub(super) fn list_launchable_browser_capsules_for(
                 manifest.runtime_abi.as_ref(),
                 manifest.bus_contract.as_deref(),
             );
+        if manifest.name == HOME_CLI_SHELL_ID
+            && !home_cli_shell_is_launchable(data_dir, typed_frame)
+        {
+            continue;
+        }
         capsules.insert(
             manifest.name.clone(),
             LaunchableBrowserCapsule {
@@ -838,7 +858,7 @@ async fn strict_declared_content_icon_path(
     }
 }
 
-fn removed_web_projection_response(app: &str) -> Response {
+pub(crate) fn removed_web_projection_response(app: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         format!("web_projection_removed: {app}"),
@@ -908,6 +928,31 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_web_projection_name_matches_case_and_keeps_ordinary_names() {
+        for name in ["documents", "Documents", "DOCUMENTS"] {
+            assert_eq!(
+                removed_web_projection_name(name),
+                Some("documents"),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "document",
+            "documents.js",
+            "documents?",
+            "documents#",
+            "image-viewer",
+            "photo-set",
+            "home-cli",
+        ] {
+            assert_eq!(removed_web_projection_name(name), None, "{name}");
+        }
+    }
 
     #[tokio::test]
     async fn removed_web_projections_return_named_404_and_preserve_declared_icons() {

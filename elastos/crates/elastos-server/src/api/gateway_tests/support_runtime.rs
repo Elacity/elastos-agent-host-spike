@@ -1007,6 +1007,54 @@ async fn fake_runtime_open_launch(
             .into_response(),
         Some("bafy-full") => (StatusCode::TOO_MANY_REQUESTS, "too_many_open_launches").into_response(),
         Some("bafy-backslash") => (StatusCode::BAD_REQUEST, "page_entrypoint_not_plain").into_response(),
+        Some("bafy-removed") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "documents",
+            "content_name": "photo-set",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-mixed") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "Documents",
+            "content_name": "photo-set",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-upper") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "DOCUMENTS",
+            "content_name": "photo-set",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-padded") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": " documents ",
+            "content_name": "photo-set",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-query") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "documents?x",
+            "content_name": "photo-set",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-frag") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "documents#x",
+            "content_name": "photo-set",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
         _ => (StatusCode::BAD_REQUEST, "bundle_cid_form_invalid").into_response(),
     }
 }
@@ -1063,14 +1111,55 @@ async fn fake_runtime_kept_launch_read(
     if path.ends_with("/content/images/01.png") {
         return (StatusCode::OK, b"a picture".to_vec()).into_response();
     }
+    if path.contains("/launch/dededededededededededededededede/page/browser/index.html") {
+        // Older Runtime response: 200 OK without `x-elastos-launch-page`.
+        return (StatusCode::OK, b"<html>unlabelled older page</html>".to_vec()).into_response();
+    }
+    if path.contains("/launch/eaeaeaeaeaeaeaeaeaeaeaeaeaeaeaea/page/browser/index.html") {
+        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    }
+    if path.contains("/launch/e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9/page/browser/index.html") {
+        let mut response = (StatusCode::OK, b"<html>duplicate header</html>".to_vec()).into_response();
+        response
+            .headers_mut()
+            .append("x-elastos-launch-page", HeaderValue::from_static("image-viewer"));
+        response
+            .headers_mut()
+            .append("x-elastos-launch-page", HeaderValue::from_static("documents"));
+        return response;
+    }
+    let page_name = if path.contains("/launch/efefefefefefefefefefefefefefefef/") {
+        "documents"
+    } else if path.contains("/launch/ecececececececececececececececec/") {
+        "Documents"
+    } else if path.contains("/launch/ebebebebebebebebebebebebebebebeb/") {
+        ""
+    } else {
+        "image-viewer"
+    };
     if path.ends_with("/page/browser/index.html") {
-        return (StatusCode::OK, b"<html>the page</html>".to_vec()).into_response();
+        return (
+            StatusCode::OK,
+            [("x-elastos-launch-page", page_name)],
+            b"<html>the page</html>".to_vec(),
+        )
+            .into_response();
     }
     if path.ends_with("/page/browser/my%20page%231.html") {
-        return (StatusCode::OK, b"<html>the odd page</html>".to_vec()).into_response();
+        return (
+            StatusCode::OK,
+            [("x-elastos-launch-page", page_name)],
+            b"<html>the odd page</html>".to_vec(),
+        )
+            .into_response();
     }
     if path.ends_with("/page/browser/photos.js") {
-        return (StatusCode::OK, b"export {};".to_vec()).into_response();
+        return (
+            StatusCode::OK,
+            [("x-elastos-launch-page", page_name)],
+            b"export {};".to_vec(),
+        )
+            .into_response();
     }
     // A redirect to the playlist: a gateway that followed it would read the
     // playlist under another name.

@@ -79,16 +79,9 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             summary
         })
         .collect::<Vec<_>>();
-    // The browser terminal only starts in developer mode, so the Terminal
-    // Home view is offered only when it can start.
-    if !home_terminal_policy_allows(data_dir) {
-        for capsule in capsules
-            .iter_mut()
-            .filter(|capsule| capsule.name == HOME_CLI_SHELL_ID)
-        {
-            capsule.launchable = false;
-        }
-    }
+    // `home-cli` eligibility (Bus v2 typed-frame shell vs developer-mode
+    // legacy Terminal) lives once in `browser_capsules::list_launchable_browser_capsules_for`,
+    // which feeds `launch_targets` above.
     // Archive opens archives from Library only, so Marketplace offers no Open.
     for capsule in capsules
         .iter_mut()

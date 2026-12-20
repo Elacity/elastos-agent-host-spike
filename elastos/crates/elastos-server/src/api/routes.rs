@@ -1640,7 +1640,25 @@ pub async fn kept_launch_page_file(
     Extension(runtime): Extension<Arc<Runtime>>,
     axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
-    kept_launch_answer(runtime.read_kept_page_file(&id, &path))
+    let Some(page) = runtime.kept_launch_page(&id) else {
+        return kept_launch_answer(None);
+    };
+    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(&page) {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("web_projection_removed: {removed}"),
+        )
+            .into_response();
+    }
+    let mut response = kept_launch_answer(runtime.read_kept_page_file(&id, &path));
+    if response.status() == StatusCode::OK {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&page) {
+            response
+                .headers_mut()
+                .insert("x-elastos-launch-page", value);
+        }
+    }
+    response
 }
 
 #[cfg(test)]
