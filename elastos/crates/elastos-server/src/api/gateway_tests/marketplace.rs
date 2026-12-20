@@ -516,6 +516,12 @@ mod component_bridge {
         )
         .await;
         assert_eq!(substituted["code"], "asset_mismatch", "{substituted}");
+        // The guest hears this sentence with `Invalid`: it names the remedy.
+        assert_eq!(
+            substituted["message"],
+            "This item does not match its listing. Refresh the listing and try again.",
+            "{substituted}"
+        );
         assert_ne!(
             substituted["code"], "custody_elsewhere",
             "a substituted folder is not a custody verdict: {substituted}"
@@ -805,6 +811,61 @@ async fn test_marketplace_uses_canonical_catalog_and_alias_is_gone() {
         .await
         .unwrap();
     assert_eq!(marketplace_scoped_response.status(), StatusCode::NOT_FOUND);
+}
+
+/// The Home gateway route refuses catalog and marketplace with the same
+/// sentence as the session proxy for an admitted caller, in any case. A
+/// caller without a launch token is refused earlier. Deleting the gateway refusal turns these into `404 Gateway provider
+/// not found` and this test fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_provider_route_refuses_catalog_and_marketplace() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &authority);
+    for route in [
+        "/api/provider/catalog/list",
+        "/api/provider/catalog/interfaces",
+        "/api/provider/marketplace/buy",
+        "/api/provider/Catalog/list",
+        "/api/provider/MARKETPLACE/buy",
+    ] {
+        for candidate in [None, Some(token.as_str())] {
+            let mut request = test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(route)
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(token) = candidate {
+                request = request.header("x-elastos-home-token", token);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{route} token={}",
+                candidate.is_some()
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let message = String::from_utf8(body.to_vec()).unwrap();
+            if candidate.is_none() {
+                // Without a launch token the gateway's caller check refuses
+                // first; the route handler is never reached.
+                continue;
+            }
+            assert_eq!(
+                message,
+                crate::api::handlers::provider::CATALOG_MARKETPLACE_PRINCIPAL_REFUSAL,
+                "{route}"
+            );
+        }
+    }
 }
 #[cfg(unix)]
 #[tokio::test]

@@ -33,6 +33,15 @@ pub struct ProviderProxyState {
 /// Error code for a session API call to the Runtime-owned IPFS provider.
 pub const IPFS_SESSION_PROXY_DENIED: &str = "ipfs_session_proxy_denied";
 pub const OBJECT_SESSION_PROXY_DENIED: &str = "object_session_proxy_denied";
+/// Catalog and marketplace are answered by the component bridge, which has
+/// the caller's principal. The session proxy and the Home gateway route have
+/// no principal to bind, so both refuse with this sentence.
+pub(crate) const CATALOG_MARKETPLACE_PRINCIPAL_REFUSAL: &str =
+    "principal_context_required: Open this app from your Home to use catalog and marketplace.";
+
+pub(crate) fn is_catalog_or_marketplace_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("catalog") || scheme.eq_ignore_ascii_case("marketplace")
+}
 
 pub(crate) fn inspect_name(scheme: String) -> String {
     if scheme.eq_ignore_ascii_case("inspect") {
@@ -74,11 +83,10 @@ pub async fn provider_proxy(
     }
     // Catalog and marketplace are answered by the component bridge, which
     // has the caller's principal. This route has no principal to bind.
-    if scheme.eq_ignore_ascii_case("catalog") || scheme.eq_ignore_ascii_case("marketplace") {
+    if is_catalog_or_marketplace_scheme(&scheme) {
         return Err((
             StatusCode::FORBIDDEN,
-            "principal_context_required: Open this app from your Home to use catalog and marketplace."
-                .to_string(),
+            CATALOG_MARKETPLACE_PRINCIPAL_REFUSAL.to_string(),
         ));
     }
     // The owner's shell hears the file sentence before the body is parsed.

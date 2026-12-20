@@ -756,6 +756,12 @@ async fn buy_offer_writes_the_capsule_parser_fixture() {
     body["asset_uri"] = json!(format!("elastos://{LISTING_COPY_FOLDER}"));
     let (_, answer) = env.buy_offer(body).await;
     assert_refused(&answer, "asset_mismatch");
+    // The refusal names its remedy, not the generic purchase denial.
+    assert_eq!(
+        answer["message"],
+        "This item does not match its listing. Refresh the listing and try again.",
+        "{answer}"
+    );
     answers.insert("asset_mismatch".into(), answer);
 
     let (_, answer) = env

@@ -61,15 +61,19 @@ impl RuntimeMarketBuyRefusal {
     }
 }
 
+pub(crate) const MARKET_BUY_ASSET_MISMATCH_MESSAGE: &str =
+    "This item does not match its listing. Refresh the listing and try again.";
+
 impl std::fmt::Display for RuntimeMarketBuyRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CustodyElsewhere => formatter
                 .write_str(crate::protected_content_runtime::RUNTIME_CUSTODY_ELSEWHERE_MESSAGE),
+            // The guest hears this with `Invalid`: name the remedy.
+            Self::AssetMismatch => formatter.write_str(MARKET_BUY_ASSET_MISMATCH_MESSAGE),
             Self::TermsChanged { .. }
             | Self::OwnOffer
             | Self::AlreadyOwned
-            | Self::AssetMismatch
             | Self::AttemptInProgress { .. } => formatter.write_str(
                 crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE,
             ),

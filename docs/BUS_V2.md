@@ -96,6 +96,8 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 supports read only | localhost | Delete | delete |
 | mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Read | read digest |
 | mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Write | write |
+| mapped | internal | Home catalog owner; Home's capsule catalog and interface list for the launch principal, not a transport | catalog | Read | list interfaces |
+| mapped | internal | Home marketplace owner; checks the listed item and its custody before Home asks for payment; chain reads stay with the chain provider, not a guest transport | marketplace | Write | buy |
 | mapped | legacy | 2026-12-03 v1 compatibility; availability provider | availability | Read | status |
 | mapped | legacy | 2026-12-03 v1 compatibility; availability provider | availability | Write | ensure |
 | mapped | legacy | 2026-12-03 v1 compatibility; block graph provider | block-graph | Read | status export_graph |

@@ -302,6 +302,16 @@ pub(super) async fn gateway_provider_proxy_inner(
     body: Bytes,
 ) -> Response {
     let scheme = crate::api::handlers::provider::inspect_name(scheme);
+    // The same refusal as the session proxy: the component bridge answers
+    // catalog and marketplace with the caller's principal, this route never.
+    // `gateway_provider_route_refuses_catalog_and_marketplace` fails without it.
+    if crate::api::handlers::provider::is_catalog_or_marketplace_scheme(&scheme) {
+        return (
+            StatusCode::FORBIDDEN,
+            crate::api::handlers::provider::CATALOG_MARKETPLACE_PRINCIPAL_REFUSAL,
+        )
+            .into_response();
+    }
     let allowed_apps: &[&str] = match scheme.as_str() {
         "documents" => match op.as_str() {
             "summary" | "get" => &[DOCUMENTS_CAPSULE_ID, LIBRARY_CAPSULE_ID],

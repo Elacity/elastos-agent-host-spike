@@ -14,8 +14,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
-const CATALOG_OPERATIONS: &[&str] = &["list", "interfaces"];
-const MARKETPLACE_OPERATIONS: &[&str] = &["buy"];
 
 /// Build the capability resource string for a provider request.
 ///
@@ -35,8 +33,8 @@ pub fn build_capability_resource(
 
     match scheme {
         "localhost" => localhost_resource(op, request),
-        "catalog" => simple_elastos_resource("catalog", op, CATALOG_OPERATIONS),
-        "marketplace" => simple_elastos_resource("marketplace", op, MARKETPLACE_OPERATIONS),
+        "catalog" => simple_elastos_resource("catalog", op, &["list", "interfaces"]),
+        "marketplace" => simple_elastos_resource("marketplace", op, &["buy"]),
         "availability" => simple_elastos_resource("availability", op, &["ensure", "status"]),
         "block-graph" => simple_elastos_resource(
             "block-graph",
@@ -127,10 +125,14 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
 
     match scheme {
         "localhost" | "webspace" => localhost_op_required_action(op),
-        "catalog" => CATALOG_OPERATIONS.contains(&op).then_some(Action::Read),
-        "marketplace" => MARKETPLACE_OPERATIONS
-            .contains(&op)
-            .then_some(Action::Write),
+        "catalog" => match op {
+            "list" | "interfaces" => Some(Action::Read),
+            _ => None,
+        },
+        "marketplace" => match op {
+            "buy" => Some(Action::Write),
+            _ => None,
+        },
         "launch" => match op {
             "read" => Some(Action::Read),
             "digest" => Some(Action::Read),

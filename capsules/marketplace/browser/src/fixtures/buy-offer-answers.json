@@ -6,7 +6,7 @@
   },
   "asset_mismatch": {
     "code": "asset_mismatch",
-    "message": "Runtime custody purchase is denied before buy",
+    "message": "This item does not match its listing. Refresh the listing and try again.",
     "status": "error"
   },
   "attempt_in_progress": {

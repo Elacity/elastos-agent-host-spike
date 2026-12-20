@@ -842,8 +842,10 @@ fn declared_versus_mapped_open() {
     // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
     // with their schemes; `object/download_owned_copy` is new and mapped-only.
     // archive_entries, archive_preview_entry, and archive_extract_entries are
-    // mapped and absent from the object-provider manifest, so this count is 48.
-    assert_eq!(mapped_only.len(), 48);
+    // mapped and absent from the object-provider manifest. APP-3 unit 6a maps
+    // catalog/list, catalog/interfaces, and marketplace/buy, which Home serves
+    // with no provider manifest, so this count is 51.
+    assert_eq!(mapped_only.len(), 51);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -877,9 +879,10 @@ fn file_operations_first() {
     // v2.0.2: `object/download_owned_copy` joins the file operations;
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
     // operations. The three archive object operations are file operations,
-    // so this count is 65. The non-file count stays 94.
+    // so this count is 65. APP-3 unit 6a's catalog/list, catalog/interfaces,
+    // and marketplace/buy are not file operations: the non-file count is 97.
     assert_eq!(file.len(), 65);
-    assert_eq!(all.len() - file.len(), 94);
+    assert_eq!(all.len() - file.len(), 97);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -893,7 +896,16 @@ fn third_party_operation_open() {
     let first_party = manifests();
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
-    let internal = ["launch", "content", "inspect", "peer"];
+    // `catalog` and `marketplace` are Home's own (APP-3 unit 6a): the
+    // component bridge answers them, and no provider manifest declares them.
+    let internal = [
+        "launch",
+        "content",
+        "inspect",
+        "peer",
+        "catalog",
+        "marketplace",
+    ];
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1147,8 +1159,9 @@ fn not_dispatchable(
 /// tests. `connect`, `get_ticket`, and `remember_peer` are not in this gap:
 /// the action map does not classify them, and the Message grant list does
 /// not name them. `list_peers` stays on that list. The three archive object
-/// operations are dispatchable, so they stay outside this gap. The mapped
-/// pair count is 159.
+/// operations are dispatchable, so they stay outside this gap. APP-3 unit 6a
+/// adds three dispatchable catalog and marketplace pairs. The mapped pair
+/// count is 162.
 #[test]
 fn mapped_but_not_dispatchable_today() {
     let table = mapped_pairs();
@@ -1200,9 +1213,10 @@ fn mapped_but_not_dispatchable_today() {
     })
     .collect();
     // The three archive object operations are in the action map and in
-    // object_resource, so the pair count is 159. They are dispatchable, so
-    // the gap stays 16.
-    assert_eq!(pairs(&table).len(), 159);
+    // object_resource, so the pair count was 159. APP-3 unit 6a adds three
+    // dispatchable pairs (catalog/list, catalog/interfaces, marketplace/buy),
+    // so the count is 162 and the gap stays 16.
+    assert_eq!(pairs(&table).len(), 162);
     assert_eq!(total, 16);
     assert_eq!(gap, expected);
 }
