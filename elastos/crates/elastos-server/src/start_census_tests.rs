@@ -916,10 +916,7 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     // build_cmd.rs compiles the componentizer's signer through #[path].
     // Only that module has a census key outside crates/.
     const SIGNER: &str = "tools/componentize/src/sign.rs";
-    let signer = crates
-        .parent()
-        .expect("the workspace directory")
-        .join(SIGNER);
+    let workspace = crates.parent().expect("the workspace directory");
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
@@ -933,7 +930,9 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-        let file = if path == signer {
+        // Compare relative components so the slash-separated key is never
+        // interpreted as part of a Windows verbatim path.
+        let file = if path.strip_prefix(workspace).ok() == Some(Path::new(SIGNER)) {
             format!("../{SIGNER}")
         } else {
             path.strip_prefix(&crates)
@@ -953,6 +952,24 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         sources.insert(file, text);
     }
     sources
+}
+
+#[test]
+fn explicit_sources_resolve_to_the_canonical_signer() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // canonicalize gives us a verbatim source path on Windows.
+    let from = fs::canonicalize(manifest.join("src/build_cmd.rs")).unwrap();
+    let signer = fs::canonicalize(manifest.join("../../tools/componentize/src/sign.rs")).unwrap();
+    let module = r#"#[path = "../../../tools/componentize/src/sign.rs"]
+mod sign;"#;
+    let include = r#"include!("../../../tools/componentize/src/sign.rs");"#;
+    for declaration in [module, include] {
+        assert_eq!(
+            children(&from, declaration),
+            std::slice::from_ref(&signer),
+            "{declaration}"
+        );
+    }
 }
 
 #[test]
@@ -991,8 +1008,7 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
         let rest = &text[at + "include!(".len()..];
         if let Some(relative) = quoted(rest) {
             if relative.ends_with(".rs") {
-                let candidate = dir.join(relative);
-                if candidate.is_file() {
+                if let Some(candidate) = explicit_source(dir, &relative) {
                     found.push(candidate);
                 }
             }
@@ -1028,14 +1044,17 @@ fn module_decl(line: &str) -> Option<&str> {
     Some(&name[..end])
 }
 
+/// Resolve `..` and native separators before checking a source named by a literal.
+fn explicit_source(dir: &Path, relative: &str) -> Option<PathBuf> {
+    let path = fs::canonicalize(dir.join(relative)).ok()?;
+    path.is_file().then_some(path)
+}
+
 /// The file a `mod name;` or `#[path]` declaration names.
 fn resolve_module(from: &Path, name: &str, path_attr: Option<&str>) -> Option<PathBuf> {
     let dir = from.parent()?;
-    if let Some(attr) = path_attr {
-        let candidate = dir.join(attr);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    if let Some(candidate) = path_attr.and_then(|attr| explicit_source(dir, attr)) {
+        return Some(candidate);
     }
     let base = from.file_name()?.to_string_lossy();
     let root = if base == "lib.rs" || base == "main.rs" || base == "mod.rs" {
