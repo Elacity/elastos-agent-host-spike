@@ -19,12 +19,13 @@ pub(crate) async fn provider_access_gate(
     registry: Arc<ProviderRegistry>,
     data_dir: PathBuf,
 ) -> Arc<dyn AccessGate> {
-    let home = crate::api::gateway::home_launch_auth_data_dir(&data_dir);
     #[cfg(unix)]
-    if data_dir == crate::runtime_control::managed_home_child_data_dir(&home) {
-        return Arc::new(managed::Gateway(home));
+    if let Some(gateway) = managed::Gateway::for_child(&data_dir) {
+        return Arc::new(gateway);
     }
-    local_gate(registry, home).await
+    #[cfg(not(unix))]
+    let data_dir = crate::api::gateway::home_launch_auth_data_dir(&data_dir);
+    local_gate(registry, data_dir).await
 }
 
 async fn local_gate(registry: Arc<ProviderRegistry>, data_dir: PathBuf) -> Arc<dyn AccessGate> {
@@ -272,9 +273,10 @@ pub(crate) mod managed {
     // secret stays in the private coordinates. Each response authenticates
     // the exact randomized request as associated data.
     fn cipher(secret: &str) -> Option<Aes256Gcm> {
-        let secret: [u8; 32] = hex::decode(secret).ok()?.try_into().ok()?;
+        let mut decoded = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(secret, &mut *decoded).ok()?;
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
-        hkdf::Hkdf::<sha2::Sha256>::new(None, &secret)
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &*decoded)
             .expand(b"home/access/v1", &mut *key)
             .ok()?;
         Aes256Gcm::new_from_slice(&*key).ok()
@@ -344,6 +346,13 @@ pub(crate) mod managed {
     }
 
     impl Gateway {
+        // A separate trusted profile root means the gateway owns the wallet.
+        // Child paths can have aliases, so the child directory layout is irrelevant.
+        pub(super) fn for_child(data_dir: &std::path::Path) -> Option<Self> {
+            let home = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+            (home != data_dir).then_some(Self(home))
+        }
+
         pub(super) async fn ask(
             &self,
             q: &AccessQuery,
@@ -384,13 +393,16 @@ pub(crate) mod managed {
     async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
         // The provider bridge has a 30s deadline per call. The outer
         // request allows 18 calls (lists + 16 wallets) plus 5s for IPC.
-        let client = crate::tls_provider::reqwest_client_builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(545))
-            .build()
-            .ok()?;
-        client.post(url).body(request).send().await.ok()
+        static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
+            std::sync::LazyLock::new(|| {
+                crate::tls_provider::reqwest_client_builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(545))
+                    .build()
+                    .ok()
+            });
+        CLIENT.as_ref()?.post(url).body(request).send().await.ok()
     }
 
     #[async_trait]
@@ -507,18 +519,14 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         write_test_profile(dir.path(), PERSON, "Ada");
         let did = load_runtime_custody_profile_did(dir.path(), PERSON).unwrap();
-        let reg = Arc::new(ProviderRegistry::new());
         let p = Arc::new(p);
-        for name in providers {
-            reg.register_sub_provider(name, p.clone()).await.unwrap();
-        }
+        let reg = registered_pair(&p, providers).await;
         let manager = CapabilityManager::new(Arc::default(), Arc::default(), Arc::default());
         let pending = PendingRequestStore::new(manager.audit_log().clone());
         let home = dir.path().into();
         rt.set_provider_registry(reg, manager.into(), pending.into(), home)
             .await;
-        let spec = json!({"chain":"base","contract":LEDGER,"item_id":"42"});
-        let mut policy: AccessPolicy = serde_json::from_value(spec).unwrap();
+        let mut policy = paid_query().policy;
         let result = rt.check_capsule_access(PERSON, &policy, None).await;
         if matches!(result, Err(UnsupportedChain(_))) {
             assert_eq!(p.lists.load(Ordering::SeqCst), 0);
@@ -567,16 +575,26 @@ mod tests {
     #[tokio::test]
     async fn managed_home_uses_parent_profile() {
         let parent = home_with_profile();
+        let child = home_with_profile();
+        let parent_did = load_runtime_custody_profile_did(parent.path(), PERSON).unwrap();
+        let child_did = load_runtime_custody_profile_did(child.path(), PERSON).unwrap();
+        assert_ne!(parent_did, child_did);
         let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
-        let mut p = pair();
-        p.accounts = json!([]);
-        assert_eq!(check(p, BOTH).await, Err(NoVerifiedWallet));
-        let mut p = pair();
-        p.accounts = json!([]);
+        let check_parent = async |p: Pair| {
+            let home = managed::Gateway::for_child(child.path()).unwrap().0;
+            let gate = local_gate(registered_pair(&Arc::new(p), BOTH).await, home).await;
+            gate.check_access(&paid_query()).await
+        };
+        assert_eq!(check_parent(pair()).await, Ok(expected_grant(parent_did)));
+        let empty = || Pair {
+            accounts: json!([]),
+            ..pair()
+        };
+        assert_eq!(check_parent(empty()).await, Err(NoVerifiedWallet));
         let _missing =
             crate::api::gateway::set_test_home_launch_auth_data_dir(&parent.path().join("missing"));
         assert_eq!(
-            check(p, BOTH).await,
+            check_parent(empty()).await,
             Err(Unavailable("the signed profile could not be read".into()))
         );
     }
@@ -594,13 +612,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_home_alias_keeps_the_gateway_wallet() {
+        let parent = home_with_profile();
+        let home = parent.path();
+        let child = crate::runtime_control::managed_home_child_data_dir(home);
+        std::fs::create_dir_all(&child).unwrap();
+        let alias = home.join("Home: alias 🏡");
+        std::os::unix::fs::symlink(&child, &alias).unwrap();
+        check_child(home, alias).await;
+    }
+
+    #[tokio::test]
     async fn managed_home_does_not_use_a_child_wallet() {
         let parent = home_with_profile();
         let home = parent.path();
-        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(home);
         let child = crate::runtime_control::managed_home_child_data_dir(home);
+        check_child(home, child).await;
+    }
+
+    async fn check_child(home: &std::path::Path, child: PathBuf) {
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(home);
         let providers = Arc::new(pair());
-        let registry = registered_pair(&providers).await;
+        let registry = registered_pair(&providers, BOTH).await;
         let gate = provider_access_gate(registry.clone(), child).await;
         let query = paid_query();
         assert_eq!(
@@ -615,15 +648,20 @@ mod tests {
         assert_eq!(local.check_access(&query).await.map(|g| g.block), Ok(9001));
     }
 
-    async fn registered_pair(providers: &Arc<Pair>) -> Arc<ProviderRegistry> {
-        let registry = Arc::new(ProviderRegistry::new());
-        for name in BOTH {
-            registry
-                .register_sub_provider(name, providers.clone())
-                .await
-                .unwrap();
+    async fn registered_pair(pair: &Arc<Pair>, names: &[&str]) -> Arc<ProviderRegistry> {
+        let reg = Arc::new(ProviderRegistry::new());
+        for name in names {
+            reg.register_sub_provider(name, pair.clone()).await.unwrap();
         }
-        registry
+        reg
+    }
+
+    fn expected_grant(holder_did: String) -> AccessGrant {
+        AccessGrant {
+            holder_did,
+            block: 9001,
+            checked_at: 1800000000,
+        }
     }
 
     #[tokio::test]
@@ -636,9 +674,9 @@ mod tests {
         let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(home);
         let child = crate::runtime_control::managed_home_child_data_dir(home);
         let child_pair = Arc::new(pair());
-        let child_registry = registered_pair(&child_pair).await;
+        let child_registry = registered_pair(&child_pair, BOTH).await;
         let gateway_pair = Arc::new(pair());
-        let registry = registered_pair(&gateway_pair).await;
+        let registry = registered_pair(&gateway_pair, BOTH).await;
         let control = start_gateway_local_control(home, registry.clone())
             .await
             .unwrap();
@@ -649,14 +687,7 @@ mod tests {
         let refusal = gate.check_access(&query).await;
         control.shutdown().await.unwrap();
 
-        assert_eq!(
-            grant,
-            Ok(AccessGrant {
-                holder_did,
-                block: 9001,
-                checked_at: 1800000000
-            })
-        );
+        assert_eq!(grant, Ok(expected_grant(holder_did)));
         assert_eq!(refusal, Err(NotConfigured));
         assert_eq!(gateway_pair.lists.load(Ordering::SeqCst), 1);
         assert_eq!(gateway_pair.calls.load(Ordering::SeqCst), 1);
@@ -686,9 +717,8 @@ mod tests {
         .unwrap();
         control::write_runtime_coords(&coord, &coords).unwrap();
         let pair = Arc::new(pair());
-        let registry = registered_pair(&pair).await;
-        let app =
-            crate::api::gateway_local_control::test_gateway_router(home, registry.clone(), secret);
+        let registry = registered_pair(&pair, BOTH).await;
+        let app = managed::router(registry.clone(), home.into(), &secret);
         let post = async |url: url::Url, body: Vec<u8>| {
             let request = Request::post(url.path()).body(Body::from(body)).unwrap();
             let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
@@ -697,7 +727,8 @@ mod tests {
                 to_bytes(body, 4096).await.unwrap(),
             )))
         };
-        let gateway = managed::Gateway(home.into());
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(home);
+        let gateway = managed::Gateway::for_child(&home.join("child")).unwrap();
         let q = AccessQuery {
             session: Some("test-session".into()),
             ..paid_query()
@@ -730,14 +761,7 @@ mod tests {
                 Some(reqwest::Response::from(Response::new(bytes)))
             })
             .await;
-        assert_eq!(
-            result,
-            Some(Ok(AccessGrant {
-                holder_did: did,
-                block: 9001,
-                checked_at: 1800000000
-            }))
-        );
+        assert_eq!(result, Some(Ok(expected_grant(did))));
         let replay = reply.unwrap();
         let len = replay.len() as u64;
         let response = reqwest::Response::from(Response::new(replay));
@@ -745,23 +769,17 @@ mod tests {
         assert_eq!(response.content_length(), Some(len));
         assert!(gateway.ask(&q, async |_, _| Some(response)).await.is_none());
         registry.unregister_sub_provider("wallet").await.unwrap();
-        assert!(matches!(
-            gateway.ask(&q, post).await,
-            Some(Err(NotConfigured))
-        ));
+        assert_eq!(gateway.ask(&q, post).await, Some(Err(NotConfigured)));
+        let pid = std::process::id();
         for (kind, pid, url) in [
-            ("operator", std::process::id(), "http://localhost"),
+            ("operator", pid, "http://localhost"),
             ("gateway", 0, "http://localhost"),
-            ("gateway", std::process::id(), "http://example.org"),
-            ("gateway", std::process::id(), "http://localhost/?wrong"),
-            ("gateway", std::process::id(), "http://localhost/#wrong"),
-            (
-                "gateway",
-                std::process::id(),
-                "http://localhost/checkAccess",
-            ),
-            ("gateway", std::process::id(), "http://localhost/WALLETS"),
-            ("gateway", std::process::id(), ""),
+            ("gateway", pid, "http://example.org"),
+            ("gateway", pid, "http://localhost/?wrong"),
+            ("gateway", pid, "http://localhost/#wrong"),
+            ("gateway", pid, "http://localhost/checkAccess"),
+            ("gateway", pid, "http://localhost/WALLETS"),
+            ("gateway", pid, ""),
         ] {
             coords.runtime_kind = kind.into();
             coords.api_url = url.into();
