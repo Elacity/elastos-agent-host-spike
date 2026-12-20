@@ -1,0 +1,2 @@
+delta = 46
+reason = "NS-1 unit 2 shares local service routing and registration lookup, reserves Home folders, and matches scoped aliases while preserving signed grants."

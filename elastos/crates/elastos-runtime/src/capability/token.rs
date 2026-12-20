@@ -5,6 +5,7 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use elastos_common::localhost::canonicalize_resource_uri;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -69,16 +70,16 @@ impl ResourceId {
         &self.0
     }
 
-    /// Normalize a resource path: collapse repeated `/` and reject `.`/`..` segments
-    /// in the path portion (after the `://` scheme).
+    /// Collapse repeated slashes and dots only after the authority.
     fn normalize(s: &str) -> String {
         // Find the path portion (after "://host" or "://")
         if let Some(scheme_end) = s.find("://") {
             let (scheme, rest) = s.split_at(scheme_end + 3);
-            let normalized: Vec<&str> = rest
-                .split('/')
-                .filter(|seg| !seg.is_empty() && *seg != ".")
-                .collect();
+            let mut parts = rest.split('/');
+            let authority = parts.next().unwrap_or_default();
+            let normalized = std::iter::once(authority)
+                .chain(parts.filter(|seg| !seg.is_empty() && *seg != "."))
+                .collect::<Vec<_>>();
             format!("{}{}", scheme, normalized.join("/"))
         } else {
             s.to_string()
@@ -87,19 +88,22 @@ impl ResourceId {
 
     /// Check if this resource ID matches a pattern
     /// Supports wildcards: localhost://Users/self/Documents/photos/* matches localhost://Users/self/Documents/photos/vacation.jpg
-    /// Normalizes paths (collapses `//`, rejects `.`/`..` segments) before comparison
+    /// Normalize repeated slashes and single dots. Reject parent traversal.
     pub fn matches(&self, pattern: &ResourceId) -> bool {
-        let pattern_norm = Self::normalize(pattern.as_str());
-        let resource_norm = Self::normalize(self.as_str());
+        let pattern_norm = Self::normalize(&canonicalize_resource_uri(pattern.as_str()));
+        // A legacy scheme-wide grant applies only to its original spelling.
+        let resource_norm = if pattern_norm == "elastos://*" {
+            Self::normalize(self.as_str())
+        } else {
+            Self::normalize(&canonicalize_resource_uri(self.as_str()))
+        };
+        if pattern_norm == "localhost://*" || resource_norm.split('/').any(|seg| seg == "..") {
+            return false;
+        }
 
         if pattern_norm.ends_with("/*") {
             let prefix = &pattern_norm[..pattern_norm.len() - 1];
-            if !resource_norm.starts_with(prefix) {
-                return false;
-            }
-            // Reject path traversal: the suffix after the prefix must not contain ".."
-            let suffix = &resource_norm[prefix.len()..];
-            !suffix.split('/').any(|seg| seg == "..")
+            resource_norm.starts_with(prefix)
         } else {
             resource_norm == pattern_norm
         }
@@ -708,6 +712,104 @@ mod tests {
         let restored = CapabilityToken::from_base64(&b64).unwrap();
 
         assert_eq!(token.id.0, restored.id.0);
+    }
+
+    #[test]
+    fn ns1_matches_only_scoped_service_aliases() {
+        for (request, grant, expected) in [
+            ("localhost://model/offers", "elastos://model/*", true),
+            ("elastos://model/offers", "localhost://model/*", true),
+            ("localhost://model/offers", "elastos://*", false),
+            ("localhost://chain/esc/call", "elastos://chain/*", false),
+            ("elastos://model/offers", "localhost://*", false),
+            ("localhost://Users/self", "localhost://*", false),
+            ("localhost://model/offers", "localhost://*", false),
+            ("localhost://model/offers", "localhost://./*", false),
+            ("elastos://chain/read", "localhost://*", false),
+            ("elastos://demo-2/a//./b", "localhost://demo-2/a/b", true),
+            ("localhost://model/../x", "elastos://model/*", false),
+            ("localhost://model/../x", "elastos://model/../x", false),
+            ("localhost:///model/offers", "elastos://model/*", false),
+            ("localhost://./model/offers", "elastos://model/*", false),
+            ("localhost://models/a", "elastos://model/*", false),
+            ("localhost://model/a?b", "elastos://model/a#b", false),
+            ("localhost://model/a?b#c", "elastos://model/a?b#c", true),
+        ] {
+            assert_eq!(
+                ResourceId::new(request).matches(&ResourceId::new(grant)),
+                expected,
+                "{request} against {grant}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns1_aliases_preserve_resource_boundaries() {
+        for name in [
+            "MODEL",
+            "mOdel",
+            "myModel",
+            "Users",
+            "users",
+            "ElastOS",
+            "WebSpaces",
+            "peer",
+            "chain",
+            "content",
+            "availability",
+            "carrier",
+            "exit:1",
+            "[::1]",
+            "",
+            ".",
+            "..",
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        ] {
+            let old = ResourceId::new(format!("elastos://{name}/read"));
+            let local = ResourceId::new(format!("localhost://{name}/read"));
+            assert!(!local.matches(&old) && !old.matches(&local), "{name}");
+        }
+        let path = "Users/self/A name: 📄/link";
+        let file = ResourceId::new(format!("localhost://{path}"));
+        assert!(file.matches(&ResourceId::new("localhost://Users/self/*")));
+        assert!(!file.matches(&ResourceId::new(format!("elastos://{path}"))));
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert!(!ResourceId::new(format!("localhost://{digest}"))
+            .matches(&ResourceId::new(format!("elastos://{digest}"))));
+    }
+
+    #[tokio::test]
+    async fn ns1_signed_grant_survives_alias_validation() {
+        use crate::capability::CapabilityManager;
+        let manager =
+            CapabilityManager::new(Default::default(), Default::default(), Default::default());
+        let original = "elastos://browser/internet";
+        let grant = manager.grant(
+            "browser",
+            ResourceId::new(original),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        );
+        let bytes = grant.to_bytes().unwrap();
+        let restored = CapabilityToken::from_bytes(&bytes).unwrap();
+        manager
+            .validate(
+                &restored,
+                "browser",
+                Action::Read,
+                &ResourceId::new("localhost://browser/internet"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.resource().as_str(), original);
+        assert_eq!(restored.signable_bytes(), grant.signable_bytes());
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
+        assert!(restored.verify_signature(manager.public_key()));
+        let mut rewritten = restored;
+        rewritten.resource = ResourceId::new("localhost://browser/internet");
+        assert!(!rewritten.verify_signature(manager.public_key()));
     }
 
     #[test]
