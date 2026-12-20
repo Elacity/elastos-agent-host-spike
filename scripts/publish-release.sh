@@ -688,7 +688,7 @@ stage_wasm_capsule() {
     local capsule_name="$1"
     local capsule_dir="$2"
     local dest="$3"
-    local entrypoint runtime_abi built_wasm candidates candidate
+    local entrypoint runtime_abi built_wasm candidates candidate icon_dir="" size
 
     entrypoint=$(capsule_manifest_field "$capsule_name" "entrypoint")
     [[ -n "$entrypoint" ]] || die "${capsule_name} capsule manifest missing entrypoint"
@@ -702,6 +702,41 @@ stage_wasm_capsule() {
     fi
 
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
+        # Validate the same capsule-relative files that Home serves, before building.
+        local icon_sizes=(32 64 128 256)
+        icon_dir=$(python3 - "$capsule_name" "$capsule_dir" "${icon_sizes[@]}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+name, capsule, *sizes = sys.argv[1:]
+root = Path(capsule)
+manifest = json.loads((root / "capsule.json").read_text(encoding="utf-8"))
+if "icon" not in manifest:
+    sys.exit(0)
+icon = manifest["icon"]
+if not isinstance(icon, str):
+    sys.exit(f"Error: {name} component icon must be a directory string")
+icon = icon.strip().rstrip("/")
+if (".." in icon or any(c in icon for c in "\\?#") or not icon.isprintable()
+        or any(part in ("", ".") for part in icon.split("/"))):
+    sys.exit(f"Error: {name} component icon must be a relative directory path with valid segments")
+directory = root
+for part in Path(icon).parts:
+    directory /= part
+    if directory.is_symlink():
+        sys.exit(f"Error: {name} component icon path contains a symbolic link: {icon}")
+if not directory.is_dir():
+    sys.exit(f"Error: {name} component icon directory missing: {icon}")
+for size in sizes:
+    file = directory / f"icon-{size}.png"
+    if file.is_symlink():
+        sys.exit(f"Error: {name} component icon path contains a symbolic link: {icon}/{file.name}")
+    if not file.is_file():
+        sys.exit(f"Error: {name} component icon missing: {icon}/{file.name}")
+print(icon)
+PY
+        ) || return
         ensure_rust_target_installed "wasm32-unknown-unknown" || return
         info "  Building ${capsule_name} Component..." >&2
         scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
@@ -727,8 +762,12 @@ stage_wasm_capsule() {
         mkdir -p "${dest}/browser" || return
         copy_clean_capsule_tree "${capsule_dir}/browser" "${dest}/browser" || return
     fi
-    if [[ "$capsule_name" == "documents" && "$runtime_abi" == "elastos.component/v1" ]]; then
-        copy_clean_capsule_tree "${capsule_dir}/icons" "${dest}/icons" || return
+    if [[ -n "$icon_dir" && "$icon_dir" != browser && "$icon_dir" != browser/* ]]; then
+        mkdir -p "${dest}/${icon_dir}" || return
+        for size in "${icon_sizes[@]}"; do
+            copy_release_source_file "${capsule_dir}/${icon_dir}/icon-${size}.png" \
+                "${dest}/${icon_dir}/icon-${size}.png" || return
+        done
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -d "${capsule_dir}/vendor" ]]; then
         copy_clean_capsule_tree "${capsule_dir}/vendor" "${dest}/vendor" || return

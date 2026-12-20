@@ -1,8 +1,11 @@
 //! Foreign-user enclave primitives: validated slot IDs, errors, and locked RAM keys.
 
 pub mod key;
+pub mod manager;
 pub mod store;
+pub mod wipe;
 pub use key::{EnclaveKey, EnclaveKeyId, ENCLAVE_KEY_BYTES};
+pub use manager::{EnclaveHandle, EnclaveManager, ShutdownReceipt};
 pub use store::{EnclaveRelPath, EnclaveStore};
 
 use std::fmt;
@@ -33,9 +36,11 @@ impl fmt::Display for EnclaveId {
 /// Plain-words refusals returned by foreign-user enclave operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnclaveError {
+    Closed,
     InvalidEnclaveId,
     InvalidPath,
     UnsupportedPlatform,
+    WipeVerificationFailed,
     MemoryLockFailed { detail: String },
     KeyEntropyInvalid,
     UnsafeSlot(&'static str),
@@ -47,9 +52,11 @@ pub enum EnclaveError {
 impl fmt::Display for EnclaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Closed => f.write_str("enclave is closed"),
             Self::InvalidEnclaveId => f.write_str("enclave id refused: must be 1..=64 [a-z0-9_-]"),
             Self::InvalidPath => f.write_str("enclave path refused: invalid relative path"),
             Self::UnsupportedPlatform => f.write_str("enclave refused: unsupported OS"),
+            Self::WipeVerificationFailed => f.write_str("enclave wipe failed verification"),
             Self::MemoryLockFailed { detail } => write!(
                 f,
                 "enclave key is refused: mlock failed ({detail}); raise the process memory-lock limit (RLIMIT_MEMLOCK / ulimit -l / LimitMEMLOCK)"
