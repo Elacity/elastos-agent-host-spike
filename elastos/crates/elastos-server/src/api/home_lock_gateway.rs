@@ -44,10 +44,7 @@ pub(super) async fn home_lock(State(state): State<GatewayState>, headers: Header
         .await
         {
             Ok(()) => json_body(serde_json::json!({"locked": true})),
-            Err(_) => text(
-                StatusCode::CONFLICT,
-                "wallet provider did not acknowledge lock",
-            ),
+            Err(err) => text(StatusCode::CONFLICT, &err.to_string()),
         }
     }
     #[cfg(not(unix))]
@@ -63,15 +60,15 @@ async fn unix_home_unlock(
     headers: HeaderMap,
     passphrase: crate::api::auth_gateway::RecoveryField<String>,
 ) -> Response {
-    if let Some(response) = admit_unlock(&state, &headers) {
+    if let Some(response) = admit_owner(&state, &headers) {
         return response;
     }
     let passphrase = Zeroizing::new(passphrase.to_string());
     let len = passphrase.chars().count();
-    if !(12..=1024).contains(&len) {
+    if !(12..=128).contains(&len) {
         return text(
             StatusCode::BAD_REQUEST,
-            if len > 1024 {
+            if len > 128 {
                 "Home passphrase is too long"
             } else {
                 "use at least 12 characters"
@@ -82,28 +79,17 @@ async fn unix_home_unlock(
         &state.data_dir,
         state.provider_registry.clone(),
         passphrase,
+        || {
+            super::gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)
+                .map(|owner| Some(owner.principal_id().to_owned()))
+                .map_err(|_| crate::wallet_key_custody::OwnerRequired.into())
+        },
     )
     .await
     {
         return home_error(err);
     }
     json_body(serde_json::json!({"locked": false}))
-}
-
-#[cfg(unix)]
-fn admit_unlock(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
-    if !super::gateway_frontdoor::same_gateway_origin(headers) {
-        return Some(owner_refused());
-    }
-    let missing =
-        match crate::wallet_key_custody::recovery_archive_envelope_missing(&state.data_dir) {
-            Ok(missing) => missing,
-            Err(err) => return Some(home_error(err)),
-        };
-    if missing {
-        return admit_owner(state, headers);
-    }
-    None
 }
 
 #[cfg(unix)]
@@ -118,7 +104,10 @@ fn admit_owner(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
 
 #[cfg(unix)]
 fn owner_refused() -> Response {
-    text(StatusCode::FORBIDDEN, "Home owner authority is required")
+    text(
+        StatusCode::FORBIDDEN,
+        &crate::wallet_key_custody::OwnerRequired.to_string(),
+    )
 }
 
 #[cfg(unix)]
@@ -144,6 +133,9 @@ fn no_store(mut response: Response) -> Response {
 
 #[cfg(unix)]
 fn home_error(err: anyhow::Error) -> Response {
+    if err.is::<crate::wallet_key_custody::OwnerRequired>() {
+        return owner_refused();
+    }
     if err.is::<tokio::sync::AcquireError>() {
         return text(
             StatusCode::SERVICE_UNAVAILABLE,

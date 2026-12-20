@@ -5918,7 +5918,31 @@ fn passkey_verified_response(
     http_response
 }
 
+#[cfg(unix)]
+pub(crate) fn record_home_change(
+    dir: &std::path::Path,
+    event_type: &str,
+    principal_id: Option<String>,
+    reason: &str,
+) -> anyhow::Result<()> {
+    crate::auth::append_audit_event(
+        &super::gateway::home_launch_auth_data_dir(dir),
+        audit_event(AuditEventInput {
+            event_type,
+            principal_id,
+            result: "ok",
+            reason,
+            occurred_at: crate::auth::now_ts(),
+            ..AuditEventInput::default()
+        }),
+    )
+}
+
 pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
+    #[cfg(unix)]
+    if let Some(error) = err.downcast_ref::<crate::wallet_key_custody::LockFailure>() {
+        return (StatusCode::CONFLICT, error.to_string()).into_response();
+    }
     if let Some(response) = super::gateway::wallet_locked_response(&err) {
         return response;
     }

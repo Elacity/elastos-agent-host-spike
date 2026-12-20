@@ -281,6 +281,10 @@ impl HomeKeyVault {
     }
 
     pub fn lock(dir: &Path) {
+        Self::remove(dir);
+    }
+
+    pub(crate) fn remove(dir: &Path) -> bool {
         let dir = home_key(dir);
         let _guard = home_mutex(&LOCKS, &dir)
             .lock()
@@ -288,7 +292,8 @@ impl HomeKeyVault {
         VAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&dir);
+            .remove(&dir)
+            .is_some()
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {

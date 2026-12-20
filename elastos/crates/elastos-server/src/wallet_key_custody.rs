@@ -57,17 +57,53 @@ pub async fn deliver_unlocked_home_key(dir: &Path, bridge: &ProviderBridge) -> R
     if !HomeKeyVault::is_unlocked(dir) {
         return Ok(());
     }
-    let key = load_or_create_wallet_storage_key(dir)?;
-    let request = unlock_request(&key);
-    send_bridge(bridge, &request).await
+    let home = dir.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_key(
+            &home,
+            HomeKeyVault::passphrase_kek(&home)?,
+            HomeKeyVault::archive_key(&home)?,
+        )
+    })
+    .await??;
+    send_bridge(bridge, &unlock_request(&prepared.key)).await?;
+    prepared.finish().await
 }
 
 pub async fn lock_home_wallet(dir: &Path, registry: Option<&ProviderRegistry>) -> Result<()> {
     let gate = operation(dir);
     let _guard = gate.lock().await;
     let stopped = stop_provider(dir, registry).await;
-    HomeKeyVault::lock(dir);
-    stopped
+    let recorded = lock_vault(dir);
+    stopped.and(recorded)
+}
+
+#[derive(Debug)]
+pub(crate) struct OwnerRequired;
+
+impl std::fmt::Display for OwnerRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Home owner authority is required")
+    }
+}
+impl std::error::Error for OwnerRequired {}
+
+#[derive(Debug)]
+pub(crate) struct LockFailure(&'static str);
+
+impl std::fmt::Display for LockFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for LockFailure {}
+
+fn lock_vault(dir: &Path) -> Result<()> {
+    if HomeKeyVault::remove(dir) {
+        crate::api::auth_gateway::record_home_change(dir, "auth.home.locked", None, "Home locked")
+            .map_err(|_| LockFailure("Home locked, but its audit record could not be saved"))?;
+    }
+    Ok(())
 }
 
 pub(crate) static KDF: LazyLock<tokio::sync::Semaphore> =
@@ -77,10 +113,13 @@ pub(crate) async fn open_home_wallet(
     dir: &Path,
     registry: Option<Arc<ProviderRegistry>>,
     passphrase: Zeroizing<String>,
+    current_owner: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<()> {
     // FIFO Home gate before KDF admission, then Auth directory, migration
     // mutex and nonblocking Wallet directory lock. Release file locks before
     // provider I/O. Each provider call has its own 5 s deadline, never nested.
+    // After the reply, reacquire migration then Wallet, release both, and
+    // complete the signed Auth mutation before the vault lifecycle lock.
     let dir = dir.canonicalize()?;
     let gate = operation(&dir).lock_owned().await;
     let permit = KDF.acquire().await?;
@@ -88,7 +127,7 @@ pub(crate) async fn open_home_wallet(
     let (gate, vault, key) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&home, passphrase)?;
-        let key = wallet_key_with_kek(&home, None, vault._kek.clone());
+        let key = prepare_key(&home, vault._kek.clone(), vault.archive.clone());
         Ok::<_, anyhow::Error>((gate, vault, key))
     })
     .await
@@ -100,10 +139,16 @@ pub(crate) async fn open_home_wallet(
     let home = dir.clone();
     let delivery = tokio::spawn(async move {
         let registry = registry.as_deref();
-        let result = match key {
-            Ok(key) => send_wallet(&home, registry, &unlock_request(&key)).await,
-            Err(error) => Err(error),
-        };
+        let result = async {
+            let prepared = key?;
+            let acknowledged = send_wallet(&home, registry, &unlock_request(&prepared.key)).await?;
+            ensure!(
+                acknowledged || prepared.pending.is_none(),
+                "Start the wallet provider before migrating the wallet key."
+            );
+            prepared.finish().await
+        }
+        .await;
         if result.is_ok() {
             let (commit, committed) = tokio::sync::oneshot::channel();
             if ready.send(commit).is_ok() && committed.await.is_ok() {
@@ -119,16 +164,26 @@ pub(crate) async fn open_home_wallet(
             }
         }
         let _ = stop_provider(&home, registry).await;
-        HomeKeyVault::lock(&home);
+        let recorded = lock_vault(&home);
         drop(gate);
+        recorded?;
         result
     });
     // No await between receipt and publication. Blocking work cannot publish
     // by itself, and a later lock cannot pass the gate before this decision.
     let installed = received.await.map(|commit| {
-        vault.publish_wallet(&dir).map(|()| {
-            let _ = commit.send(());
-        })
+        // The session can end while the provider is confirming delivery.
+        let owner = current_owner()?;
+        crate::api::auth_gateway::record_home_change(
+            &dir,
+            "auth.home.unlocked",
+            owner,
+            "Home unlocked",
+        )
+        .map_err(|_| anyhow!("Home could not save the unlock audit record."))?;
+        vault.publish_wallet(&dir)?;
+        let _ = commit.send(());
+        Ok::<_, anyhow::Error>(())
     });
     delivery
         .await
@@ -136,29 +191,50 @@ pub(crate) async fn open_home_wallet(
     installed.map_err(|_| anyhow!("Home unlock failed"))?
 }
 
-pub(crate) fn recovery_archive_envelope_missing(dir: &Path) -> Result<bool> {
-    Ok(!present(&archive_envelope_path(dir)?)?)
+struct PreparedWallet {
+    key: Key,
+    pending: Option<(PathBuf, Key, Key)>,
 }
 
+impl PreparedWallet {
+    // Only a positive provider reply permits destructive migration. Reopen
+    // under the same locks and check the accepted key before writing anything.
+    async fn finish(self) -> Result<()> {
+        if self.pending.is_some() {
+            tokio::task::spawn_blocking(move || self.commit()).await??;
+        }
+        Ok(())
+    }
+
+    fn commit(self) -> Result<Key> {
+        if let Some((dir, kek, archive)) = self.pending {
+            wallet_key_with_kek(&dir, kek, archive, Some(&self.key))?;
+        }
+        Ok(self.key)
+    }
+}
+
+fn prepare_key(dir: &Path, kek: Key, archive: Key) -> Result<PreparedWallet> {
+    wallet_key_with_kek(dir, kek, archive, None)
+}
+
+#[cfg(all(test, feature = "passphrase-unlock"))]
 pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
-    wallet_key_for_archive(dir, None)
-}
-
-/// Before replacing the archive envelope, pass the proposed envelope and
-/// KEK while the old vault is open. The old wallet stays usable until the
-/// replacement archive opens. Its first unlock completes the rename.
-pub(crate) fn wallet_key_for_archive(
-    dir: &Path,
-    replacement: Option<(&WrappedHomeKeyEnvelopeV1, &Key)>,
-) -> Result<Key> {
-    wallet_key_with_kek(dir, replacement, HomeKeyVault::passphrase_kek(dir)?)
+    // Storage tests exercise both phases. Gateway tests supply the actual reply.
+    prepare_key(
+        dir,
+        HomeKeyVault::passphrase_kek(dir)?,
+        HomeKeyVault::archive_key(dir)?,
+    )?
+    .commit()
 }
 
 fn wallet_key_with_kek(
     dir: &Path,
-    replacement: Option<(&WrappedHomeKeyEnvelopeV1, &Key)>,
     kek: Key,
-) -> Result<Key> {
+    expected_archive: Key,
+    accepted: Option<&Key>,
+) -> Result<PreparedWallet> {
     // Order: optional Home operation gate, migration mutex, Wallet directory.
     // Never wait on another process or hold the directory across provider I/O.
     let _guard = home_mutex(&MIGRATIONS, dir)
@@ -174,13 +250,10 @@ fn wallet_key_with_kek(
     })?;
     let did = elastos_identity::load_existing_did(dir)?.1;
     let archive = WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE)?;
-    let current = archive.open(&did, &kek)?;
-    if let Some((next, next_kek)) = replacement {
-        ensure!(
-            bool::from(current.ct_eq(&*next.open(&did, next_kek)?)),
-            "The replacement archive uses a different key."
-        );
-    }
+    ensure!(
+        bool::from(expected_archive.ct_eq(&*archive.open(&did, &kek)?)),
+        "The replacement archive uses a different key."
+    );
     let pending = enc_path.with_extension("next.enc");
     let mut legacy = open_legacy(&hex_path)?;
     let key = if present_wallet_key(&enc_path)? {
@@ -198,9 +271,10 @@ fn wallet_key_with_kek(
             }
             Err(err) => return Err(err),
         };
-        if let Some(LegacyMaterial::Key(plain)) = legacy.as_ref().map(|open| &open.material) {
-            ensure!(bool::from(plain.ct_eq(&*opened)), "{MISMATCH}");
+        if let Some(open) = &legacy {
+            open.material.verify(&opened)?;
         }
+        check_accepted(accepted, &opened)?;
         if promote {
             std::fs::rename(&pending, &enc_path)?;
             directory.sync_all()?;
@@ -212,22 +286,41 @@ fn wallet_key_with_kek(
         ensure!(!present_wallet_key(&pending)?, "{STORE_NEEDS_KEY}");
         match legacy.as_ref().map(|open| &open.material) {
             Some(LegacyMaterial::Key(plain)) => {
-                store_key(&enc_path, archive.salt, &did, &kek, plain)?
+                check_accepted(accepted, plain)?;
+                if accepted.is_some() {
+                    store_key(&enc_path, archive.salt, &did, &kek, plain)?
+                } else {
+                    plain.clone()
+                }
             }
-            Some(LegacyMaterial::InterruptedWipe) => anyhow::bail!("{LEGACY_KEY}"),
+            Some(LegacyMaterial::InterruptedWipe(_)) => anyhow::bail!("{LEGACY_KEY}"),
             None => {
+                ensure!(accepted.is_none(), "{CHANGED}");
                 refuse_fresh_key_when_store_exists(dir)?;
                 store_key(&enc_path, archive.salt, &did, &kek, &fresh_key())?
             }
         }
     };
     if let Some(open) = &mut legacy {
+        if accepted.is_none() {
+            return Ok(PreparedWallet {
+                key,
+                pending: Some((dir.to_owned(), kek, expected_archive)),
+            });
+        }
         finish_wipe(&mut open.held)?;
     }
-    if let Some((next, next_kek)) = replacement {
-        store_key(&pending, next.salt, &did, next_kek, &key)?;
-    }
-    Ok(key)
+    Ok(PreparedWallet { key, pending: None })
+}
+
+const CHANGED: &str = "The wallet key changed during unlock. Try again.";
+
+fn check_accepted(accepted: Option<&Key>, key: &Key) -> Result<()> {
+    ensure!(
+        accepted.is_none_or(|sent| bool::from(sent.ct_eq(&**key))),
+        "{CHANGED}"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -311,31 +404,11 @@ fn archive_salt(dir: &Path) -> Result<[u8; 16]> {
     Ok(WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE)?.salt)
 }
 
-fn present(path: &Path) -> Result<bool> {
-    inspect_present(path, false)
-}
-
 fn present_wallet_key(path: &Path) -> Result<bool> {
-    inspect_present(path, true)
-}
-
-fn inspect_present(path: &Path, wallet_key: bool) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if wallet_key {
-                anyhow::bail!("{SYMLINK}")
-            } else {
-                anyhow::bail!("the recovery archive key file is a symlink")
-            }
-        }
-        Ok(meta) if !meta.is_file() => {
-            if wallet_key {
-                anyhow::bail!("{NOT_REGULAR}")
-            } else {
-                anyhow::bail!("the recovery archive key file is not a regular file")
-            }
-        }
-        Ok(meta) if wallet_key => {
+        Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!("{SYMLINK}"),
+        Ok(meta) if !meta.is_file() => anyhow::bail!("{NOT_REGULAR}"),
+        Ok(meta) => {
             // SAFETY: geteuid reads the process credential and takes no pointer.
             let uid = unsafe { libc::geteuid() };
             ensure!(meta.nlink() == 1, "{LINKS}");
@@ -343,7 +416,6 @@ fn inspect_present(path: &Path, wallet_key: bool) -> Result<bool> {
             ensure!(meta.mode() & 0o777 == 0o600, "{PERMISSIONS}");
             Ok(true)
         }
-        Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
@@ -351,7 +423,24 @@ fn inspect_present(path: &Path, wallet_key: bool) -> Result<bool> {
 
 enum LegacyMaterial {
     Key(Key),
-    InterruptedWipe,
+    InterruptedWipe(Zeroizing<Vec<u8>>),
+}
+
+impl LegacyMaterial {
+    fn verify(&self, opened: &Key) -> Result<()> {
+        let matches = match self {
+            Self::Key(plain) => plain.ct_eq(&**opened),
+            Self::InterruptedWipe(bytes) => {
+                // A short write leaves a zero prefix followed by the original
+                // hex suffix. Compare every surviving digit, including half bytes.
+                let start = bytes.iter().take_while(|b| **b == 0).count().min(64);
+                let encoded = Zeroizing::new(hex::encode(&opened[..]));
+                bytes[start..64].ct_eq(&encoded.as_bytes()[start..])
+            }
+        };
+        ensure!(bool::from(matches), "{MISMATCH}");
+        Ok(())
+    }
 }
 
 struct HeldLegacy {
@@ -420,8 +509,14 @@ fn classify_legacy(file: &mut std::fs::File, len: u64) -> Result<LegacyMaterial>
         bytes.len() as u64 == len && bytes.len() <= 128,
         "{LEGACY_KEY}"
     );
-    if !bytes.is_empty() && bytes.iter().all(|byte| *byte == 0) {
-        return Ok(LegacyMaterial::InterruptedWipe);
+    if bytes.first() == Some(&0) {
+        ensure!(
+            bytes.len() == 64
+                || (bytes.len() == 65 && (bytes[64] == b'\n' || bytes.iter().all(|b| *b == 0))),
+            "{LEGACY_KEY}"
+        );
+        bytes.make_ascii_lowercase();
+        return Ok(LegacyMaterial::InterruptedWipe(bytes));
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("{LEGACY_KEY}"))?;
     let text = match text.strip_suffix('\n') {
@@ -523,16 +618,16 @@ async fn send_wallet(
     dir: &Path,
     registry: Option<&ProviderRegistry>,
     request: &Value,
-) -> Result<()> {
+) -> Result<bool> {
     match registry {
         Some(registry) => send_registry(dir, registry, request).await,
         None => send_remembered(dir, request).await,
     }
 }
 
-async fn send_registry(dir: &Path, registry: &ProviderRegistry, request: &Value) -> Result<()> {
+async fn send_registry(dir: &Path, registry: &ProviderRegistry, request: &Value) -> Result<bool> {
     match tokio::time::timeout(ACK_TIMEOUT, registry.send_raw("wallet", request)).await {
-        Ok(Ok(response)) => accepted(&response),
+        Ok(Ok(response)) => accepted(&response).map(|()| true),
         Ok(Err(ProviderError::NoProvider(_))) => send_remembered(dir, request).await,
         Ok(Err(_)) => anyhow::bail!("wallet provider refused the request"),
         Err(_) => anyhow::bail!("wallet provider did not acknowledge the request"),
@@ -547,10 +642,10 @@ async fn send_bridge(bridge: &ProviderBridge, request: &Value) -> Result<()> {
     }
 }
 
-async fn send_remembered(dir: &Path, request: &Value) -> Result<()> {
+async fn send_remembered(dir: &Path, request: &Value) -> Result<bool> {
     match remembered_bridge(dir) {
-        Some(bridge) => send_bridge(&bridge, request).await,
-        None => Ok(()),
+        Some(bridge) => send_bridge(&bridge, request).await.map(|()| true),
+        None => Ok(false),
     }
 }
 
@@ -585,7 +680,7 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
     if stopped {
         return Ok(());
     }
-    anyhow::bail!("wallet provider did not acknowledge lock")
+    Err(LockFailure("wallet provider did not acknowledge lock").into())
 }
 
 async fn shutdown_remembered(dir: &Path) -> bool {
@@ -687,7 +782,8 @@ mod tests {
         let replacement =
             WrappedHomeKeyEnvelopeV1::wrap((ARCHIVE_PURPOSE, &did), salt, &kek, &archive).unwrap();
         let before = std::fs::read(&enc).unwrap();
-        wallet_key_for_archive(&dir, Some((&replacement, &kek))).unwrap();
+        // Recovery owns staging. Exercise the wallet reader with a staged envelope.
+        store_key(&enc.with_extension("next.enc"), salt, &did, &kek, &original).unwrap();
         assert!(std::fs::read(&enc).unwrap() == before);
         assert!(bool::from(
             original.ct_eq(&*load_or_create_wallet_storage_key(&dir).unwrap())
@@ -713,11 +809,12 @@ mod tests {
         let (_home, dir) = unlocked_home();
         let did = elastos_identity::load_existing_did(&dir).unwrap().1;
         let (_, enc) = wallet_paths(&dir).unwrap();
-        let kek = fresh_key();
+        let kek = HomeKeyVault::passphrase_kek(&dir).unwrap();
         let other =
             WrappedHomeKeyEnvelopeV1::wrap((ARCHIVE_PURPOSE, &did), [42; 16], &kek, &fresh_key())
                 .unwrap();
-        let refused = wallet_key_for_archive(&dir, Some((&other, &kek)));
+        write_secret_json_atomic(&archive_envelope_path(&dir).unwrap(), &other).unwrap();
+        let refused = load_or_create_wallet_storage_key(&dir);
         assert_eq!(
             refused.err().unwrap().to_string(),
             "The replacement archive uses a different key."
@@ -814,6 +911,72 @@ mod tests {
             .to_string();
         assert_eq!(error, MISMATCH);
         assert!(hex_path.exists() && enc_path.exists());
+    }
+
+    #[test]
+    fn missing_or_replaced_key_cannot_commit_an_earlier_reply() {
+        let (_home, dir) = unlocked_home();
+        let plain = write_hex(&dir, &"aa".repeat(32));
+        let (kek, archive) = (
+            HomeKeyVault::passphrase_kek(&dir).unwrap(),
+            HomeKeyVault::archive_key(&dir).unwrap(),
+        );
+        let first = prepare_key(&dir, kek.clone(), archive.clone()).unwrap();
+        let second = prepare_key(&dir, kek, archive).unwrap();
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(first.commit().unwrap_err().to_string(), CHANGED);
+        assert!(!plain.with_extension("enc").exists());
+        write_hex(&dir, &"bb".repeat(32));
+        load_or_create_wallet_storage_key(&dir).unwrap();
+        let bytes = std::fs::read(plain.with_extension("enc")).unwrap();
+        assert_eq!(second.commit().unwrap_err().to_string(), CHANGED);
+        assert_eq!(std::fs::read(plain.with_extension("enc")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn torn_wipe_requires_an_open_wrap_and_matching_surviving_digits() {
+        let (_home, dir) = unlocked_home();
+        let legacy = "aB".repeat(32);
+        let torn = format!("{}{}\n", "\0".repeat(17), &legacy[17..]);
+        let plain = write_hex(&dir, &torn);
+        assert_eq!(
+            load_or_create_wallet_storage_key(&dir)
+                .unwrap_err()
+                .to_string(),
+            LEGACY_KEY
+        );
+        assert!(std::fs::read_to_string(&plain).unwrap() == torn);
+        std::fs::write(&plain, &legacy).unwrap();
+        let key = load_or_create_wallet_storage_key(&dir).unwrap();
+        write_hex(&dir, &torn);
+        let recovered = load_or_create_wallet_storage_key(&dir).unwrap();
+        assert!(bool::from(key.ct_eq(&*recovered)));
+        assert!(!plain.exists());
+        for bad in [
+            "\0".repeat(63),
+            "\0".repeat(66),
+            "\0".repeat(129),
+            format!("{}x", "\0".repeat(64)),
+        ] {
+            write_hex(&dir, &bad);
+            assert_eq!(
+                load_or_create_wallet_storage_key(&dir)
+                    .unwrap_err()
+                    .to_string(),
+                LEGACY_KEY
+            );
+            assert!(std::fs::read_to_string(&plain).unwrap() == bad);
+            std::fs::remove_file(&plain).unwrap();
+        }
+        let other = format!("{}{}", "\0".repeat(63), "c");
+        write_hex(&dir, &other);
+        assert_eq!(
+            load_or_create_wallet_storage_key(&dir)
+                .unwrap_err()
+                .to_string(),
+            MISMATCH
+        );
+        assert!(std::fs::read_to_string(plain).unwrap() == other);
     }
 
     #[test]

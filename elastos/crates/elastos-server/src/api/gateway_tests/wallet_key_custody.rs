@@ -283,11 +283,17 @@ async fn passphrase_unlocks_again_after_the_owner_creates_the_wrap() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
     let (status, body) = status_body(
-        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+        app.clone()
+            .oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
             .await
             .unwrap(),
     )
     .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "Home owner authority is required");
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    let (status, body) =
+        status_body(app.oneshot(owner_unlock(&owner.home_token)).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
 }
@@ -323,6 +329,7 @@ async fn sign_out_of_the_last_human_locks_the_wallet() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("signed_out"), "{body}");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    assert_signed_home_cycle(&root);
 }
 
 #[test]
@@ -447,6 +454,173 @@ async fn lock_failure_still_locks_the_home_vault() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    assert_eq!(body, "wallet provider did not acknowledge lock");
+    assert_signed_home_cycle(&root);
+}
+
+fn assert_signed_home_cycle(root: &Path) {
+    crate::auth::verify_auth_audit_chain_ready(root).unwrap();
+    let state = crate::auth::load_auth_state(root).unwrap();
+    let rows: Vec<_> = state
+        .audit
+        .iter()
+        .filter(|row| row.event_type.starts_with("auth.home."))
+        .map(|row| {
+            assert!(row.signature.is_some() && row.signer_did.is_some());
+            if row.event_type == "auth.home.unlocked" {
+                assert!(row.principal_id.is_some());
+            }
+            row.event_type.as_str()
+        })
+        .collect();
+    assert_eq!(rows, ["auth.home.unlocked", "auth.home.locked"]);
+}
+
+#[tokio::test]
+async fn shared_wallet_provider_accepts_custody_operations() {
+    let provider = super::MockWalletProvider::default();
+    for request in [
+        json!({"op":"unlock","storage_key_hex":"11".repeat(32)}),
+        json!({"op":"lock"}),
+    ] {
+        assert_eq!(provider.send_raw(&request).await.unwrap()["status"], "ok");
+    }
+}
+
+#[tokio::test]
+async fn owner_unlock_accepts_128_characters_and_refuses_129_before_writing() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, _) = router(&root);
+    for count in [129, 128] {
+        let body = json!({"passphrase": "🗝".repeat(count)}).to_string();
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &body,
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap();
+        let (status, text) = status_body(response).await;
+        if count == 129 {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(text, "Home passphrase is too long");
+            assert!(!archive_enc(&root).exists());
+        } else {
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+    }
+    crate::HomeKeyVault::lock(&root);
+}
+
+#[tokio::test]
+async fn refused_legacy_key_stays_intact_until_the_provider_accepts_it() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    let legacy = "aB".repeat(32);
+    let plain = write_legacy_hex(&root, &legacy);
+    register(&registry, Arc::new(FailingUnlock)).await;
+    let response = app
+        .clone()
+        .oneshot(owner_unlock(&owner.home_token))
+        .await
+        .unwrap();
+    let (status, body) = status_body(response).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, "wallet provider refused the request");
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    assert!(plain.exists());
+    assert!(std::fs::read_to_string(&plain).unwrap() == legacy);
+    assert!(!plain.with_extension("enc").exists());
+    assert!(!crate::auth::load_auth_state(&root)
+        .unwrap()
+        .audit
+        .iter()
+        .any(|row| row.event_type == "auth.home.unlocked"));
+    registry.unregister_sub_provider("wallet").await.unwrap();
+    register(
+        &registry,
+        Arc::new(TrackingWallet {
+            locked: AtomicBool::new(true),
+        }),
+    )
+    .await;
+    let response = app.oneshot(owner_unlock(&owner.home_token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!plain.exists() && plain.with_extension("enc").is_file());
+    crate::HomeKeyVault::lock(&root);
+}
+
+#[tokio::test]
+async fn startup_refusal_preserves_the_unverified_legacy_key() {
+    let (_dir, root) = home();
+    crate::HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.into())).unwrap();
+    let legacy = "ff".repeat(32);
+    let plain = write_legacy_hex(&root, &legacy);
+    let replies = b"{\"status\":\"error\"}\n";
+    let bridge =
+        elastos_runtime::provider::ProviderBridge::from_io(&replies[..], tokio::io::sink());
+    let err = crate::deliver_unlocked_home_key(&root, &bridge)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "wallet provider refused the request");
+    assert!(plain.exists());
+    assert!(std::fs::read_to_string(&plain).unwrap() == legacy);
+    assert!(!plain.with_extension("enc").exists());
+    crate::HomeKeyVault::lock(&root);
+}
+
+#[tokio::test]
+async fn audit_failures_leave_the_vault_and_provider_locked() {
+    let (_dir, root) = home();
+    let provider = Arc::new(TrackingWallet {
+        locked: AtomicBool::new(true),
+    });
+    let registry = Arc::new(ProviderRegistry::new());
+    register(&registry, provider.clone()).await;
+    let bad = tempfile::NamedTempFile::new().unwrap();
+    let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(bad.path());
+    let error = crate::wallet_key_custody::open_home_wallet(
+        &root,
+        Some(registry.clone()),
+        zeroize::Zeroizing::new(PHRASE.into()),
+        || Ok(None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Home could not save the unlock audit record."
+    );
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    assert!(provider.locked.load(Ordering::SeqCst));
+    crate::HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.into())).unwrap();
+    let error = crate::lock_home_wallet(&root, Some(&registry))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Home locked, but its audit record could not be saved"
+    );
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+}
+
+#[tokio::test]
+async fn startup_migrates_only_after_a_positive_reply() {
+    let (_dir, root) = home();
+    crate::HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.into())).unwrap();
+    let plain = write_legacy_hex(&root, &"33".repeat(32));
+    let replies = b"{\"status\":\"ok\"}\n";
+    let bridge =
+        elastos_runtime::provider::ProviderBridge::from_io(&replies[..], tokio::io::sink());
+    crate::deliver_unlocked_home_key(&root, &bridge)
+        .await
+        .unwrap();
+    assert!(!plain.exists() && plain.with_extension("enc").is_file());
+    crate::HomeKeyVault::lock(&root);
 }
 
 fn owner_unlock(token: &str) -> Request<Body> {
@@ -508,17 +682,64 @@ async fn failed_provider_unlock_preserves_deferred_startup_until_success() {
 }
 
 #[tokio::test]
-async fn dropped_pending_provider_unlock_rolls_back_without_publishing() {
+async fn revoked_owner_cannot_publish_after_provider_delivery() {
     let (_dir, root) = home();
     let owner = super::passkey_authority(&root);
     let (app, registry) = router(&root);
+    let provider = block_unlock(&registry).await;
+    let unlock = tokio::spawn(app.oneshot(owner_unlock(&owner.home_token)));
+    tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
+        .await
+        .unwrap();
+    crate::auth::revoke_session_grant(&root, &owner.session_id, crate::auth::now_ts()).unwrap();
+    provider.release.notify_one();
+    let (status, body) = status_body(unlock.await.unwrap().unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "Home owner authority is required");
+    assert!(provider.locked.load(Ordering::SeqCst));
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+}
+
+async fn block_unlock(registry: &ProviderRegistry) -> Arc<BlockingUnlock> {
     let provider = Arc::new(BlockingUnlock {
         stopped: Notify::new(),
         started: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
         locked: AtomicBool::new(false),
     });
-    register(&registry, provider.clone()).await;
+    register(registry, provider.clone()).await;
+    provider
+}
+
+#[tokio::test]
+async fn changed_legacy_key_after_ack_is_preserved_and_provider_relocks() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    let provider = block_unlock(&registry).await;
+    let plain = write_legacy_hex(&root, &"11".repeat(32));
+    let unlock = tokio::spawn(app.oneshot(owner_unlock(&owner.home_token)));
+    tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
+        .await
+        .unwrap();
+    let other = "22".repeat(32);
+    std::fs::write(&plain, &other).unwrap();
+    provider.release.notify_one();
+    let (status, body) = status_body(unlock.await.unwrap().unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, "The wallet key changed during unlock. Try again.");
+    assert!(provider.locked.load(Ordering::SeqCst));
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    assert!(!plain.with_extension("enc").exists());
+    assert!(std::fs::read_to_string(plain).unwrap() == other);
+}
+
+#[tokio::test]
+async fn dropped_pending_provider_unlock_rolls_back_without_publishing() {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    let provider = block_unlock(&registry).await;
     let unlock = tokio::spawn(app.oneshot(owner_unlock(&owner.home_token)));
     tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
         .await
@@ -549,6 +770,7 @@ async fn unlock_push_failure_locks_the_home_vault() {
         &root,
         Some(registry),
         zeroize::Zeroizing::new(PHRASE.into()),
+        || Ok(None),
     )
     .await
     .unwrap_err();
@@ -582,6 +804,7 @@ async fn unlock_and_lock_are_serialized() {
             &open_dir,
             Some(open_registry),
             zeroize::Zeroizing::new(PHRASE.into()),
+            || Ok(None),
         )
         .await
     });
@@ -824,19 +1047,15 @@ async fn home_unlock_is_rate_limited() {
     for _ in 0..3 {
         let (status, body) = status_body(
             app.clone()
-                .oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
+                .oneshot(owner_unlock(&owner.home_token))
                 .await
                 .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let (status, body) = status_body(
-        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) =
+        status_body(app.oneshot(owner_unlock(&owner.home_token)).await.unwrap()).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!(body.contains("Home unlock"), "{body}");
 }
@@ -892,12 +1111,8 @@ async fn missing_hex_with_existing_wallet_state_does_not_write_a_fresh_wrap() {
         br#"{"managed_wallets":[{}],"recovery_check":{"nonce":[0,0,0,0,0,0,0,0,0,0,0,0],"tag":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#,
     )
     .unwrap();
-    let (status, body) = status_body(
-        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) =
+        status_body(app.oneshot(owner_unlock(&owner.home_token)).await.unwrap()).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert!(!enc_path.exists());
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
@@ -940,12 +1155,8 @@ async fn failed_lock_unregisters_a_dead_wallet_provider() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
-    let (status, body) = status_body(
-        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) =
+        status_body(app.oneshot(owner_unlock(&owner.home_token)).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
 }
@@ -1044,12 +1255,8 @@ async fn unsupported_passphrase_settings_are_not_unauthorized() {
     let mut envelope: Value = serde_json::from_slice(&std::fs::read(&enc).unwrap()).unwrap();
     envelope["kdf_params"] = json!("argon2id:v=19,m=1,t=1,p=1,len=32");
     std::fs::write(&enc, serde_json::to_vec(&envelope).unwrap()).unwrap();
-    let (status, body) = status_body(
-        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) =
+        status_body(app.oneshot(owner_unlock(&owner.home_token)).await.unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body, "unsupported Home passphrase settings");
 }
@@ -1168,11 +1375,8 @@ async fn failed_lock_still_finishes_passkey_revoke_follow_up() {
             .unwrap(),
     )
     .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.contains("wallet provider did not acknowledge lock"),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, "wallet provider did not acknowledge lock");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
     let audit = crate::auth::load_auth_state(&root).unwrap().audit;
     assert!(
@@ -1211,11 +1415,8 @@ async fn failed_lock_still_retires_after_the_last_human_signs_out() {
         .unwrap(),
     )
     .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.contains("wallet provider did not acknowledge lock"),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, "wallet provider did not acknowledge lock");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
     assert!(crate::auth::load_active_session_grant(
         &root,
@@ -1250,11 +1451,8 @@ async fn failed_lock_still_revokes_the_last_human_session() {
             .unwrap(),
     )
     .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.contains("wallet provider did not acknowledge lock"),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, "wallet provider did not acknowledge lock");
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
     assert!(crate::auth::load_active_session_grant(
         &root,
@@ -1368,12 +1566,8 @@ async fn reunlock_load_failure_stops_the_wallet_provider() {
     let enc_path = root.join("ElastOS/SystemServices/Wallet/wallet-key.enc");
     let original = std::fs::read(&enc_path).unwrap();
     std::fs::set_permissions(&enc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (status, body) = status_body(
-        app.oneshot(post_json("/api/auth/home/unlock", &phrase_body(), None))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) =
+        status_body(app.oneshot(owner_unlock(&owner.home_token)).await.unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body, "the wallet key file permissions must be 0600");
     assert_eq!(std::fs::read(enc_path).unwrap(), original);

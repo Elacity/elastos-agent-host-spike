@@ -84,12 +84,30 @@ pub(super) fn write_legacy_hex(root: &Path, text: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn home_unlock_migrates_legacy_key_before_the_provider_is_registered() {
+async fn home_unlock_defers_legacy_migration_until_provider_registration() {
     use tower::ServiceExt;
     let (_dir, root) = home();
     let owner = super::passkey_authority(&root);
     let plain = write_legacy_hex(&root, &"11".repeat(32));
-    let (app, _) = router(&root);
+    let (app, registry) = router(&root);
+    let refused = app
+        .clone()
+        .oneshot(post_json(
+            "/api/auth/home/unlock",
+            &phrase_body(),
+            Some(&owner.home_token),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = status_body(refused).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        "Start the wallet provider before migrating the wallet key."
+    );
+    assert!(std::fs::read_to_string(&plain).unwrap() == "11".repeat(32));
+    assert!(!plain.with_extension("enc").exists());
+    register(&registry, Arc::new(super::MockWalletProvider::default())).await;
     let (status, body) = status_body(
         app.oneshot(post_json(
             "/api/auth/home/unlock",

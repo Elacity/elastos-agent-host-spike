@@ -5729,6 +5729,7 @@ impl MockWalletProvider {
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
         match request.get("op").and_then(|value| value.as_str()) {
+            Some("lock" | "unlock") => Ok(json!({"status":"ok"})),
             Some("challenge") => {
                 let domain = required_test_str(request, "domain")?;
                 let uri = required_test_str(request, "uri")?;
