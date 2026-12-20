@@ -423,6 +423,9 @@ mod tests {
 
     #[test]
     fn checked_executable_release_prepared_helpers_launch_only_with_correct_signed_pins() {
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
         // Use the real native release producer, with local disposable inputs.
         // The fixture key signs the same components descriptor as publication.
         let producer = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -508,10 +511,24 @@ print(json.dumps(manifest))
                 let prepared = prepared.unwrap();
                 let mut command = std::process::Command::new(prepared.exec_path());
                 let _executable = prepared.bind_command(&mut command).unwrap();
-                assert!(
-                    command.status().unwrap().success(),
-                    "{name} failed to launch"
-                );
+                // A concurrent fork can hold the private copy open for writing
+                // until exec. Retry only the launch of this same verified copy.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let status = loop {
+                    match command.status() {
+                        Ok(status) => break status,
+                        Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                            assert!(
+                                Instant::now() < deadline,
+                                "{name} still busy after 5s: {err}"
+                            );
+                        }
+                        Err(err) => panic!("{name} failed to launch: {err}"),
+                    }
+                };
+                assert!(status.success(), "{name} exited with {status}");
             }
         }
     }

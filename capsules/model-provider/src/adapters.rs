@@ -2128,6 +2128,21 @@ async fn run_local_text_worker_run(
                 }
                 return Err(hosted_access_ended_during_reply_fault());
             }
+            if let Some(fault) = runtime_end_fault(runtime_end_line_possible, &current_line) {
+                // Keep the text that already arrived, then say why the reply stopped.
+                if !stream_state.delta_buffer.is_empty() {
+                    flush_local_text_delta(
+                        &task.offer,
+                        &task.run_id,
+                        task.generation,
+                        &task.updates,
+                        &mut stream_state.delta_buffer,
+                        timing,
+                    )
+                    .await?;
+                }
+                return Err(fault);
+            }
             if current_line.is_empty() {
                 if event_data.is_empty() {
                     continue;
@@ -2983,8 +2998,30 @@ fn map_backend_http_status(status: reqwest::StatusCode) -> AdapterFault {
     }
 }
 
-/// Runtime's in-band line when hosted access ends while a reply streams.
+/// Runtime's reserved event-stream comments for a reply cut short.
 const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended";
+const WWW_UNAVAILABLE_LINE: &[u8] = b": elastos-hosted-access carrier_www_unavailable";
+
+fn carrier_www_unavailable_fault() -> AdapterFault {
+    AdapterFault {
+        error: RunError {
+            class: ErrorClass::AccessRefused,
+            code: "carrier_www_unavailable".to_string(),
+            message: "The Home owner turned off web access for this service. Ask them to turn it back on.".to_string(),
+        },
+        detail: None,
+    }
+}
+
+fn runtime_end_fault(runtime_event_stream: bool, line: &[u8]) -> Option<AdapterFault> {
+    if !runtime_event_stream {
+        return None;
+    }
+    match line {
+        WWW_UNAVAILABLE_LINE => Some(carrier_www_unavailable_fault()),
+        _ => None,
+    }
+}
 
 fn hosted_access_ended_during_reply_fault() -> AdapterFault {
     AdapterFault {
@@ -3001,9 +3038,16 @@ fn map_effect_http_status(
     response: &reqwest::Response,
     runtime_socket: Option<&str>,
 ) -> AdapterFault {
-    if runtime_socket.is_some() && response.status() == reqwest::StatusCode::FORBIDDEN {
-        let state = response
-            .headers()
+    effect_status_fault(response.status(), response.headers(), runtime_socket)
+}
+
+fn effect_status_fault(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    runtime_socket: Option<&str>,
+) -> AdapterFault {
+    if runtime_socket.is_some() && status == reqwest::StatusCode::FORBIDDEN {
+        let state = headers
             .get("x-elastos-hosted-access")
             .and_then(|value| value.to_str().ok());
         let (code, message) = match state {
@@ -3016,11 +3060,19 @@ fn map_effect_http_status(
                 "hosted_access_ended",
                 "Hosted access ended. Approve the new request in Inbox to use it again.",
             ),
-            Some("refused") => (
-                "hosted_effect_refused",
-                "Runtime refused the hosted request before provider dispatch.",
-            ),
-            _ => return map_backend_http_status(response.status()),
+            Some("refused") => {
+                if headers
+                    .get("x-elastos-carrier-refusal")
+                    .is_some_and(|value| value == "carrier_www_unavailable")
+                {
+                    return carrier_www_unavailable_fault();
+                }
+                (
+                    "hosted_effect_refused",
+                    "Runtime refused the hosted request before provider dispatch.",
+                )
+            }
+            _ => return map_backend_http_status(status),
         };
         return AdapterFault {
             error: RunError {
@@ -3031,7 +3083,7 @@ fn map_effect_http_status(
             detail: None,
         };
     }
-    map_backend_http_status(response.status())
+    map_backend_http_status(status)
 }
 
 async fn read_bounded_json_response_async(
@@ -5428,6 +5480,66 @@ mod tests {
     }
 
     #[test]
+    fn carrier_www_refusal_requires_runtime_and_matches_stream_cutoff() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-elastos-hosted-access", "refused".parse().unwrap());
+        headers.insert(
+            "x-elastos-carrier-refusal",
+            "carrier_www_unavailable".parse().unwrap(),
+        );
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        let direct = effect_status_fault(forbidden, &headers, None);
+        assert_eq!(direct.error.class, ErrorClass::AuthenticationRejected);
+        let line = b": elastos-hosted-access carrier_www_unavailable";
+        assert!(runtime_end_fault(false, line).is_none());
+        let refusal = effect_status_fault(forbidden, &headers, Some("runtime"));
+        assert_eq!(refusal.error.code, "carrier_www_unavailable");
+        let stopped = runtime_end_fault(true, line).unwrap();
+        assert_eq!(stopped.error.code, refusal.error.code);
+        assert_eq!(stopped.error.message, refusal.error.message);
+        assert_eq!(stopped.error.class, ErrorClass::AccessRefused);
+        assert!(stopped.error.message.contains("Home owner"));
+        assert!(!stopped.error.message.contains("Inbox"));
+    }
+
+    #[test]
+    fn carrier_www_marker_preserves_other_hosted_and_backend_errors() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-elastos-carrier-refusal",
+            "carrier_www_unavailable".parse().unwrap(),
+        );
+        let runtime = Some("runtime");
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        for (state, code) in [
+            (None, "authentication_rejected"),
+            (Some("pending"), "hosted_access_pending"),
+            (Some("denied"), "hosted_access_denied"),
+            (Some("ended"), "hosted_access_ended"),
+            (Some("unknown"), "authentication_rejected"),
+        ] {
+            if let Some(state) = state {
+                headers.insert("x-elastos-hosted-access", state.parse().unwrap());
+            }
+            let fault = effect_status_fault(forbidden, &headers, runtime);
+            assert_eq!(fault.error.code, code, "hosted state {state:?}");
+        }
+        headers.insert("x-elastos-hosted-access", "refused".parse().unwrap());
+        let status = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let fault = effect_status_fault(status, &headers, runtime);
+        assert_eq!(fault.error.class, ErrorClass::RateLimited);
+        headers.insert("x-elastos-carrier-refusal", "other".parse().unwrap());
+        let fault = effect_status_fault(forbidden, &headers, runtime);
+        assert_eq!(fault.error.code, "hosted_effect_refused");
+        assert!(runtime_end_fault(true, HOSTED_ACCESS_ENDED_LINE).is_none());
+        assert!(runtime_end_fault(
+            true,
+            b": elastos-hosted-access carrier_www_unavailable_extra"
+        )
+        .is_none());
+    }
+
+    #[test]
     fn hosted_runtime_refusal_keeps_owner_access_distinct_from_provider_403() {
         use std::os::unix::net::UnixListener;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5445,6 +5557,11 @@ mod tests {
                 Some("ended"),
                 "hosted_access_ended",
                 "Approve the new request",
+            ),
+            (
+                Some("refused\r\nX-Elastos-Carrier-Refusal: carrier_www_unavailable"),
+                "carrier_www_unavailable",
+                "Ask them to turn it back on",
             ),
             (Some("refused"), "hosted_effect_refused", "Runtime refused"),
             (
@@ -5614,6 +5731,21 @@ mod tests {
         assert_eq!(
             fault.error.message,
             "Hosted access ended during this reply. Approve the new request in Inbox to use it again."
+        );
+    }
+
+    #[test]
+    fn hosted_reply_cut_off_by_www_keeps_text_and_names_the_owner_action() {
+        let mut body = sse_body(&[r#"{"choices":[{"delta":{"content":"Once"}}]}"#], false);
+        body.extend_from_slice(b": elastos-hosted-access carrier_www_unavailable\n\n");
+        let (result, delivered) = run_hosted_reply("text/event-stream", body, true);
+        let fault = result.unwrap_err();
+        assert_eq!(delivered, "Once");
+        assert_eq!(fault.error.code, "carrier_www_unavailable");
+        assert_eq!(fault.error.class, ErrorClass::AccessRefused);
+        assert_eq!(
+            fault.error.message,
+            "The Home owner turned off web access for this service. Ask them to turn it back on."
         );
     }
 
@@ -6863,6 +6995,43 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(fault.error.class, ErrorClass::ResponseMalformed);
+    }
+
+    #[test]
+    fn cancel_attempt_allows_immediate_status_poll_and_cancelled_settlement() {
+        // Both a successful cancel and a malformed cancel body take this path.
+        let deadline = now_ms() + 60_000;
+        let reserved = json!({
+            "schema": HTTP_JOB_BACKEND_STATE_SCHEMA,
+            "phase": HTTP_JOB_BACKEND_STATE_ACTIVE,
+            "job_id": "job-9",
+            "next_poll_at_ms": deadline,
+            "cancel_requested": true,
+            "cancel_sent": true,
+            "cancel_deadline_ms": deadline,
+        });
+        let ReconcileResult::StillRunning {
+            backend_state,
+            status,
+            ..
+        } = preserve_http_job_active_after_cancel_attempt_result(&reserved).unwrap()
+        else {
+            panic!("cancel requires status confirmation");
+        };
+        assert_eq!(status, RunStatus::Reconciling);
+        let state = parse_http_job_backend_state(&backend_state).unwrap();
+        assert!(state.next_poll_at_ms <= now_ms());
+        assert_eq!(state.cancel_deadline_ms, Some(deadline));
+        assert!(state.cancel_sent && state.cancel_requested);
+        let result =
+            parse_http_job_status_result(json!({"state":"cancelled"}), &offer(), state, 5).unwrap();
+        assert!(matches!(
+            result,
+            ReconcileResult::Terminal {
+                status: RunStatus::Cancelled,
+                ..
+            }
+        ));
     }
 
     #[test]

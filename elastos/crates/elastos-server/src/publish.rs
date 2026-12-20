@@ -7,7 +7,6 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOME_PUBLISH_CAPSULES: &[&str] = &[
-    "shell",
     "localhost-provider",
     "did-provider",
     "chain-provider",
@@ -2272,6 +2271,7 @@ mod tests {
                 .map(|requirement| elastos_common::CapsuleRequirement {
                     name: (*requirement).to_string(),
                     kind: RequirementKind::Capsule,
+                    cid: None,
                 })
                 .collect(),
             provides: None,
@@ -2315,6 +2315,7 @@ mod tests {
         expected.sort();
         assert_eq!(selected, expected);
         assert!(selected.contains(&"archive-manager".to_string()));
+        assert!(!selected.iter().any(|name| name == "shell"));
         // Hidden in 0.8.0: still published as release assets for `setup --with`.
         for hidden in [
             "services",
