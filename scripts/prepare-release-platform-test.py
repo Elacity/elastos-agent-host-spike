@@ -635,6 +635,34 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertIn("the limit is 1048576 bytes (1 MiB)", result.stderr)
         self.assertFalse(m2.exists())
 
+    def test_reuse_support_measures_a_second_standard_app_archive_by_metadata(self):
+        # perf1u1-r12 finding 2: release enforcement does not depend on the
+        # Documents name. A second Bus v2 standard app in the reused inputs is
+        # selected from the inventory and its manifest, and measured.
+        library = self.repo / "capsules" / "library"
+        shutil.rmtree(library / "browser")
+        manifest = json.loads((SOURCE / "capsules/documents/capsule.json").read_text())
+        manifest.update(name="library", role="app", entrypoint="library.component.wasm")
+        manifest.pop("icon")
+        (library / "capsule.json").write_text(json.dumps(manifest))
+        (self.repo / "scripts/build-component-capsule.sh").write_text(
+            '#!/bin/sh\nset -e\ncase "$(basename "$1")" in\n'
+            '  library) head -c 1572864 /dev/zero > "$1/library.component.wasm" ;;\n'
+            '  *) printf "fixture component" > "$1/documents.component.wasm" ;;\n'
+            'esac\n')
+        self.commit("second standard app: 1.5 MiB library component")
+        m1 = self.qualified_support_input()
+        budgets_path = self.repo / "elastos/perf-budgets.json"
+        budgets = json.loads(budgets_path.read_text())
+        budgets["standard_app_bundle_mib"] = 1
+        budgets_path.write_text(json.dumps(budgets, indent=2) + "\n")
+        self.commit("tighter standard app budget")
+        m2, result = self.prepare("m2-library-over-budget", version="0.7.2", reuse_support=m1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("library", result.stderr)
+        self.assertIn("the limit is 1048576 bytes (1 MiB)", result.stderr)
+        self.assertFalse(m2.exists())
+
     def test_prepare_refuses_without_the_bundle_budget_helper(self):
         # perf1u1-r11 finding 1: a missing helper refuses instead of skipping.
         (self.repo / "scripts/standard_app_bundle_budget.py").unlink()

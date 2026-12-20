@@ -1119,5 +1119,74 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         self.assertIn("must not contain ':'", result.stderr)
 
 
+    def _release_staging(self, extra: dict[str, bytes]) -> pathlib.Path:
+        """Stage documents plus extra capsule archives with an inventory."""
+        staging = self.root / "release-staging"
+        artifacts = staging / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (self.capsule / "documents.component.wasm").write_bytes(b"ok")
+        with tarfile.open(artifacts / "documents.tar.gz", "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(self.capsule, arcname="documents")
+        external = {"documents": {"install_path": "capsules/documents",
+                                  "platforms": {"*": {"release_path": "documents.tar.gz"}}}}
+        for name, component in extra.items():
+            folder = self.root / "packing" / name
+            (folder / "icons").mkdir(parents=True, exist_ok=True)
+            manifest = json.loads((self.capsule / "capsule.json").read_text(encoding="utf-8"))
+            manifest["name"] = name
+            manifest["entrypoint"] = f"{name}.component.wasm"
+            (folder / "capsule.json").write_text(json.dumps(manifest))
+            for size in (32, 64, 128, 256):
+                shutil.copy(self.capsule / "icons" / f"icon-{size}.png", folder / "icons")
+            (folder / f"{name}.component.wasm").write_bytes(component)
+            with tarfile.open(artifacts / f"{name}.tar.gz", "w:gz", format=tarfile.PAX_FORMAT) as tar:
+                tar.add(folder, arcname=name)
+            external[name] = {"install_path": f"capsules/{name}",
+                              "platforms": {"*": {"release_path": f"{name}.tar.gz"}}}
+        projection = self.root / "packing" / "web"
+        (projection / "browser").mkdir(parents=True, exist_ok=True)
+        (projection / "browser" / "index.html").write_bytes(b"\0" * (3 * 1024 * 1024))
+        (projection / "capsule.json").write_text(json.dumps({
+            "name": "web", "role": "app", "type": "wasm", "execution": "web-projection",
+            "runtime_abi": "elastos.runtime-projection/v1", "entrypoint": "browser/index.html"}))
+        with tarfile.open(artifacts / "web.tar.gz", "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(projection, arcname="web")
+        external["web"] = {"install_path": "capsules/web",
+                           "platforms": {"*": {"release_path": "web.tar.gz"}}}
+        (staging / "components.json").write_text(json.dumps({"external": external}))
+        return staging
+
+    def test_release_root_measures_every_standard_app_archive_by_metadata(self) -> None:
+        # perf1u1-r12 finding 2: a second standard app in the release inputs
+        # (here not named in the source at all) is selected by its manifest
+        # metadata and measured; a web projection is not a standard app.
+        staging = self._release_staging({"notes": b"ok"})
+        ok = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("measured standard app archive documents.tar.gz", ok.stdout)
+        self.assertIn("measured standard app archive notes.tar.gz", ok.stdout)
+        self.assertNotIn("web.tar.gz", ok.stdout)
+
+        staging = self._release_staging({"notes": b"\0" * (2 * 1024 * 1024 + 1)})
+        over = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(over.returncode, 0)
+        self.assertIn("notes", over.stderr)
+        self.assertIn("2 MiB", over.stderr)
+
+    def test_release_root_refuses_a_source_standard_app_without_a_measured_archive(self) -> None:
+        staging = self._release_staging({})
+        (staging / "artifacts" / "documents.tar.gz").unlink()
+        missing = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("standard app documents release archive is missing", missing.stderr)
+
+        inventory = json.loads((staging / "components.json").read_text())
+        del inventory["external"]["documents"]
+        (staging / "components.json").write_text(json.dumps(inventory))
+        unlisted = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(unlisted.returncode, 0)
+        self.assertIn("no measured archive for standard app(s): documents", unlisted.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

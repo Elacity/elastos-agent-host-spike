@@ -305,7 +305,16 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
     let component = build_component(&dir)?;
-    check_standard_app_bundle_budget(&dir, &manifest, &manifest_bytes, &component)?;
+    // The in-place bundle ships the capsule.json left on disk. Cargo can run
+    // build scripts that rewrite it, so refuse any drift: the bytes measured
+    // and checked before the build must be the bytes that ship.
+    let shipped = elastos_common::capsule_manifest_file::read(&dir.join("capsule.json"))?;
+    anyhow::ensure!(
+        shipped == manifest_bytes,
+        "capsule.json changed during the build; refusing to write {}",
+        manifest.entrypoint
+    );
+    check_standard_app_bundle_budget(&dir, &manifest, &shipped, &component)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -1336,6 +1345,25 @@ mod tests {
                 &[&format!("standard app bundle {field} {needle}")],
             );
         }
+    }
+
+    /// perf1u1-r12 finding 3: the Node and Python gates refuse invalid UTF-8
+    /// in capsule.json; the Rust builder refuses the same bytes through
+    /// serde_json before Cargo runs. (perf-budgets.json is embedded with
+    /// `include_str!`, so invalid UTF-8 there cannot compile.)
+    #[test]
+    fn build_capsule_refuses_invalid_utf8_in_the_manifest() {
+        refuses(
+            |project| {
+                let manifest_path = project.join("capsule.json");
+                let text = std::fs::read_to_string(&manifest_path).unwrap();
+                let at = text.find("\"name\": \"").expect("name field") + "\"name\": \"".len();
+                let mut bytes = text.into_bytes();
+                bytes[at] = 0xff;
+                std::fs::write(manifest_path, bytes).unwrap();
+            },
+            &["invalid unicode code point"],
+        );
     }
 
     #[test]
@@ -2882,6 +2910,40 @@ fail("unexpected cargo command " + command)
                     );
                 });
                 assert_eq!(std::fs::read(&victim).unwrap(), b"keep these exact bytes");
+            },
+        );
+    }
+
+    /// perf1u1-r12 High: the in-place build ships the capsule.json on disk,
+    /// so a manifest rewritten while Cargo runs must be refused before the
+    /// entrypoint is written. (The bundle path ships the bytes it read before
+    /// the build; `capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid`
+    /// covers that.)
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_refuses_a_manifest_changed_during_build() {
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_PLANT_MANIFEST_CHILD";
+        with_set_home(
+            CHILD,
+            concat!(
+                "build_cmd::tests::",
+                "build_capsule_refuses_a_manifest_changed_during_build"
+            ),
+            || {
+                with_fake_cargo_files(&bus_v2_core(), |project, fake| {
+                    std::fs::write(fake.join("plant"), r#"{"kind":"manifest"}"#).unwrap();
+                    let err = run(project.to_path_buf()).unwrap_err().to_string();
+                    assert!(
+                        err.contains("capsule.json changed during the build")
+                            && err.contains("hello.component.wasm"),
+                        "{err}"
+                    );
+                    assert!(
+                        !project.join("hello.component.wasm").exists(),
+                        "entrypoint was written despite manifest drift"
+                    );
+                    assert_eq!(std::fs::read(project.join("capsule.json")).unwrap(), b"{}");
+                });
             },
         );
     }

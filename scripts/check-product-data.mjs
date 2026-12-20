@@ -567,10 +567,25 @@ export function readRegularFileSync(path, label, { noFollow = true } = {}) {
   }
 }
 
+// Decode a file the gate then trusts as strict UTF-8. Buffer#toString would
+// replace invalid bytes with U+FFFD and let corrupted input parse; Python's
+// decode and Rust's serde_json both refuse it. A BOM is kept, so JSON parsing
+// refuses it as they do.
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+export function decodeUtf8Strict(bytes, label) {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch (error) {
+    assert.fail(`${label}: not valid UTF-8: ${error.message}`);
+  }
+}
+
 function loadStandardAppBundleBudget(repoRoot) {
   const path = "elastos/perf-budgets.json";
-  const source = readRegularFileSync(resolve(repoRoot, path), `${path}: perf-budgets.json`)
-    .toString("utf8");
+  const source = decodeUtf8Strict(
+    readRegularFileSync(resolve(repoRoot, path), `${path}: perf-budgets.json`),
+    `${path}: perf-budgets.json`,
+  );
   const budgets = parseJsonStrict(source, path, { integersOnly: true });
   assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
   const mib = budgets.standard_app_bundle_mib;
@@ -736,7 +751,7 @@ function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
 export function checkProductData(repoRoot = root, { requireBuiltComponents = false } = {}) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
-  const json = (path) => parseJsonStrict(readFileSync(resolve(repoRoot, path), "utf8"), path);
+  const json = (path) => parseJsonStrict(decodeUtf8Strict(readFileSync(resolve(repoRoot, path)), path), path);
   const budget = loadStandardAppBundleBudget(repoRoot);
   const manifests = {};
   const manifestPaths = [];
@@ -746,7 +761,10 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
       const path = `${base}/${name}/capsule.json`;
       if (!inspectCapsuleManifest(repoRoot, path)) continue;
       const manifest = parseJsonStrict(
-        readRegularFileSync(resolve(repoRoot, path), `${path}: capsule.json`).toString("utf8"),
+        decodeUtf8Strict(
+          readRegularFileSync(resolve(repoRoot, path), `${path}: capsule.json`),
+          `${path}: capsule.json`,
+        ),
         path,
       );
       validateCapsule(manifest, path);

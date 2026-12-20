@@ -826,20 +826,23 @@ test("product data production checks require built standard app components after
     const prepareSource = readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8");
     const prepare = extractProductionBlock(
       prepareSource,
-      "# Measure the selected Documents archive on both fresh and reuse paths.",
+      "# Measure every standard app archive the prepared release ships, on both fresh",
       "if [[ \"$SETUP_PLATFORM\" == linux-* ]]; then",
       "scripts/prepare-release-platform.sh",
     );
     const freshOnly = extractProductionBlock(
       prepareSource,
       "if [[ -z \"$REUSE_SUPPORT\" ]]; then\nNATIVE_ASSETS=$(build_supported_direct_assets",
-      "\n# Measure the selected Documents archive on both fresh and reuse paths.\n",
+      "\n# Measure every standard app archive the prepared release ships, on both fresh\n",
       "scripts/prepare-release-platform.sh",
     );
     assert.match(freshOnly, /\nfi\n$/);
-    assert.doesNotMatch(freshOnly, /--archive/);
-    assert.match(prepare, /--archive "\$documents_archive"/);
-    const archiveNeedle = "--archive \"$documents_archive\"";
+    assert.doesNotMatch(freshOnly, /--archive|--release-root/);
+    // perf1u1-r12 finding 2: the release gate selects archives from the staged
+    // inventory and manifest metadata, never by a product file name.
+    assert.match(prepare, /--release-root "\$STAGING" "\$SOURCE_ROOT"/);
+    assert.doesNotMatch(prepare, /documents\.tar\.gz/);
+    const archiveNeedle = "--release-root \"$STAGING\"";
     assert.equal(prepareSource.includes(archiveNeedle), true);
     assert.equal(prepareSource.replaceAll(archiveNeedle, "").includes(archiveNeedle), false);
     assert.equal(prepareSource.includes("if [[ -z \"$REUSE_SUPPORT\" ]]; then\nNATIVE_ASSETS=$(build_supported_direct_assets"), true);
@@ -863,6 +866,7 @@ test("product data production checks require built standard app components after
     );
     const staging = resolve(fixture, "release-staging");
     mkdirSync(resolve(staging, "artifacts"), { recursive: true });
+    copyFileSync(resolve(fixture, "components.json"), resolve(staging, "components.json"));
     const packDocumentsArchive = () => {
       execFileSync("python3", [
         "-c",
@@ -916,7 +920,7 @@ test("product data production checks require built standard app components after
     unlinkSync(resolve(staging, "artifacts/documents.tar.gz"));
     const missingArchive = run(prepareScript, prepareEnv);
     assert.notEqual(missingArchive.status, 0, "prepare-release-platform must refuse a missing documents archive");
-    assert.match(missingArchive.stderr, /Prepared documents archive is missing/);
+    assert.match(missingArchive.stderr, /standard app documents release archive is missing/);
 
     // perf1u1-r11 finding 2: an incomplete Documents manifest must not exempt
     // the selected release archive (fresh or reused) from measurement.
@@ -1064,8 +1068,10 @@ test("product data refuses a FIFO capsule.json before reading the manifest", () 
       assert.equal(result.signal, null, result.stderr);
       assert.notEqual(result.status, 0, result.stderr);
       assert.match(result.stderr, /capsule\.json must be a regular file/);
-      unlinkSync(manifestPath);
     }
+    // POSIX removes the FIFO here; Windows (no FIFO case) removes the original
+    // manifest, so the symlink below never lands on an occupied path.
+    unlinkSync(manifestPath);
 
     const target = resolve(fixture, "capsules/documents/capsule.json.real");
     writeFileSync(target, original);
@@ -1105,7 +1111,7 @@ test("product data skips a regular file beside capsule folders", () => {
   }
 });
 
-test("product data refuses FIFO gate inputs before reading them", { skip: process.platform === "win32" }, () => {
+test("product data refuses FIFO gate inputs before reading them", { skip: process.platform === "win32" ? "Windows has no mkfifo FIFOs" : false }, () => {
   // perf1u1-r10 finding 2 class: every gate read checks the file type first,
   // so a FIFO refuses instead of blocking the gate.
   const fixture = dataFixture();
@@ -1162,6 +1168,53 @@ test("product data refuses ':' in declared standard app bundle paths like Python
       assert.notEqual(result.status, 0, `${field}=${value} must be refused`);
       assert.match(result.stderr, new RegExp(`standard app bundle ${field} must not contain ':'`));
     }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses invalid UTF-8 in perf-budgets.json, capsule.json and components.json like Python", () => {
+  // perf1u1-r12 finding 3: Buffer#toString replaced invalid bytes with U+FFFD,
+  // so corrupted budget and manifest bytes parsed. The gate now decodes fatally.
+  const fixture = dataFixture();
+  try {
+    const lint = resolve(root, "scripts/check-product-data.mjs");
+    const helper = resolve(root, "scripts/standard_app_bundle_budget.py");
+    const run = () => spawnSync(process.execPath, [lint, fixture], { encoding: "utf8", timeout: 30000 });
+    assert.equal(run().status, 0);
+    const corrupt = (text, needle) => {
+      const at = text.indexOf(needle);
+      assert.ok(at > 0, `${needle} not found`);
+      const bytes = Buffer.from(text, "utf8");
+      const offset = Buffer.byteLength(text.slice(0, at + needle.length), "utf8");
+      // Replace the first character of the string value with an invalid byte.
+      return Buffer.concat([bytes.subarray(0, offset), Buffer.from([0xff]), bytes.subarray(offset + 1)]);
+    };
+    for (const [relative, needle, python] of [
+      ["elastos/perf-budgets.json", null, true],
+      ["capsules/documents/capsule.json", "\"description\": \"", true],
+      ["components.json", "\"schema\": \"", false],
+    ]) {
+      const target = resolve(fixture, relative);
+      const saved = readFileSync(target);
+      const text = saved.toString("utf8");
+      // perf-budgets.json has no strings: put the invalid byte inside a key.
+      const broken = needle === null ? corrupt(text, "\"capsule_cold_") : corrupt(text, needle);
+      writeFileSync(target, broken);
+      try {
+        const result = run();
+        assert.notEqual(result.status, 0, `${relative} with invalid UTF-8 must be refused`);
+        assert.match(result.stderr, /not valid UTF-8/, `${relative}: ${result.stderr}`);
+        if (python) {
+          const py = spawnSync("python3", ["-I", helper, resolve(fixture, "capsules/documents"), fixture], { encoding: "utf8", timeout: 30000 });
+          assert.notEqual(py.status, 0, `Python must refuse ${relative} too`);
+          assert.match(py.stderr, /cannot read|codec can't decode/, `${relative}: ${py.stderr}`);
+        }
+      } finally {
+        writeFileSync(target, saved);
+      }
+    }
+    assert.equal(run().status, 0);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

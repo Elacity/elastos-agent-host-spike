@@ -545,14 +545,167 @@ def check_archive(archive: pathlib.Path, root: pathlib.Path) -> None:
             check_capsule(dest_root / capsule_name, root, require_standard_app=True)
 
 
+MAX_ARCHIVE_MANIFEST_BYTES = 1024 * 1024
+
+
+def archive_manifest(archive: pathlib.Path) -> dict | None:
+    """Read only <root>/capsule.json from a release archive, bounded in size."""
+    label = str(archive)
+    try:
+        meta = archive.lstat()
+    except OSError as err:
+        raise SystemExit(f"{label}: release capsule archive must be a regular file") from err
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
+        raise SystemExit(f"{label}: release capsule archive must be a regular file")
+    try:
+        with tarfile.open(archive, "r:gz") as package:
+            capsule_root: str | None = None
+            for member in package:
+                parts = [part for part in member.name.split("/") if part not in ("", ".")]
+                if not parts:
+                    continue
+                if capsule_root is None:
+                    capsule_root = parts[0]
+                if parts != [capsule_root, "capsule.json"]:
+                    continue
+                if not member.isfile() or member.size > MAX_ARCHIVE_MANIFEST_BYTES:
+                    raise SystemExit(
+                        f"{label}: release capsule archive capsule.json must be a regular file "
+                        f"of at most {MAX_ARCHIVE_MANIFEST_BYTES} bytes"
+                    )
+                extracted = package.extractfile(member)
+                if extracted is None:
+                    raise SystemExit(f"{label}: cannot read release capsule archive capsule.json")
+                raw = extracted.read(MAX_ARCHIVE_MANIFEST_BYTES + 1)
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError as err:
+                    raise SystemExit(f"{label}: cannot read capsule.json: {err}") from err
+                return parse_json_object_strict(text, f"{label}: capsule.json")
+    except (tarfile.TarError, OSError) as err:
+        raise SystemExit(f"{label}: cannot read release capsule archive: {err}") from err
+    return None
+
+
+def is_projection(manifest: dict) -> bool:
+    return (
+        manifest.get("execution") == "web-projection"
+        and manifest.get("runtime_abi") == PROJECTION_CONTRACT
+    )
+
+
+def source_standard_apps(root: pathlib.Path) -> dict[str, str]:
+    """Source capsules that declare a standard app: manifest name -> folder name."""
+    found: dict[str, str] = {}
+    for base in ("capsules", os.path.join("elastos", "capsules")):
+        folder = root / base
+        if not folder.is_dir():
+            continue
+        for entry in sorted(folder.iterdir()):
+            manifest_path = entry / "capsule.json"
+            try:
+                meta = manifest_path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as err:
+                raise SystemExit(f"{manifest_path}: cannot inspect capsule.json: {err}") from err
+            if not stat.S_ISREG(meta.st_mode):
+                raise SystemExit(f"{manifest_path}: capsule.json must be a regular file")
+            raw = read_regular_file(manifest_path, f"{manifest_path}: capsule.json")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as err:
+                raise SystemExit(f"{manifest_path}: cannot read capsule.json: {err}") from err
+            manifest = parse_json_object_strict(text, str(manifest_path))
+            if is_standard_app_bundle(manifest):
+                found[str(manifest.get("name", entry.name))] = entry.name
+    return found
+
+
+def check_release_root(staging: pathlib.Path, root: pathlib.Path) -> list[str]:
+    """Measure every standard app archive the release inventory ships.
+
+    Archives are chosen by inventory and manifest metadata, never by product
+    name: any capsule archive whose manifest is an app or viewer that is not a
+    declared web projection must be a measured Bus v2 standard app, and every
+    standard app the source declares must ship a measured archive.
+    """
+    raw = read_regular_file(staging / "components.json", "release components.json")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise SystemExit(f"release components.json: cannot read: {err}") from err
+    inventory = parse_json_object_strict(text, "release components.json")
+    external = inventory.get("external")
+    if not isinstance(external, dict):
+        raise SystemExit("release components.json: external must be an object")
+    artifacts = staging / "artifacts"
+    measured: list[str] = []
+    measured_names: set[str] = set()
+    expected = source_standard_apps(root)
+    for name, component in sorted(external.items()):
+        if not isinstance(component, dict):
+            continue
+        platforms = component.get("platforms")
+        if not isinstance(platforms, dict):
+            continue
+        for info in platforms.values():
+            if not isinstance(info, dict):
+                continue
+            install_path = info.get("install_path", component.get("install_path"))
+            release_path = info.get("release_path")
+            if not (
+                isinstance(install_path, str)
+                and install_path.startswith("capsules/")
+                and isinstance(release_path, str)
+                and release_path.endswith(".tar.gz")
+            ):
+                continue
+            safe_relative_parts(release_path, "release_path", "release components.json")
+            archive = artifacts / release_path
+            declared = name in expected or install_path.split("/", 1)[1] in expected.values()
+            if not os.path.lexists(archive):
+                if declared:
+                    raise SystemExit(
+                        f"{archive}: standard app {name} release archive is missing"
+                    )
+                continue
+            manifest = archive_manifest(archive)
+            candidate = declared or (
+                manifest is not None
+                and manifest.get("role") in ("app", "viewer")
+                and not is_projection(manifest)
+            )
+            if not candidate:
+                continue
+            check_archive(archive, root)
+            measured.append(release_path)
+            measured_names.add(name)
+            measured_names.add(install_path.split("/", 1)[1])
+    missing = sorted(
+        name for name, folder in expected.items()
+        if name not in measured_names and folder not in measured_names
+    )
+    if missing:
+        raise SystemExit(
+            "release inventory has no measured archive for standard app(s): " + ", ".join(missing)
+        )
+    return measured
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "--archive":
         check_archive(pathlib.Path(argv[2]), pathlib.Path(argv[3]))
         return 0
+    if len(argv) == 4 and argv[1] == "--release-root":
+        for release_path in check_release_root(pathlib.Path(argv[2]), pathlib.Path(argv[3])):
+            print(f"measured standard app archive {release_path}")
+        return 0
     if len(argv) not in (3, 4, 5):
         raise SystemExit(
             "usage: standard_app_bundle_budget.py <capsule-dir> <repo-root> "
-            "[entrypoint [out-dir]] | --archive <archive.tar.gz> <repo-root>"
+            "[entrypoint [out-dir]] | --archive <archive.tar.gz> <repo-root> "
+            "| --release-root <prepared-release-dir> <repo-root>"
         )
     capsule_dir = pathlib.Path(argv[1])
     root = pathlib.Path(argv[2])
