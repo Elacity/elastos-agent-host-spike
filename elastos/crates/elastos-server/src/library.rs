@@ -948,6 +948,11 @@ pub fn bind_object_bridge(
         .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
 }
 
+#[cfg(all(unix, test))]
+fn private_archive_key_mode(mode: u32) -> bool {
+    mode & 0o7777 == 0o600
+}
+
 #[cfg(any(unix, test))]
 fn object_line(
     data_dir: &Path,
@@ -984,6 +989,10 @@ fn object_line(
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
     let mut key = None;
+    // Bridge I/O -> local lifecycle -> parent lifecycle. Both file locks
+    // are nonblocking (0 ms). Snapshot only after locking. The bridge
+    // keeps the guards through the reply, including lazy migration.
+    let local = auth::lock_principal_root_lifecycle(data_dir)?;
     let mut parent_lifecycle = None;
     let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
     // A wrapped Home always takes its key from the vault. Locking after
@@ -1006,9 +1015,10 @@ fn object_line(
         if locked {
             return Err(crate::home_key_custody::HomeLockedError.into());
         }
-        key = Some(zeroize::Zeroizing::new(
-            auth::principal_root_data_key_from_protection(data_dir, &protection)?,
-        ));
+        key = Some(auth::principal_root_data_key_from_protection(
+            data_dir,
+            &protection,
+        )?);
         json!({"mode":"protected","data_key_id":protection.data_key_id})
     } else {
         parent_lifecycle = auth::reads::guard_child_root(data_dir, principal, root)?;
@@ -1036,8 +1046,8 @@ fn object_line(
         "object request too large"
     );
     Ok(elastos_runtime::provider::bridge::ObjectLine {
-        wire: Box::new(wire),
-        parent_lifecycle: parent_lifecycle.map(|guard| Box::new(guard) as Box<dyn Send>),
+        wire: Box::new(KeyText(wire)),
+        parent_lifecycle: Some(Box::new((local, parent_lifecycle))),
     })
 }
 
@@ -1134,6 +1144,15 @@ fn read_object_pipe(
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) async fn register_test_object(registry: &Arc<ProviderRegistry>, dir: &Path) {
+    let provider = ObjectProvider::new(dir.to_owned(), Arc::downgrade(registry));
+    registry
+        .register_sub_provider("object", Arc::new(provider))
+        .await
+        .unwrap();
+}
+
 /// In-process fixtures take the same admission step as the object pipe.
 #[cfg(test)]
 pub(crate) fn test_object_request(data_dir: &Path, request: &Value) -> Value {
@@ -1145,19 +1164,38 @@ pub(crate) fn test_object_request(data_dir: &Path, request: &Value) -> Value {
     }
 }
 
+struct KeyText(zeroize::Zeroizing<String>);
+
+impl std::ops::Deref for KeyText {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl Drop for KeyText {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.as_mut_str().zeroize();
+        #[cfg(all(test, unix))]
+        context_tests::observe_wipe(self.0.as_bytes());
+    }
+}
+
 pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Value {
+    #[cfg(debug_assertions)]
+    let before = crate::auth::reads::AUTH_LOOKUPS.get();
     let key = match raw
         .as_object_mut()
         .and_then(|obj| obj.remove("_runtime_object_dek"))
     {
         None => None,
         Some(Value::String(encoded)) => {
-            let encoded = zeroize::Zeroizing::new(encoded);
-            let mut key = zeroize::Zeroizing::new([0u8; 32]);
-            if hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).is_err() {
-                return provider_error("invalid_request", "invalid object key");
+            let encoded = KeyText(zeroize::Zeroizing::new(encoded));
+            match crate::auth::reads::RootDataKey::decode(encoded.as_bytes()) {
+                Ok(key) => Some(key),
+                Err(_) => return provider_error("invalid_request", "invalid object key"),
             }
-            Some(key)
         }
         _ => return provider_error("invalid_request", "invalid object key"),
     };
@@ -1196,6 +1234,12 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Va
         }),
     };
 
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        crate::auth::reads::AUTH_LOOKUPS.get(),
+        before,
+        "object helper accessed Auth"
+    );
     match result {
         Ok(data) => provider_ok(data),
         Err(err) => provider_error_from("library_error", &err),
@@ -1476,13 +1520,13 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         ObjectProviderRequest::Sync { .. } => {
             Err(anyhow!("library sync is only supported for Spaces objects"))
         }
-        request => match registry.send_raw("object", raw).await {
+        _ => match registry.send_raw("object", raw).await {
             Ok(mut reply) => {
                 fill_fenced_library_fields(&data_dir, &mut reply);
                 return reply;
             }
             Err(ProviderError::NoProvider(_)) => {
-                handle_library_request_serialized(data_dir, request).await
+                return provider_error("provider_unavailable", "object provider unavailable");
             }
             Err(err) => Err(err.into()),
         },
@@ -13028,6 +13072,7 @@ mod tests {
 
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
             base_path: ipfs_data_dir.to_string_lossy().to_string(),
             ..Default::default()
@@ -13153,6 +13198,7 @@ mod tests {
     async fn agent_journals_are_not_library_objects() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkAgentsAreaLibrary";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13234,6 +13280,7 @@ mod tests {
     async fn whitespace_after_agents_does_not_reach_the_agents_folder() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkAgentsAreaWhitespace";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13275,6 +13322,7 @@ mod tests {
     async fn create_only_write_preserves_existing_file_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkCreateOnlyExisting";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13346,6 +13394,7 @@ mod tests {
     async fn create_only_write_is_atomic_for_concurrent_new_file_requests() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkCreateOnlyConcurrent";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13446,6 +13495,7 @@ mod tests {
     async fn create_only_write_rejects_if_revision() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkCreateOnlyIfRevision";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13488,6 +13538,7 @@ mod tests {
     async fn revisioned_write_still_replaces_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkRevisionedWrite";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13643,6 +13694,7 @@ pub(crate) mod publish_tests {
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
+        register_test_object(&registry, dir.path()).await;
         let root = crate::auth::principal_localhost_root(principal);
         crate::auth::store_test_human_principal(dir.path(), principal);
         crate::auth::store_test_principal_root_protection_for(dir.path(), principal, &root);
@@ -13725,6 +13777,7 @@ pub(crate) mod publish_tests {
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     pub(crate) async fn publish_for_gateway(dir: &Path, principal: &str) -> (PathBuf, String) {
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir).await;
         registry
             .register_sub_provider("content", Arc::new(RecordingContent::default()))
             .await
@@ -15959,4 +16012,4 @@ mod windows_published_index_refusal {
 }
 
 #[cfg(all(test, unix))]
-mod context_tests;
+pub(crate) mod context_tests;

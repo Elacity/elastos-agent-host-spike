@@ -309,6 +309,7 @@ async fn stab_51_a_publication_between_copy_withdrawals_keeps_its_pin() {
         .await
         .unwrap();
     let principal = "did:key:z6MkBetweenCopyWithdrawals";
+    crate::library::register_test_object(&library, data_dir).await;
     // The Library admits a principal only through its stored record.
     crate::auth::store_test_human_principal(data_dir, principal);
     let uri = format!(

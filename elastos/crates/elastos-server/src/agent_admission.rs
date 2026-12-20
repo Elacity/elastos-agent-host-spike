@@ -288,10 +288,7 @@ pub(crate) fn admit_launch(
     if stored.record.localhost_root != root {
         return Err(Refused("agent record's root is not the root its id owns".to_string()).into());
     }
-    let _key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
-        data_dir,
-        &stored.protection,
-    )?);
+    let _key = crate::auth::open_agent_root_data_key(data_dir, &stored.protection)?;
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),

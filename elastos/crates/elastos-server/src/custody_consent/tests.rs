@@ -7110,6 +7110,7 @@ async fn a_stop_during_a_library_publish_keeps_the_copy_owned_pin_it_records() {
         .unwrap();
     let data_dir = fixture.member.data_dir.clone();
     let principal = "did:key:z6MkCopyOwnedLibraryPublish";
+    crate::library::register_test_object(&library, &data_dir).await;
     // The Library admits a principal only through its stored record.
     crate::auth::store_test_human_principal(&data_dir, principal);
     let uri = format!(

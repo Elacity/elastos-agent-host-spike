@@ -204,7 +204,16 @@ pub(crate) fn home_security_command(
         "status" if phrase.is_empty() => {}
         "lock" if phrase.is_empty() => HomeKeyVault::lock(&dir),
         "unlock" | "wrap-keys" => {
-            let phrase = zeroize::Zeroizing::new(phrase.trim().to_owned());
+            // Keep the vault's exact passphrase bytes. Drop only the terminal
+            // line ending that a CLI or pipe may append.
+            let mut raw = phrase.as_str();
+            if let Some(stripped) = raw.strip_suffix('\n') {
+                raw = stripped;
+            }
+            if let Some(stripped) = raw.strip_suffix('\r') {
+                raw = stripped;
+            }
+            let phrase = zeroize::Zeroizing::new(raw.to_owned());
             if let Err(error) = HomeKeyVault::unlock_with_kek(&dir, phrase) {
                 tracing::warn!(%error, "Home archive unlock failed");
                 let text = error.to_string();
@@ -626,6 +635,32 @@ mod tests {
         assert!(!dir
             .join("ElastOS/System/Auth/recovery-archive.key.enc")
             .exists());
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn unlock_keeps_passphrase_spaces_and_strips_only_line_endings() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let spaced = "  twelve chars  ";
+        crate::HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(spaced.to_owned()))
+            .unwrap();
+        crate::HomeKeyVault::lock(dir);
+        let unlock = |phrase: &str| {
+            home_security_command(
+                dir.to_owned(),
+                "unlock".into(),
+                zeroize::Zeroizing::new(phrase.to_owned()),
+            )
+        };
+        assert_eq!(unlock(&format!("{spaced}\n")), Ok(true));
+        crate::HomeKeyVault::lock(dir);
+        let trimmed = unlock("twelve chars").unwrap_err();
+        assert_eq!(trimmed.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        assert_eq!(unlock(spaced), Ok(true));
+        crate::HomeKeyVault::lock(dir);
     }
 
     #[cfg(unix)]
