@@ -484,7 +484,7 @@ pub(crate) fn claim_age(store: &Store, scheme: &str, cid: &str) -> Option<u64> {
     age
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option<String> {
     scheme_conflict_except(store, request, |_| false)
 }

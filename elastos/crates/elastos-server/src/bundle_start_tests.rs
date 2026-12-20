@@ -9496,6 +9496,14 @@ int main(void) {
         assert_eq!(provider_child_pid(&body), old_pid);
         assert_eq!(probe(&registry).await, old_pid);
 
+        // Older stores can contain a successor dated at update time. Settlement
+        // must recover the original claim before it removes the predecessor.
+        let original_age = install::with_store(&home.data(), false, |store| {
+            let age = store.grants[&old].granted_at;
+            store.grants.get_mut(&new).unwrap().granted_at = age + 1;
+            Ok((age, true))
+        })
+        .unwrap();
         crate::test_support::on_provider_runtime(install::start_all_approved_providers(
             &home.runtime,
             &registry,
@@ -9503,6 +9511,12 @@ int main(void) {
         ))
         .await;
         wait_replacement_settled(&home, &new).await;
+        install::with_store(&home.data(), false, |store| {
+            assert!(!store.grants.contains_key(&old));
+            assert_eq!(store.grants[&new].granted_at, original_age);
+            Ok(((), false))
+        })
+        .unwrap();
         let (owner, _) = registry.get_with_owner("example").await.unwrap();
         assert!(owner.starts_with(&format!("capsule:{new}:")), "{owner}");
         let new_pid = probe(&registry).await;
@@ -10567,6 +10581,12 @@ int main(void) {
         let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid_a) = fixture(true).await;
         approve(&home, &cid_a).await;
+        // Make the original claim distinct even if both approvals share a second.
+        install::with_store(&home.data(), false, |store| {
+            store.grants.get_mut(&cid_a).unwrap().granted_at = 1;
+            Ok(((), true))
+        })
+        .unwrap();
 
         let cid_a2 = update(&home, &cid_a, "example", true).await;
         let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
@@ -10577,6 +10597,7 @@ int main(void) {
             assert!(store.grants.contains_key(&cid_a));
             assert!(store.grants.contains_key(&cid_a2));
             assert_eq!(store.replacements.get(&cid_a2), Some(&cid_a));
+            assert_eq!(store.grants[&cid_a2].granted_at, 1);
             Ok(((), false))
         })
         .unwrap();
