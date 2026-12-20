@@ -1,0 +1,1979 @@
+//! One bounded newline framing engine for host-process, guest, and
+//! runtime-control readers.
+//!
+//! Observation time lives in the read buffer: a refill stamps `chunk_at`
+//! inside the read that produced the bytes. Callers declare a [`FramePolicy`]
+//! and do not keep a second framing loop.
+
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+/// Bytes held between OS reads. Matches the historical BufReader capacity.
+pub const READ_BUF_BYTES: usize = 8192;
+
+/// Consecutive `Interrupted` results tolerated before the engine yields.
+const INTERRUPT_YIELD_AFTER: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapMode {
+    /// Count payload bytes; a trailing `\r` before `\n` is not payload.
+    PayloadExcludingCrlf,
+    /// Count every wire byte, including the terminating newline.
+    WireIncludingNewline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdlePolicy {
+    /// Wait for the first byte of a frame with no deadline.
+    WaitWithoutDeadline,
+    /// Start the frame deadline even before any byte of the frame arrives.
+    UseFrameDeadline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OversizePolicy {
+    /// Stop at the cap without consuming the rest of the stream.
+    FailImmediately,
+    /// Drop bytes until newline, then report [`FrameOutcome::TooLarge`].
+    DrainToNewline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePolicy {
+    pub max_bytes: usize,
+    pub cap_mode: CapMode,
+    pub frame_timeout: Duration,
+    pub idle_policy: IdlePolicy,
+    pub oversize_policy: OversizePolicy,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameOutcome {
+    Frame(Vec<u8>),
+    TooLarge,
+    Incomplete,
+    Timeout,
+    Eof,
+    Io(io::ErrorKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalRead {
+    Eof,
+    Io(io::ErrorKind),
+}
+
+/// Instant source used by the sync and async engines.
+pub trait FrameInstant: Copy + PartialOrd {
+    fn now() -> Self;
+    fn add(self, timeout: Duration) -> Self;
+}
+
+impl FrameInstant for std::time::Instant {
+    fn now() -> Self {
+        std::time::Instant::now()
+    }
+
+    fn add(self, timeout: Duration) -> Self {
+        self + timeout
+    }
+}
+
+/// Blocking reader that can wait until a deadline without a prior poll.
+pub trait FrameRead: Read {
+    fn wait_readable(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()>;
+}
+
+impl<T: AsRef<[u8]>> FrameRead for std::io::Cursor<T> {
+    fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl FrameRead for &[u8] {
+    fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<R: FrameRead> FrameRead for std::io::BufReader<R> {
+    fn wait_readable(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        if self.buffer().is_empty() {
+            self.get_mut().wait_readable(deadline)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<R: FrameRead> FrameRead for &mut R {
+    fn wait_readable(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        (**self).wait_readable(deadline)
+    }
+}
+
+/// Memory and test readers that never return `WouldBlock`.
+pub struct ImmediateRead<R> {
+    inner: R,
+}
+
+impl<R> ImmediateRead<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner }
+    }
+
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for ImmediateRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Read> FrameRead for ImmediateRead<R> {
+    fn wait_readable(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Unix pipe or socket set to `O_NONBLOCK`. Reads and writes try the fd first
+/// and wait only on `WouldBlock`.
+#[cfg(unix)]
+pub struct NonBlockingFd<T> {
+    inner: T,
+}
+
+#[cfg(unix)]
+impl<T: std::os::fd::AsRawFd> NonBlockingFd<T> {
+    pub fn new(inner: T) -> io::Result<Self> {
+        set_nonblocking(inner.as_raw_fd())?;
+        Ok(Self { inner })
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.inner
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+}
+
+#[cfg(unix)]
+impl<T: Read + std::os::fd::AsRawFd> Read for NonBlockingFd<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl<T: Write + std::os::fd::AsRawFd> Write for NonBlockingFd<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(unix)]
+impl<T: Read + std::os::fd::AsRawFd> FrameRead for NonBlockingFd<T> {
+    fn wait_readable(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        poll_fd(self.inner.as_raw_fd(), libc::POLLIN, deadline)
+    }
+}
+
+#[cfg(unix)]
+impl<T: Write + std::os::fd::AsRawFd> NonBlockingFd<T> {
+    pub fn write_all_deadline(
+        &mut self,
+        mut buf: &[u8],
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            match self.inner.write(buf) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::from(io::ErrorKind::TimedOut));
+                    }
+                    buf = &buf[n..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    poll_fd(self.inner.as_raw_fd(), libc::POLLOUT, Some(deadline))?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            match self.inner.flush() {
+                Ok(()) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::from(io::ErrorKind::TimedOut));
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    poll_fd(self.inner.as_raw_fd(), libc::POLLOUT, Some(deadline))?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: i32) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// One `poll(2)` helper: `POLLNVAL`/`POLLERR` fail closed; only `EINTR` retries.
+#[cfg(unix)]
+pub fn poll_fd(fd: i32, events: i16, deadline: Option<std::time::Instant>) -> io::Result<()> {
+    loop {
+        let timeout_ms = match deadline {
+            Some(at) => {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+            }
+            None => -1,
+        };
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll_fd.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        if poll_fd.revents & libc::POLLERR != 0 {
+            return Err(io::Error::other("poll reported POLLERR"));
+        }
+        if ready == 0 {
+            continue;
+        }
+        return Ok(());
+    }
+}
+
+/// Windows named-pipe reader: `PeekNamedPipe` reports `WouldBlock` when empty
+/// and caps each read to the bytes already available.
+#[cfg(windows)]
+pub struct NonBlockingPipe<T> {
+    inner: T,
+}
+
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsRawHandle> NonBlockingPipe<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.inner
+    }
+}
+
+#[cfg(windows)]
+impl<T: Read + std::os::windows::io::AsRawHandle> Read for NonBlockingPipe<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match peek_named_pipe(self.inner.as_raw_handle())? {
+            Peek::Broken => Ok(0),
+            Peek::Avail(0) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Peek::Avail(avail) => {
+                let cap = buf.len().min(avail as usize);
+                self.inner.read(&mut buf[..cap])
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<T: Read + std::os::windows::io::AsRawHandle> FrameRead for NonBlockingPipe<T> {
+    fn wait_readable(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        loop {
+            if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            match peek_named_pipe(self.inner.as_raw_handle())? {
+                Peek::Broken | Peek::Avail(1..) => return Ok(()),
+                Peek::Avail(0) => {
+                    let slice = deadline
+                        .map(|at| {
+                            at.saturating_duration_since(std::time::Instant::now())
+                                .min(Duration::from_millis(10))
+                        })
+                        .unwrap_or(Duration::from_millis(10));
+                    if slice.is_zero() {
+                        return Err(io::Error::from(io::ErrorKind::TimedOut));
+                    }
+                    std::thread::sleep(slice);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+enum Peek {
+    Avail(u32),
+    Broken,
+}
+
+#[cfg(windows)]
+fn peek_named_pipe(handle: std::os::windows::io::RawHandle) -> io::Result<Peek> {
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            h_named_pipe: *mut std::ffi::c_void,
+            lp_buffer: *mut std::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let mut avail = 0u32;
+    let ok = unsafe {
+        PeekNamedPipe(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED {
+            return Ok(Peek::Broken);
+        }
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    Ok(Peek::Avail(avail))
+}
+
+/// Owned 8 KiB window plus the instant the current chunk was read.
+pub struct TimestampedReadBuf<I> {
+    buf: Box<[u8; READ_BUF_BYTES]>,
+    pos: usize,
+    end: usize,
+    chunk_at: Option<I>,
+    terminal: Option<TerminalRead>,
+}
+
+impl<I: Copy> TimestampedReadBuf<I> {
+    pub fn new() -> Self {
+        Self {
+            buf: Box::new([0; READ_BUF_BYTES]),
+            pos: 0,
+            end: 0,
+            chunk_at: None,
+            terminal: None,
+        }
+    }
+
+    pub fn chunk_at(&self) -> Option<I> {
+        self.chunk_at
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.end.saturating_sub(self.pos)
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.buf[self.pos..self.end]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n).min(self.end);
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+            self.chunk_at = None;
+        }
+    }
+
+    fn latch_eof(&mut self) {
+        self.terminal = Some(TerminalRead::Eof);
+    }
+
+    fn latch_io(&mut self, kind: io::ErrorKind) {
+        self.terminal = Some(TerminalRead::Io(kind));
+    }
+
+    fn store_chunk(&mut self, n: usize, at: I) {
+        self.pos = 0;
+        self.end = n;
+        self.chunk_at = Some(at);
+    }
+}
+
+impl<I: Copy> Default for TimestampedReadBuf<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Async byte source. Callers wrap `tokio::io::AsyncRead` because this crate
+/// does not depend on tokio.
+pub trait AsyncRead {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+}
+
+/// Clock, timeout, and yield used by [`AsyncFrameReader`]. Callers bind tokio.
+pub trait AsyncRuntime {
+    type Instant: FrameInstant;
+
+    fn now() -> Self::Instant {
+        Self::Instant::now()
+    }
+
+    fn timeout_at<F: Future>(
+        deadline: Self::Instant,
+        fut: F,
+    ) -> impl Future<Output = Result<F::Output, ()>>;
+
+    fn yield_now() -> impl Future<Output = ()>;
+}
+
+pub struct SyncFrameReader<R> {
+    inner: R,
+    buf: TimestampedReadBuf<std::time::Instant>,
+}
+
+impl<R: FrameRead> SyncFrameReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: TimestampedReadBuf::new(),
+        }
+    }
+
+    pub fn chunk_at(&self) -> Option<std::time::Instant> {
+        self.buf.chunk_at()
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buf.buffered_len()
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
+    pub fn next_frame(&mut self, policy: &FramePolicy) -> FrameOutcome {
+        self.next_frame_until(policy, None)
+    }
+
+    pub fn next_frame_until(
+        &mut self,
+        policy: &FramePolicy,
+        exchange_deadline: Option<std::time::Instant>,
+    ) -> FrameOutcome {
+        next_frame_sync(self, policy, exchange_deadline)
+    }
+
+    /// Pull ready bytes into the owned buffer while the caller handles a frame.
+    pub fn watch_ready(&mut self) -> io::Result<()> {
+        if self.buf.buffered_len() > 0 || self.buf.terminal.is_some() {
+            return Ok(());
+        }
+        match self.inner.read(&mut self.buf.buf[..]) {
+            Ok(0) => {
+                self.buf.latch_eof();
+                Ok(())
+            }
+            Ok(n) => {
+                self.buf.store_chunk(n, std::time::Instant::now());
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => {
+                self.buf.latch_io(error.kind());
+                Ok(())
+            }
+        }
+    }
+}
+
+pub struct AsyncFrameReader<R, I> {
+    inner: R,
+    buf: TimestampedReadBuf<I>,
+}
+
+impl<R: AsyncRead + Unpin, I: FrameInstant> AsyncFrameReader<R, I> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: TimestampedReadBuf::new(),
+        }
+    }
+
+    pub fn chunk_at(&self) -> Option<I> {
+        self.buf.chunk_at()
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buf.buffered_len()
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    pub async fn next_frame<A: AsyncRuntime<Instant = I>>(
+        &mut self,
+        policy: &FramePolicy,
+    ) -> FrameOutcome {
+        self.next_frame_until::<A>(policy, None).await
+    }
+
+    pub async fn next_frame_until<A: AsyncRuntime<Instant = I>>(
+        &mut self,
+        policy: &FramePolicy,
+        exchange_deadline: Option<I>,
+    ) -> FrameOutcome {
+        next_frame_async::<R, I, A>(self, policy, exchange_deadline).await
+    }
+
+    /// Watch the reader while `work` runs. EOF and fatal errors latch; the
+    /// engine never polls the fd again after a terminal state.
+    pub async fn watch_while<A, T>(&mut self, work: impl Future<Output = T>) -> T
+    where
+        A: AsyncRuntime<Instant = I>,
+    {
+        tokio_watch_while::<R, I, A, T>(self, work).await
+    }
+}
+
+fn complete_frame_in_buffer<I: Copy>(buf: &TimestampedReadBuf<I>, _policy: &FramePolicy) -> bool {
+    buf.available().contains(&b'\n')
+}
+
+fn frame_deadline<I: FrameInstant>(
+    started_at: Option<I>,
+    policy: &FramePolicy,
+    exchange_deadline: Option<I>,
+) -> Option<I> {
+    let frame = match (started_at, policy.idle_policy) {
+        (Some(at), _) => Some(at.add(policy.frame_timeout)),
+        (None, IdlePolicy::WaitWithoutDeadline) => None,
+        (None, IdlePolicy::UseFrameDeadline) => Some(I::now().add(policy.frame_timeout)),
+    };
+    match (frame, exchange_deadline) {
+        (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
+    }
+}
+
+fn reserve_frame(buf: &mut Vec<u8>, need: usize, max_bytes: usize) {
+    if need > buf.capacity() {
+        let cap = need.next_power_of_two().min(max_bytes);
+        buf.reserve_exact(cap.saturating_sub(buf.len()));
+    }
+}
+
+enum TakeStep {
+    NeedMore,
+    Done(FrameOutcome),
+}
+
+struct FrameAccum {
+    bytes: Vec<u8>,
+    pending_cr: bool,
+    too_large: bool,
+}
+
+impl FrameAccum {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            pending_cr: false,
+            too_large: false,
+        }
+    }
+
+    fn take(&mut self, available: &[u8], policy: &FramePolicy) -> (usize, TakeStep) {
+        match policy.cap_mode {
+            CapMode::WireIncludingNewline => self.take_wire(available, policy),
+            CapMode::PayloadExcludingCrlf => self.take_payload(available, policy),
+        }
+    }
+
+    fn take_wire(&mut self, available: &[u8], policy: &FramePolicy) -> (usize, TakeStep) {
+        if available.is_empty() {
+            return (0, TakeStep::NeedMore);
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |i| i + 1);
+        if self.too_large {
+            return (
+                take,
+                if newline.is_some() {
+                    TakeStep::Done(FrameOutcome::TooLarge)
+                } else {
+                    TakeStep::NeedMore
+                },
+            );
+        }
+        if self.bytes.len().saturating_add(take) > policy.max_bytes {
+            self.too_large = true;
+            self.bytes = Vec::new();
+            return match policy.oversize_policy {
+                OversizePolicy::FailImmediately => (0, TakeStep::Done(FrameOutcome::TooLarge)),
+                OversizePolicy::DrainToNewline => (
+                    take,
+                    if newline.is_some() {
+                        TakeStep::Done(FrameOutcome::TooLarge)
+                    } else {
+                        TakeStep::NeedMore
+                    },
+                ),
+            };
+        }
+        let need = self.bytes.len() + take;
+        reserve_frame(&mut self.bytes, need, policy.max_bytes);
+        self.bytes.extend_from_slice(&available[..take]);
+        if newline.is_some() {
+            (
+                take,
+                TakeStep::Done(FrameOutcome::Frame(std::mem::take(&mut self.bytes))),
+            )
+        } else {
+            (take, TakeStep::NeedMore)
+        }
+    }
+
+    fn take_payload(&mut self, available: &[u8], policy: &FramePolicy) -> (usize, TakeStep) {
+        if self.pending_cr {
+            if available.is_empty() {
+                if self.bytes.len() >= policy.max_bytes {
+                    return self.oversize(policy, 0);
+                }
+                let need = self.bytes.len() + 1;
+                reserve_frame(&mut self.bytes, need, policy.max_bytes);
+                self.bytes.push(b'\r');
+                self.pending_cr = false;
+                return (0, TakeStep::Done(FrameOutcome::Incomplete));
+            }
+            if available[0] == b'\n' {
+                self.pending_cr = false;
+                return (
+                    1,
+                    TakeStep::Done(FrameOutcome::Frame(std::mem::take(&mut self.bytes))),
+                );
+            }
+            if self.bytes.len() >= policy.max_bytes {
+                return self.oversize(policy, 0);
+            }
+            let need = self.bytes.len() + 1;
+            reserve_frame(&mut self.bytes, need, policy.max_bytes);
+            self.bytes.push(b'\r');
+            self.pending_cr = false;
+        }
+        if available.is_empty() {
+            return (0, TakeStep::NeedMore);
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let mut payload_end = nl;
+            if payload_end > 0 && available[payload_end - 1] == b'\r' {
+                payload_end -= 1;
+            }
+            let pending = self.bytes.len().saturating_add(payload_end);
+            if pending > policy.max_bytes {
+                return self.oversize(policy, nl + 1);
+            }
+            reserve_frame(&mut self.bytes, pending, policy.max_bytes);
+            self.bytes.extend_from_slice(&available[..payload_end]);
+            (
+                nl + 1,
+                TakeStep::Done(FrameOutcome::Frame(std::mem::take(&mut self.bytes))),
+            )
+        } else {
+            let mut payload = available;
+            let hold_cr = payload.last() == Some(&b'\r');
+            if hold_cr {
+                payload = &payload[..payload.len() - 1];
+            }
+            let pending = self.bytes.len().saturating_add(payload.len());
+            if pending > policy.max_bytes {
+                return self.oversize(policy, available.len());
+            }
+            if pending > self.bytes.len() {
+                reserve_frame(&mut self.bytes, pending, policy.max_bytes);
+                self.bytes.extend_from_slice(payload);
+            }
+            if hold_cr {
+                self.pending_cr = true;
+            }
+            (available.len(), TakeStep::NeedMore)
+        }
+    }
+
+    fn oversize(&mut self, policy: &FramePolicy, consume_if_draining: usize) -> (usize, TakeStep) {
+        self.too_large = true;
+        self.bytes = Vec::new();
+        match policy.oversize_policy {
+            OversizePolicy::FailImmediately => (0, TakeStep::Done(FrameOutcome::TooLarge)),
+            OversizePolicy::DrainToNewline => {
+                if consume_if_draining > 0 {
+                    (consume_if_draining, TakeStep::Done(FrameOutcome::TooLarge))
+                } else {
+                    (0, TakeStep::NeedMore)
+                }
+            }
+        }
+    }
+
+    fn finish_eof(&self) -> FrameOutcome {
+        if self.too_large {
+            FrameOutcome::TooLarge
+        } else if self.bytes.is_empty() && !self.pending_cr {
+            FrameOutcome::Eof
+        } else {
+            FrameOutcome::Incomplete
+        }
+    }
+}
+
+fn next_frame_sync<R: FrameRead>(
+    reader: &mut SyncFrameReader<R>,
+    policy: &FramePolicy,
+    exchange_deadline: Option<std::time::Instant>,
+) -> FrameOutcome {
+    let mut accum = FrameAccum::new();
+    let mut started_at = if reader.buf.buffered_len() > 0 {
+        reader.buf.chunk_at()
+    } else {
+        None
+    };
+    if complete_frame_in_buffer(&reader.buf, policy) {
+        return drain_complete_sync(reader, policy, &mut accum);
+    }
+    let mut deadline = frame_deadline(started_at, policy, exchange_deadline);
+    let mut interrupts = 0u32;
+    loop {
+        if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            return FrameOutcome::Timeout;
+        }
+        if reader.buf.buffered_len() == 0 {
+            if let Some(terminal) = reader.buf.terminal {
+                return match terminal {
+                    TerminalRead::Eof => accum.finish_eof(),
+                    TerminalRead::Io(kind) => FrameOutcome::Io(kind),
+                };
+            }
+            match refill_sync(reader, deadline) {
+                Ok(()) => {
+                    interrupts = 0;
+                    if started_at.is_none() && reader.buf.buffered_len() > 0 {
+                        started_at = reader.buf.chunk_at();
+                        deadline = frame_deadline(started_at, policy, exchange_deadline);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    return FrameOutcome::Timeout;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    interrupts = interrupts.saturating_add(1);
+                    if interrupts >= INTERRUPT_YIELD_AFTER {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
+                Err(error) => return FrameOutcome::Io(error.kind()),
+            }
+            if reader.buf.buffered_len() == 0 {
+                continue;
+            }
+        }
+        if deadline.is_some_and(|at| std::time::Instant::now() >= at)
+            && !complete_frame_in_buffer(&reader.buf, policy)
+        {
+            return FrameOutcome::Timeout;
+        }
+        let available = reader.buf.available();
+        let (take, step) = accum.take(available, policy);
+        if take > 0 {
+            reader.buf.consume(take);
+        }
+        match step {
+            TakeStep::NeedMore => {}
+            TakeStep::Done(outcome) => return outcome,
+        }
+    }
+}
+
+fn drain_complete_sync<R: FrameRead>(
+    reader: &mut SyncFrameReader<R>,
+    policy: &FramePolicy,
+    accum: &mut FrameAccum,
+) -> FrameOutcome {
+    loop {
+        let available = reader.buf.available();
+        let (take, step) = accum.take(available, policy);
+        if take > 0 {
+            reader.buf.consume(take);
+        }
+        match step {
+            TakeStep::Done(outcome) => return outcome,
+            TakeStep::NeedMore => {
+                if reader.buf.buffered_len() == 0 {
+                    return accum.finish_eof();
+                }
+            }
+        }
+    }
+}
+
+fn refill_sync<R: FrameRead>(
+    reader: &mut SyncFrameReader<R>,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
+    loop {
+        if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        match reader.inner.read(&mut reader.buf.buf[..]) {
+            Ok(0) => {
+                reader.buf.latch_eof();
+                return Ok(());
+            }
+            Ok(n) => {
+                let at = std::time::Instant::now();
+                if deadline.is_some_and(|limit| at >= limit) {
+                    reader.buf.store_chunk(n, at);
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                reader.buf.store_chunk(n, at);
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                std::thread::yield_now();
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                reader.inner.wait_readable(deadline)?;
+            }
+            Err(error) => {
+                reader.buf.latch_io(error.kind());
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn next_frame_async<R, I, A>(
+    reader: &mut AsyncFrameReader<R, I>,
+    policy: &FramePolicy,
+    exchange_deadline: Option<I>,
+) -> FrameOutcome
+where
+    R: AsyncRead + Unpin,
+    I: FrameInstant,
+    A: AsyncRuntime<Instant = I>,
+{
+    let mut accum = FrameAccum::new();
+    let mut started_at = if reader.buf.buffered_len() > 0 {
+        reader.buf.chunk_at()
+    } else {
+        None
+    };
+    if complete_frame_in_buffer(&reader.buf, policy) {
+        return drain_complete_async(reader, policy, &mut accum);
+    }
+    let mut deadline = frame_deadline(started_at, policy, exchange_deadline);
+    let mut interrupts = 0u32;
+    loop {
+        if deadline.is_some_and(|at| I::now() >= at) {
+            return FrameOutcome::Timeout;
+        }
+        if reader.buf.buffered_len() == 0 {
+            if let Some(terminal) = reader.buf.terminal {
+                return match terminal {
+                    TerminalRead::Eof => accum.finish_eof(),
+                    TerminalRead::Io(kind) => FrameOutcome::Io(kind),
+                };
+            }
+            match refill_async::<R, I, A>(reader, deadline).await {
+                Ok(()) => {
+                    interrupts = 0;
+                    A::yield_now().await;
+                    if started_at.is_none() && reader.buf.buffered_len() > 0 {
+                        started_at = reader.buf.chunk_at();
+                        deadline = frame_deadline(started_at, policy, exchange_deadline);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    return FrameOutcome::Timeout;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    interrupts = interrupts.saturating_add(1);
+                    A::yield_now().await;
+                    continue;
+                }
+                Err(error) => return FrameOutcome::Io(error.kind()),
+            }
+            if reader.buf.buffered_len() == 0 {
+                continue;
+            }
+        }
+        if deadline.is_some_and(|at| I::now() >= at)
+            && !complete_frame_in_buffer(&reader.buf, policy)
+        {
+            return FrameOutcome::Timeout;
+        }
+        let available = reader.buf.available().to_vec();
+        let (take, step) = accum.take(&available, policy);
+        if take > 0 {
+            reader.buf.consume(take);
+        }
+        match step {
+            TakeStep::NeedMore => {
+                if interrupts > 0 {
+                    A::yield_now().await;
+                }
+            }
+            TakeStep::Done(outcome) => return outcome,
+        }
+    }
+}
+
+fn drain_complete_async<R, I: Copy>(
+    reader: &mut AsyncFrameReader<R, I>,
+    policy: &FramePolicy,
+    accum: &mut FrameAccum,
+) -> FrameOutcome {
+    loop {
+        let available = reader.buf.available().to_vec();
+        let (take, step) = accum.take(&available, policy);
+        if take > 0 {
+            reader.buf.consume(take);
+        }
+        match step {
+            TakeStep::Done(outcome) => return outcome,
+            TakeStep::NeedMore => {
+                if reader.buf.buffered_len() == 0 {
+                    return accum.finish_eof();
+                }
+            }
+        }
+    }
+}
+
+async fn refill_async<R, I, A>(
+    reader: &mut AsyncFrameReader<R, I>,
+    deadline: Option<I>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    I: FrameInstant,
+    A: AsyncRuntime<Instant = I>,
+{
+    loop {
+        if deadline.is_some_and(|at| I::now() >= at) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        let mut tmp = [0u8; READ_BUF_BYTES];
+        let read = {
+            let inner = &mut reader.inner;
+            let fut = std::future::poll_fn(|cx| inner.poll_read(cx, &mut tmp));
+            match deadline {
+                Some(at) => match A::timeout_at(at, fut).await {
+                    Ok(result) => result,
+                    Err(()) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+                },
+                None => fut.await,
+            }
+        };
+        match read {
+            Ok(0) => {
+                reader.buf.latch_eof();
+                return Ok(());
+            }
+            Ok(n) => {
+                let at = I::now();
+                reader.buf.buf[..n].copy_from_slice(&tmp[..n]);
+                if deadline.is_some_and(|limit| at >= limit) {
+                    reader.buf.store_chunk(n, at);
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                reader.buf.store_chunk(n, at);
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                A::yield_now().await;
+                continue;
+            }
+            Err(error) => {
+                reader.buf.latch_io(error.kind());
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn tokio_watch_while<R, I, A, T>(
+    reader: &mut AsyncFrameReader<R, I>,
+    work: impl Future<Output = T>,
+) -> T
+where
+    R: AsyncRead + Unpin,
+    I: FrameInstant,
+    A: AsyncRuntime<Instant = I>,
+{
+    tokio_watch_while_inner::<R, I, A, T>(reader, work).await
+}
+
+async fn tokio_watch_while_inner<R, I, A, T>(
+    reader: &mut AsyncFrameReader<R, I>,
+    work: impl Future<Output = T>,
+) -> T
+where
+    R: AsyncRead + Unpin,
+    I: FrameInstant,
+    A: AsyncRuntime<Instant = I>,
+{
+    if reader.buf.buffered_len() > 0 || reader.buf.terminal.is_some() {
+        return work.await;
+    }
+    let mut work = std::pin::pin!(work);
+    let mut interrupts = 0u32;
+    loop {
+        let mut tmp = [0u8; READ_BUF_BYTES];
+        let read = std::future::poll_fn(|cx| match reader.inner.poll_read(cx, &mut tmp) {
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                if let Poll::Ready(out) = work.as_mut().poll(cx) {
+                    Poll::Ready(WatchEvent::Done(out))
+                } else {
+                    Poll::Ready(WatchEvent::Read(Err(error)))
+                }
+            }
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    reader.buf.buf[..n].copy_from_slice(&tmp[..n]);
+                }
+                Poll::Ready(WatchEvent::Read(Ok(n)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(WatchEvent::Read(Err(error))),
+            Poll::Pending => {
+                if let Poll::Ready(out) = work.as_mut().poll(cx) {
+                    Poll::Ready(WatchEvent::Done(out))
+                } else {
+                    Poll::Pending
+                }
+            }
+        });
+        match read.await {
+            WatchEvent::Done(out) => return out,
+            WatchEvent::Read(Ok(0)) => {
+                reader.buf.latch_eof();
+                return work.await;
+            }
+            WatchEvent::Read(Ok(n)) => {
+                reader.buf.store_chunk(n, I::now());
+                return work.await;
+            }
+            WatchEvent::Read(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                interrupts = interrupts.saturating_add(1);
+                A::yield_now().await;
+                if interrupts >= INTERRUPT_YIELD_AFTER {
+                    continue;
+                }
+            }
+            WatchEvent::Read(Err(error)) => {
+                reader.buf.latch_io(error.kind());
+                return work.await;
+            }
+        }
+    }
+}
+
+enum WatchEvent<T> {
+    Done(T),
+    Read(io::Result<usize>),
+}
+
+/// Write `bytes` with a timeout supplied by the caller runtime.
+pub async fn write_all_timeout<A, W>(
+    writer: &mut W,
+    bytes: &[u8],
+    timeout: Duration,
+) -> io::Result<()>
+where
+    A: AsyncRuntime,
+    W: AsyncWrite + Send,
+{
+    let deadline = A::Instant::now().add(timeout);
+    let write = async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    };
+    match A::timeout_at(deadline, write).await {
+        Ok(result) => result,
+        Err(()) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+    }
+}
+
+pub trait AsyncWrite {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+
+    fn write_all<'a>(
+        &'a mut self,
+        mut buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
+    where
+        Self: Send,
+    {
+        Box::pin(async move {
+            while !buf.is_empty() {
+                let n = std::future::poll_fn(|cx| self.poll_write(cx, buf)).await?;
+                if n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                buf = &buf[n..];
+            }
+            Ok(())
+        })
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
+    where
+        Self: Send,
+    {
+        Box::pin(std::future::poll_fn(|cx| self.poll_flush(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    const MAX: usize = 32;
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    fn wire_policy() -> FramePolicy {
+        FramePolicy {
+            max_bytes: MAX,
+            cap_mode: CapMode::WireIncludingNewline,
+            frame_timeout: Duration::from_millis(200),
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            oversize_policy: OversizePolicy::DrainToNewline,
+        }
+    }
+
+    fn payload_policy() -> FramePolicy {
+        FramePolicy {
+            max_bytes: MAX,
+            cap_mode: CapMode::PayloadExcludingCrlf,
+            frame_timeout: Duration::from_millis(200),
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            oversize_policy: OversizePolicy::FailImmediately,
+        }
+    }
+
+    struct StdAsyncRt;
+
+    impl AsyncRuntime for StdAsyncRt {
+        type Instant = std::time::Instant;
+
+        fn timeout_at<F: Future>(
+            deadline: Self::Instant,
+            fut: F,
+        ) -> impl Future<Output = Result<F::Output, ()>> {
+            let mut fut = Box::pin(fut);
+            std::future::poll_fn(move |cx| match fut.as_mut().poll(cx) {
+                Poll::Ready(out) => Poll::Ready(Ok(out)),
+                Poll::Pending => {
+                    if std::time::Instant::now() >= deadline {
+                        Poll::Ready(Err(()))
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }
+            })
+        }
+
+        fn yield_now() -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    struct SliceRead<'a> {
+        data: &'a [u8],
+    }
+
+    impl AsyncRead for SliceRead<'_> {
+        fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let n = self.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    #[test]
+    fn bounded_line_sync_distinct_eof_outcomes() {
+        let policy = wire_policy();
+        let mut clean = SyncFrameReader::new(Cursor::new(Vec::<u8>::new()));
+        assert_eq!(clean.next_frame(&policy), FrameOutcome::Eof);
+
+        let mut partial = SyncFrameReader::new(Cursor::new(b"{".to_vec()));
+        assert_eq!(partial.next_frame(&policy), FrameOutcome::Incomplete);
+
+        let mut over = vec![b'a'; MAX + 1];
+        over.push(b'\n');
+        let mut oversized = SyncFrameReader::new(Cursor::new(over));
+        assert_eq!(oversized.next_frame(&policy), FrameOutcome::TooLarge);
+    }
+
+    #[test]
+    fn bounded_line_async_distinct_eof_outcomes() {
+        block_on(async {
+            let policy = wire_policy();
+            let mut clean = AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: b"" });
+            assert_eq!(
+                clean.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Eof
+            );
+
+            let mut partial =
+                AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: b"{" });
+            assert_eq!(
+                partial.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Incomplete
+            );
+        });
+    }
+
+    #[test]
+    fn bounded_line_conformance_matrix() {
+        for policy in [wire_policy(), payload_policy()] {
+            let mut exact = vec![
+                b'a';
+                policy.max_bytes.saturating_sub(
+                    if policy.cap_mode == CapMode::WireIncludingNewline {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            ];
+            if policy.cap_mode == CapMode::PayloadExcludingCrlf {
+                exact = vec![b'a'; policy.max_bytes];
+            }
+            exact.push(b'\n');
+            let mut reader = SyncFrameReader::new(Cursor::new(exact.clone()));
+            match reader.next_frame(&policy) {
+                FrameOutcome::Frame(frame) => {
+                    assert!(frame.len() <= policy.max_bytes + 2);
+                    assert!(reader.buffered_len() == 0 || frame.capacity() <= policy.max_bytes);
+                }
+                other => panic!("exact frame refused: {other:?} policy {policy:?}"),
+            }
+
+            let mut over = exact.clone();
+            over.insert(over.len() - 1, b'b');
+            let mut reader = SyncFrameReader::new(Cursor::new(over));
+            assert_eq!(reader.next_frame(&policy), FrameOutcome::TooLarge);
+        }
+    }
+
+    #[test]
+    fn bounded_line_sync_nested_bufreader_and_cursor_provenance() {
+        let policy = payload_policy();
+        let input = b"{\"id\":1}\n{\"id\":2";
+        let nested = std::io::BufReader::with_capacity(
+            1,
+            std::io::BufReader::with_capacity(8192, Cursor::new(input.to_vec())),
+        );
+        let mut reader = SyncFrameReader::new(nested);
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
+            other => panic!("nested first frame: {other:?}"),
+        }
+        let first_chunk = reader.chunk_at();
+        assert!(first_chunk.is_some() || reader.buffered_len() > 0);
+        match reader.next_frame(&policy) {
+            FrameOutcome::Incomplete => {}
+            other => panic!("nested leftover: {other:?}"),
+        }
+
+        let mut cursor = SyncFrameReader::new(Cursor::new(input.to_vec()));
+        match cursor.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
+            other => panic!("cursor first frame: {other:?}"),
+        }
+        assert!(cursor.chunk_at().is_some());
+        match cursor.next_frame(&policy) {
+            FrameOutcome::Incomplete => {}
+            other => panic!("cursor leftover: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounded_line_zero_idle_frame_memory() {
+        let policy = wire_policy();
+        let mut input = vec![b'a'; 8];
+        input.push(b'\n');
+        let mut reader = SyncFrameReader::new(Cursor::new(input));
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => {
+                assert_eq!(frame.len(), 9);
+            }
+            other => panic!("frame: {other:?}"),
+        }
+        assert_eq!(reader.next_frame(&policy), FrameOutcome::Eof);
+        assert_eq!(reader.buffered_len(), 0);
+    }
+
+    #[test]
+    fn bounded_line_async_conformance_matrix() {
+        block_on(async {
+            for policy in [wire_policy(), payload_policy()] {
+                let mut exact = vec![
+                    b'a';
+                    policy.max_bytes.saturating_sub(
+                        if policy.cap_mode == CapMode::WireIncludingNewline {
+                            1
+                        } else {
+                            0
+                        },
+                    )
+                ];
+                if policy.cap_mode == CapMode::PayloadExcludingCrlf {
+                    exact = vec![b'a'; policy.max_bytes];
+                }
+                exact.push(b'\n');
+                let mut reader =
+                    AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: &exact });
+                match reader.next_frame::<StdAsyncRt>(&policy).await {
+                    FrameOutcome::Frame(frame) => {
+                        assert!(frame.capacity() <= policy.max_bytes + 2);
+                    }
+                    other => panic!("async exact frame refused: {other:?}"),
+                }
+                let mut over = exact.clone();
+                over.insert(over.len() - 1, b'b');
+                let mut reader =
+                    AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: &over });
+                assert_eq!(
+                    reader.next_frame::<StdAsyncRt>(&policy).await,
+                    FrameOutcome::TooLarge
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn bounded_line_split_crlf_and_capacity() {
+        let policy = payload_policy();
+        let mut payload = vec![b'a'; MAX];
+        payload.extend_from_slice(b"\r\n");
+        let mut reader = SyncFrameReader::new(Cursor::new(payload));
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => {
+                assert_eq!(frame.len(), MAX);
+                assert!(frame.capacity() <= MAX);
+            }
+            other => panic!("split crlf: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounded_line_sync_refill_keeps_first_observation() {
+        struct Chunks {
+            parts: Vec<Vec<u8>>,
+            delays: Vec<Duration>,
+            index: usize,
+        }
+        impl Read for Chunks {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.index >= self.parts.len() {
+                    return Ok(0);
+                }
+                if self.index < self.delays.len() {
+                    std::thread::sleep(self.delays[self.index]);
+                }
+                let part = &self.parts[self.index];
+                let n = part.len().min(buf.len());
+                buf[..n].copy_from_slice(&part[..n]);
+                self.index += 1;
+                Ok(n)
+            }
+        }
+        impl FrameRead for Chunks {
+            fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let policy = FramePolicy {
+            frame_timeout: Duration::from_millis(400),
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            ..payload_policy()
+        };
+        let mut reader = SyncFrameReader::new(Chunks {
+            parts: vec![
+                b"{\"id\":1}\n{\"id\":2".to_vec(),
+                b"}\n{\"id\":3".to_vec(),
+                b"}\n".to_vec(),
+            ],
+            delays: vec![
+                Duration::ZERO,
+                Duration::from_millis(280),
+                Duration::from_millis(240),
+            ],
+            index: 0,
+        });
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
+            other => panic!("frame 1: {other:?}"),
+        }
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":2}"),
+            other => panic!("frame 2 after refill: {other:?}"),
+        }
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":3}"),
+            other => panic!("frame 3 kept refill time: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounded_line_trickle_cannot_extend_deadline() {
+        struct Trickle {
+            sent: usize,
+        }
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(40));
+                buf[0] = b'a';
+                self.sent += 1;
+                Ok(1)
+            }
+        }
+        impl FrameRead for Trickle {
+            fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let policy = FramePolicy {
+            frame_timeout: Duration::from_millis(200),
+            ..payload_policy()
+        };
+        let start = std::time::Instant::now();
+        let mut reader = SyncFrameReader::new(Trickle { sent: 0 });
+        assert_eq!(reader.next_frame(&policy), FrameOutcome::Timeout);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn bounded_line_late_complete_read_is_timeout() {
+        struct Slow(Option<&'static [u8]>);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(payload) = self.0.take() else {
+                    return Ok(0);
+                };
+                std::thread::sleep(Duration::from_millis(250));
+                buf[..payload.len()].copy_from_slice(payload);
+                Ok(payload.len())
+            }
+        }
+        impl FrameRead for Slow {
+            fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let policy = FramePolicy {
+            frame_timeout: Duration::from_millis(80),
+            idle_policy: IdlePolicy::UseFrameDeadline,
+            ..payload_policy()
+        };
+        let mut reader = SyncFrameReader::new(Slow(Some(b"{\"id\":1}\n")));
+        assert_eq!(reader.next_frame(&policy), FrameOutcome::Timeout);
+    }
+
+    #[test]
+    fn bounded_line_complete_buffered_frame_survives_deadline() {
+        let policy = FramePolicy {
+            frame_timeout: Duration::from_millis(50),
+            ..payload_policy()
+        };
+        let mut reader = SyncFrameReader::new(Cursor::new(b"{\"id\":1}\n{\"id\":2}\n".to_vec()));
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(_) => {}
+            other => panic!("first: {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":2}"),
+            other => panic!("complete leftover refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounded_line_idle_wait_without_deadline_accepts_late_first_byte() {
+        struct Late {
+            sent: bool,
+        }
+        impl Read for Late {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.sent {
+                    return Ok(0);
+                }
+                std::thread::sleep(Duration::from_millis(180));
+                let payload = b"{\"id\":1}\n";
+                buf[..payload.len()].copy_from_slice(payload);
+                self.sent = true;
+                Ok(payload.len())
+            }
+        }
+        impl FrameRead for Late {
+            fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let wait = payload_policy();
+        let mut reader = SyncFrameReader::new(Late { sent: false });
+        match reader.next_frame(&wait) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
+            other => panic!("idle wait refused: {other:?}"),
+        }
+        let timed = FramePolicy {
+            idle_policy: IdlePolicy::UseFrameDeadline,
+            frame_timeout: Duration::from_millis(80),
+            ..payload_policy()
+        };
+        let mut reader = SyncFrameReader::new(Late { sent: false });
+        assert_eq!(reader.next_frame(&timed), FrameOutcome::Timeout);
+    }
+
+    #[test]
+    fn bounded_line_watch_latches_eof_and_skips_later_polls() {
+        block_on(async {
+            struct EofThenPanic {
+                polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl AsyncRead for EofThenPanic {
+                fn poll_read(
+                    &mut self,
+                    _cx: &mut Context<'_>,
+                    _buf: &mut [u8],
+                ) -> Poll<io::Result<usize>> {
+                    let n = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        Poll::Ready(Ok(0))
+                    } else {
+                        panic!("polled after EOF latch");
+                    }
+                }
+            }
+            let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(EofThenPanic {
+                polls: polls.clone(),
+            });
+            let out = reader.watch_while::<StdAsyncRt, _>(async { 7 }).await;
+            assert_eq!(out, 7);
+            assert_eq!(
+                reader.next_frame::<StdAsyncRt>(&wire_policy()).await,
+                FrameOutcome::Eof
+            );
+            assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn bounded_line_watch_latches_read_error() {
+        block_on(async {
+            struct ResetThenPanic {
+                polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl AsyncRead for ResetThenPanic {
+                fn poll_read(
+                    &mut self,
+                    _cx: &mut Context<'_>,
+                    _buf: &mut [u8],
+                ) -> Poll<io::Result<usize>> {
+                    let n = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)))
+                    } else {
+                        panic!("polled after error latch");
+                    }
+                }
+            }
+            let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(ResetThenPanic {
+                polls: polls.clone(),
+            });
+            let out = reader.watch_while::<StdAsyncRt, _>(async { 9 }).await;
+            assert_eq!(out, 9);
+            assert_eq!(
+                reader.next_frame::<StdAsyncRt>(&wire_policy()).await,
+                FrameOutcome::Io(io::ErrorKind::ConnectionReset)
+            );
+            assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn bounded_line_interrupted_storm_still_times_out() {
+        block_on(async {
+            struct Storm {
+                started: bool,
+            }
+            impl AsyncRead for Storm {
+                fn poll_read(
+                    &mut self,
+                    _cx: &mut Context<'_>,
+                    buf: &mut [u8],
+                ) -> Poll<io::Result<usize>> {
+                    if !self.started {
+                        self.started = true;
+                        buf[0] = b'{';
+                        return Poll::Ready(Ok(1));
+                    }
+                    Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)))
+                }
+            }
+            let policy = FramePolicy {
+                frame_timeout: Duration::from_millis(150),
+                idle_policy: IdlePolicy::UseFrameDeadline,
+                ..wire_policy()
+            };
+            let start = std::time::Instant::now();
+            let mut reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(Storm { started: false });
+            assert_eq!(
+                reader.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Timeout
+            );
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+            assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn bounded_line_async_refill_keeps_first_observation() {
+        struct Chunks {
+            parts: Vec<Vec<u8>>,
+            delays: Vec<Duration>,
+            index: usize,
+        }
+        impl AsyncRead for Chunks {
+            fn poll_read(
+                &mut self,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.index >= self.parts.len() {
+                    return Poll::Ready(Ok(0));
+                }
+                if self.index < self.delays.len() {
+                    std::thread::sleep(self.delays[self.index]);
+                }
+                let part = &self.parts[self.index];
+                let n = part.len().min(buf.len());
+                buf[..n].copy_from_slice(&part[..n]);
+                self.index += 1;
+                Poll::Ready(Ok(n))
+            }
+        }
+        block_on(async {
+            let policy = FramePolicy {
+                frame_timeout: Duration::from_millis(400),
+                idle_policy: IdlePolicy::WaitWithoutDeadline,
+                ..payload_policy()
+            };
+            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(Chunks {
+                parts: vec![
+                    b"{\"id\":1}\n{\"id\":2".to_vec(),
+                    b"}\n{\"id\":3".to_vec(),
+                    b"}\n".to_vec(),
+                ],
+                delays: vec![
+                    Duration::ZERO,
+                    Duration::from_millis(280),
+                    Duration::from_millis(240),
+                ],
+                index: 0,
+            });
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
+                other => panic!("async frame 1: {other:?}"),
+            }
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":2}"),
+                other => panic!("async frame 2 after refill: {other:?}"),
+            }
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":3}"),
+                other => panic!("async frame 3 kept refill time: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn bounded_line_async_late_complete_read_is_timeout() {
+        struct Slow(Option<&'static [u8]>);
+        impl AsyncRead for Slow {
+            fn poll_read(
+                &mut self,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                let Some(payload) = self.0.take() else {
+                    return Poll::Ready(Ok(0));
+                };
+                std::thread::sleep(Duration::from_millis(250));
+                buf[..payload.len()].copy_from_slice(payload);
+                Poll::Ready(Ok(payload.len()))
+            }
+        }
+        block_on(async {
+            let policy = FramePolicy {
+                frame_timeout: Duration::from_millis(80),
+                idle_policy: IdlePolicy::UseFrameDeadline,
+                ..payload_policy()
+            };
+            let mut reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(Slow(Some(b"{\"id\":1}\n")));
+            assert_eq!(
+                reader.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Timeout
+            );
+        });
+    }
+
+    #[test]
+    fn bounded_line_async_always_ready_slow_reader_honors_deadline() {
+        struct ReadySlow {
+            sent: usize,
+        }
+        impl AsyncRead for ReadySlow {
+            fn poll_read(
+                &mut self,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                std::thread::sleep(Duration::from_millis(20));
+                buf[0] = b'a';
+                self.sent += 1;
+                Poll::Ready(Ok(1))
+            }
+        }
+        block_on(async {
+            let policy = FramePolicy {
+                frame_timeout: Duration::from_millis(200),
+                idle_policy: IdlePolicy::WaitWithoutDeadline,
+                ..payload_policy()
+            };
+            let start = std::time::Instant::now();
+            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(ReadySlow { sent: 0 });
+            assert_eq!(
+                reader.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Timeout
+            );
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+            assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn bounded_line_interrupted_storm_while_idle_and_watching() {
+        block_on(async {
+            struct IdleStorm {
+                started: bool,
+            }
+            impl AsyncRead for IdleStorm {
+                fn poll_read(
+                    &mut self,
+                    _cx: &mut Context<'_>,
+                    buf: &mut [u8],
+                ) -> Poll<io::Result<usize>> {
+                    if !self.started {
+                        self.started = true;
+                        buf[0] = b'{';
+                        buf[1] = b'}';
+                        buf[2] = b'\n';
+                        return Poll::Ready(Ok(3));
+                    }
+                    Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)))
+                }
+            }
+            let policy = FramePolicy {
+                frame_timeout: Duration::from_millis(150),
+                idle_policy: IdlePolicy::WaitWithoutDeadline,
+                ..wire_policy()
+            };
+            let mut reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(IdleStorm { started: false });
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{}\n"),
+                other => panic!("idle storm first frame: {other:?}"),
+            }
+            let finished = reader
+                .watch_while::<StdAsyncRt, _>(async {
+                    std::thread::sleep(Duration::from_millis(40));
+                    11
+                })
+                .await;
+            assert_eq!(finished, 11);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_line_nonblocking_pipe_readiness_race() {
+        let (read, write) = std::io::pipe().unwrap();
+        let mut fd = NonBlockingFd::new(read).unwrap();
+        let mut buf = [0u8; 8];
+        let error = fd.read(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let policy = FramePolicy {
+            frame_timeout: Duration::from_millis(200),
+            idle_policy: IdlePolicy::UseFrameDeadline,
+            ..payload_policy()
+        };
+        let start = std::time::Instant::now();
+        let mut reader = SyncFrameReader::new(fd);
+        assert_eq!(reader.next_frame(&policy), FrameOutcome::Timeout);
+        let elapsed = start.elapsed();
+        drop(write);
+        drop(reader);
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
+    }
+
+    #[test]
+    fn bounded_line_zero_idle_after_max_frame() {
+        let policy = wire_policy();
+        let mut input = vec![b'a'; MAX - 1];
+        input.push(b'\n');
+        let mut reader = SyncFrameReader::new(Cursor::new(input));
+        match reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => {
+                assert_eq!(frame.len(), MAX);
+                drop(frame);
+            }
+            other => panic!("max frame: {other:?}"),
+        }
+        assert_eq!(reader.buffered_len(), 0);
+        assert_eq!(reader.next_frame(&policy), FrameOutcome::Eof);
+        assert_eq!(reader.buffered_len(), 0);
+    }
+
+    #[test]
+    fn bounded_line_async_complete_buffered_frame_survives_deadline() {
+        block_on(async {
+            let policy = FramePolicy {
+                frame_timeout: Duration::from_millis(50),
+                ..payload_policy()
+            };
+            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(SliceRead {
+                data: b"{\"id\":1}\n{\"id\":2}\n",
+            });
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(_) => {}
+                other => panic!("async first: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":2}"),
+                other => panic!("async complete leftover refused: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn bounded_line_async_cursor_provenance() {
+        block_on(async {
+            let policy = payload_policy();
+            let input = b"{\"id\":1}\n{\"id\":2";
+            let mut reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: input });
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
+                other => panic!("async cursor first: {other:?}"),
+            }
+            assert!(reader.chunk_at().is_some());
+            match reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Incomplete => {}
+                other => panic!("async cursor leftover: {other:?}"),
+            }
+        });
+    }
+}

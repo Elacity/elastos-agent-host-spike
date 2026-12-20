@@ -1,6 +1,7 @@
 //! Common types and utilities for ElastOS
 
 pub mod access_proof;
+pub mod bounded_line;
 pub mod browser_protocol;
 #[cfg(unix)]
 pub mod browser_vm_seed;

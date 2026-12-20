@@ -7,13 +7,17 @@
 //! contract exposed by VM-backed providers. Callers still see provider/resource
 //! semantics, not host process or transport details.
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::setup::verified_executable::VerifiedExecutable;
+#[cfg(unix)]
+use elastos_common::bounded_line::NonBlockingFd;
+use elastos_common::bounded_line::{
+    CapMode, FrameOutcome, FramePolicy, FrameRead, IdlePolicy, OversizePolicy, SyncFrameReader,
+};
 use elastos_runtime::provider::{
     EntryType, Provider, ProviderError, ResourceAction, ResourceEntry, ResourceRequest,
     ResourceResponse,
@@ -22,138 +26,134 @@ use elastos_runtime::provider::{
 /// Wire line cap, including the trailing newline.
 const MAX_CARRIER_SERVICE_LINE_BYTES: usize = 1_048_576;
 
-struct ChildIo {
-    reader: BufReader<std::process::ChildStdout>,
-    writer: std::process::ChildStdin,
+const CARRIER_SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Stdin writes share the reply timeout so a child that stops reading cannot
+/// hold the session lock.
+const CARRIER_SERVICE_WRITE_TIMEOUT: Duration = CARRIER_SERVICE_READ_TIMEOUT;
+
+const POLICY: FramePolicy = FramePolicy {
+    max_bytes: MAX_CARRIER_SERVICE_LINE_BYTES,
+    cap_mode: CapMode::WireIncludingNewline,
+    frame_timeout: CARRIER_SERVICE_READ_TIMEOUT,
+    idle_policy: IdlePolicy::UseFrameDeadline,
+    oversize_policy: OversizePolicy::FailImmediately,
+};
+
+fn timed_out() -> ProviderError {
+    ProviderError::Provider("timed out waiting for carrier service response".into())
 }
 
-fn read_bounded_line_from<R: BufRead>(
-    reader: &mut R,
-    line: &mut Vec<u8>,
-    deadline: Instant,
-    mut before_fill: impl FnMut(&R, Instant) -> Result<(), ProviderError>,
-) -> Result<(), ProviderError> {
-    line.clear();
-    loop {
-        if Instant::now() >= deadline {
-            return Err(ChildIo::timed_out());
-        }
-        before_fill(reader, deadline)?;
-        let buf = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let msg = format!("service response read failed: {e}");
-                return Err(ProviderError::Provider(msg));
-            }
-        };
-        // A read that finished after the deadline is not accepted.
-        if Instant::now() >= deadline {
-            return Err(ChildIo::timed_out());
-        }
-        if buf.is_empty() {
-            let reason = if line.is_empty() {
-                "service closed stdout"
-            } else {
-                "service response ended before newline"
-            };
-            return Err(ProviderError::Provider(reason.into()));
-        }
-        let newline = buf.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(buf.len(), |i| i + 1);
-        if line.len().saturating_add(take) > MAX_CARRIER_SERVICE_LINE_BYTES {
-            return Err(ProviderError::Provider(
-                "service response too large (max 1 MiB)".into(),
-            ));
-        }
-        let need = line.len() + take;
-        if need > line.capacity() {
-            let cap = need.next_power_of_two().min(MAX_CARRIER_SERVICE_LINE_BYTES);
-            line.reserve_exact(cap.saturating_sub(line.len()));
-        }
-        line.extend_from_slice(&buf[..take]);
-        reader.consume(take);
-        if newline.is_some() {
-            return Ok(());
-        }
+fn map_frame(outcome: FrameOutcome) -> Result<Vec<u8>, ProviderError> {
+    match outcome {
+        FrameOutcome::Frame(bytes) => Ok(bytes),
+        FrameOutcome::TooLarge => Err(ProviderError::Provider(
+            "service response too large (max 1 MiB)".into(),
+        )),
+        FrameOutcome::Incomplete => Err(ProviderError::Provider(
+            "service response ended before newline".into(),
+        )),
+        FrameOutcome::Timeout => Err(timed_out()),
+        FrameOutcome::Eof => Err(ProviderError::Provider("service closed stdout".into())),
+        FrameOutcome::Io(kind) => Err(ProviderError::Provider(format!(
+            "service response read failed: {kind}"
+        ))),
     }
 }
 
-impl ChildIo {
-    fn read_response_line(
-        &mut self,
-        line: &mut Vec<u8>,
-        deadline: Instant,
-    ) -> Result<(), ProviderError> {
-        read_bounded_line_from(&mut self.reader, line, deadline, |reader, deadline| {
-            #[cfg(unix)]
-            if reader.buffer().is_empty() {
-                Self::wait_readable(reader.get_ref(), deadline)?;
+fn read_carrier_line<R: FrameRead>(
+    reader: &mut SyncFrameReader<R>,
+    exchange_deadline: Instant,
+) -> Result<Vec<u8>, ProviderError> {
+    map_frame(reader.next_frame_until(&POLICY, Some(exchange_deadline)))
+}
+
+/// Owns the child, its pipes, and the timestamped stdout reader. Dropping the
+/// session closes the pipes and reaps the process group.
+#[cfg(unix)]
+struct ChildSession {
+    reader: Option<SyncFrameReader<NonBlockingFd<std::process::ChildStdout>>>,
+    writer: Option<NonBlockingFd<std::process::ChildStdin>>,
+    child: Child,
+    _prepared: VerifiedExecutable,
+}
+
+#[cfg(unix)]
+impl ChildSession {
+    fn read_response_line(&mut self, exchange_deadline: Instant) -> Result<Vec<u8>, ProviderError> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| ProviderError::Provider("carrier service stdout unavailable".into()))?;
+        read_carrier_line(reader, exchange_deadline)
+    }
+
+    fn write_request(&mut self, payload: &[u8]) -> Result<(), ProviderError> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| ProviderError::Provider("carrier service stdin unavailable".into()))?;
+        let deadline = Instant::now() + CARRIER_SERVICE_WRITE_TIMEOUT;
+        writer
+            .write_all_deadline(payload, deadline)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    ProviderError::Provider("timed out writing carrier service request".into())
+                } else {
+                    ProviderError::Provider(format!("write failed: {error}"))
+                }
+            })?;
+        writer.write_all_deadline(b"\n", deadline).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                ProviderError::Provider("timed out writing carrier service request".into())
+            } else {
+                ProviderError::Provider(format!("write newline failed: {error}"))
             }
-            #[cfg(not(unix))]
-            let _ = (reader, deadline);
-            Ok(())
         })
     }
+}
 
-    fn timed_out() -> ProviderError {
-        ProviderError::Provider("timed out waiting for carrier service response".into())
-    }
-
-    #[cfg(unix)]
-    fn wait_readable(
-        stdout: &std::process::ChildStdout,
-        deadline: Instant,
-    ) -> Result<(), ProviderError> {
-        use std::os::fd::AsRawFd;
-        let fd = stdout.as_raw_fd();
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Self::timed_out());
-            }
-            let timeout_ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
-            let mut poll_fd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(ProviderError::Provider(format!(
-                    "service stdout poll failed: {error}"
-                )));
-            }
-            if ready == 0 {
-                continue;
-            }
-            return Ok(());
-        }
+#[cfg(unix)]
+impl Drop for ChildSession {
+    fn drop(&mut self) {
+        self.writer.take();
+        self.reader.take();
+        CarrierServiceBridge::kill_and_wait(&mut self.child);
     }
 }
 
-const CARRIER_SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+struct ChildGuard(Option<Child>);
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            CarrierServiceBridge::kill_and_wait(child);
+        }
+    }
+}
 
 struct CarrierServiceBridge {
     init_config: serde_json::Value,
-    io: Mutex<Option<ChildIo>>,
+    io: Mutex<Option<ChildSessionSlot>>,
     binary_path: PathBuf,
     data_dir: PathBuf,
     component: String,
     env_vars: Vec<(String, String)>,
-    child: Mutex<Option<(Child, VerifiedExecutable)>>,
 }
+
+#[cfg(unix)]
+type ChildSessionSlot = ChildSession;
+
+#[cfg(not(unix))]
+struct ChildSessionSlot;
 
 impl CarrierServiceBridge {
     fn refused(error: anyhow::Error) -> ProviderError {
         ProviderError::Provider(format!("carrier service executable refused: {error:#}"))
     }
 
-    #[cfg(unix)]
     fn new(
         binary_path: PathBuf,
         data_dir: PathBuf,
@@ -168,147 +168,156 @@ impl CarrierServiceBridge {
             data_dir,
             component,
             env_vars,
-            child: Mutex::new(None),
         }
     }
 
-    fn spawn(&self) -> Result<ChildIo, ProviderError> {
-        let capsule_dir = self.data_dir.join("capsules").join(&self.component);
-        crate::setup::verify_installed_release_capsule(
-            &self.data_dir,
-            &self.component,
-            &capsule_dir,
-        )
-        .map_err(Self::refused)?;
-        if self.binary_path != capsule_dir.join(&self.component) {
-            return Err(Self::refused(anyhow::anyhow!(
-                "carrier executable is outside its signed capsule destination"
-            )));
+    fn spawn(&self) -> Result<ChildSessionSlot, ProviderError> {
+        #[cfg(not(unix))]
+        {
+            return Err(ProviderError::Provider(
+                "carrier service is unsupported on this platform".into(),
+            ));
         }
-        let prepared = crate::setup::verify_installed_component_start(
-            &self.data_dir,
-            &self.component,
-            &self.binary_path,
-        )
-        .map_err(Self::refused)?;
-        // A source Home's dev_mode start is held but has no signed digest.
-        prepared.signed_checksum().map_err(Self::refused)?;
-        let mut cmd = Command::new(prepared.exec_path());
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        for (k, v) in &self.env_vars {
-            cmd.env(k, v);
-        }
-        prepared
-            .attach_std(&mut cmd, false)
+            let capsule_dir = self.data_dir.join("capsules").join(&self.component);
+            crate::setup::verify_installed_release_capsule(
+                &self.data_dir,
+                &self.component,
+                &capsule_dir,
+            )
             .map_err(Self::refused)?;
-        let mut child = cmd.spawn().map_err(|e| {
-            ProviderError::Provider(format!(
-                "failed to spawn carrier service '{}': {}",
-                self.binary_path.display(),
-                e
-            ))
-        })?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ProviderError::Provider("carrier service stdin unavailable".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| ProviderError::Provider("carrier service stdout unavailable".into()))?;
-
-        if let Ok(mut guard) = self.child.lock() {
-            *guard = Some((child, prepared));
+            if self.binary_path != capsule_dir.join(&self.component) {
+                return Err(Self::refused(anyhow::anyhow!(
+                    "carrier executable is outside its signed capsule destination"
+                )));
+            }
+            let prepared = crate::setup::verify_installed_component_start(
+                &self.data_dir,
+                &self.component,
+                &self.binary_path,
+            )
+            .map_err(Self::refused)?;
+            // A source Home's dev_mode start is held but has no signed digest.
+            prepared.signed_checksum().map_err(Self::refused)?;
+            let mut cmd = Command::new(prepared.exec_path());
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            for (k, v) in &self.env_vars {
+                cmd.env(k, v);
+            }
+            prepared
+                .attach_std(&mut cmd, false)
+                .map_err(Self::refused)?;
+            let child = cmd.spawn().map_err(|e| {
+                ProviderError::Provider(format!(
+                    "failed to spawn carrier service '{}': {}",
+                    self.binary_path.display(),
+                    e
+                ))
+            })?;
+            let mut guard = ChildGuard(Some(child));
+            let child = guard.0.as_mut().expect("spawned child");
+            let stdin = child.stdin.take().ok_or_else(|| {
+                ProviderError::Provider("carrier service stdin unavailable".into())
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                ProviderError::Provider("carrier service stdout unavailable".into())
+            })?;
+            let writer = NonBlockingFd::new(stdin).map_err(|e| {
+                ProviderError::Provider(format!("carrier service stdin nonblocking: {e}"))
+            })?;
+            let stdout = NonBlockingFd::new(stdout).map_err(|e| {
+                ProviderError::Provider(format!("carrier service stdout nonblocking: {e}"))
+            })?;
+            let child = guard.0.take().expect("spawned child");
+            Ok(ChildSession {
+                reader: Some(SyncFrameReader::new(stdout)),
+                writer: Some(writer),
+                child,
+                _prepared: prepared,
+            })
         }
-
-        Ok(ChildIo {
-            reader: BufReader::new(stdout),
-            writer: stdin,
-        })
     }
 
     fn send_raw_blocking(
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
-        let mut guard = self
-            .io
-            .lock()
-            .map_err(|_| ProviderError::Provider("carrier service bridge mutex poisoned".into()))?;
-
-        if guard.is_none() {
-            *guard = Some(self.spawn()?);
-            let io = guard.as_mut().unwrap();
-            // Send init message.
-            let init_req = serde_json::json!({
-                "op": "init",
-                "config": self.init_config.clone()
-            });
-            let init_resp = Self::send_line_and_read_json(io, &init_req).map_err(|e| {
-                self.abandon(&mut guard);
-                ProviderError::Provider(format!("carrier service init failed: {e}"))
-            })?;
-            let init_ok = init_resp
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s == "ok")
-                .unwrap_or(false);
-            if !init_ok {
-                self.abandon(&mut guard);
-                return Err(ProviderError::Provider(format!(
-                    "service init rejected: {}",
-                    init_resp
-                )));
-            }
-            tracing::info!(
-                "carrier service '{}' initialized",
-                self.binary_path.display()
-            );
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            return Err(ProviderError::Provider(
+                "carrier service is unsupported on this platform".into(),
+            ));
         }
+        #[cfg(unix)]
+        {
+            let mut guard = self.io.lock().unwrap_or_else(|error| error.into_inner());
 
-        let io = guard
-            .as_mut()
-            .ok_or_else(|| ProviderError::Provider("carrier service bridge unavailable".into()))?;
+            if guard.is_none() {
+                *guard = Some(self.spawn()?);
+                let io = guard.as_mut().unwrap();
+                // Send init message.
+                let init_req = serde_json::json!({
+                    "op": "init",
+                    "config": self.init_config.clone()
+                });
+                let init_resp = Self::send_line_and_read_json(io, &init_req).map_err(|e| {
+                    self.abandon(&mut guard);
+                    ProviderError::Provider(format!("carrier service init failed: {e}"))
+                })?;
+                let init_ok = init_resp
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == "ok")
+                    .unwrap_or(false);
+                if !init_ok {
+                    self.abandon(&mut guard);
+                    return Err(ProviderError::Provider(format!(
+                        "service init rejected: {}",
+                        init_resp
+                    )));
+                }
+                tracing::info!(
+                    "carrier service '{}' initialized",
+                    self.binary_path.display()
+                );
+            }
 
-        match Self::send_line_and_read_json(io, request) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                self.abandon(&mut guard);
-                Err(e)
+            let io = guard.as_mut().ok_or_else(|| {
+                ProviderError::Provider("carrier service bridge unavailable".into())
+            })?;
+
+            match Self::send_line_and_read_json(io, request) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    self.abandon(&mut guard);
+                    Err(e)
+                }
             }
         }
     }
 
+    #[cfg(unix)]
     fn send_line_and_read_json(
-        io: &mut ChildIo,
+        io: &mut ChildSession,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
         let payload = serde_json::to_string(request)
             .map_err(|e| ProviderError::Provider(format!("serialize failed: {e}")))?;
-        io.writer
-            .write_all(payload.as_bytes())
-            .map_err(|e| ProviderError::Provider(format!("write failed: {e}")))?;
-        io.writer
-            .write_all(b"\n")
-            .map_err(|e| ProviderError::Provider(format!("write newline failed: {e}")))?;
-        io.writer
-            .flush()
-            .map_err(|e| ProviderError::Provider(format!("flush failed: {e}")))?;
+        io.write_request(payload.as_bytes())?;
 
         // One CARRIER_SERVICE_READ_TIMEOUT covers every skipped noise line.
-        // send_raw_blocking holds `io` for the exchange, then `abandon` takes `child`.
-        let mut line = Vec::new();
+        // The session reader keeps leftover observation time across exchanges.
         let deadline = Instant::now() + CARRIER_SERVICE_READ_TIMEOUT;
         for _ in 0..256 {
-            io.read_response_line(&mut line, deadline)?;
+            let line = io.read_response_line(deadline)?;
             let text = std::str::from_utf8(&line).map_err(|_| {
                 ProviderError::Provider("service response contains invalid UTF-8".into())
             })?;
@@ -325,17 +334,8 @@ impl CarrierServiceBridge {
         ))
     }
 
-    fn abandon(&self, guard: &mut Option<ChildIo>) {
+    fn abandon(&self, guard: &mut Option<ChildSessionSlot>) {
         *guard = None;
-        self.reap_child();
-    }
-
-    fn reap_child(&self) {
-        if let Ok(mut child_guard) = self.child.lock() {
-            if let Some((mut child, _prepared)) = child_guard.take() {
-                Self::kill_and_wait(&mut child);
-            }
-        }
     }
 
     fn kill_and_wait(child: &mut Child) {
@@ -355,11 +355,8 @@ impl CarrierServiceBridge {
 
 impl Drop for CarrierServiceBridge {
     fn drop(&mut self) {
-        if let Ok(mut child_guard) = self.child.lock() {
-            if let Some((child, _prepared)) = child_guard.as_mut() {
-                Self::kill_and_wait(child);
-            }
-        }
+        let mut guard = self.io.lock().unwrap_or_else(|error| error.into_inner());
+        *guard = None;
     }
 }
 
@@ -370,7 +367,6 @@ pub struct CarrierServiceProvider {
 }
 
 impl CarrierServiceProvider {
-    #[cfg(unix)]
     pub(crate) fn new(
         scheme: impl Into<String>,
         binary_path: PathBuf,
@@ -632,6 +628,60 @@ printf '%s\n' '{"status":"ok"}'
         elapsed
     }
 
+    /// Init reply and a partial next frame arrive together. The caller waits
+    /// before the first request; that leftover must keep the original
+    /// observation time instead of receiving a fresh 15 s deadline.
+    #[tokio::test]
+    async fn carrier_cross_exchange_buffered_observation_time() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '{"status":"ok"}\n'
+read -r request
+printf '{"status":"ok"}\n{"status":'
+exec sleep 60
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        let first = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "ok");
+        std::thread::sleep(super::CARRIER_SERVICE_READ_TIMEOUT.mul_f32(0.6));
+        let start = std::time::Instant::now();
+        let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
+        let elapsed = start.elapsed();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed >= super::CARRIER_SERVICE_READ_TIMEOUT.mul_f32(0.3),
+            "timed out too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < super::CARRIER_SERVICE_READ_TIMEOUT.mul_f32(0.6),
+            "leftover after the previous reply got a fresh deadline: {elapsed:?}"
+        );
+        assert!(service.bridge.io.lock().unwrap().is_none());
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
     #[tokio::test]
     async fn frame_limit_stops_oversized_init_before_eof() {
         check_frame_refusal(
@@ -744,10 +794,17 @@ wait
                 Ok(payload.len())
             }
         }
-        let mut r = std::io::BufReader::new(SlowRead(Some(b"{\"status\":\"ok\"}\n")));
-        let mut line = Vec::new();
+        impl super::FrameRead for SlowRead {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut reader = super::SyncFrameReader::new(SlowRead(Some(b"{\"status\":\"ok\"}\n")));
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        let res = super::read_bounded_line_from(&mut r, &mut line, deadline, |_, _| Ok(()));
+        let res = super::read_carrier_line(&mut reader, deadline);
         let error = res.unwrap_err().to_string();
         assert!(error.contains("timed out"), "{error}");
     }
@@ -773,15 +830,21 @@ wait
             }
         }
 
-        let mut r = std::io::BufReader::new(InterruptedOnce {
+        impl super::FrameRead for InterruptedOnce {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut reader = super::SyncFrameReader::new(InterruptedOnce {
             interrupted: false,
             payload: b"{\"status\":\"ok\"}\n",
             offset: 0,
         });
-        let mut line = Vec::new();
         let deadline = std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT;
-        let res = super::read_bounded_line_from(&mut r, &mut line, deadline, |_, _| Ok(()));
-        res.unwrap();
+        let line = super::read_carrier_line(&mut reader, deadline).unwrap();
         assert_eq!(line, b"{\"status\":\"ok\"}\n");
     }
 
@@ -791,11 +854,9 @@ wait
         let binary = install_signed(&data, b"#!/bin/sh\nprintf '%2097152s' ''\n");
         let service = provider(&data, &binary, &data.join("requests"));
         let mut io = service.bridge.spawn().unwrap();
-        let mut line = Vec::new();
-        let result = io.read_response_line(
-            &mut line,
-            std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT,
-        );
+        let result =
+            io.read_response_line(std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT);
+        let line = result.as_ref().cloned().unwrap_or_default();
         assert!(line.len() <= 1_048_576, "retained {} bytes", line.len());
         assert!(line.capacity() <= 1_048_576);
         assert_eq!(
@@ -938,5 +999,250 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
             .unwrap_err();
         assert!(error.to_string().contains("bundle_unsigned"), "{error}");
         assert!(!requests.exists());
+    }
+
+    #[test]
+    fn carrier_policy_matches_security_claims() {
+        assert_eq!(
+            super::POLICY.max_bytes,
+            super::MAX_CARRIER_SERVICE_LINE_BYTES
+        );
+        assert_eq!(
+            super::POLICY.cap_mode,
+            elastos_common::bounded_line::CapMode::WireIncludingNewline
+        );
+        assert_eq!(
+            super::POLICY.frame_timeout,
+            super::CARRIER_SERVICE_READ_TIMEOUT
+        );
+        assert_eq!(
+            super::POLICY.idle_policy,
+            elastos_common::bounded_line::IdlePolicy::UseFrameDeadline
+        );
+        assert_eq!(
+            super::POLICY.oversize_policy,
+            elastos_common::bounded_line::OversizePolicy::FailImmediately
+        );
+        assert_eq!(
+            super::CARRIER_SERVICE_WRITE_TIMEOUT,
+            super::CARRIER_SERVICE_READ_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn carrier_stalled_stdin_write_times_out_and_reaps() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '{"status":"ok"}\n'
+exec sleep 60
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        let payload = "x".repeat(256 * 1024);
+        let start = std::time::Instant::now();
+        let result = service
+            .send_raw(&serde_json::json!({"op":"ping","pad": payload}))
+            .await;
+        let elapsed = start.elapsed();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("timed out writing") || error.contains("write"),
+            "{error}"
+        );
+        assert!(
+            elapsed < super::CARRIER_SERVICE_WRITE_TIMEOUT + std::time::Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+        assert!(service.bridge.io.lock().unwrap().is_none());
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[tokio::test]
+    async fn carrier_poisoned_lock_still_reaps_child() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+while IFS= read -r line; do
+printf '%s\n' '{"status":"ok"}'
+done
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        let bridge = std::sync::Arc::clone(&service.bridge);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = bridge.io.lock().unwrap();
+            panic!("poison carrier session lock");
+        });
+        assert!(poisoned.join().is_err());
+        drop(service);
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[tokio::test]
+    async fn carrier_session_replacement_reaps_previous_child() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+while IFS= read -r line; do
+printf '%s\n' '{"status":"ok"}'
+done
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        let first = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        *service.bridge.io.lock().unwrap() = None;
+        assert_eq!(
+            unsafe { libc::waitpid(first, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+    }
+
+    /// Frame 1 completes on a refill that also starts Frame 2. Frame 2 then
+    /// finishes after Frame 1's original deadline and before the refill deadline.
+    #[tokio::test]
+    async fn carrier_refill_provenance() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '{"status":"ok"}\n'
+read -r request
+printf '{"status":"ok","n":1'
+sleep 10.5
+printf '}\n{"status":'
+read -r request
+sleep 9
+printf '"ok","n":2}\n'
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        let first = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(first["n"], 1);
+        let second = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(second["n"], 2);
+    }
+
+    /// One write carries the init reply, a complete first reply, and a partial
+    /// second reply. After 0.6T the complete leftover must still be accepted
+    /// and the partial leftover must time out from the original observation.
+    #[tokio::test]
+    async fn carrier_multi_frame_single_chunk() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+read -r init
+printf '{"status":"ok"}\n{"status":"ok","n":1}\n{"status":'
+read -r request
+read -r request
+exec sleep 60
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        let first = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(first["n"], 1);
+        std::thread::sleep(super::CARRIER_SERVICE_READ_TIMEOUT.mul_f32(0.6));
+        let start = std::time::Instant::now();
+        let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
+        let elapsed = start.elapsed();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed < super::CARRIER_SERVICE_READ_TIMEOUT.mul_f32(0.6),
+            "partial leftover got a fresh deadline: {elapsed:?}"
+        );
+        assert!(service.bridge.io.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn carrier_nonblocking_pipe_readiness_race() {
+        let (read, write) = std::io::pipe().unwrap();
+        let stdout = super::NonBlockingFd::new(read).unwrap();
+        let mut reader = super::SyncFrameReader::new(stdout);
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(200);
+        let error = super::read_carrier_line(&mut reader, deadline)
+            .unwrap_err()
+            .to_string();
+        let elapsed = start.elapsed();
+        drop(write);
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "{elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "{elapsed:?}"
+        );
     }
 }

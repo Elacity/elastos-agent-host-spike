@@ -10,11 +10,15 @@
 
 // Used by lib crate (tests, API handlers) but not directly by main.rs binary
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::capsule::CapsuleId;
+use elastos_common::bounded_line::{
+    AsyncFrameReader, AsyncRead, AsyncRuntime, CapMode, FrameInstant, FrameOutcome, FramePolicy,
+    FrameRead, IdlePolicy, OversizePolicy, SyncFrameReader,
+};
 
 use super::protocol::{RequestEnvelope, ResponseEnvelope, RuntimeRequest, RuntimeResponse};
 use super::RequestHandler;
@@ -24,6 +28,17 @@ const MAX_LINE_BYTES: usize = 1_048_576;
 
 /// Per-frame deadline for an incomplete or stalled request on either reader.
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Reply writes share the frame timeout so a stalled peer cannot hang the loop.
+const WRITE_TIMEOUT: Duration = FRAME_READ_TIMEOUT;
+
+const POLICY: FramePolicy = FramePolicy {
+    max_bytes: MAX_LINE_BYTES,
+    cap_mode: CapMode::PayloadExcludingCrlf,
+    frame_timeout: FRAME_READ_TIMEOUT,
+    idle_policy: IdlePolicy::WaitWithoutDeadline,
+    oversize_policy: OversizePolicy::FailImmediately,
+};
 
 enum BoundedLine {
     Eof,
@@ -35,135 +50,85 @@ enum BoundedLine {
     Io,
 }
 
-/// Every reader states how it waits until `deadline`; there is no default,
-/// so a blocking reader cannot skip the deadline by accident.
-pub trait FrameSource: Send {
-    fn buffered_len(&self) -> usize {
-        0
-    }
-    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()>;
-}
-
-impl<T: AsRef<[u8]> + Send> FrameSource for std::io::Cursor<T> {
-    fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
-        Ok(()) // In memory: never blocks.
-    }
-}
-
-impl<R: std::io::Read + FrameSource> FrameSource for std::io::BufReader<R> {
-    fn buffered_len(&self) -> usize {
-        let outer = self.buffer().len();
-        if outer > 0 {
-            outer
-        } else {
-            self.get_ref().buffered_len()
-        }
-    }
-    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
-        self.get_ref().wait_readable(deadline)
+fn map_outcome(outcome: FrameOutcome) -> BoundedLine {
+    match outcome {
+        FrameOutcome::Eof => BoundedLine::Eof,
+        FrameOutcome::TooLarge => BoundedLine::TooLarge,
+        FrameOutcome::Incomplete => BoundedLine::Incomplete,
+        FrameOutcome::Timeout => BoundedLine::Timeout,
+        FrameOutcome::Io(_) => BoundedLine::Io,
+        FrameOutcome::Frame(bytes) => match String::from_utf8(bytes) {
+            Ok(line) => BoundedLine::Line(line),
+            Err(_) => BoundedLine::InvalidUtf8,
+        },
     }
 }
 
-#[cfg(unix)]
-impl FrameSource for std::io::PipeReader {
-    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        wait_readable_fd(self.as_raw_fd(), deadline)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TokioInstant(tokio::time::Instant);
+
+impl FrameInstant for TokioInstant {
+    fn now() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+
+    fn add(self, timeout: Duration) -> Self {
+        Self(self.0 + timeout)
     }
 }
 
-#[cfg(windows)]
-impl FrameSource for std::io::PipeReader {
-    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
-        wait_readable_pipe(self, deadline)
+struct TokioRt;
+
+impl AsyncRuntime for TokioRt {
+    type Instant = TokioInstant;
+
+    async fn timeout_at<F: std::future::Future>(
+        deadline: Self::Instant,
+        fut: F,
+    ) -> Result<F::Output, ()> {
+        tokio::time::timeout_at(deadline.0, fut)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn yield_now() {
+        tokio::task::yield_now().await;
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-impl FrameSource for std::io::PipeReader {
-    fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
-        // This OS has no poll or PeekNamedPipe. Time out at the deadline so
-        // spawn_blocking joins; fill_buf is not started after this wait.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if !left.is_zero() {
-            std::thread::sleep(left);
+struct TokioRead<R>(R);
+
+impl<R: tokio::io::AsyncRead + Unpin> AsyncRead for TokioRead<R> {
+    fn poll_read(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut read_buf = tokio::io::ReadBuf::new(buf);
+        match std::pin::Pin::new(&mut self.0).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(read_buf.filled().len())),
+            std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
         }
-        Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
     }
 }
 
-#[cfg(unix)]
-fn wait_readable_fd(fd: i32, deadline: Instant) -> std::io::Result<()> {
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
-        }
-        let timeout_ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if ready == 0 {
-            continue;
-        }
-        return Ok(());
-    }
-}
+struct TokioWrite<W>(W);
 
-#[cfg(windows)]
-fn wait_readable_pipe(pipe: &std::io::PipeReader, deadline: Instant) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    const ERROR_BROKEN_PIPE: u32 = 109;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn PeekNamedPipe(
-            h_named_pipe: *mut std::ffi::c_void,
-            lp_buffer: *mut std::ffi::c_void,
-            n_buffer_size: u32,
-            lp_bytes_read: *mut u32,
-            lp_total_bytes_avail: *mut u32,
-            lp_bytes_left_this_message: *mut u32,
-        ) -> i32;
-        fn GetLastError() -> u32;
+impl<W: tokio::io::AsyncWrite + Unpin> elastos_common::bounded_line::AsyncWrite for TokioWrite<W> {
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
     }
-    let handle = pipe.as_raw_handle();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
-        }
-        let mut avail = 0u32;
-        let ok = unsafe {
-            PeekNamedPipe(
-                handle,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut avail,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE {
-                return Ok(());
-            }
-            return Err(std::io::Error::from_raw_os_error(err as i32));
-        }
-        if avail > 0 {
-            return Ok(());
-        }
-        std::thread::sleep(left.min(Duration::from_millis(10)));
+
+    fn poll_flush(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
     }
 }
 
@@ -182,174 +147,9 @@ fn too_large_json() -> String {
     )
 }
 
-enum LineStep {
-    More(usize),
-    Done(usize, BoundedLine),
-}
-
-fn reserve_line_buf(buf: &mut Vec<u8>, need: usize) {
-    if need > buf.capacity() {
-        let cap = need.next_power_of_two().min(MAX_LINE_BYTES);
-        buf.reserve_exact(cap.saturating_sub(buf.len()));
-    }
-}
-
-fn finish_line(buf: &mut Vec<u8>, consume: usize) -> LineStep {
-    let frame = match String::from_utf8(std::mem::take(buf)) {
-        Ok(line) => BoundedLine::Line(line),
-        Err(_) => BoundedLine::InvalidUtf8,
-    };
-    LineStep::Done(consume, frame)
-}
-
-fn step_bounded_line(buf: &mut Vec<u8>, pending_cr: &mut bool, available: &[u8]) -> LineStep {
-    if *pending_cr {
-        if available.is_empty() {
-            if buf.len() >= MAX_LINE_BYTES {
-                return LineStep::Done(0, BoundedLine::TooLarge);
-            }
-            reserve_line_buf(buf, buf.len() + 1);
-            buf.push(b'\r');
-            *pending_cr = false;
-            return LineStep::Done(0, BoundedLine::Incomplete);
-        }
-        if available[0] == b'\n' {
-            *pending_cr = false;
-            return finish_line(buf, 1);
-        }
-        if buf.len() >= MAX_LINE_BYTES {
-            return LineStep::Done(0, BoundedLine::TooLarge);
-        }
-        reserve_line_buf(buf, buf.len() + 1);
-        buf.push(b'\r');
-        *pending_cr = false;
-    }
-    if available.is_empty() {
-        let frame = if buf.is_empty() {
-            BoundedLine::Eof
-        } else {
-            BoundedLine::Incomplete
-        };
-        return LineStep::Done(0, frame);
-    }
-    let newline = available.iter().position(|&b| b == b'\n');
-    if let Some(nl) = newline {
-        let mut payload_end = nl;
-        if payload_end > 0 && available[payload_end - 1] == b'\r' {
-            payload_end -= 1;
-        }
-        let pending = buf.len().saturating_add(payload_end);
-        if pending > MAX_LINE_BYTES {
-            return LineStep::Done(0, BoundedLine::TooLarge);
-        }
-        reserve_line_buf(buf, pending);
-        buf.extend_from_slice(&available[..payload_end]);
-        return finish_line(buf, nl + 1);
-    }
-    let mut payload = available;
-    let hold_cr = payload.last() == Some(&b'\r');
-    if hold_cr {
-        payload = &payload[..payload.len() - 1];
-    }
-    let pending = buf.len().saturating_add(payload.len());
-    if pending > MAX_LINE_BYTES {
-        return LineStep::Done(0, BoundedLine::TooLarge);
-    }
-    if pending > buf.len() {
-        reserve_line_buf(buf, pending);
-        buf.extend_from_slice(payload);
-    }
-    if hold_cr {
-        *pending_cr = true;
-    }
-    LineStep::More(available.len())
-}
-
-/// Deadline for the next frame. A leftover already seen keeps that instant.
-fn frame_deadline(seen: Option<Instant>) -> Instant {
-    seen.unwrap_or_else(Instant::now) + FRAME_READ_TIMEOUT
-}
-
-/// Record leftover bytes of the next frame without resetting an earlier sighting.
-fn remember_leftover(seen: &mut Option<Instant>, leftover: bool) {
-    *seen = leftover.then(|| seen.unwrap_or_else(Instant::now));
-}
-
-fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant) -> BoundedLine {
-    let mut buf = Vec::new();
-    let mut pending_cr = false;
-    loop {
-        if Instant::now() >= deadline {
-            return BoundedLine::Timeout;
-        }
-        if reader.buffered_len() == 0 {
-            if let Err(error) = reader.wait_readable(deadline) {
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if error.kind() == std::io::ErrorKind::TimedOut {
-                    return BoundedLine::Timeout;
-                }
-                return BoundedLine::Io;
-            }
-        }
-        let available = match reader.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return BoundedLine::Timeout,
-            Err(_) => return BoundedLine::Io,
-        };
-        // A read that finished after the deadline is not accepted.
-        if Instant::now() >= deadline {
-            return BoundedLine::Timeout;
-        }
-        let step = step_bounded_line(&mut buf, &mut pending_cr, available);
-        match step {
-            LineStep::More(consume) => reader.consume(consume),
-            LineStep::Done(consume, frame) => {
-                if consume > 0 {
-                    reader.consume(consume);
-                }
-                return frame;
-            }
-        }
-    }
-}
-
-async fn read_bounded_line_async(
-    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-    deadline: tokio::time::Instant,
-) -> (BoundedLine, bool) {
-    use tokio::io::AsyncBufReadExt;
-    let mut buf = Vec::new();
-    let mut pending_cr = false;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return (BoundedLine::Timeout, false);
-        }
-        let available = match reader.fill_buf().await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                return (BoundedLine::Timeout, false);
-            }
-            Err(_) => return (BoundedLine::Io, false),
-        };
-        if tokio::time::Instant::now() >= deadline {
-            return (BoundedLine::Timeout, false);
-        }
-        let available_len = available.len();
-        let step = step_bounded_line(&mut buf, &mut pending_cr, available);
-        match step {
-            LineStep::More(consume) => reader.consume(consume),
-            LineStep::Done(consume, frame) => {
-                if consume > 0 {
-                    reader.consume(consume);
-                }
-                return (frame, available_len > consume);
-            }
-        }
-    }
+fn read_bounded_line<R: FrameRead>(reader: R, deadline: std::time::Instant) -> BoundedLine {
+    let mut reader = SyncFrameReader::new(reader);
+    map_outcome(reader.next_frame_until(&POLICY, Some(deadline)))
 }
 
 /// I/O bridge for a single runtime-controlled process
@@ -451,28 +251,25 @@ impl CapsuleIoBridge {
 
     pub async fn process_lines_async(
         &self,
-        mut reader: impl tokio::io::AsyncBufRead + Unpin,
-        mut writer: impl tokio::io::AsyncWrite + Unpin,
+        reader: impl tokio::io::AsyncRead + Unpin,
+        writer: impl tokio::io::AsyncWrite + Unpin + Send,
     ) {
-        let mut seen = None;
+        let mut reader = AsyncFrameReader::<_, TokioInstant>::new(TokioRead(reader));
+        let mut writer = TokioWrite(writer);
         loop {
-            // One tokio::time::Instant deadline (FRAME_READ_TIMEOUT, 15s) drives
-            // both the inner check (for a reader that stays Ready without
-            // yielding) and the outer timeout_at (for a pending fill_buf).
-            // fill_buf is not started while holding a lock. A leftover already
-            // buffered from the previous read keeps that observation time.
-            let deadline = seen.unwrap_or_else(tokio::time::Instant::now) + FRAME_READ_TIMEOUT;
-            let (frame, leftover) = match tokio::time::timeout_at(
-                deadline,
-                read_bounded_line_async(&mut reader, deadline),
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(_) => (BoundedLine::Timeout, false),
-            };
-            seen = leftover.then(|| seen.unwrap_or_else(tokio::time::Instant::now));
-            if !self.write_frame_reply_async(frame, &mut writer).await {
+            // Idle peers wait without a deadline. Once a byte of the frame is
+            // seen, FRAME_READ_TIMEOUT (15s) covers the rest of that frame.
+            // The owned buffer keeps the refill instant, so leftover bytes of
+            // the next frame never inherit the previous frame's start.
+            let outcome = reader.next_frame::<TokioRt>(&POLICY).await;
+            let frame = map_outcome(outcome);
+            let reply = reader
+                .watch_while::<TokioRt, _>(self.frame_reply(frame))
+                .await;
+            let wrote = reader
+                .watch_while::<TokioRt, _>(self.write_mapped_reply_async(reply, &mut writer))
+                .await;
+            if !wrote {
                 break;
             }
         }
@@ -483,31 +280,52 @@ impl CapsuleIoBridge {
     /// This is useful for testing with in-memory buffers.
     pub async fn process_lines<R, W>(&self, reader: R, mut writer: W)
     where
-        R: BufRead + FrameSource + 'static,
+        R: FrameRead + Send + 'static,
         W: Write,
     {
-        let mut reader = Some(reader);
-        let mut seen = None;
+        let mut reader = Some(SyncFrameReader::new(reader));
         loop {
-            // One FRAME_READ_TIMEOUT (15s) covers the whole sync frame. The
-            // reader wait returns at the deadline so spawn_blocking is joined
-            // and the reader is dropped. A leftover already buffered from the
-            // previous read keeps that observation time.
-            let deadline = frame_deadline(seen);
+            // The blocking worker stamps chunk observation time inside read().
+            // spawn_blocking is joined at the frame deadline so the reader is
+            // dropped on timeout. WRITE_TIMEOUT is the same 15s bound.
             let mut current = reader.take().expect("reader present");
             let read = tokio::task::spawn_blocking(move || {
-                let frame = read_bounded_line(&mut current, deadline);
+                let frame = current.next_frame(&POLICY);
                 (current, frame)
             });
             let frame = match read.await {
                 Ok((next, frame)) => {
-                    remember_leftover(&mut seen, next.buffered_len() > 0);
                     reader = Some(next);
-                    frame
+                    map_outcome(frame)
                 }
                 Err(_) => break,
             };
-            if !self.write_frame_reply(frame, &mut writer).await {
+            if let Some(current) = reader.as_mut() {
+                let _ = current.watch_ready();
+            }
+            // Watch while the reply is handled and written so a follow-on
+            // frame's first byte keeps the instant it arrived.
+            let watching = reader.take().expect("reader present");
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = done.clone();
+            let watch = tokio::task::spawn_blocking(move || {
+                let mut current = watching;
+                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = current.watch_ready();
+                    if current.buffered_len() > 0 {
+                        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                current
+            });
+            let wrote = self.write_frame_reply(frame, &mut writer).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            reader = watch.await.ok();
+            if reader.is_none() || !wrote {
                 break;
             }
         }
@@ -525,22 +343,24 @@ impl CapsuleIoBridge {
         !stop
     }
 
-    async fn write_frame_reply_async(
+    async fn write_mapped_reply_async(
         &self,
-        frame: BoundedLine,
-        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        reply: FrameReply,
+        writer: &mut TokioWrite<impl tokio::io::AsyncWrite + Unpin + Send>,
     ) -> bool {
-        use tokio::io::AsyncWriteExt;
-        let (reply, stop) = match self.frame_reply(frame).await {
+        let (reply, stop) = match reply {
             FrameReply::Skip => return true,
             FrameReply::Write { reply, stop } => (reply, stop),
             FrameReply::Stop => return false,
         };
-        if writer
-            .write_all(format!("{reply}\n").as_bytes())
-            .await
-            .is_err()
-            || writer.flush().await.is_err()
+        let bytes = format!("{reply}\n");
+        if elastos_common::bounded_line::write_all_timeout::<TokioRt, _>(
+            writer,
+            bytes.as_bytes(),
+            WRITE_TIMEOUT,
+        )
+        .await
+        .is_err()
         {
             return false;
         }
@@ -597,6 +417,7 @@ mod tests {
     use crate::messaging::MessageChannel;
     use crate::primitives::audit::AuditLog;
     use crate::primitives::metrics::MetricsManager;
+    use elastos_common::bounded_line::NonBlockingFd;
     use elastos_common::{CapsuleManifest, CapsuleStatus, CapsuleType};
     use elastos_compute::{CapsuleHandle, CapsuleInfo as ComputeCapsuleInfo, ComputeProvider};
     use std::future::Future;
@@ -766,8 +587,11 @@ mod tests {
                 Ok(buf.len())
             }
         }
-        impl FrameSource for CountingBufReader {
-            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+        impl FrameRead for CountingBufReader {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
                 Ok(())
             }
         }
@@ -812,48 +636,35 @@ mod tests {
 
     #[test]
     fn bounded_line_step_caps_capacity_on_unaligned_chunks() {
-        let mut buf = Vec::new();
-        let mut pending_cr = false;
-        let first = vec![b'a'; 600 * 1024];
-        let second = vec![b'b'; 400 * 1024];
-        let step = step_bounded_line(&mut buf, &mut pending_cr, &first);
-        assert!(matches!(step, LineStep::More(614_400)));
-        assert!(buf.capacity() <= MAX_LINE_BYTES);
-        let step = step_bounded_line(&mut buf, &mut pending_cr, &second);
-        assert!(matches!(step, LineStep::More(409_600)));
-        assert!(buf.capacity() <= MAX_LINE_BYTES);
-        match step_bounded_line(&mut buf, &mut pending_cr, b"\n") {
-            LineStep::Done(1, BoundedLine::Line(line)) => {
-                assert_eq!(line.len(), first.len() + second.len());
+        let mut input = vec![b'a'; 600 * 1024];
+        input.extend(vec![b'b'; 400 * 1024]);
+        input.push(b'\n');
+        let mut reader = SyncFrameReader::new(std::io::Cursor::new(input));
+        match reader.next_frame(&POLICY) {
+            FrameOutcome::Frame(line) => {
+                assert_eq!(line.len(), 1_000 * 1024);
+                assert!(line.capacity() <= MAX_LINE_BYTES);
             }
-            _ => panic!("expected completed line"),
+            other => panic!("expected completed line, got {other:?}"),
         }
     }
 
     #[test]
     fn bounded_line_step_caps_capacity_on_split_crlf() {
-        let mut buf = Vec::new();
-        let mut pending_cr = false;
-        let payload = vec![b'a'; MAX_LINE_BYTES];
-        let step = step_bounded_line(&mut buf, &mut pending_cr, &payload);
-        assert!(matches!(step, LineStep::More(_)));
-        assert!(buf.capacity() <= MAX_LINE_BYTES);
-        let step = step_bounded_line(&mut buf, &mut pending_cr, b"\r");
-        assert!(matches!(step, LineStep::More(1)));
-        assert!(pending_cr);
-        assert!(
-            buf.capacity() <= MAX_LINE_BYTES,
-            "split CRLF capacity {}",
-            buf.capacity()
-        );
-        match step_bounded_line(&mut buf, &mut pending_cr, b"\n") {
-            LineStep::Done(1, BoundedLine::Line(line)) => {
+        let mut payload = vec![b'a'; MAX_LINE_BYTES];
+        payload.extend_from_slice(b"\r\n");
+        let mut reader = SyncFrameReader::new(std::io::Cursor::new(payload));
+        match reader.next_frame(&POLICY) {
+            FrameOutcome::Frame(line) => {
                 assert_eq!(line.len(), MAX_LINE_BYTES);
+                assert!(
+                    line.capacity() <= MAX_LINE_BYTES,
+                    "split CRLF capacity {}",
+                    line.capacity()
+                );
             }
-            _ => panic!("expected exact CRLF line"),
+            other => panic!("expected exact CRLF line, got {other:?}"),
         }
-        assert!(buf.capacity() <= MAX_LINE_BYTES);
-        assert!(!pending_cr);
     }
 
     #[tokio::test]
@@ -877,8 +688,11 @@ mod tests {
                 Ok(take)
             }
         }
-        impl FrameSource for InterruptedOnce {
-            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+        impl FrameRead for InterruptedOnce {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
                 Ok(())
             }
         }
@@ -1087,8 +901,11 @@ mod tests {
                 }
             }
         }
-        impl FrameSource for OneByte {
-            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+        impl FrameRead for OneByte {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
                 Ok(())
             }
         }
@@ -1120,7 +937,10 @@ mod tests {
         let mut output = Vec::new();
         let start = std::time::Instant::now();
         bridge
-            .process_lines(BufReader::new(read), &mut output)
+            .process_lines(
+                BufReader::new(NonBlockingFd::new(read).unwrap()),
+                &mut output,
+            )
             .await;
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
@@ -1163,11 +983,11 @@ mod tests {
                 self.inner.read(buf)
             }
         }
-        impl<R: FrameSource> FrameSource for Tracked<R> {
-            fn buffered_len(&self) -> usize {
-                self.inner.buffered_len()
-            }
-            fn wait_readable(&self, deadline: Instant) -> std::io::Result<()> {
+        impl<R: FrameRead> FrameRead for Tracked<R> {
+            fn wait_readable(
+                &mut self,
+                deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
                 self.inner.wait_readable(deadline)
             }
         }
@@ -1177,7 +997,7 @@ mod tests {
         write.write_all(b"{").unwrap();
         let dropped = Arc::new(AtomicBool::new(false));
         let tracked = Tracked {
-            inner: read,
+            inner: NonBlockingFd::new(read).unwrap(),
             dropped: dropped.clone(),
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1285,14 +1105,17 @@ mod tests {
                 Ok(payload.len())
             }
         }
-        impl FrameSource for SlowRead {
-            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+        impl FrameRead for SlowRead {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        let mut reader = BufReader::new(SlowRead(Some(b"{\"id\":1}\n")));
-        let deadline = Instant::now() + std::time::Duration::from_millis(100);
-        let frame = read_bounded_line(&mut reader, deadline);
+        let reader = BufReader::new(SlowRead(Some(b"{\"id\":1}\n")));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let frame = read_bounded_line(reader, deadline);
         assert!(
             matches!(frame, BoundedLine::Timeout),
             "frame finished after the deadline was accepted"
@@ -1317,7 +1140,10 @@ mod tests {
         let mut output = Vec::new();
         bridge
             .process_lines(
-                BufReader::with_capacity(1, BufReader::with_capacity(8192, read)),
+                BufReader::with_capacity(
+                    1,
+                    BufReader::with_capacity(8192, NonBlockingFd::new(read).unwrap()),
+                ),
                 &mut output,
             )
             .await;
@@ -1350,8 +1176,11 @@ mod tests {
                 Ok(n)
             }
         }
-        impl FrameSource for OneShotSource {
-            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+        impl FrameRead for OneShotSource {
+            fn wait_readable(
+                &mut self,
+                _deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
                 if !self.waited.swap(true, Ordering::SeqCst) {
                     Ok(())
                 } else {
@@ -1403,6 +1232,49 @@ mod tests {
         }
     }
 
+    /// Frame 1 starts at T0 and refills at T1 with its newline plus Frame 2's
+    /// start. Frame 2 finishes after T0+T and before T1+T and must be accepted.
+    #[tokio::test]
+    async fn frame_limit_sync_refill_provenance() {
+        use std::io::Write;
+        let (bridge, _) = create_test_bridge().await;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write
+            .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}")
+            .unwrap();
+        let feed = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10_500));
+            write.write_all(b"\n{\"id\":5").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(9_000));
+            write
+                .write_all(b",\"request\":{\"type\":\"ping\"}}\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(write);
+        });
+        let mut output = Vec::new();
+        bridge
+            .process_lines(
+                BufReader::new(NonBlockingFd::new(read).unwrap()),
+                &mut output,
+            )
+            .await;
+        feed.join().unwrap();
+        let replies: Vec<ResponseEnvelope> = output
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert!(
+            replies.len() >= 3,
+            "sync Frame 3 was refused after a mid-frame refill: {replies:?}"
+        );
+        assert_eq!(replies[0].id, 3, "{replies:?}");
+        assert_eq!(replies[1].id, 4, "{replies:?}");
+        assert_eq!(replies[2].id, 5);
+        assert!(matches!(replies[2].response, RuntimeResponse::Pong));
+    }
+
     #[tokio::test]
     async fn frame_limit_sync_buffered_next_frame_keeps_deadline() {
         use std::io::Write;
@@ -1423,7 +1295,10 @@ mod tests {
         };
         let start = std::time::Instant::now();
         bridge
-            .process_lines(BufReader::new(read), &mut output)
+            .process_lines(
+                BufReader::new(NonBlockingFd::new(read).unwrap()),
+                &mut output,
+            )
             .await;
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
@@ -1542,5 +1417,350 @@ mod tests {
             }
             other => panic!("expected request_timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn io_bridge_policy_matches_security_claims() {
+        assert_eq!(POLICY.max_bytes, MAX_LINE_BYTES);
+        assert_eq!(POLICY.cap_mode, CapMode::PayloadExcludingCrlf);
+        assert_eq!(POLICY.frame_timeout, FRAME_READ_TIMEOUT);
+        assert_eq!(POLICY.idle_policy, IdlePolicy::WaitWithoutDeadline);
+        assert_eq!(POLICY.oversize_policy, OversizePolicy::FailImmediately);
+        assert_eq!(WRITE_TIMEOUT, FRAME_READ_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_refill_provenance() {
+        use tokio::io::AsyncWriteExt;
+        let (bridge, _) = create_test_bridge().await;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        tx.write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}")
+            .await
+            .unwrap();
+        let feed = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10_500)).await;
+            tx.write_all(b"\n{\"id\":5").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(9_000)).await;
+            tx.write_all(b",\"request\":{\"type\":\"ping\"}}\n")
+                .await
+                .unwrap();
+            drop(tx);
+        });
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            bridge.process_lines_async(rx, &mut output),
+        )
+        .await
+        .expect("async Frame 3 must finish");
+        feed.await.unwrap();
+        let replies: Vec<ResponseEnvelope> = output
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert!(replies.len() >= 3, "{replies:?}");
+        assert_eq!(replies[0].id, 3);
+        assert_eq!(replies[1].id, 4);
+        assert_eq!(replies[2].id, 5);
+    }
+
+    #[tokio::test]
+    async fn frame_limit_complete_pipelined_frame_survives_slow_write() {
+        let (bridge, _) = create_test_bridge().await;
+        let input = b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}\n";
+        let mut output = SlowFirstWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(18),
+            waited: false,
+        };
+        bridge
+            .process_lines(std::io::Cursor::new(input.to_vec()), &mut output)
+            .await;
+        let replies: Vec<ResponseEnvelope> = output
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0].id, 3);
+        assert_eq!(replies[1].id, 4);
+        assert!(matches!(replies[1].response, RuntimeResponse::Pong));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_idle_peer_waits_without_deadline() {
+        use std::io::Write;
+        let (bridge, _) = create_test_bridge().await;
+        let (read, mut write) = std::io::pipe().unwrap();
+        let feed = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(18));
+            write
+                .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            drop(write);
+        });
+        let mut output = Vec::new();
+        bridge
+            .process_lines(
+                BufReader::new(NonBlockingFd::new(read).unwrap()),
+                &mut output,
+            )
+            .await;
+        feed.join().unwrap();
+        let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply.id, 3);
+        assert!(matches!(reply.response, RuntimeResponse::Pong));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_stalled_reply_write_times_out() {
+        struct PendingWrite;
+        impl tokio::io::AsyncWrite for PendingWrite {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let (bridge, _) = create_test_bridge().await;
+        let start = std::time::Instant::now();
+        tokio::time::timeout(
+            WRITE_TIMEOUT + std::time::Duration::from_secs(3),
+            bridge.process_lines_async(
+                &b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n"[..],
+                PendingWrite,
+            ),
+        )
+        .await
+        .expect("stalled reply write must close");
+        let elapsed = start.elapsed();
+        assert!(elapsed >= WRITE_TIMEOUT, "{elapsed:?}");
+        assert!(
+            elapsed < WRITE_TIMEOUT + std::time::Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_watch_during_slow_write() {
+        use tokio::io::AsyncWriteExt;
+        let (bridge, _) = create_test_bridge().await;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        tx.write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n")
+            .await
+            .unwrap();
+        let feed = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tx.write_all(b"{").await.unwrap();
+            tx
+        });
+        let mut output = SlowFirstAsyncWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(10),
+            sleep: None,
+            waited: false,
+        };
+        let start = std::time::Instant::now();
+        bridge.process_lines_async(rx, &mut output).await;
+        let elapsed = start.elapsed();
+        drop(feed.await.unwrap());
+        assert!(
+            elapsed
+                < std::time::Duration::from_millis(1500)
+                    + FRAME_READ_TIMEOUT
+                    + std::time::Duration::from_secs(2),
+            "follow-on frame got a fresh deadline after the write: {elapsed:?}"
+        );
+        let replies: Vec<ResponseEnvelope> = output
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        match &replies[1].response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_complete_pipelined_frame_survives_slow_write() {
+        let (bridge, _) = create_test_bridge().await;
+        let input = b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}\n";
+        let mut output = SlowFirstAsyncWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(10),
+            sleep: None,
+            waited: false,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            bridge.process_lines_async(&input[..], &mut output),
+        )
+        .await
+        .expect("complete second frame must be accepted");
+        let replies: Vec<ResponseEnvelope> = output
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0].id, 3);
+        assert_eq!(replies[1].id, 4);
+        assert!(matches!(replies[1].response, RuntimeResponse::Pong));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_idle_peer_waits_without_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (bridge, _) = create_test_bridge().await;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        let feed = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+            tx.write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            drop(tx);
+        });
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            bridge.process_lines_async(rx, &mut output),
+        )
+        .await
+        .expect("idle async peer must still be served");
+        feed.await.unwrap();
+        let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply.id, 3);
+        assert!(matches!(reply.response, RuntimeResponse::Pong));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_limit_sync_worker_timestamp_accuracy() {
+        use std::io::Write;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write
+            .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{")
+            .unwrap();
+        let mut reader = SyncFrameReader::new(NonBlockingFd::new(read).unwrap());
+        match map_outcome(reader.next_frame(&POLICY)) {
+            BoundedLine::Line(_) => {}
+            _ => panic!("first frame was not a line"),
+        }
+        let observed = reader.chunk_at().expect("chunk stamped inside the read");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let start = std::time::Instant::now();
+        let outcome = map_outcome(reader.next_frame(&POLICY));
+        let elapsed = start.elapsed();
+        drop(write);
+        assert!(
+            matches!(outcome, BoundedLine::Timeout),
+            "leftover after async-style delay was not a timeout"
+        );
+        let since_read = observed.elapsed();
+        assert!(
+            since_read >= FRAME_READ_TIMEOUT,
+            "timed out too soon after the in-worker read: {since_read:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(14),
+            "deadline restarted after the resume delay: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frame_limit_nonblocking_pipe_readiness_race() {
+        let (bridge, _) = create_test_bridge().await;
+        let (read, write) = std::io::pipe().unwrap();
+        let mut fd = NonBlockingFd::new(read).unwrap();
+        let mut buf = [0u8; 8];
+        let error = std::io::Read::read(&mut fd, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let mut write = write;
+        std::io::Write::write_all(&mut write, b"{").unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(21));
+            drop(write);
+        });
+        let mut output = Vec::new();
+        let start = std::time::Instant::now();
+        bridge.process_lines(fd, &mut output).await;
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        watchdog.join().unwrap();
+        assert!(
+            elapsed >= FRAME_READ_TIMEOUT,
+            "empty nonblocking pipe returned too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "empty nonblocking pipe took {elapsed:?}"
+        );
+        let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
+        match reply.response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_limit_async_nested_bufreader_and_cursor_provenance() {
+        let (bridge, _) = create_test_bridge().await;
+        let input = b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}\n";
+        let nested = tokio::io::BufReader::with_capacity(
+            1,
+            tokio::io::BufReader::with_capacity(8192, &input[..]),
+        );
+        let mut nested_out = Vec::new();
+        bridge.process_lines_async(nested, &mut nested_out).await;
+        let nested_replies: Vec<ResponseEnvelope> = nested_out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(nested_replies.len(), 2, "{nested_replies:?}");
+        assert_eq!(nested_replies[0].id, 3);
+        assert_eq!(nested_replies[1].id, 4);
+
+        let mut cursor_out = Vec::new();
+        bridge
+            .process_lines(std::io::Cursor::new(input.to_vec()), &mut cursor_out)
+            .await;
+        let cursor_replies: Vec<ResponseEnvelope> = cursor_out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(cursor_replies.len(), 2, "{cursor_replies:?}");
+        assert_eq!(cursor_replies[1].id, 4);
     }
 }
