@@ -307,6 +307,44 @@ pub(super) mod confined {
             .is_file());
     }
 
+    #[tokio::test]
+    async fn provider_key_mismatch_preserves_legacy_key_and_reports_conflict() {
+        use super::{
+            home, phrase_body, post_json, router, status_body, wrap_home, write_legacy_hex, PHRASE,
+        };
+        use tower::ServiceExt;
+        let (_dir, root) = home();
+        wrap_home(&root, PHRASE);
+        let owner = super::super::passkey_authority(&root);
+        seed_wallet(&root, &"11".repeat(32)).await;
+        let legacy = write_legacy_hex(&root, &"22".repeat(32));
+        let mut running = spawn_wallet(&root).await;
+        let (app, registry) = router(&root);
+        register(&registry, running.provider.take().unwrap()).await;
+        let reply = app
+            .oneshot(post_json(
+                "/api/auth/home/unlock",
+                &phrase_body(),
+                Some(&owner.home_token),
+            ))
+            .await
+            .unwrap();
+        assert!(!crate::HomeKeyVault::is_unlocked(&root));
+        assert!(std::fs::read_to_string(&legacy).unwrap() == "22".repeat(32));
+        assert!(!legacy.with_extension("enc").exists());
+        assert_locked(&registry).await;
+        crate::test_support::on_provider_runtime(running.bridge.shutdown())
+            .await
+            .unwrap();
+        assert_eq!(
+            status_body(reply).await,
+            (
+                axum::http::StatusCode::CONFLICT,
+                "The wallet provider could not verify the wallet key.".into()
+            )
+        );
+    }
+
     pub(super) async fn assert_unlocked(registry: &ProviderRegistry) {
         let listed = invoke(
             registry,

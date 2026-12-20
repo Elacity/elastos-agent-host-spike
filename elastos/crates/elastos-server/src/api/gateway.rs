@@ -2092,9 +2092,13 @@ pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> a
     anyhow::anyhow!("Nothing ran. {next}")
 }
 
+fn wallet_locked_conflict() -> (StatusCode, String) {
+    (StatusCode::CONFLICT, "Unlock Home first.".into())
+}
+
 pub(super) fn wallet_locked_response(err: &anyhow::Error) -> Option<Response> {
     err.is::<WalletLockedError>()
-        .then(|| (StatusCode::CONFLICT, "Unlock Home first.").into_response())
+        .then(|| wallet_locked_conflict().into_response())
 }
 
 fn inbox_error_response(err: anyhow::Error) -> Response {

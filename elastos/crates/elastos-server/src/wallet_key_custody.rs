@@ -28,6 +28,7 @@ const PURPOSE: &str = "wallet-storage";
 const ARCHIVE_PURPOSE: &str = "recovery-archive";
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const LEGACY_KEY: &str = "the wallet key file is not a 32-byte hex key";
+const KEY_REFUSED: &str = "The wallet provider could not verify the wallet key.";
 const MISMATCH: &str = "the wallet key does not match the wrapped key";
 const SYMLINK: &str = "the wallet key file is a symlink";
 const NOT_REGULAR: &str = "the wallet key file is not a regular file";
@@ -73,9 +74,8 @@ pub async fn deliver_unlocked_home_key(dir: &Path, bridge: &ProviderBridge) -> R
 pub async fn lock_home_wallet(dir: &Path, registry: Option<&ProviderRegistry>) -> Result<()> {
     let gate = operation(dir);
     let _guard = gate.lock().await;
-    let stopped = stop_provider(dir, registry).await;
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
-    finish_lock(dir, &auth, None, "gateway shutdown", stopped)
+    stop_provider(dir, &auth, registry, None, "gateway shutdown").await
 }
 
 pub(crate) const UNCONFIRMED: &str = "The wallet provider did not confirm the lock.";
@@ -122,8 +122,8 @@ pub(crate) fn lock_under_gate(
     principal: Option<&str>,
     reason: &str,
 ) -> Result<()> {
-    let stopped = tokio::runtime::Handle::current().block_on(stop_provider(dir, registry));
-    finish_lock(dir, auth, principal, reason, stopped)
+    tokio::runtime::Handle::current()
+        .block_on(stop_provider(dir, auth, registry, principal, reason))
 }
 
 pub(crate) async fn lock_if_idle(
@@ -592,6 +592,7 @@ pub(crate) fn is_wallet_refusal(text: &str) -> bool {
         MIGRATION
             | CHANGED
             | PERMISSIONS
+            | KEY_REFUSED
             | MISMATCH
             | STORE_NEEDS_KEY
             | LEGACY_KEY
@@ -669,7 +670,7 @@ async fn send_remembered(dir: &Path, request: &Value) -> Result<bool> {
 
 fn accepted(response: &Value) -> Result<()> {
     if response.get("code").and_then(Value::as_str) == Some("wallet_locked") {
-        anyhow::bail!("wallet_locked");
+        anyhow::bail!(KEY_REFUSED);
     }
     ensure!(
         response.get("status").and_then(Value::as_str) == Some("ok"),
@@ -678,27 +679,62 @@ fn accepted(response: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Result<()> {
-    // Hold the upgraded bridge across unregister so Drop still owns the child
-    // if the registry releases its last strong Arc first.
+async fn stop_provider(
+    dir: &Path,
+    auth: &Path,
+    registry: Option<&ProviderRegistry>,
+    principal: Option<&str>,
+    reason: &str,
+) -> Result<()> {
+    // Keep the same child alive across unregister, even if the registry
+    // releases its last strong reference.
     let held = remembered_bridge(dir);
-    let request = json!({"op": "lock"});
-    let sent = send_wallet(dir, registry, &request).await;
-    if sent.is_ok() {
-        // Lock clears the key but leaves this provider running. Keep its
-        // weak handle for later locks and shutdown without a registry.
-        return Ok(());
+    let sent = send_wallet(dir, registry, &json!({"op":"lock"})).await;
+    if matches!(sent, Ok(true)) {
+        return finish_lock(dir, auth, principal, reason, Ok(()));
     }
-    let stopped = shutdown_remembered(dir).await;
-    if let Some(registry) = registry {
-        let _ = registry.unregister_sub_provider("wallet").await;
+    // No raw route can also mean a previous shutdown is still Settling.
+    // Unregister is a no-op for an absent provider and retries that state.
+    let stopped = matches!(sent, Ok(false)) || shutdown_remembered(dir).await;
+    let mut settling = match registry {
+        Some(r) if r.unregister_sub_provider("wallet").await.is_err() => Some(r),
+        _ => None,
+    };
+    if stopped && settling.is_none() {
+        return finish_lock(dir, auth, principal, reason, Ok(()));
     }
-    bridges().remove(&home_key(dir));
-    drop(held);
-    if stopped {
-        return Ok(());
+
+    // Clear the vault and sign the failed transition once. The idle watcher
+    // will skip a closed vault, so finish these retries in this operation.
+    // A Settling entry rejects raw dispatch. Only unregister retries shutdown.
+    let result = finish_lock(
+        dir,
+        auth,
+        principal,
+        reason,
+        Err(LockFailure(UNCONFIRMED).into()),
+    );
+    let mut bridge = held.filter(|_| !stopped);
+    // Two retries, one second apart. The 5 s lock request has already
+    // ended. Keep the Home gate so a later unlock cannot race this cleanup.
+    // No vault, file or bridge-map lock spans a wait.
+    for _ in 0..2 {
+        if settling.is_none() && bridge.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Some(r) = settling {
+            if r.unregister_sub_provider("wallet").await.is_ok() {
+                settling = None;
+            }
+        }
+        if let Some(child) = &bridge {
+            if child.shutdown().await.is_ok() {
+                bridge = None;
+            }
+        }
     }
-    Err(LockFailure(UNCONFIRMED).into())
+    result
 }
 
 async fn shutdown_remembered(dir: &Path) -> bool {

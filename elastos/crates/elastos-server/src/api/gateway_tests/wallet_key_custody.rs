@@ -2223,3 +2223,313 @@ pub(in crate::api::gateway) async fn shutdown_wallet(
     }
     (registry, move || wallet.locked.load(Ordering::SeqCst))
 }
+
+struct SettlingWallet {
+    home: PathBuf,
+    attempts: std::sync::atomic::AtomicUsize,
+    succeeds_on: usize,
+    retried: Notify,
+}
+
+#[async_trait]
+impl Provider for SettlingWallet {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+    fn name(&self) -> &'static str {
+        "settling-wallet"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        assert_eq!(request["op"], "lock");
+        Err(ProviderError::Unavailable("lock unconfirmed".into()))
+    }
+    async fn shutdown(&self) -> Result<(), ProviderError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempt > 1 {
+            assert!(!crate::HomeKeyVault::is_unlocked(&self.home));
+            assert_failed_lock(&self.home, "The wallet provider did not confirm the lock.");
+            self.retried.notify_one();
+        }
+        if attempt < self.succeeds_on {
+            return Err(ProviderError::Unavailable("still settling".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn check_idle_shutdown(succeeds_on: usize, expected: usize) {
+    let (_dir, root) = home();
+    crate::HomeKeyVault::unlock_for_test(&root).unwrap();
+    let wallet = Arc::new(SettlingWallet {
+        home: root.clone(),
+        attempts: Default::default(),
+        succeeds_on,
+        retried: Notify::new(),
+    });
+    let registry = Arc::new(ProviderRegistry::new());
+    register(&registry, wallet.clone()).await;
+    let watcher = crate::home_key_custody::watch_sessions(root.clone(), Some(registry.clone()));
+    // The watcher ticks every second. Allow five seconds for the lock reply
+    // and a further tick after the last retry to catch an extra attempt.
+    tokio::select! {
+        () = watcher => panic!("watcher exited"),
+        result = tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 1..expected {
+                wallet.retried.notified().await;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }) => result.expect("the idle watcher must retry a failed shutdown"),
+    }
+    assert_eq!(wallet.attempts.load(Ordering::SeqCst), expected);
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    let audit = crate::auth::load_auth_state(&root).unwrap().audit;
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|r| r.event_type == "auth.home.locked")
+            .count(),
+        1
+    );
+    let replacement = registry
+        .register_sub_provider("wallet", Arc::new(FailingLock))
+        .await;
+    assert_eq!(replacement.is_ok(), succeeds_on <= expected);
+    if succeeds_on > expected {
+        // A later shutdown must settle the reserved route, even though
+        // raw dispatch reports this provider as absent.
+        crate::lock_home_wallet(&root, Some(&registry))
+            .await
+            .unwrap();
+        assert_eq!(wallet.attempts.load(Ordering::SeqCst), succeeds_on);
+    }
+}
+
+#[tokio::test]
+async fn idle_lock_retries_settling_wallet_after_clearing_vault() {
+    check_idle_shutdown(2, 2).await;
+}
+
+#[tokio::test]
+async fn idle_lock_stops_after_three_failed_shutdowns() {
+    check_idle_shutdown(4, 3).await;
+}
+
+#[derive(PartialEq)]
+enum LockAt {
+    Account,
+    Approval,
+    PendingList,
+    Signing,
+    Recovery,
+}
+
+struct LockedActions(LockAt, super::MockWalletProvider);
+
+impl LockedActions {
+    fn at(stage: LockAt) -> Arc<Self> {
+        Arc::new(Self(stage, Default::default()))
+    }
+}
+
+const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+const TO: &str = "0x2222222222222222222222222222222222222222";
+
+#[async_trait]
+impl Provider for LockedActions {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+    fn name(&self) -> &'static str {
+        "locked-actions"
+    }
+    async fn send_raw(&self, raw: &Value) -> Result<Value, ProviderError> {
+        use elastos_wallet_contract::{
+            WalletProviderOperationV2, WalletProviderRequestV2, WalletProviderResponseV2,
+            WalletResultV2,
+        };
+        let request: WalletProviderRequestV2 =
+            serde_json::from_value(raw["request"].clone()).unwrap();
+        use WalletProviderOperationV2::*;
+        let available = self.0 != LockAt::Account;
+        let result = match request.operation {
+            ListAccounts { .. } => {
+                let account = json!({
+                    "principal_id":request.authority.principal_id,
+                    "proof_binding_id":"proof:wallet:managed:locked",
+                    "account_id":format!("wallet:eip155:20:{ADDRESS}"),"chain_namespace":"eip155:20",
+                    "proof_type":"managed_evm","linked_at":1,"address":ADDRESS,
+                    "signing_available":available,
+                    "signing_status":if available {"managed_key_available"} else {"wallet_locked"}
+                });
+                self.1.accounts.lock().await.push(account.clone());
+                WalletResultV2::Ok {
+                    data: json!({"accounts":[account]}),
+                }
+            }
+            _ if !available => panic!("locked account must stop before approval"),
+            RequestApproval { .. } if self.0 != LockAt::Approval => {
+                return self.1.send_raw(raw).await
+            }
+            ListApprovals { include_resolved }
+                if self.0 == LockAt::Signing
+                    || (self.0 == LockAt::PendingList && include_resolved)
+                    || (self.0 == LockAt::Recovery && !include_resolved) =>
+            {
+                return self.1.send_raw(raw).await
+            }
+            ApproveAndSignManaged { .. } if self.0 == LockAt::Recovery => {
+                return Err(ProviderError::Unavailable("signer disconnected".into()))
+            }
+            _ => WalletResultV2::Error {
+                code: "wallet_locked".into(),
+                message: "provider detail".into(),
+            },
+        };
+        Ok(json!({"status":"ok","data":WalletProviderResponseV2::for_request(&request,result)}))
+    }
+}
+
+async fn locked_actions(wallet: Arc<dyn Provider>, routes: &[&str]) {
+    let (_dir, root) = home();
+    let owner = super::passkey_authority(&root);
+    let browser = super::projection_launch_token_for_authority_context(
+        &root,
+        super::BROWSER_CAPSULE_ID,
+        &owner,
+    );
+    let token = super::app_token_for_authority(&root, super::WALLET_CAPSULE_ID, &owner);
+    let state = super::wallet_chain_test_state_with_shared_wallet_provider(&root, wallet).await;
+    let app = super::gateway_router(state);
+    let id = format!("wallet:eip155:20:{ADDRESS}");
+    for &route in routes {
+        let mut input = json!({"chain_namespace":"eip155:20","page_url":"https://dapp.example/page","origin":"https://dapp.example"});
+        let request = match route {
+            "status" => super::test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/browser/wallet/approvals/wallet-approval%3Abrowser")
+                .header("x-elastos-home-token", &browser)
+                .body(Body::empty())
+                .unwrap(),
+            "send" => {
+                let mut send =
+                    json!({"account_id":id,"chain_namespace":"eip155:20","to":TO,"amount":"1"});
+                let proof = super::step_up_token_for_app_context(
+                    &root,
+                    super::WALLET_CAPSULE_ID,
+                    &token,
+                    "wallet.send",
+                    &send,
+                );
+                send["step_up_token"] = json!(proof);
+                post_null("/api/apps/wallet/wallet/send", &send.to_string(), &token)
+            }
+            _ => {
+                if route != "accounts" {
+                    input["account_id"] = json!(id);
+                    input["address"] = json!(ADDRESS);
+                    if route == "signature" {
+                        input["method"] = json!("personal_sign");
+                        input["params"] = json!(["Sign in", ADDRESS]);
+                    } else {
+                        input["method"] = json!("eth_sendTransaction");
+                        input["params"] =
+                            json!([{"from":ADDRESS,"to":TO,"value":"0x1","data":"0x"}]);
+                    }
+                }
+                post_null(
+                    &format!("/api/apps/browser/wallet/request-{route}"),
+                    &input.to_string(),
+                    &browser,
+                )
+            }
+        };
+        let reply = status_body(app.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(
+            reply,
+            (StatusCode::CONFLICT, "Unlock Home first.".into()),
+            "{route}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_account_and_signature_approvals_explain_wallet_lock() {
+    locked_actions(
+        LockedActions::at(LockAt::Approval),
+        &["accounts", "signature", "status"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn browser_and_native_transaction_approvals_explain_wallet_lock() {
+    locked_actions(
+        LockedActions::at(LockAt::Approval),
+        &["transaction", "send"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn locked_signing_status_stops_before_approval() {
+    locked_actions(
+        LockedActions::at(LockAt::Account),
+        &["send", "accounts", "signature", "transaction"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn locked_account_list_and_approval_status_explain_wallet_lock() {
+    locked_actions(
+        Arc::new(LockedWalletRestore),
+        &["status", "signature", "transaction", "accounts", "send"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wallet_send_preserves_lock_during_pending_approval_read() {
+    locked_actions(LockedActions::at(LockAt::PendingList), &["send"]).await;
+}
+
+#[tokio::test]
+async fn wallet_send_preserves_lock_during_managed_signing() {
+    locked_actions(LockedActions::at(LockAt::Signing), &["send"]).await;
+}
+
+#[tokio::test]
+async fn wallet_send_preserves_lock_during_approval_recovery() {
+    locked_actions(LockedActions::at(LockAt::Recovery), &["send"]).await;
+}
+
+#[tokio::test]
+async fn unlock_reports_provider_key_verification_failure_before_migration() {
+    let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
+    let owner = super::passkey_authority(&root);
+    let legacy = write_legacy_hex(&root, &"22".repeat(32));
+    let replies = b"{\"status\":\"error\",\"code\":\"wallet_locked\"}\n{\"status\":\"ok\"}\n";
+    let bridge = Arc::new(elastos_runtime::provider::ProviderBridge::from_io(
+        &replies[..],
+        tokio::io::sink(),
+    ));
+    crate::remember_wallet_bridge(&root, bridge.clone());
+    let (app, _) = router(&root);
+    let reply = app.oneshot(owner_unlock(&owner.home_token)).await.unwrap();
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    assert!(std::fs::read_to_string(&legacy).unwrap() == "22".repeat(32));
+    assert!(!legacy.with_extension("enc").exists());
+    let (status, message) = status_body(reply).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{message}");
+    assert_eq!(
+        message,
+        "The wallet provider could not verify the wallet key."
+    );
+    assert!(crate::api::home_lock_gateway::is_displayable_home_lock_error(&message));
+}

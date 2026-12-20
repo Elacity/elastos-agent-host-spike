@@ -4,15 +4,34 @@ pub(in crate::api::gateway) async fn system_wallet_accounts_summary(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
 ) -> SystemWalletAccountsSummary {
-    let response = runtime_wallet_data(
+    wallet_accounts_summary_from_response(list_wallet_accounts(state, authority).await)
+}
+
+// An action needs the typed lock refusal before the read-only summary
+// turns provider errors into a note and an empty list.
+pub(in crate::api::gateway) async fn wallet_action_accounts(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+) -> Result<SystemWalletAccountsSummary, (StatusCode, String)> {
+    let response = list_wallet_accounts(state, authority).await;
+    if matches!(&response, Err(err) if err.is::<WalletLockedError>()) {
+        return Err(wallet_locked_conflict());
+    }
+    Ok(wallet_accounts_summary_from_response(response))
+}
+
+async fn list_wallet_accounts(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+) -> anyhow::Result<serde_json::Value> {
+    runtime_wallet_data(
         state,
         authority,
         elastos_wallet_contract::WalletProviderOperationV2::ListAccounts {
             include_revoked: false,
         },
     )
-    .await;
-    wallet_accounts_summary_from_response(response)
+    .await
 }
 
 /// A projection of the two authority stores. Reading it grants neither use.

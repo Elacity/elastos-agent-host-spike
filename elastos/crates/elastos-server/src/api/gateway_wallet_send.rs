@@ -78,7 +78,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         )
         .await?
     } else {
-        let accounts = system_wallet_accounts_summary(state, authority).await;
+        let accounts = wallet_action_accounts(state, authority).await?;
         let Some(account) = accounts.accounts.iter().find(|account| {
             account.account_id == input.account_id
                 && account.chain_namespace.starts_with("eip155:")
@@ -89,6 +89,9 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
                 "Wallet send account is not linked to this Runtime principal".to_string(),
             ));
         };
+        if account.signing_status.as_deref() == Some("wallet_locked") {
+            return Err(wallet_locked_conflict());
+        }
         if !account.signing_available || !is_managed_wallet_proof_type(&account.proof_type) {
             return Err((
                 StatusCode::BAD_REQUEST,
