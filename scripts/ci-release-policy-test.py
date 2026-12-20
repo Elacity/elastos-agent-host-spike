@@ -1436,8 +1436,11 @@ class ReleasePolicyTests(unittest.TestCase):
         setup, = [step for step in linux if step.startswith("name: configure Rust compile cache\n")]
         setup += "        with:\n          sccache-cache-size: 4G\n"
         registry, = [step for step in linux if step.startswith("uses: Swatinem/rust-cache@")]
-        registry = registry.replace("-elastos-test-bd-", "-musl-fence-bd-")
-        self.assertEqual(field(registry, "prefix-key"), "${{ runner.os }}-musl-fence-bd" + RUST_CACHE_KEY)
+        profile, = [s for s in steps(ARM_FENCE) if s.startswith("name: use CI journey release profile\n")]
+        variant = "${{ (" + field(profile, "if") + ") && 'pr' || 'shipped' }}"
+        registry = registry.replace("-elastos-test-bd-", "-musl-fence-bd-" + variant + "-")
+        self.assertEqual(field(registry, "prefix-key"),
+                         "${{ runner.os }}-musl-fence-bd-" + variant + RUST_CACHE_KEY)
 
         def check(block):
             actual = steps(ARM_FENCE, {ARM_FENCE: block})
@@ -1455,6 +1458,68 @@ class ReleasePolicyTests(unittest.TestCase):
                     check(block.replace(step, step.replace(line, "", 1), 1))
         with self.assertRaises(AssertionError):
             check(block.replace("CARGO_INCREMENTAL: '0'", "CARGO_INCREMENTAL: '1'"))
+        with self.assertRaises(AssertionError):
+            check(block.replace(variant + "-", ""))
+
+    def test_arm64_musl_cache_tracks_release_profile(self):
+        registry, = [s for s in steps(ARM_FENCE) if s.startswith("uses: Swatinem/rust-cache@")]
+        prefix = field(registry, "prefix-key").removesuffix(RUST_CACHE_KEY)
+        base = "${{ runner.os }}-musl-fence-bd-"
+        self.assertTrue(prefix.startswith(base), f"missing release profile in {prefix}")
+        expression = prefix.removeprefix(base)
+        for event, ref, ref_type, override, cached in CASES + NON_WRITER_CASES:
+            if cached:
+                with self.subTest(event=event, ref=ref):
+                    ctx = event_context(event, ref, ref_type, override)
+                    journey = event in ("pull_request", "merge_group", "schedule") or (
+                        event == "push" and ref == "refs/heads/develop")
+                    self.assertEqual(evaluate(expression, ctx), "pr" if journey else "shipped")
+
+    def test_musl_fence_cold_host_profile_and_elapsed_time(self):
+        # Exercise both Cargo calls without a compiler cache. A different
+        # profile on the second call triggers a rebuild under the start timer.
+        for arch in ("aarch64", "x86_64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:
+                fixture = Path(directory)
+                target = f"{arch}-unknown-linux-musl"
+                release = fixture / target / "release"
+                release.mkdir(parents=True)
+                helpers = ("localhost-provider", "object-provider", "chain-provider")
+                for name in helpers:
+                    (release / name).touch()
+                for tool, body in {
+                    "rustc": f"echo 'host: {arch}-unknown-linux-gnu'",
+                    "cargo": 'printf "%s\\n" "$*" >> "$CARGO_TARGET_DIR/calls"\n'
+                             'case " $* " in *" --no-run "*) sleep 1 ;;\n'
+                             '  *" --exact "*) echo "musl helper fence: started" ;; esac',
+                    "timeout": 'shift 2\nexec "$@"',
+                }.items():
+                    shim = fixture / tool
+                    shim.write_text("#!/bin/sh\n" + body + "\n")
+                    shim.chmod(0o755)
+                env = {**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
+                       "CARGO_TARGET_DIR": directory, "MUSL_FENCE_LIMIT": "15s"}
+                env.pop("RUSTC_WRAPPER", None)
+                started = time.monotonic()
+                result = subprocess.run(["/bin/bash", "scripts/musl-helper-fence.sh", target],
+                                        cwd=REPO, env=env, capture_output=True, text=True, timeout=40)
+                elapsed = time.monotonic() - started
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                host = "test --locked -p elastos-server --lib"
+                if arch == "aarch64":
+                    host += ' --config profile.test.package."*".opt-level=0'
+                with self.subTest(check="cargo commands"):
+                    self.assertEqual((fixture / "calls").read_text().splitlines(), [
+                        *(f"build --locked --release --target {target} -p {name} --bin {name}" for name in helpers),
+                        host + " --no-run",
+                        host + " -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence",
+                    ])
+                if arch == "aarch64":
+                    timing = re.findall(r"(?m)^musl helper fence: host test compile took (\d+)s \(status 0\)$",
+                                        result.stdout)
+                    self.assertEqual(len(timing), 1, result.stdout)
+                    self.assertGreaterEqual(int(timing[0]), 1)
+                    self.assertLessEqual(int(timing[0]), elapsed + 1)
 
     def test_musl_fence_preserves_failed_host_compile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1470,7 +1535,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 "rustc": "echo 'host: aarch64-unknown-linux-gnu'",
                 "cargo": 'if [ "$1" = build ]; then\n'
                          '  [ "$*" = "build --locked --release --target aarch64-unknown-linux-musl '
-                         '-p chain-provider --bin chain-provider" ] && exit "$CHAIN_STATUS"\n'
+                         '-p $BROKEN --bin $BROKEN" ] && exit 42\n'
                          '  exit 0\nfi\nexit "$COMPILE_STATUS"',
                 "timeout": 'touch "$CARGO_TARGET_DIR/started"\necho "musl helper fence: started"',
             }.items():
@@ -1479,16 +1544,21 @@ class ReleasePolicyTests(unittest.TestCase):
                 shim.chmod(0o755)
             # The fence maps a command timeout (124) to its deadline status (123).
             # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
-            for chain, status, expected in ((42, 0, 42), (0, 41, 41), (0, 124, 123), (0, 0, 0)):
-                with self.subTest(chain_status=chain, compile_status=status):
+            for broken, status, expected in (("localhost-provider", 0, 42), ("object-provider", 0, 42),
+                                             ("chain-provider", 0, 42), ("", 41, 41), ("", 124, 123), ("", 0, 0)):
+                with self.subTest(broken=broken, compile_status=status):
                     result = subprocess.run(
                         ["/bin/bash", "scripts/musl-helper-fence.sh", target], cwd=REPO,
                         env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
-                             "CHAIN_STATUS": str(chain),
+                             "BROKEN": broken,
                              "CARGO_TARGET_DIR": directory, "COMPILE_STATUS": str(status),
                              "MUSL_FENCE_LIMIT": "15s"}, capture_output=True, text=True, timeout=40)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                    self.assertEqual((fixture / "started").exists(), chain == status == 0)
+                    self.assertEqual((fixture / "started").exists(), expected == 0)
+                    if broken:
+                        self.assertNotIn("building host test", result.stdout)
+                    else:
+                        self.assertRegex(result.stdout, rf"host test compile took \d+s \(status {expected}\)")
 
     def test_musl_fence_reports_the_start_limit_apart_from_the_budget(self):
         # GNU timeout exits 124 (or 137 after --kill-after) when the 600s start limit fires.
@@ -1583,7 +1653,7 @@ class ReleasePolicyTests(unittest.TestCase):
                           "start musl helpers under the fence", report, remove, stats,
                           CREDENTIAL_CHECK.removeprefix("name: ").strip()])
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
-        self.assertIn("cargo test --locked -p elastos-server --lib -- --exact --nocapture "
+        self.assertIn('cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture '
                       "confine_helper_tests::musl_release_helpers_start_under_the_fence", script)
         self.assertIn('run_with_budget 35m "release build of $name for $target"', script)
         self.assertIn('run_with_budget 39m "host test compile and run for $target"', script)
@@ -3625,11 +3695,11 @@ class ReleasePolicyTests(unittest.TestCase):
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile for $target\" "
-                         "cargo test --locked -p elastos-server --lib --no-run || exit $?"),
+                         'cargo test --locked -p elastos-server --lib "$@" --no-run || compile_status=$?'),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile and run for $target\" "
                          "bash -c \"$start_under\" 600 "
-                         "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
+                         'cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture '
                          "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
 
         def seen(source=SOURCE, texts=None):

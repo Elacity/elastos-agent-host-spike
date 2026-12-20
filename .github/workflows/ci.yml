@@ -3051,6 +3051,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
       # Cache compiler objects only. Cargo still links the three release
       # helpers and the host lib-test, then runs the exact test on every run.
+      # A shipped push can fill an immutable key before the nightly. Split
+      # the prefix on the same condition as the release profile below.
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
@@ -3060,7 +3062,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-musl-fence-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-musl-fence-bd-${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')) && 'pr' || 'shipped' }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -3128,7 +3130,8 @@ jobs:
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
         # The host compile has 39 minutes inside the 64-minute script budget.
-        # The 65-minute step and 90-minute job are backstops.
+        # The extra minute before the 65-minute step ends lets the script
+        # stop the stalled command and name it. The job limit is 90 minutes.
         timeout-minutes: 65
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
