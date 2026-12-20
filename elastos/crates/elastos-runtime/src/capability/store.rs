@@ -286,13 +286,11 @@ fn persist_epoch_file(dir: &Path, epoch: u64) -> std::io::Result<()> {
     refuse_non_regular_state_path(&tmp_path)?;
     // Open the directory before the rename. An open error must not leave the
     // new epoch on disk while the caller keeps the old epoch in memory.
-    #[cfg(unix)]
     let directory = open_epoch_directory(dir)?;
     let mut file = open_epoch_temp(&tmp_path)?;
     write!(file, "{epoch}")?;
     file.sync_all()?;
     fs::rename(&tmp_path, &epoch_path)?;
-    #[cfg(unix)]
     sync_epoch_directory(&directory)?;
     Ok(())
 }
@@ -326,13 +324,13 @@ fn refuse_epoch_regression(dir: &Path, epoch: u64) -> std::io::Result<()> {
 }
 
 /// Sync the store directory after the epoch rename.
-#[cfg(all(unix, not(test)))]
+#[cfg(not(test))]
 fn sync_epoch_directory(directory: &fs::File) -> std::io::Result<()> {
     directory.sync_all()
 }
 
 /// Test build: a planted flag can fail the directory sync after rename.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn sync_epoch_directory(directory: &fs::File) -> std::io::Result<()> {
     if FAIL_EPOCH_DIR_SYNC.with(|flag| flag.replace(false)) {
         return Err(std::io::Error::other(
@@ -342,20 +340,60 @@ fn sync_epoch_directory(directory: &fs::File) -> std::io::Result<()> {
     directory.sync_all()
 }
 
-// When set, the next Unix directory sync after an epoch rename fails.
-#[cfg(all(test, unix))]
+// When set, the next directory open or sync for an epoch write fails.
+#[cfg(test)]
 thread_local! {
     static FAIL_EPOCH_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_EPOCH_DIR_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Open `dir` with `O_DIRECTORY` so the directory sync uses that handle.
-#[cfg(unix)]
+/// Open `dir` so the directory sync uses that handle.
+#[cfg(not(test))]
 fn open_epoch_directory(dir: &Path) -> std::io::Result<fs::File> {
+    open_epoch_directory_os(dir)
+}
+
+/// Test build: a planted flag can fail the directory open before rename.
+#[cfg(test)]
+fn open_epoch_directory(dir: &Path) -> std::io::Result<fs::File> {
+    if FAIL_EPOCH_DIR_OPEN.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::other(
+            "capability epoch directory open failed",
+        ));
+    }
+    open_epoch_directory_os(dir)
+}
+
+/// Unix: `O_DIRECTORY` so a regular file cannot stand in for the store folder.
+#[cfg(unix)]
+fn open_epoch_directory_os(dir: &Path) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(dir)
+}
+
+/// Windows needs `FILE_FLAG_BACKUP_SEMANTICS` to open a directory handle.
+#[cfg(windows)]
+fn open_epoch_directory_os(dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+}
+
+/// Other platforms have no directory-handle sync, so epoch writes fail closed.
+#[cfg(not(any(unix, windows)))]
+fn open_epoch_directory_os(dir: &Path) -> std::io::Result<fs::File> {
+    let _ = dir;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "capability epoch directory sync is not supported on this platform",
+    ))
 }
 
 /// Open options for `epoch.tmp`: private mode `0o600`, no symlink follow, non-blocking.
@@ -552,21 +590,6 @@ mod tests {
     impl Drop for RestoreUmask {
         fn drop(&mut self) {
             unsafe { libc::umask(self.previous) };
-        }
-    }
-
-    /// Restore a directory mode even when an assertion fails.
-    #[cfg(unix)]
-    struct RestoreDirMode {
-        path: PathBuf,
-        mode: u32,
-    }
-
-    #[cfg(unix)]
-    impl Drop for RestoreDirMode {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
         }
     }
 
@@ -847,75 +870,71 @@ mod tests {
     }
 
     /// Opening the store directory after the rename can leave epoch `1` on disk
-    /// while `advance_epoch` still returns `0`. Mode `0o300` lets rename run and
-    /// refuses a directory open, so this fails if that open moves after rename.
-    #[cfg(unix)]
+    /// while `advance_epoch` still returns `0`. Injected open failure must abort
+    /// before rename, so this fails if that open moves after rename.
     #[tokio::test]
     async fn advance_epoch_leaves_epoch_untouched_when_directory_cannot_be_opened() {
-        use std::os::unix::fs::PermissionsExt;
-        assert_ne!(
-            unsafe { libc::geteuid() },
-            0,
-            "this test needs a non-root user so mode 0o300 refuses a directory open"
-        );
         let dir = tempfile::tempdir().unwrap();
         let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
-        let original = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
-        let _restore = RestoreDirMode {
-            path: dir.path().to_path_buf(),
-            mode: original,
-        };
+        FAIL_EPOCH_DIR_OPEN.with(|flag| flag.set(true));
         assert_eq!(
             store.advance_epoch(),
             0,
             "a directory that cannot be opened must abort the advance"
         );
+        assert!(
+            !FAIL_EPOCH_DIR_OPEN.with(|flag| flag.get()),
+            "epoch persistence must open the store directory before rename"
+        );
         assert_eq!(store.current_epoch(), 0);
-        drop(_restore);
         assert!(
             !dir.path().join("epoch").exists(),
             "epoch must stay untouched when the directory cannot be opened"
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn persist_leaves_epoch_untouched_when_directory_cannot_be_opened() {
-        use std::os::unix::fs::PermissionsExt;
-        assert_ne!(
-            unsafe { libc::geteuid() },
-            0,
-            "this test needs a non-root user so mode 0o300 refuses a directory open"
-        );
         let dir = tempfile::tempdir().unwrap();
         let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
-        let original = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
-        let _restore = RestoreDirMode {
-            path: dir.path().to_path_buf(),
-            mode: original,
-        };
+        FAIL_EPOCH_DIR_OPEN.with(|flag| flag.set(true));
+        let err = store
+            .persist()
+            .await
+            .expect_err("persist must fail when the directory cannot be opened");
         assert!(
-            store.persist().await.is_err(),
-            "persist must fail when the directory cannot be opened"
+            !FAIL_EPOCH_DIR_OPEN.with(|flag| flag.get()),
+            "persist must open the store directory before rename"
         );
-        drop(_restore);
+        assert!(
+            err.to_string()
+                .contains("capability epoch directory open failed"),
+            "{err}"
+        );
         assert!(
             !dir.path().join("epoch").exists(),
             "persist must not publish epoch when the directory cannot be opened"
         );
     }
 
+    #[test]
+    fn open_epoch_directory_succeeds_for_a_real_store_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        open_epoch_directory(dir.path()).expect("a real store directory must open for sync");
+    }
+
     /// After rename the new epoch is on disk. A directory-sync error must not
     /// leave memory behind, or a later persist writes the old epoch back.
-    #[cfg(unix)]
     #[tokio::test]
     async fn advance_epoch_keeps_published_epoch_when_directory_sync_fails() {
         let dir = tempfile::tempdir().unwrap();
         let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
         FAIL_EPOCH_DIR_SYNC.with(|flag| flag.set(true));
         let returned = store.advance_epoch();
+        assert!(
+            !FAIL_EPOCH_DIR_SYNC.with(|flag| flag.get()),
+            "epoch persistence must sync the store directory"
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join("epoch")).unwrap(),
             "1",
