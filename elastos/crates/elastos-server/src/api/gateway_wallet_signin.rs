@@ -49,6 +49,23 @@ pub(super) fn approval_for_launch(
     anyhow::ensure!(*request == stored, "wallet method request changed");
     Ok(stored)
 }
+
+#[derive(Debug)]
+enum LockFailure {
+    Removed,
+    Cancelled,
+}
+impl std::fmt::Display for LockFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let action = match self {
+            Self::Removed => "The wallet method was removed.",
+            Self::Cancelled => "Wallet sign-in was cancelled.",
+        };
+        write!(f, "{action} The wallet provider did not confirm the lock.")
+    }
+}
+impl std::error::Error for LockFailure {}
+
 fn response<T: Serialize>(result: anyhow::Result<T>) -> Response {
     let mut response = match result {
         Ok(value) => Json(value).into_response(),
@@ -75,6 +92,19 @@ fn response<T: Serialize>(result: anyhow::Result<T>) -> Response {
             Json(json!({"error":"walletconnect_internet_off"})),
         )
             .into_response(),
+        Err(error) if error.is::<LockFailure>() => {
+            let status = match error.downcast_ref::<LockFailure>().expect("lock failure") {
+                LockFailure::Removed => "removed",
+                LockFailure::Cancelled => "cancelled",
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status":status, "error":"wallet_lock_failed", "message":error.to_string()
+                })),
+            )
+                .into_response()
+        }
         Err(error) if error.is::<auth::Conflict>() => (
             StatusCode::CONFLICT,
             Json(json!({"error":"wallet_method_conflict"})),
@@ -166,7 +196,7 @@ pub(super) async fn method_complete(
             Ok(())
         };
         let retired = gateway_walletconnect::retire_inactive_attempts(&state).await;
-        locked?;
+        locked.map_err(|_| LockFailure::Removed)?;
         retired?;
         Ok::<_, anyhow::Error>(result)
     }
@@ -300,7 +330,7 @@ pub(super) async fn cancel(
         }
         let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state).await;
         let retired = gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await;
-        locked?;
+        locked.map_err(|_| LockFailure::Cancelled)?;
         retired?;
         Ok::<_, anyhow::Error>(json!({"status":"cancelled"}))
     }

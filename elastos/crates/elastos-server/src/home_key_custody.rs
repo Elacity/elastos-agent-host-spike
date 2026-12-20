@@ -233,20 +233,44 @@ impl HomeKeyVault {
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?;
         let (vault, directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        vault.install(&dir)?;
+        drop(directory);
+        Self::finish_startup(&dir)
+    }
+
+    fn install(self, dir: &Path) -> Result<()> {
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
-            .insert(dir.clone(), Box::new(vault));
-        // Protected reads take the Auth directory lock themselves. Keep
-        // only this Home's lifecycle guard while finishing startup.
-        drop(directory);
+            .insert(dir.to_owned(), Box::new(self));
+        Ok(())
+    }
+
+    pub(crate) fn publish_wallet(self, dir: &Path) -> Result<()> {
+        let _guard = home_mutex(&LOCKS, dir)
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?;
+        self.install(dir)
+    }
+
+    pub(crate) fn resume_startup(dir: &Path) -> Result<()> {
+        let _guard = home_mutex(&LOCKS, dir)
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?;
+        if Self::is_unlocked(dir) {
+            Self::finish_startup(dir)?;
+        }
+        Ok(())
+    }
+
+    fn finish_startup(dir: &Path) -> Result<()> {
         let pending = DEFERRED
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
-            .remove(&dir);
+            .remove(dir);
         if let Some(actions) = pending {
             for (task, action) in actions {
-                if let Err(error) = action(&dir) {
+                if let Err(error) = action(dir) {
                     tracing::warn!(?task, %error, "Home could not finish deferred startup work");
                 }
             }

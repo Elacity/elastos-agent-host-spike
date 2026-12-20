@@ -3470,7 +3470,7 @@ async fn restore_managed_recovery_set(
     {
         Ok(response) => response,
         Err(err) => {
-            let reason_code = if err.to_string() == "wallet_locked" {
+            let reason_code = if err.is::<super::gateway::WalletLockedError>() {
                 WALLET_RESTORE_REASON_WALLET_LOCKED
             } else if wallet_adapter_error_is_invalid_response(&err) {
                 WALLET_RESTORE_REASON_PROVIDER_INVALID_RESPONSE

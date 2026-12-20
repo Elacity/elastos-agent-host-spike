@@ -5,15 +5,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 #[cfg(unix)]
-use std::sync::LazyLock;
-#[cfg(unix)]
 use zeroize::Zeroizing;
 
 use super::GatewayState;
-
-#[cfg(unix)]
-pub(super) static KDF: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,31 +78,10 @@ async fn unix_home_unlock(
             },
         );
     }
-    let permit = match KDF.acquire().await {
-        Ok(permit) => permit,
-        Err(_) => {
-            return text(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Home unlock is unavailable",
-            )
-        }
-    };
-    let dir = state.data_dir.clone();
-    let unlocked = match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        crate::home_key_custody::HomeKeyVault::unlock_with_kek(&dir, passphrase)
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!("Home unlock failed")),
-    };
-    if let Err(err) = unlocked {
-        return home_error(err);
-    }
     if let Err(err) = crate::wallet_key_custody::open_home_wallet(
         &state.data_dir,
-        state.provider_registry.as_deref(),
+        state.provider_registry.clone(),
+        passphrase,
     )
     .await
     {
@@ -171,6 +144,12 @@ fn no_store(mut response: Response) -> Response {
 
 #[cfg(unix)]
 fn home_error(err: anyhow::Error) -> Response {
+    if err.is::<tokio::sync::AcquireError>() {
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Home unlock is unavailable",
+        );
+    }
     if err.is::<crate::home_key_custody::HomeLockedError>() {
         return text(StatusCode::UNAUTHORIZED, "home_locked");
     }
@@ -203,4 +182,17 @@ fn home_error(err: anyhow::Error) -> Response {
         raw
     };
     text(StatusCode::CONFLICT, &message)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn closed_kdf_reports_unlock_unavailable() {
+    let permits = tokio::sync::Semaphore::new(0);
+    permits.close();
+    let response = home_error(permits.acquire().await.unwrap_err().into());
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), 128)
+        .await
+        .unwrap();
+    assert_eq!(body, "Home unlock is unavailable");
 }

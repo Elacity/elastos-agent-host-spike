@@ -70,29 +70,70 @@ pub async fn lock_home_wallet(dir: &Path, registry: Option<&ProviderRegistry>) -
     stopped
 }
 
+pub(crate) static KDF: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
 pub(crate) async fn open_home_wallet(
     dir: &Path,
-    registry: Option<&ProviderRegistry>,
+    registry: Option<Arc<ProviderRegistry>>,
+    passphrase: Zeroizing<String>,
 ) -> Result<()> {
-    let gate = operation(dir);
-    let _guard = gate.lock().await;
-    let key = match load_or_create_wallet_storage_key(dir) {
-        Ok(key) => key,
-        Err(err) => {
-            // A previous unlock can still have a key in the running provider.
-            let _ = stop_provider(dir, registry).await;
-            HomeKeyVault::lock(dir);
-            return Err(err);
+    // FIFO Home gate before KDF admission, then Auth directory, migration
+    // mutex and nonblocking Wallet directory lock. Release file locks before
+    // provider I/O. Each provider call has its own 5 s deadline, never nested.
+    let dir = dir.canonicalize()?;
+    let gate = operation(&dir).lock_owned().await;
+    let permit = KDF.acquire().await?;
+    let home = dir.clone();
+    let (gate, vault, key) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&home, passphrase)?;
+        let key = wallet_key_with_kek(&home, None, vault._kek.clone());
+        Ok::<_, anyhow::Error>((gate, vault, key))
+    })
+    .await
+    .map_err(|_| anyhow!("Home unlock failed"))??;
+
+    // One handoff per Home. The worker owns the gate until the live request
+    // commits. Dropping either end before commit makes the worker relock.
+    let (ready, received) = tokio::sync::oneshot::channel();
+    let home = dir.clone();
+    let delivery = tokio::spawn(async move {
+        let registry = registry.as_deref();
+        let result = match key {
+            Ok(key) => send_wallet(&home, registry, &unlock_request(&key)).await,
+            Err(error) => Err(error),
+        };
+        if result.is_ok() {
+            let (commit, committed) = tokio::sync::oneshot::channel();
+            if ready.send(commit).is_ok() && committed.await.is_ok() {
+                drop(gate);
+                // Startup takes the vault lifecycle mutex after the operation gate is free.
+                if !matches!(
+                    tokio::task::spawn_blocking(move || HomeKeyVault::resume_startup(&home)).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!("Home could not resume deferred startup work");
+                }
+                return Ok(());
+            }
         }
-    };
-    if let Some(registry) = registry {
-        if let Err(err) = push_unlocked_key(dir, registry, &key).await {
-            let _ = stop_provider(dir, Some(registry)).await;
-            HomeKeyVault::lock(dir);
-            return Err(err);
-        }
-    }
-    Ok(())
+        let _ = stop_provider(&home, registry).await;
+        HomeKeyVault::lock(&home);
+        drop(gate);
+        result
+    });
+    // No await between receipt and publication. Blocking work cannot publish
+    // by itself, and a later lock cannot pass the gate before this decision.
+    let installed = received.await.map(|commit| {
+        vault.publish_wallet(&dir).map(|()| {
+            let _ = commit.send(());
+        })
+    });
+    delivery
+        .await
+        .map_err(|_| anyhow!("Home unlock failed"))??;
+    installed.map_err(|_| anyhow!("Home unlock failed"))?
 }
 
 pub(crate) fn recovery_archive_envelope_missing(dir: &Path) -> Result<bool> {
@@ -110,6 +151,14 @@ pub(crate) fn wallet_key_for_archive(
     dir: &Path,
     replacement: Option<(&WrappedHomeKeyEnvelopeV1, &Key)>,
 ) -> Result<Key> {
+    wallet_key_with_kek(dir, replacement, HomeKeyVault::passphrase_kek(dir)?)
+}
+
+fn wallet_key_with_kek(
+    dir: &Path,
+    replacement: Option<(&WrappedHomeKeyEnvelopeV1, &Key)>,
+    kek: Key,
+) -> Result<Key> {
     // Order: optional Home operation gate, migration mutex, Wallet directory.
     // Never wait on another process or hold the directory across provider I/O.
     let _guard = home_mutex(&MIGRATIONS, dir)
@@ -124,7 +173,6 @@ pub(crate) fn wallet_key_for_archive(
         std::fs::TryLockError::Error(err) => err.into(),
     })?;
     let did = elastos_identity::load_existing_did(dir)?.1;
-    let kek = HomeKeyVault::passphrase_kek(dir)?;
     let archive = WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE)?;
     let current = archive.open(&did, &kek)?;
     if let Some((next, next_kek)) = replacement {
@@ -471,9 +519,15 @@ fn unlock_request(key: &Key) -> WipingJson {
     request
 }
 
-async fn push_unlocked_key(dir: &Path, registry: &ProviderRegistry, key: &Key) -> Result<()> {
-    let request = unlock_request(key);
-    send_registry(dir, registry, &request).await
+async fn send_wallet(
+    dir: &Path,
+    registry: Option<&ProviderRegistry>,
+    request: &Value,
+) -> Result<()> {
+    match registry {
+        Some(registry) => send_registry(dir, registry, request).await,
+        None => send_remembered(dir, request).await,
+    }
 }
 
 async fn send_registry(dir: &Path, registry: &ProviderRegistry, request: &Value) -> Result<()> {
@@ -516,10 +570,7 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
     // if the registry releases its last strong Arc first.
     let held = remembered_bridge(dir);
     let request = json!({"op": "lock"});
-    let sent = match registry {
-        Some(registry) => send_registry(dir, registry, &request).await,
-        None => send_remembered(dir, &request).await,
-    };
+    let sent = send_wallet(dir, registry, &request).await;
     if sent.is_ok() {
         // Lock clears the key but leaves this provider running. Keep its
         // weak handle for later locks and shutdown without a registry.
