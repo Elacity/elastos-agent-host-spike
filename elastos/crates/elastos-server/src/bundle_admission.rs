@@ -2701,6 +2701,63 @@ pub(crate) mod tests {
         hex::encode(key.sign(&hasher.finalize()).to_bytes())
     }
 
+    fn record_component() -> Vec<u8> {
+        let mut types = wasm_encoder::TypeSection::new();
+        types.ty().function([], [wasm_encoder::ValType::I32]);
+        let mut module = wasm_encoder::Module::new();
+        module.section(&types);
+        let mut component = wasm_encoder::Component::new();
+        component.section(&wasm_encoder::ModuleSection(&module));
+        component.finish()
+    }
+
+    fn signed_record(module: &[u8], name: &str, signer: &SigningKey) -> Vec<u8> {
+        let mut record = serde_json::json!({
+            "creator_did": did(&signer.verifying_key()), "dependencies": [],
+            "module_sha256": hex::encode(Sha256::digest(module)),
+            "name": name, "schema": "elastos.module.v1"
+        });
+        record["signature"] = sign_by_hand(signer, "elastos.module.v1", &record.to_string()).into();
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    fn embed_record(mut component: Vec<u8>, record: &[u8]) -> Vec<u8> {
+        use wasm_encoder::Encode;
+        component.push(0);
+        wasm_encoder::CustomSection {
+            name: "elastos.module.v1".into(),
+            data: record.into(),
+        }
+        .encode(&mut component);
+        component
+    }
+
+    fn record_bundle(component: &[u8], external: Option<&[u8]>) -> CheckedBundle {
+        let folder = ns1_folder(None, "elastos://inbox");
+        std::fs::write(folder.path().join("demo.wasm"), component).unwrap();
+        if let Some(record) = external {
+            std::fs::write(folder.path().join(MODULE_RECORD_FILE), record).unwrap();
+        }
+        walk_folder(folder.path(), BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .bundle
+    }
+
+    #[test]
+    fn admit_module_record_refuses_tampered_embedded_module_record_section() {
+        let signer = key(27);
+        let signer_did = did(&signer.verifying_key());
+        let mut component = record_component();
+        let record = signed_record(&component, "demo", &signer);
+        // Change the inner function result from i32 to i64. Both components are valid.
+        *component.last_mut().unwrap() = 0x7e;
+        let bundle = record_bundle(&embed_record(component, &record), None);
+        assert_eq!(
+            admit_module_record(&bundle, &signer_did),
+            Err(BundleRefusal::RecordHashMismatch)
+        );
+    }
+
     pub(crate) fn file_for(cid: &str, signer: &str, signature: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "schema": BUNDLE_SIGNATURE_SCHEMA,
