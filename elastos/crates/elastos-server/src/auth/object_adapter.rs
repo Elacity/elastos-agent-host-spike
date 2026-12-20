@@ -210,7 +210,7 @@ pub(super) fn write_principal_root_object_locked_unchecked(
                 .map(|protection| protection.data_key_id.as_str()),
         },
     };
-    let write = store.prepare_write(data_key.as_ref(), plaintext)?;
+    let write = store.prepare_write(data_key.as_deref(), plaintext)?;
     if options.require_protection {
         ensure_protected_principal_root_object_parent(data_dir, path)?;
     }

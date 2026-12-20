@@ -38,6 +38,7 @@ use crate::auth_state_files::{
     write_secret_bytes_atomic, write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
 };
 use crate::host_lock::FileLock;
+use reads::RootDataKey;
 
 pub(crate) mod envelope_bound;
 mod object_adapter;
@@ -4553,6 +4554,8 @@ mod owner_enrollment_tests {
 }
 
 pub fn auth_state_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
+    reads::note_lookup(true);
     rooted_localhost_fs_path(data_dir, AUTH_STATE_ROOT)
         .ok_or_else(|| anyhow!("invalid auth state root"))
         .map(|root| root.join(AUTH_STATE_FILE))
@@ -4815,7 +4818,7 @@ fn open_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
 // fences migration and cleanup across processes without re-entering auth's
 // short state lock while protection or receipts are written.
 #[cfg(unix)]
-fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
+pub(crate) fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
     lock_principal_root_lifecycle_file(data_dir, true)
 }
 
@@ -4841,7 +4844,7 @@ fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
 }
 
 #[cfg(not(unix))]
-fn lock_principal_root_lifecycle(_data_dir: &Path) -> anyhow::Result<FileLock> {
+pub(crate) fn lock_principal_root_lifecycle(_data_dir: &Path) -> anyhow::Result<FileLock> {
     Err(unsupported_on_this_platform())
 }
 
@@ -4944,6 +4947,8 @@ fn mutate_auth_state<T>(
 }
 
 fn recovery_archive_key_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
+    reads::note_lookup(false);
     Ok(rooted_localhost_fs_path(data_dir, AUTH_STATE_ROOT)
         .ok_or_else(|| anyhow!("invalid auth state root"))?
         .join(RECOVERY_ARCHIVE_KEY_FILE))
@@ -7559,10 +7564,10 @@ pub(crate) fn recovery_kit_from_archive(
     serde_json::from_slice(&plaintext).map_err(Into::into)
 }
 
-pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Result<()> {
+pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Result<RootDataKey> {
     elastos_runtime::auth::validate_recovery_kit(kit).map_err(anyhow::Error::msg)?;
     let data_key = recovery_kit_data_key(kit)?;
-    let descriptor = decrypt_root_descriptor(kit, &data_key)?;
+    let descriptor = decrypt_root_descriptor(kit, &data_key[..])?;
     if descriptor.get("schema").and_then(Value::as_str) != Some(RECOVERY_DESCRIPTOR_SCHEMA)
         || descriptor.get("principal_id").and_then(Value::as_str) != Some(kit.principal_id.as_str())
         || descriptor.get("localhost_root").and_then(Value::as_str)
@@ -7571,10 +7576,10 @@ pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Resul
     {
         anyhow::bail!("recovery kit root descriptor binding mismatch");
     }
-    Ok(())
+    Ok(data_key)
 }
 
-pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<[u8; 32]> {
+pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<RootDataKey> {
     let salt = b64_url_decode(&kit.salt)?;
     let nonce = b64_url_decode(&kit.nonce)?;
     if salt.len() != 32 {
@@ -7590,15 +7595,11 @@ pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<[u8; 
         &kit.localhost_root,
     )?;
     let wrapped_data_key = b64_url_decode(&kit.wrapped_data_key)?;
-    let data_key = decrypt_aes256_gcm_bytes(&wrapping_key, &nonce, &wrapped_data_key)?;
-    if data_key.len() != 32 {
-        anyhow::bail!("recovered principal data key must be 32 bytes");
-    }
-    if principal_data_key_id(&data_key) != kit.data_key_id {
+    let raw = decrypt_aes256_gcm_bytes(&wrapping_key, &nonce, &wrapped_data_key)?;
+    let key = RootDataKey::new(raw, "recovered principal data key must be 32 bytes")?;
+    if principal_data_key_id(&key[..]) != kit.data_key_id {
         anyhow::bail!("recovery kit data key binding mismatch");
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&data_key);
     Ok(key)
 }
 
@@ -9071,7 +9072,7 @@ pub fn now_ts() -> u64 {
 pub(crate) fn principal_root_data_key_from_protection(
     data_dir: &Path,
     protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<[u8; 32]> {
+) -> anyhow::Result<RootDataKey> {
     if protection.crypto.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER {
         anyhow::bail!("unsupported principal-root cipher");
     }
@@ -9084,14 +9085,14 @@ pub(crate) fn principal_root_data_key_from_protection(
     }
     let archive = reads::recovery_kit_archive(protection)?;
     let kit = recovery_kit_from_archive(data_dir, archive)?;
-    verify_recovery_kit_material(&kit)?;
+    let key = verify_recovery_kit_material(&kit)?;
     if kit.principal_id != protection.principal_id
         || kit.localhost_root != protection.localhost_root
         || kit.data_key_id != protection.data_key_id
     {
         anyhow::bail!("recovery kit archive is not bound to this principal root");
     }
-    recovery_kit_data_key(&kit)
+    Ok(key)
 }
 
 /// An agent's data key, opened from the wrap its own stored protection holds.
@@ -9099,7 +9100,7 @@ pub(crate) fn principal_root_data_key_from_protection(
 pub(crate) fn open_agent_root_data_key(
     data_dir: &Path,
     protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<[u8; 32]> {
+) -> anyhow::Result<RootDataKey> {
     let (owner_id, nonce, wrapped) = crate::agents::stored_wrap(data_dir, protection)?;
     let owner_root =
         principal_stored_localhost_root(Some(data_dir), &owner_id).map_err(anyhow::Error::msg)?;
@@ -9107,12 +9108,11 @@ pub(crate) fn open_agent_root_data_key(
         .ok_or_else(|| anyhow!("agent's owner holds no storage protection"))?;
     let key = decrypt_aes256_gcm_bytes(wrap_key.as_slice(), &nonce, &wrapped)
         .map_err(|_| anyhow!("principal-root decrypt failed"))?;
-    if principal_data_key_id(&key) != protection.data_key_id {
+    let key = RootDataKey::new(key, "agent data key has the wrong length")?;
+    if principal_data_key_id(&key[..]) != protection.data_key_id {
         anyhow::bail!("agent data key does not match its protection");
     }
-    key.as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("agent data key has the wrong length"))
+    Ok(key)
 }
 
 /// What an owner-root wrap key is derived for. Each part is length-prefixed
@@ -9134,8 +9134,7 @@ pub(crate) fn owner_root_wrap_key(
     let Some(owner) = load_principal_root_protection(data_dir, owner_id, owner_root)? else {
         return Ok(None);
     };
-    let owner_key =
-        zeroize::Zeroizing::new(principal_root_data_key_from_protection(data_dir, &owner)?);
+    let owner_key = principal_root_data_key_from_protection(data_dir, &owner)?;
     let mut info = Vec::new();
     for part in [
         OWNER_ROOT_WRAP_INFO,

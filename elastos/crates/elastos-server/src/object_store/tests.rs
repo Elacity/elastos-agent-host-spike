@@ -5,7 +5,7 @@ use std::fs;
 struct Fixture {
     home: tempfile::TempDir,
     protection: elastos_runtime::auth::PrincipalRootProtectionV1,
-    key: [u8; 32],
+    key: crate::auth::reads::RootDataKey,
     uri: String,
     path: std::path::PathBuf,
     auth_dir: std::path::PathBuf,

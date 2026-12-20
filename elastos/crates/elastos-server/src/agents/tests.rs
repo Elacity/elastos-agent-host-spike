@@ -1058,7 +1058,7 @@ fn person_with_the_owners_data_key(home: &Home, principal_id: &str) -> Principal
     )
     .unwrap();
     kit.wrapped_data_key =
-        crate::auth::encrypt_aes256_gcm_bytes(&wrapping, &nonce, &data_key).unwrap();
+        crate::auth::encrypt_aes256_gcm_bytes(&wrapping, &nonce, &data_key[..]).unwrap();
     let descriptor = json!({
         "schema": "elastos.principal.root-descriptor/v1",
         "principal_id": kit.principal_id,
@@ -1068,7 +1068,7 @@ fn person_with_the_owners_data_key(home: &Home, principal_id: &str) -> Principal
     });
     let descriptor_nonce = [3u8; 12];
     let sealed = crate::auth::encrypt_aes256_gcm_bytes(
-        &data_key,
+        &data_key[..],
         &descriptor_nonce,
         &serde_json::to_vec(&descriptor).unwrap(),
     )
@@ -4415,7 +4415,7 @@ fn an_owner_root_protection_the_agent_file_does_not_store_opens_nothing() {
     // The stored protection opens the key the record names.
     let key = crate::auth::open_agent_root_data_key(home.path(), &stored).unwrap();
     assert_eq!(
-        crate::auth::principal_data_key_id(&key),
+        crate::auth::principal_data_key_id(&key[..]),
         stored.data_key_id.as_str()
     );
 }

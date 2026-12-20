@@ -6,6 +6,59 @@ use anyhow::anyhow;
 
 use super::*;
 
+// The synchronous raw handler runs on one thread. Count attempted lookups
+// even if the caller discards a failed open. Debug providers run the same check.
+#[cfg(any(debug_assertions, test))]
+thread_local! {
+    pub(crate) static AUTH_LOOKUPS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(any(debug_assertions, test))]
+pub(super) fn note_lookup(state: bool) {
+    let (a, b) = AUTH_LOOKUPS.get();
+    AUTH_LOOKUPS.set(if state { (a + 1, b) } else { (a, b + 1) });
+}
+
+/// Keep the original decrypted allocation through verification and dispatch.
+/// Moving an inline array could leave unowned copies on the stack.
+pub(crate) struct RootDataKey(zeroize::Zeroizing<Vec<u8>>);
+
+impl RootDataKey {
+    pub(crate) fn new(bytes: Vec<u8>, error: &'static str) -> anyhow::Result<Self> {
+        let key = Self(zeroize::Zeroizing::new(bytes));
+        anyhow::ensure!(key.0.len() == 32, error);
+        Ok(key)
+    }
+
+    pub(crate) fn decode(encoded: &[u8]) -> Result<Self, hex::FromHexError> {
+        let mut key = Self(zeroize::Zeroizing::new(vec![0; 32]));
+        hex::decode_to_slice(encoded, key.0.as_mut_slice())?;
+        Ok(key)
+    }
+}
+
+impl std::ops::Deref for RootDataKey {
+    type Target = [u8; 32];
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice().try_into().expect("checked key length")
+    }
+}
+
+impl std::fmt::Debug for RootDataKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RootDataKey")
+    }
+}
+
+impl Drop for RootDataKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.as_mut_slice().zeroize();
+        #[cfg(all(test, unix))]
+        crate::library::context_tests::observe_wipe(&self.0);
+    }
+}
+
 /// Auth state that has already passed the audit-chain and activation checks.
 pub(crate) struct VerifiedAuth {
     state: AuthState,

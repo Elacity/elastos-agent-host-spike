@@ -1932,6 +1932,7 @@ fn child_object_requests_follow_parent_root_protection() {
     crate::auth::prepare_principal_root_lifecycle(parent.path()).unwrap();
     let admitted = object_line(child.path(), &write.to_string()).unwrap();
     assert!(object_line(child.path(), &write.to_string()).is_err());
+    assert!(crate::auth::reads::guard_child_root(child.path(), principal, &root).is_err());
     drop(admitted);
     let reply = call(&write);
     assert_eq!(reply["status"], "ok", "{reply}");
@@ -1969,6 +1970,7 @@ fn locked_home_preserves_unprotected_object_access() {
             raw["_runtime_object_authority"]["access"]["mode"],
             "stored_unprotected"
         );
+        drop(line);
         let request =
             json!({"op":op,"principal_id":protected.principal_id,"uri":protected.localhost_root});
         let line = object_line(home.path(), &request.to_string()).unwrap();
@@ -2112,4 +2114,185 @@ fn object_pipe_rejects_oversized_lines_before_dispatch() {
     })
     .unwrap();
     assert_eq!(dispatched, 1);
+}
+
+#[tokio::test]
+async fn missing_object_provider_refuses_before_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_human_principal(home.path(), principal).localhost_root;
+    let uri = format!("{root}/Documents/kept.txt");
+    let path = seed(home.path(), &uri, b"kept");
+    let registry = Arc::new(ProviderRegistry::new());
+    for request in [
+        json!({"op":"trash","principal_id":principal,"uri":uri}),
+        json!({"op":"write","principal_id":principal,"uri":uri,"data":"bmV3"}),
+        json!({"op":"read","principal_id":principal,"uri":uri}),
+    ] {
+        let reply =
+            handle_object_provider_runtime_request(home.path(), registry.clone(), &request).await;
+        assert_eq!(
+            reply,
+            provider_error("provider_unavailable", "object provider unavailable")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+    }
+}
+
+#[test]
+fn local_object_write_holds_activation_until_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_human_principal(home.path(), principal).localhost_root;
+    let uri = format!("{root}/Documents/a.txt");
+    let request = json!({"op":"write","principal_id":principal,"uri":uri,"data":"bmV3"});
+    let activate = || {
+        crate::auth::begin_declarative_principal_root_protection_activation(
+            home.path(),
+            principal,
+            &root,
+            &[],
+        )
+    };
+    let line = object_line(home.path(), &request.to_string()).unwrap();
+    let busy = "another process owns principal-root migration or cleanup; retry after it finishes";
+    assert_eq!(activate().expect_err("admitted write").to_string(), busy);
+    drop(line);
+    let activation = activate().unwrap();
+    assert_eq!(test_object_request(home.path(), &request)["message"], busy);
+    assert!(!home
+        .path()
+        .join(uri.trim_start_matches("localhost://"))
+        .exists());
+    drop(activation);
+    assert_eq!(test_object_request(home.path(), &request)["status"], "ok");
+}
+
+#[test]
+fn object_line_refuses_special_modes_and_non_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let key = home.path().join("ElastOS/System/Auth/recovery-archive.key");
+    let req = json!({"op":"read","principal_id":principal,"uri":format!("{}/a",protection.localhost_root)});
+    let refused = || {
+        assert_eq!(
+            test_object_request(home.path(), &req)["message"],
+            crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS
+        )
+    };
+    // macOS can clear set-ID bits on chmod. Check those exact inputs
+    // directly and exercise the sticky bit through the filesystem.
+    for mode in [0o4600, 0o2600, 0o1600] {
+        assert!(!private_archive_key_mode(mode));
+    }
+    assert!(private_archive_key_mode(0o100600));
+    assert!(object_line(home.path(), &req.to_string()).is_ok());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o1600)).unwrap();
+    refused();
+    let saved = home.path().join("saved");
+    std::fs::rename(&key, &saved).unwrap();
+    symlink(&saved, &key).unwrap();
+    refused();
+    std::fs::remove_file(&key).unwrap();
+    std::fs::create_dir(&key).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    refused();
+}
+
+thread_local! {
+    static WIPES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(crate) fn observe_wipe(bytes: &[u8]) {
+    assert!(
+        bytes.iter().all(|&b| b == 0),
+        "key material survived erasure"
+    );
+    let (keys, texts) = WIPES.get();
+    WIPES.set(if bytes.len() == 32 {
+        (keys + 1, texts)
+    } else {
+        (keys, texts + 1)
+    });
+}
+
+#[test]
+fn object_keys_are_erased_before_release_even_on_refusal() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/Documents/file.txt", protection.localhost_root);
+    let request = json!({"op":"write","principal_id":principal,"uri":uri,"data":"b2s="});
+    WIPES.set((0, 0));
+    let line = object_line(home.path(), &request.to_string()).unwrap();
+    assert_eq!(
+        WIPES.get(),
+        (1, 0),
+        "Runtime must open and wipe just one DEK"
+    );
+    let mut raw: Value = serde_json::from_str(&line.wire).unwrap();
+    drop(line);
+    assert_eq!(WIPES.get(), (1, 1), "outbound wire");
+    let key = "_runtime_object_dek";
+    let encoded = raw[key].take();
+    for (bad, message) in [
+        (format!("{}zz", "01".repeat(31)), "invalid object key"),
+        ("01".repeat(33), "invalid object key"),
+        ("01".repeat(32), crate::object_authority::KEY_REQUIRED),
+    ] {
+        let mut refused = raw.clone();
+        refused[key] = json!(bad);
+        WIPES.set((0, 0));
+        assert_eq!(
+            handle_object_provider_raw_request(home.path(), refused)["message"],
+            message
+        );
+        assert_eq!(WIPES.get(), (1, 1), "rejected key and hex");
+    }
+    assert!(!home
+        .path()
+        .join(uri.trim_start_matches("localhost://"))
+        .exists());
+    raw[key] = encoded;
+    WIPES.set((0, 0));
+    assert_eq!(
+        handle_object_provider_raw_request(home.path(), raw)["status"],
+        "ok"
+    );
+    assert_eq!(WIPES.get(), (1, 1), "bound key and hex");
+}
+
+#[test]
+fn object_dispatch_skips_even_optional_auth_reads() {
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let uri = format!("{}/file.txt", protection.localhost_root);
+    let request = json!({"op":"write","principal_id":principal,"uri":uri,"data":"b2s="});
+    let line = object_line(home.path(), &request.to_string()).unwrap();
+    use crate::auth::reads::AUTH_LOOKUPS;
+    let auth = home.path().join("ElastOS/System/Auth");
+    let raw_reads = || {
+        crate::auth::principal_object_io::reads(home.path())
+            .into_iter()
+            .filter(|p| p.starts_with(&auth))
+            .count()
+    };
+    let initial = raw_reads();
+    fs::metadata(auth.join("auth-state.json")).unwrap();
+    assert_eq!(raw_reads(), initial + 1);
+    let before = AUTH_LOOKUPS.get();
+    assert!(
+        before.0 > 0 && before.1 > 0,
+        "both probes must fire in Runtime"
+    );
+    let raw = serde_json::from_str(&line.wire).unwrap();
+    assert_eq!(
+        handle_object_provider_raw_request(home.path(), raw)["status"],
+        "ok"
+    );
+    assert_eq!(AUTH_LOOKUPS.get(), before);
+    assert_eq!(raw_reads(), initial + 1);
 }

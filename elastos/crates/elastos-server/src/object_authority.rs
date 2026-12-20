@@ -23,7 +23,7 @@ pub struct ObjectAuthorityV1 {
     principal_id: String,
     root: String,
     access: Access,
-    key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    key: Option<crate::auth::reads::RootDataKey>,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +143,10 @@ impl ObjectAuthorityV1 {
         &self.root
     }
 
-    pub(crate) fn bind(&mut self, key: Option<zeroize::Zeroizing<[u8; 32]>>) -> anyhow::Result<()> {
+    pub(crate) fn bind(
+        &mut self,
+        key: Option<crate::auth::reads::RootDataKey>,
+    ) -> anyhow::Result<()> {
         if key.is_some() || self.access_kind() != AuthorityAccess::Metadata {
             self.content_access(key.as_deref())?;
         }
