@@ -254,7 +254,10 @@ mod tests {
                 assert_eq!(right.rules, row.rules, "{name}: {} rules", row.id);
             }
             let mut v2: serde_json::Value = serde_json::from_str(&json).unwrap();
-            v2["authority"].as_object_mut().unwrap().remove("rights");
+            v2["permissions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("confinement");
             let v2: CapsuleManifest = serde_json::from_value(v2).unwrap();
             assert!(v2.authority.unwrap().rights.is_empty());
             assert_eq!(

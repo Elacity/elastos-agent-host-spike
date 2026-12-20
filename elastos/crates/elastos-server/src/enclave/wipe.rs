@@ -28,8 +28,9 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{openat, AtFlags, OFlag as F};
     use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
-    use nix::unistd::UnlinkatFlags::{NoRemoveDir, RemoveDir};
+    use nix::unistd::UnlinkatFlags::{self, NoRemoveDir, RemoveDir};
     use nix::unistd::{fsync, ftruncate, geteuid, unlinkat};
+    use std::ffi::CString;
     use std::os::unix::fs::FileExt;
     use E::WipeVerificationFailed as Failed;
 
@@ -72,14 +73,28 @@ mod imp {
             return Err(Failed);
         }
         #[cfg(test)]
-        {
-            let mut bytes = vec![1; len as usize];
-            file.read_exact_at(&mut bytes, 0).unwrap();
-            assert!(bytes.iter().all(|&b| b == 0));
-        }
+        confirm_zeros_when_readable(file, len);
         ftruncate(file, 0)?;
         fsync(file)?;
         Ok(len)
+    }
+
+    // The zero check is test-only. A write-only descriptor returns EBADF, and a
+    // later unit may pass the live lock that way. A readable descriptor is
+    // checked in 64 KiB chunks so the check does not allocate the whole file.
+    #[cfg(test)]
+    fn confirm_zeros_when_readable(file: &File, len: u64) {
+        let mut buf = vec![1u8; 64 * 1024];
+        let mut at = 0u64;
+        while at < len {
+            let n = ((len - at) as usize).min(buf.len());
+            match file.read_exact_at(&mut buf[..n], at) {
+                Ok(()) => assert!(buf[..n].iter().all(|byte| *byte == 0)),
+                Err(error) if at == 0 && error.raw_os_error() == Some(libc::EBADF) => return,
+                Err(error) => panic!("pre-truncate zero check failed: {error}"),
+            }
+            at += n as u64;
+        }
     }
 
     // A live `readdir` stream. Unlink runs only after this value is dropped.
@@ -124,13 +139,14 @@ mod imp {
         });
         unlinkat(dir, name, flags)
     }
-    fn entries(dir: &OwnedFd) -> nix::Result<Listing> {
-        Listing::open(dir)
+    // Reopen "." for an independent directory offset, including on the verification pass.
+    fn entries(dir: &OwnedFd) -> nix::Result<nix::dir::Dir> {
+        nix::dir::Dir::from_fd(open(dir, c".", F::O_RDONLY | F::O_DIRECTORY)?)
     }
     /// Names from one closed listing. The cap refuses a directory this wipe cannot finish.
     pub(crate) fn snapshot_directory_names(dir: &OwnedFd) -> Res<Vec<std::ffi::CString>> {
         let mut names = Vec::new();
-        for entry in entries(dir)? {
+        for entry in Listing::open(dir)? {
             let entry = entry?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
@@ -143,38 +159,103 @@ mod imp {
         }
         Ok(names)
     }
-    fn walk(dir: &OwnedFd, depth: usize, report: &mut WipeReport) -> Res<()> {
-        for name in snapshot_directory_names(dir)? {
-            let name = name.as_c_str();
-            let s = fstatat(dir, name, NOFOLLOW)?;
-            let id = identity(&s);
-            if depth == 0 && name.to_bytes() == LOCK.as_bytes() {
-                verify(&s, id, libc::S_IFREG)?;
+    #[cfg(test)]
+    thread_local! {
+        static OPEN_DIR_STREAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static UNLINKED_DURING_READDIR: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+    #[cfg(test)]
+    struct OpenDirStream;
+    #[cfg(test)]
+    impl OpenDirStream {
+        fn new() -> Self {
+            OPEN_DIR_STREAMS.with(|open| open.set(open.get() + 1));
+            Self
+        }
+    }
+    #[cfg(test)]
+    impl Drop for OpenDirStream {
+        fn drop(&mut self) {
+            OPEN_DIR_STREAMS.with(|open| open.set(open.get() - 1));
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn take_unlinked_during_readdir() -> bool {
+        UNLINKED_DURING_READDIR.with(|flag| flag.replace(false))
+    }
+    fn remove_name(dir: &OwnedFd, name: &CStr, flags: UnlinkatFlags) -> Res<()> {
+        #[cfg(test)]
+        if OPEN_DIR_STREAMS.with(|open| open.get() > 0) {
+            UNLINKED_DURING_READDIR.with(|flag| flag.set(true));
+        }
+        Ok(unlink_name(dir, name, flags)?)
+    }
+    // POSIX leaves later readdir results unspecified after unlink. Read at most
+    // this many names, drop that stream, then wipe those names.
+    const BATCH: usize = 64;
+    fn batch(dir: &OwnedFd) -> Res<Vec<CString>> {
+        let mut names = Vec::new();
+        let mut listing = Listing::open(dir)?;
+        #[cfg(test)]
+        let open = OpenDirStream::new();
+        while names.len() < BATCH {
+            let Some(entry) = listing.next() else {
+                break;
+            };
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let flags = match s.st_mode & libc::S_IFMT {
-                libc::S_IFREG => {
-                    let file = File::from(open(dir, name, F::O_RDWR)?);
-                    report.bytes_overwritten += overwrite(&file, id)?;
-                    report.files_wiped += 1;
-                    NoRemoveDir
+            names.push(name.to_owned());
+        }
+        drop(listing);
+        #[cfg(test)]
+        drop(open);
+        Ok(names)
+    }
+    fn walk(dir: &OwnedFd, depth: usize, report: &mut WipeReport) -> Res<()> {
+        let _ = snapshot_directory_names(dir)?;
+        loop {
+            let names = batch(dir)?;
+            let mut removed = false;
+            for name in &names {
+                let name = name.as_c_str();
+                let s = fstatat(dir, name, NOFOLLOW)?;
+                let id = identity(&s);
+                if depth == 0 && name.to_bytes() == LOCK.as_bytes() {
+                    verify(&s, id, libc::S_IFREG)?;
+                    continue;
                 }
-                libc::S_IFDIR if depth == MAX_ENCLAVE_DIR_DEPTH => return Err(E::InvalidPath),
-                libc::S_IFDIR => {
-                    let child = open(dir, name, F::O_RDONLY | F::O_DIRECTORY)?;
-                    verify(&fstat(&child)?, id, libc::S_IFDIR)?;
-                    walk(&child, depth + 1, report)?;
-                    RemoveDir
+                let flags = match s.st_mode & libc::S_IFMT {
+                    libc::S_IFREG => {
+                        let file = File::from(open(dir, name, F::O_RDWR)?);
+                        report.bytes_overwritten += overwrite(&file, id)?;
+                        report.files_wiped += 1;
+                        NoRemoveDir
+                    }
+                    libc::S_IFDIR if depth == MAX_ENCLAVE_DIR_DEPTH => return Err(E::InvalidPath),
+                    libc::S_IFDIR => {
+                        let child = open(dir, name, F::O_RDONLY | F::O_DIRECTORY)?;
+                        verify(&fstat(&child)?, id, libc::S_IFDIR)?;
+                        walk(&child, depth + 1, report)?;
+                        RemoveDir
+                    }
+                    _ => {
+                        report.anomaly = true;
+                        NoRemoveDir
+                    }
+                };
+                if identity(&fstatat(dir, name, NOFOLLOW)?) != id {
+                    return Err(Failed);
                 }
-                _ => {
-                    report.anomaly = true;
-                    NoRemoveDir
-                }
-            };
-            if identity(&fstatat(dir, name, NOFOLLOW)?) != id {
-                return Err(Failed);
+                remove_name(dir, name, flags)?;
+                removed = true;
             }
-            unlink_name(dir, name, flags)?;
+            if !removed {
+                break;
+            }
         }
         Ok(fsync(dir)?)
     }
@@ -193,6 +274,13 @@ mod imp {
         walk(slot_fd, 0, &mut report)?;
         for name in snapshot_directory_names(slot_fd)? {
             if name.to_bytes() != LOCK.as_bytes() {
+                return Err(Failed);
+            }
+        }
+        for entry in entries(slot_fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") && name != LOCK.as_bytes() {
                 return Err(Failed);
             }
         }
@@ -277,6 +365,51 @@ mod imp {
     ) -> Res<()> {
         Err(E::UnsupportedPlatform)
     }
+
+    #[cfg(test)]
+    fn refused_fd() -> OwnedFd {
+        tempfile::tempfile().unwrap().into()
+    }
+
+    #[cfg(test)]
+    fn refused_identity() -> FileIdentity {
+        #[cfg(unix)]
+        {
+            FileIdentity {
+                device: 0,
+                inode: 0,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            (0, 0)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unsupported_platform_refuses_wipe_enclave_slot_contents() {
+        let root = refused_fd();
+        let err = wipe_enclave_slot_contents(&root, refused_identity(), ".enclave-live.lock")
+            .unwrap_err();
+        assert_eq!(err, E::UnsupportedPlatform);
+        assert!(err.to_string().contains("unsupported OS"));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unsupported_platform_refuses_finalize_and_verify_slot_removal() {
+        let err = finalize_and_verify_slot_removal(
+            &refused_fd(),
+            refused_fd(),
+            c"a",
+            c".enclave-live.lock",
+            tempfile::tempfile().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, E::UnsupportedPlatform);
+        assert!(err.to_string().contains("unsupported OS"));
+    }
 }
 
 #[cfg(all(
@@ -287,13 +420,13 @@ mod imp {
 ))]
 mod tests {
     use super::*;
-    use crate::enclave::store::ENCLAVE_LOCK_FILE_NAME as LOCK;
+    use crate::enclave::store::{ENCLAVE_LOCK_FILE_NAME as LOCK, MAX_ENCLAVE_DIR_DEPTH};
     use crate::enclave::{
         key::imp::tests::KEY_TEST_LOCK, EnclaveId, EnclaveKey, EnclaveRelPath, EnclaveStore,
     };
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
 
     fn slot(root: &std::path::Path) -> anyhow::Result<(OwnedFd, OwnedFd, FileIdentity, File)> {
         let path = root.join("a");
@@ -377,6 +510,232 @@ mod tests {
             }
             assert_eq!(finish(&root, fd, lock), Err(E::WipeVerificationFailed));
         }
+        Ok(())
+    }
+
+    // 320 names in the slot, 65 in one child, and 80 in a grandchild. Each of
+    // those directories is larger than one 64-name batch.
+    #[test]
+    fn wipe_removes_several_hundred_files_and_nested_directories() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let slot_path = tmp.path().join("a");
+        let mut files = 1usize;
+        let mut bytes = fs::metadata(slot_path.join("d/x"))?.len();
+        for n in 0..320 {
+            fs::write(slot_path.join(format!("f{n:04}")), [1])?;
+            files += 1;
+            bytes += 1;
+        }
+        let wide = slot_path.join("wide");
+        fs::create_dir(&wide)?;
+        for n in 0..65 {
+            fs::write(wide.join(format!("w{n:04}")), [2, 2])?;
+            files += 1;
+            bytes += 2;
+        }
+        let nested = slot_path.join("nest/deep");
+        fs::create_dir_all(&nested)?;
+        for n in 0..80 {
+            fs::write(nested.join(format!("n{n:04}")), [3, 3, 3])?;
+            files += 1;
+            bytes += 3;
+        }
+        fs::create_dir(slot_path.join("empty"))?;
+        let _ = imp::take_unlinked_during_readdir();
+        let report = wipe_enclave_slot_contents(&fd, id, LOCK)?;
+        assert!(
+            !imp::take_unlinked_during_readdir(),
+            "a name was unlinked while its directory stream was still open"
+        );
+        assert_eq!(report.files_wiped, files);
+        assert_eq!(report.bytes_overwritten, bytes);
+        assert!(!report.anomaly);
+        finish(&root, fd, lock)?;
+        let err = fs::symlink_metadata(&slot_path).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_refuses_mismatched_expected_slot_id() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let wrong = FileIdentity {
+            device: id.device.wrapping_add(1),
+            inode: id.inode.wrapping_add(1),
+        };
+        let err = wipe_enclave_slot_contents(&fd, wrong, LOCK).unwrap_err();
+        assert_eq!(err, E::UnsafeSlot("private entry identity changed"));
+        assert!(!fs::read(tmp.path().join("a/d/x"))?.is_empty());
+        drop((root, fd, lock));
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_refuses_non_directory_slot_fd() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, slot_fd, _id, lock) = slot(tmp.path())?;
+        let path = tmp.path().join("a/d/x");
+        let before = fs::read(&path)?;
+        let file = File::open(&path)?;
+        let file_id = FileIdentity::of(&file.metadata()?);
+        let err = wipe_enclave_slot_contents(&file.into(), file_id, LOCK).unwrap_err();
+        assert_eq!(err, E::UnsafeSlot("private entry identity changed"));
+        assert_eq!(fs::read(&path)?, before);
+        drop((root, slot_fd, lock));
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_refuses_hardlinked_file_and_keeps_outside_bytes() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let inside = tmp.path().join("a/linked");
+        let outside = tmp.path().join("outside");
+        fs::write(&inside, b"keep-outside")?;
+        fs::hard_link(&inside, &outside)?;
+        assert!(fs::metadata(&inside)?.nlink() >= 2);
+        let err = wipe_enclave_slot_contents(&fd, id, LOCK).unwrap_err();
+        assert_eq!(err, E::UnsafeSlot("private entry identity changed"));
+        assert_eq!(fs::read(&inside)?, b"keep-outside");
+        assert_eq!(fs::read(&outside)?, b"keep-outside");
+        drop((root, fd, lock));
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_refuses_directory_at_max_enclave_depth() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let mut deep = tmp.path().join("a");
+        for index in 0..=MAX_ENCLAVE_DIR_DEPTH {
+            deep.push(format!("n{index}"));
+            fs::create_dir(&deep)?;
+        }
+        fs::write(deep.join("secret"), b"stay")?;
+        let err = wipe_enclave_slot_contents(&fd, id, LOCK).unwrap_err();
+        assert_eq!(err, E::InvalidPath);
+        assert_eq!(fs::read(deep.join("secret"))?, b"stay");
+        drop((root, fd, lock));
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_overwrites_a_file_at_max_enclave_depth() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        let slot_path = tmp.path().join("a");
+        let mut dir = slot_path.clone();
+        for index in 0..MAX_ENCLAVE_DIR_DEPTH {
+            dir.push(format!("n{index}"));
+            fs::create_dir(&dir)?;
+        }
+        let leaf = dir.join("leaf");
+        fs::write(&leaf, b"deep")?;
+        let leaf_len = fs::metadata(&leaf)?.len();
+        let stored_len = fs::metadata(slot_path.join("d/x"))?.len();
+        let report = wipe_enclave_slot_contents(&fd, id, LOCK)?;
+        assert_eq!(report.files_wiped, 2);
+        assert_eq!(report.bytes_overwritten, leaf_len + stored_len);
+        assert!(!report.anomaly);
+        assert!(!leaf.exists());
+        assert!(!slot_path.join("n0").exists());
+        assert!(slot_path.join(LOCK).is_file());
+        drop((root, fd, lock));
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_refuses_mismatched_slot_name() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, _id, lock) = slot(tmp.path())?;
+        fs::create_dir(tmp.path().join("b"))?;
+        let lock_path = tmp.path().join("a").join(LOCK);
+        let err = finalize_and_verify_slot_removal(&root, fd, c"b", c".enclave-live.lock", lock)
+            .unwrap_err();
+        assert_eq!(err, E::UnsafeSlot("private entry identity changed"));
+        assert_eq!(fs::read(&lock_path)?, b"live");
+        assert!(tmp.path().join("a").is_dir());
+        assert!(tmp.path().join("b").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_refuses_mismatched_lock_file() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, _id, lock) = slot(tmp.path())?;
+        let decoy_path = tmp.path().join("decoy");
+        let mut decoy = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&decoy_path)?;
+        decoy.write_all(b"keep-decoy")?;
+        let err = finalize_and_verify_slot_removal(&root, fd, c"a", c".enclave-live.lock", decoy)
+            .unwrap_err();
+        assert_eq!(err, E::UnsafeSlot("private entry identity changed"));
+        assert_eq!(fs::read(&decoy_path)?, b"keep-decoy");
+        assert_eq!(fs::read(tmp.path().join("a").join(LOCK))?, b"live");
+        assert!(tmp.path().join("a/d/x").is_file());
+        drop(lock);
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_unlocks_lock_while_cloned_description_stays_open() -> anyhow::Result<()> {
+        for fail_before_unlink in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (root, fd, id, lock) = slot(tmp.path())?;
+            let lock_path = tmp.path().join("a").join(LOCK);
+            if fail_before_unlink {
+                fs::create_dir(tmp.path().join("b"))?;
+            } else {
+                wipe_enclave_slot_contents(&fd, id, LOCK)?;
+            }
+            let inherited = lock.try_clone()?;
+            let separate = File::open(&lock_path)?;
+            assert!(
+                matches!(separate.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "held lock blocks a separate description"
+            );
+            let result = if fail_before_unlink {
+                finalize_and_verify_slot_removal(&root, fd, c"b", c".enclave-live.lock", lock)
+            } else {
+                finish(&root, fd, lock)
+            };
+            if fail_before_unlink {
+                assert_eq!(result, Err(E::UnsafeSlot("private entry identity changed")));
+                assert_eq!(fs::read(&lock_path)?, b"live");
+                assert!(tmp.path().join("a").is_dir());
+            } else {
+                result?;
+                let err = fs::symlink_metadata(tmp.path().join("a")).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+            }
+            separate
+                .try_lock()
+                .expect("unlock frees the lock while a clone stays open");
+            drop(inherited);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_write_only_lock_file_checks_zeros_without_panic() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (root, fd, id, lock) = slot(tmp.path())?;
+        wipe_enclave_slot_contents(&fd, id, LOCK)?;
+        let lock_path = tmp.path().join("a").join(LOCK);
+        let mut reader = File::open(&lock_path)?;
+        let mut before = [0u8; 4];
+        assert_eq!(reader.read(&mut before)?, 4);
+        assert_eq!(&before, b"live");
+        let write_only = fs::OpenOptions::new().write(true).open(&lock_path)?;
+        finish(&root, fd, write_only)?;
+        assert_eq!(reader.metadata()?.len(), 0);
+        drop(lock);
         Ok(())
     }
 }

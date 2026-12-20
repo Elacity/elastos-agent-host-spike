@@ -26,6 +26,10 @@ pub async fn run_serve(
     let data_dir = crate::default_data_dir();
     #[cfg(unix)]
     elastos_server::update_controller::refuse_standalone_on_managed_install(&data_dir)?;
+    let expected_cid = cid
+        .as_deref()
+        .map(crate::requested_bundle_cid)
+        .transpose()?;
     // Hold the macOS private copy before readiness, so the spawning parent can
     // return without unlinking the image this process is running.
     let _private_exec = elastos_server::host_lock::hold_running_exec_copy()?;
@@ -45,12 +49,16 @@ pub async fn run_serve(
             crate::localhost_file_migration::prepare_localhost_files,
         )?)
     };
+    if !subordinate_host {
+        // This watch follows the signed install, even when the Runtime starts from a copy.
+        // A route on the serve router may admit this process: the copy stays
+        // for the process lifetime, and admission hashes those bytes.
+        elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
+    }
     // Drop the enclave guard before the host lock on every serve exit.
     let enclaves = if subordinate_host {
         None
     } else {
-        // The signed install remains the source even when running from a copy.
-        elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
         enclave::start_host_enclaves(&data_dir)
     };
     #[cfg(all(
@@ -59,7 +67,7 @@ pub async fn run_serve(
         any(target_arch = "x86_64", target_arch = "aarch64"),
         any(target_os = "linux", target_os = "macos")
     ))]
-    let _proof = host_shutdown::activate(enclaves.as_ref(), &data_dir);
+    let _proof = crate::host_shutdown::activate(enclaves.as_ref(), &data_dir);
     let result: anyhow::Result<()> = async {
         #[cfg(all(
             test,
@@ -86,7 +94,11 @@ pub async fn run_serve(
             addr
         );
 
-        let runtime = crate::create_runtime(&storage_path).await?;
+        let runtime = if cid.is_some() || capsule.is_some() {
+            crate::create_folder_runtime(&storage_path).await?
+        } else {
+            crate::create_runtime(&storage_path).await?
+        };
 
         let capsule_dir = if let Some(ref cid_str) = cid {
             tracing::info!("Loading capsule from CID: {}", cid_str);
@@ -103,11 +115,12 @@ pub async fn run_serve(
         };
 
         if let Some(capsule_dir) = capsule_dir {
-            let manifest_path = capsule_dir.join("capsule.json");
-            if manifest_path.exists() {
-                let manifest_data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
-                let manifest: elastos_common::CapsuleManifest =
-                    serde_json::from_slice(&manifest_data)?;
+            let web_cid = {
+                let admission = runtime
+                    .admit_folder_with_signer(&capsule_dir, expected_cid.as_ref())
+                    .await?;
+                let manifest_data = admission.manifest();
+                let manifest = elastos_server::bundle_admission::ordinary_manifest(manifest_data)?;
                 manifest
                     .validate()
                     .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
@@ -129,6 +142,8 @@ pub async fn run_serve(
                 #[cfg(unix)]
                 if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
                     tracing::info!("Launching MicroVM capsule: {}", manifest.name);
+                    let manifest_data = manifest_data.to_vec();
+                    let admitted_cid = admission.cid().to_owned();
 
                     let vm_provider = CrosvmProvider::new(CrosvmConfig::default())
                         .map_err(|e| anyhow::anyhow!("Failed to create crosvm provider: {}", e))?;
@@ -163,12 +178,13 @@ pub async fn run_serve(
                             &capsule_dir,
                             manifest.clone(),
                             &manifest_data,
+                            expected_cid.as_ref(),
+                            Some(&admitted_cid),
                         )
                         .await?;
 
                         if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
-                            let vm_session =
-                                create_initial_vm_session(&session_registry, &vm_id).await;
+                            let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
 
                             let needs_tap = manifest.permissions.guest_network;
                             if needs_tap {
@@ -276,40 +292,39 @@ pub async fn run_serve(
                             let capability_manager = capability_manager.clone();
                             let pending_store = pending_store.clone();
                             async move {
-                                if let Err(e) =
-                                    elastos_server::api::server::start_server_with_sessions(
-                                        elastos_server::api::server::ServerConfig {
-                                            runtime,
-                                            session_registry,
-                                            capability_manager,
-                                            capability_store,
-                                            pending_store,
-                                            namespace_store: Some(namespace_store),
-                                            provider_registry: Some(provider_registry),
-                                            audit_log: Some(audit_log),
-                                            identity_state,
-                                            docs_dir: std::env::current_dir().ok().and_then(|d| {
-                                                let docs = d.join("..");
-                                                if docs.join("ROADMAP.md").exists() {
-                                                    Some(docs)
-                                                } else {
-                                                    None
-                                                }
-                                            }),
-                                            addr: api_bind_addr,
-                                            capsule_dir: None,
-                                            data_dir: None,
-                                            local_apps_dir: Some(local_apps_dir),
-                                            tls_config,
-                                            supervisor: None,
-                                            ready_tx: None,
-                                            attach_secret: None,
-                                            host_helpers,
-                                            agents_only: false,
-                                            listener: None,
-                                        },
-                                    )
-                                    .await
+                                if let Err(e) = elastos_server::api::server::start_server_with_sessions(
+                                    elastos_server::api::server::ServerConfig {
+                                        runtime,
+                                        session_registry,
+                                        capability_manager,
+                                        capability_store,
+                                        pending_store,
+                                        namespace_store: Some(namespace_store),
+                                        provider_registry: Some(provider_registry),
+                                        audit_log: Some(audit_log),
+                                        identity_state,
+                                        docs_dir: std::env::current_dir().ok().and_then(|d| {
+                                            let docs = d.join("..");
+                                            if docs.join("ROADMAP.md").exists() {
+                                                Some(docs)
+                                            } else {
+                                                None
+                                            }
+                                        }),
+                                        addr: api_bind_addr,
+                                        capsule_dir: None,
+                                        data_dir: None,
+                                        local_apps_dir: Some(local_apps_dir),
+                                        tls_config,
+                                        supervisor: None,
+                                        ready_tx: None,
+                                        attach_secret: None,
+                                        host_helpers,
+                                        agents_only: false,
+                                        listener: None,
+                                    },
+                                )
+                                .await
                                 {
                                     tracing::error!("API server error: {}", e);
                                 }
@@ -365,7 +380,9 @@ pub async fn run_serve(
                         manifest.name
                     );
 
-                    let run_result = runtime.run_local(&capsule_dir, vec![]).await;
+                    let run_result = runtime
+                        .run_admitted_wasm_folder(&capsule_dir, &admission)
+                        .await;
                     elastos_server::provider_install::shutdown_approved_providers(
                         &runtime,
                         &infra.provider_registry,
@@ -383,10 +400,17 @@ pub async fn run_serve(
                     eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
                     return Ok(());
                 }
-            }
+                admission.cid().to_owned()
+            };
 
             tracing::info!("Serving web capsule from: {}", capsule_dir.display());
-            return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
+            let folders =
+                crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid.as_ref()).await?;
+            anyhow::ensure!(
+                folders.root_cid == web_cid,
+                "bundle_cid_mismatch: web folder changed after admission"
+            );
+            return crate::serve_web_capsule(runtime, folders, &addr, false, None).await;
         }
 
         let infra = crate::setup_server_infrastructure(&runtime).await?;
@@ -423,51 +447,8 @@ pub async fn run_serve(
             .create_session(session::SessionType::Capsule, None)
             .await;
 
-        let _shell_child =
-            if let Some(shell_path) = crate::find_installed_provider_binary("shell") {
-                let admitted = crate::setup::verify_installed_component_start(
-                    &crate::sources::default_data_dir(),
-                    "shell",
-                    &shell_path,
-                );
-                if let Err(e) = &admitted {
-                    tracing::warn!("Skipping shell capsule due to verification failure: {}", e);
-                    None
-                } else {
-                    let prepared = admitted?;
-                    let api_url = format!("http://{}", addr);
-                    let (mut command, shell_mode) = shell_capsule_command(
-                        prepared.exec_path(),
-                        &api_url,
-                        &shell_session.token,
-                        std::env::var("ELASTOS_SHELL_MODE").ok(),
-                    );
-                    prepared.attach_tokio(&mut command, false)?;
-                    match command.spawn() {
-                        Ok(child) => {
-                            tracing::info!(
-                                "Spawned shell capsule (PID {}, mode={})",
-                                child.id().unwrap_or(0),
-                                shell_mode
-                            );
-                            Some(child)
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to spawn shell capsule: {}", e);
-                            None
-                        }
-                    }
-                }
-            } else {
-                tracing::info!("Shell capsule not found, skipping spawn");
-                None
-            };
-
         println!("ElastOS Runtime");
         println!("  Capsule  localhost-provider  {}", infra.provider_cid);
-        if let Some(ref cid) = infra.shell_cid {
-            println!("  Capsule  shell           {}", cid);
-        }
         println!("  API:     http://{}", addr);
         // A piped stdout is block-buffered. Bind first; apply() prints the health
         // or refusal line when the file check finishes.
@@ -526,8 +507,7 @@ pub async fn run_serve(
             );
         }
         let policy_sha256 = std::env::var("ELASTOS_RUNTIME_POLICY_SHA256").unwrap_or_default();
-        let dependency_sha256 =
-            std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
+        let dependency_sha256 = std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
         let coords = crate::runtime_control::RuntimeCoords {
             api_url: format!(
                 "http://127.0.0.1:{}",
@@ -629,42 +609,7 @@ pub async fn run_serve(
     result
 }
 
-/// The command that starts the shell capsule for a server's own API, and the
-/// decision mode it runs in. `requested_mode` is `ELASTOS_SHELL_MODE`.
-///
-/// The shell gets the terminal only for an explicit `cli`; otherwise its stdin
-/// is a pipe, so without a requested mode the shell's own default (no TTY)
-/// is `agent`: grants come only from the policy file. Pass `agent` explicitly so
-/// the logged mode is the one the shell runs. Any explicit mode, including
-/// `auto` for development, is passed through unchanged.
-pub(crate) fn shell_capsule_command(
-    shell_path: &std::path::Path,
-    api_url: &str,
-    token: &str,
-    requested_mode: Option<String>,
-) -> (tokio::process::Command, String) {
-    let mode = requested_mode
-        .filter(|mode| !mode.is_empty())
-        .unwrap_or_else(|| "agent".into());
-    let stdin = if mode == "cli" {
-        std::process::Stdio::inherit()
-    } else {
-        std::process::Stdio::piped()
-    };
-    let mut command = tokio::process::Command::new(shell_path);
-    command
-        .env("ELASTOS_API", api_url)
-        .env("ELASTOS_TOKEN", token)
-        .env("ELASTOS_SHELL_MODE", &mode)
-        .stdin(stdin)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true);
-    (command, mode)
-}
-
-/// The first VM capsule gets the same Capsule session the supervisor gives every
-/// capsule other than the shell. Its token is readable inside the guest.
+/// The first VM gets a Capsule session just like every supervised guest.
 #[cfg(any(unix, test))]
 async fn create_initial_vm_session(
     registry: &session::SessionRegistry,
@@ -676,9 +621,8 @@ async fn create_initial_vm_session(
 }
 
 /// A MicroVM capsule given to `elastos serve` passes the contained, regular
-/// entrypoint check and the Runtime's signature admission before compute loads it.
-/// `manifest_bytes` are the capsule.json bytes `manifest` was parsed from, as
-/// the bounded manifest reader returned them; admission checks those bytes.
+/// entrypoint check and the Runtime's full folder admission before compute
+/// loads it. The admitted manifest must match the dispatch manifest.
 #[cfg(unix)]
 async fn load_serve_microvm(
     runtime: &elastos_server::runtime::Runtime,
@@ -686,11 +630,17 @@ async fn load_serve_microvm(
     capsule_dir: &Path,
     manifest: elastos_common::CapsuleManifest,
     manifest_bytes: &[u8],
+    expected_cid: Option<&elastos_bundle_identity::LabCid>,
+    admitted_cid: Option<&str>,
 ) -> anyhow::Result<elastos_compute::CapsuleHandle> {
     check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
-    runtime
-        .check_capsule_signature(&manifest, capsule_dir, manifest_bytes)
+    let checked = runtime
+        .admit_folder_with_signer(capsule_dir, expected_cid)
         .await?;
+    anyhow::ensure!(
+        admitted_cid.is_none_or(|cid| checked.cid() == cid) && checked.manifest() == manifest_bytes,
+        "bundle_cid_mismatch: MicroVM manifest changed before load"
+    );
     provider
         .load(capsule_dir, manifest)
         .await
@@ -701,24 +651,18 @@ fn current_binary_sha256() -> anyhow::Result<String> {
     Ok(elastos_server::running_executable::RunningExecutable::current()?.sha256)
 }
 
-#[cfg(all(
-    test,
-    not(elastos_unsupported_os_check),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(target_os = "linux", target_os = "macos")
-))]
-#[path = "../tests/fixtures/host_shutdown.rs"]
-mod host_shutdown;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::{middleware as axum_middleware, routing::post, Router};
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_server::api::middleware::{auth_middleware, shell_only_middleware, ApiState};
     use tower::ServiceExt;
+
+    const VM_MANIFEST: &str = include_str!("../../../capsules/localhost-provider/capsule.json");
 
     #[cfg(unix)]
     #[tokio::test]
@@ -872,63 +816,183 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // The unsupported-OS CI job selects the os_refusal tests in this binary.
+    #[cfg(any(not(unix), elastos_unsupported_os_check))]
     #[tokio::test]
-    async fn serve_microvm_checks_admission() {
+    async fn signed_folder_admission_has_an_os_refusal() {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(temp.path().join("storage"))
                 .await
                 .unwrap(),
         );
-        let provider = Arc::new(LoadCounter::default());
-        let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
-        runtime
-            .configure_capsule_admission(temp.path(), &[], false)
-            .await
-            .unwrap();
-        let mut manifest: elastos_common::CapsuleManifest =
-            serde_json::from_value(serde_json::json!({
-                "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "serve-test",
-                "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
-            }))
-            .unwrap();
-        manifest.validate().unwrap();
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        let error = load_serve_microvm(
-            &runtime,
-            provider.as_ref(),
-            temp.path(),
-            manifest.clone(),
-            &bytes,
+        let runtime =
+            elastos_server::runtime::Runtime::with_providers_and_component(storage, vec![], None);
+        let error = runtime.admit_folder(temp.path(), None).await.unwrap_err();
+        assert!(
+            error.to_string().contains("bundle_platform_unsupported"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_unverifiable_cid_before_host_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("storage");
+        let error = run_serve(
+            "127.0.0.1:0".into(),
+            storage.clone(),
+            None,
+            Some("QmYwAPJzv5CZsnAzt8auVZRnGawJ2tPdQZysTmvyM5KqgA".into()),
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("is unsigned"), "{error}");
-        assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let key = elastos_runtime::signature::SigningKey::from_bytes(&[29; 32]);
+        assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
+        assert!(!storage.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_dev_wasm_refuses_changes_to_the_admitted_entrypoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        let capsule = store.join("capsule");
+        std::fs::create_dir(&capsule).unwrap();
+        std::fs::write(
+            capsule.join("capsule.json"),
+            br#"{
+            "schema":"elastos.capsule/v1","version":"0.1.0","name":"serve-wasm-test",
+            "role":"app","type":"wasm","runtime_abi":"elastos.component/v1","entrypoint":"app.wasm",
+            "execution":"component","bus_contract":"elastos:bus@v1",
+            "wit_world_sha256":"7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2"
+        }"#,
+        )
+        .unwrap();
+        let entrypoint = capsule.join("app.wasm");
+        std::fs::write(&entrypoint, b"original fixture bytes").unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        let cid = crate::tests::sign_folder(store, &capsule, &key);
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(store.join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime =
+            elastos_server::runtime::Runtime::new(storage, Arc::new(LoadCounter::default()));
         runtime
             .configure_capsule_admission(
-                temp.path(),
+                store,
+                &[hex::encode(key.verifying_key().to_bytes())],
+                true,
+            )
+            .await
+            .unwrap();
+        let admission = runtime
+            .admit_folder_with_signer(&capsule, Some(&cid))
+            .await
+            .unwrap();
+
+        std::fs::write(&entrypoint, b"changed fixture bytes").unwrap();
+        let error = runtime
+            .run_admitted_wasm_folder(&capsule, &admission)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_checks_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        let capsule = store.join("capsule");
+        std::fs::create_dir(&capsule).unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(store.join("storage"))
+                .await
+                .unwrap(),
+        );
+        let provider = Arc::new(LoadCounter::default());
+        let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        runtime
+            .configure_capsule_admission(
+                store,
                 &[hex::encode(key.verifying_key().to_bytes())],
                 false,
             )
             .await
             .unwrap();
-        let image = b"isolated VM test image";
-        std::fs::write(temp.path().join("rootfs.ext4"), image).unwrap();
-        elastos_runtime::signature::sign_capsule(
-            &key,
-            &mut manifest,
-            &elastos_runtime::signature::hash_content(image),
-        )
-        .unwrap();
-        // The signed manifest's own bytes; no capsule.json is written, so
-        // admission cannot have read the manifest from disk.
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        load_serve_microvm(&runtime, provider.as_ref(), temp.path(), manifest, &bytes)
+        let mut value = serde_json::json!({
+            "schema":"elastos.capsule/v1", "version":"0.1.0", "name":"serve-test",
+            "role":"app", "type":"microvm", "entrypoint":"rootfs.ext4"
+        });
+        let manifest_file = capsule.join("capsule.json");
+        let image = capsule.join("rootfs.ext4");
+        std::fs::write(&image, b"a").unwrap();
+        let mut cid = None;
+        for (step, expected) in [
+            (0, "bundle_walk_no_manifest"),
+            (1, "bundle_unsigned"),
+            (2, "bundle_signature_not_accepted"),
+            (3, "bundle_cid_mismatch"),
+            (4, "bundle_requirement_unpinned"),
+        ] {
+            if step == 4 {
+                value["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            if step > 0 {
+                std::fs::write(&manifest_file, &bytes).unwrap();
+            }
+            match step {
+                2 => {
+                    crate::tests::sign_folder(
+                        store,
+                        &capsule,
+                        &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+                    );
+                }
+                3 => {
+                    cid = Some(crate::tests::sign_folder(store, &capsule, &key));
+                    std::fs::write(&image, b"b").unwrap();
+                }
+                4 => {
+                    crate::tests::sign_folder(store, &capsule, &key);
+                    cid = None;
+                }
+                _ => {}
+            }
+            let manifest = serde_json::from_slice(&bytes).unwrap();
+            let error = load_serve_microvm(
+                &runtime,
+                provider.as_ref(),
+                &capsule,
+                manifest,
+                &bytes,
+                cid.as_ref(),
+                None,
+            )
             .await
-            .unwrap();
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{step}: {error}");
+            assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+        value.as_object_mut().unwrap().remove("requires");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(&manifest_file, &bytes).unwrap();
+        let cid = crate::tests::sign_folder(store, &capsule, &key);
+        load_serve_microvm(
+            &runtime,
+            provider.as_ref(),
+            &capsule,
+            serde_json::from_slice(&bytes).unwrap(),
+            &bytes,
+            Some(&cid),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -941,8 +1005,7 @@ mod tests {
         let outside = dir.path().join("outside.ext4");
         std::fs::write(&outside, b"outside image").unwrap();
         std::os::unix::fs::symlink(&outside, capsule.join("rootfs.ext4")).unwrap();
-        let manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(VM_MANIFEST).unwrap();
 
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
@@ -953,9 +1016,17 @@ mod tests {
         let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
 
         let bytes = serde_json::to_vec(&manifest).unwrap();
-        let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest, &bytes)
-            .await
-            .unwrap_err();
+        let error = load_serve_microvm(
+            &runtime,
+            provider.as_ref(),
+            &capsule,
+            manifest,
+            &bytes,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -994,9 +1065,17 @@ mod tests {
                 }))
                 .unwrap();
             let bytes = serde_json::to_vec(&manifest).unwrap();
-            let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest, &bytes)
-                .await
-                .unwrap_err();
+            let error = load_serve_microvm(
+                &runtime,
+                provider.as_ref(),
+                &capsule,
+                manifest,
+                &bytes,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 error.to_string().contains(requirement),
                 "{entrypoint}: {error}"
@@ -1057,53 +1136,14 @@ mod tests {
         );
     }
 
-    fn shell_env(command: &tokio::process::Command, key: &str) -> Option<String> {
-        command
-            .as_std()
-            .get_envs()
-            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
-            .and_then(|(_, value)| value)
-            .map(|value| value.to_string_lossy().into_owned())
-    }
-
     #[test]
-    fn spawned_shell_without_a_requested_mode_runs_agent_not_auto() {
-        let shell = std::path::Path::new("/nonexistent/shell");
-        for requested in [None, Some(String::new())] {
-            let (command, mode) =
-                shell_capsule_command(shell, "http://127.0.0.1:1", "tok", requested.clone());
-            assert_eq!(mode, "agent", "{requested:?}");
-            assert_eq!(
-                shell_env(&command, "ELASTOS_SHELL_MODE").as_deref(),
-                Some("agent"),
-                "{requested:?}"
-            );
-        }
-        for explicit in ["auto", "cli", "agent"] {
-            let (command, mode) =
-                shell_capsule_command(shell, "http://127.0.0.1:1", "tok", Some(explicit.into()));
-            assert_eq!(mode, explicit);
-            assert_eq!(
-                shell_env(&command, "ELASTOS_SHELL_MODE").as_deref(),
-                Some(explicit)
-            );
-        }
-        let (command, _) = shell_capsule_command(shell, "http://127.0.0.1:1", "tok", None);
-        assert_eq!(
-            shell_env(&command, "ELASTOS_API").as_deref(),
-            Some("http://127.0.0.1:1")
-        );
-        assert_eq!(shell_env(&command, "ELASTOS_TOKEN").as_deref(), Some("tok"));
-    }
-
-    #[test]
-    fn serve_refuses_a_v2_resident_before_run_local() {
+    fn serve_refuses_a_v2_resident_before_admitted_wasm_start() {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/serve_cmd.rs"))
                 .unwrap();
         let prod = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let wasm = prod.split_once("CapsuleType::Wasm").unwrap().1;
-        let (before, after) = wasm.split_once("run_local").unwrap();
+        let (before, after) = wasm.split_once("run_admitted_wasm_folder").unwrap();
         assert!(
             before.contains("refuse_bounded_v2"),
             "the wasm branch refuses a v2 resident before it runs the guest"
@@ -1115,7 +1155,7 @@ mod tests {
             .contains("BOUNDED_V2_REFUSAL"));
         assert!(after.contains("exited"));
         let mut manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
+            serde_json::from_str(VM_MANIFEST).unwrap();
         assert!(refuse_bounded_v2(&manifest).is_ok());
         manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
         let err = refuse_bounded_v2(&manifest).unwrap_err().to_string();
@@ -1251,7 +1291,7 @@ mod tests {
         any(target_os = "linux", target_os = "macos")
     ))]
     async fn prove_serve_signal(test_name: &str, signal: i32) {
-        host_shutdown::prove_enclave_shutdown(
+        crate::host_shutdown::prove_enclave_shutdown(
             test_name,
             "serve",
             signal,

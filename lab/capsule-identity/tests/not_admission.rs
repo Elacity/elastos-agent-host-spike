@@ -115,9 +115,11 @@ fn valid_signature_grants_nothing_by_itself() {
 /// binding: its payload, its signer and its two verifiers. The last two are
 /// task 049's: the package record's one signer and one verifier over a lab
 /// CID, which the folder and checked record calls use. `CheckedBundle::entry`
-/// reads one file's bytes from the walk the bundle already holds. None
+/// reads one file's bytes from the walk the bundle already holds.
+/// `cid_replacing` is slice 2's: it names the same entries with one path
+/// replaced by another using the same encoder. None
 /// admits, grants or launches.
-const IDENTITY_FUNCTIONS: [&str; 34] = [
+const IDENTITY_FUNCTIONS: [&str; 35] = [
     "lab_cid",
     "lab_cid_observed",
     "checked_bundle",
@@ -152,6 +154,7 @@ const IDENTITY_FUNCTIONS: [&str; 34] = [
     "verify_variant_binding",
     "sign_cid_record",
     "verify_cid_record",
+    "cid_replacing",
 ];
 
 /// How many times each name occurs in `names`.

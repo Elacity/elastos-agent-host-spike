@@ -26,6 +26,21 @@ mod room_cmd;
 mod run_cmd;
 mod security_cmd;
 mod serve_cmd;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+use elastos_server::enclave;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "../tests/fixtures/host_shutdown.rs"]
+mod host_shutdown;
 mod server_infra;
 mod share_cmd;
 mod shares_cmd;
@@ -36,7 +51,7 @@ mod trust_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use security_cmd::{EmergencyCommand, TlsCommand};
+use security_cmd::{EmergencyCommand, SecurityCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -44,7 +59,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use trust_cmd::KeysCommand;
 
-pub(crate) use chat_cmd::request_attached_capability;
 use elastos_runtime::{bootstrap, provider, session};
 #[cfg(test)]
 pub(crate) use elastos_server::binaries::verify_component_binary_with_data_dir;
@@ -74,6 +88,15 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // removed by the next run.
     if argv.first().is_some_and(|arg| arg == "setup") {
         return std::io::stdout().is_terminal();
+    }
+    // The passphrase prompt owns terminal signals even with redirected output.
+    if argv.first().is_some_and(|arg| arg == "security")
+        && matches!(
+            argv.get(1).map(String::as_str),
+            Some("unlock" | "wrap-keys")
+        )
+    {
+        return std::io::stdin().is_terminal();
     }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return false;
@@ -164,10 +187,20 @@ enum Commands {
         capsule_args: Vec<String>,
     },
 
+    /// List or answer access requests from this Home's standalone web preview
+    #[command(hide = true)]
+    Inbox {
+        #[arg(long, conflicts_with = "deny")]
+        approve: Option<String>,
+        #[arg(long)]
+        deny: Option<String>,
+    },
+
     /// Start the runtime daemon with HTTP API
     #[command(hide = true)]
     Serve {
-        /// Address to bind to (use 0.0.0.0:3000 for LAN access)
+        /// Address to bind. Content may use 0.0.0.0, [::], or a LAN IP.
+        /// Preview Inbox attaches on its own loopback port.
         #[arg(short, long, default_value = "0.0.0.0:3000")]
         addr: String,
 
@@ -406,6 +439,10 @@ enum Commands {
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
 
+    /// Lock, unlock, and wrap this Home's key vault
+    #[command(subcommand)]
+    Security(SecurityCommand),
+
     /// Initialize a new capsule project
     Init {
         /// Name of the capsule to create
@@ -435,11 +472,16 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Launch a packaged capsule by name
+    /// Launch a packaged capsule by name or build a Bus v2 capsule
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Capsule {
+        #[command(subcommand)]
+        command: Option<CapsuleSubcommand>,
+
         /// Name of an installed elastos.component/v1 WASM or microVM capsule. Home apps
         /// open through Home and native providers start on demand; neither runs here.
-        name: String,
+        #[arg(required = true)]
+        name: Option<String>,
 
         /// JSON object passed to the capsule as its config (for example: '{"key":"value"}')
         #[arg(long)]
@@ -671,6 +713,24 @@ enum Commands {
         /// Repair an invalid installed version with a verified same or newer release
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CapsuleSubcommand {
+    /// Build a clean Bus v2 capsule bundle and print its CID and directory
+    Build {
+        /// Capsule directory
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+
+        /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Print bundle_cid, bundle_dir and component_sha256 as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1465,7 +1525,10 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    let cli = Cli::parse();
+    run_cli(Cli::parse()).await
+}
+
+async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
         no_open: false,
@@ -1518,6 +1581,13 @@ async fn run() -> anyhow::Result<()> {
             return serve_cmd::run_serve(addr, storage_path, capsule, cid).await;
         }
 
+        Commands::Inbox { approve, deny } => {
+            anyhow::ensure!(
+                PREVIEW_INBOX_SUPPORTED,
+                "Preview Inbox is unavailable on this platform."
+            );
+            return api::gateway::preview_inbox(&default_data_dir(), approve, deny).await;
+        }
         Commands::Keys(keys_cmd) => {
             trust_cmd::run_keys(keys_cmd)?;
         }
@@ -1578,6 +1648,9 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Emergency(cmd) => {
             security_cmd::run_emergency(cmd)?;
+        }
+        Commands::Security(cmd) => {
+            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Config(cmd) => {
@@ -1745,13 +1818,20 @@ async fn run() -> anyhow::Result<()> {
         }
 
         Commands::Capsule {
+            command,
             name,
             config,
             lifecycle,
             interactive,
-        } => {
-            return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;
-        }
+        } => match command {
+            Some(CapsuleSubcommand::Build { dir, out, json }) => {
+                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            }
+            None => {
+                let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
+                return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;
+            }
+        },
 
         Commands::Setup {
             browser,
@@ -2023,29 +2103,282 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     Ok(TunnelBridge::new(Arc::new(bridge)))
 }
 
+fn requested_bundle_cid(cid: &str) -> anyhow::Result<elastos_bundle_identity::LabCid> {
+    cid.parse().map_err(|error| {
+        anyhow::anyhow!("bundle_cid_invalid: signed folder starts require a Lab CID: {error}")
+    })
+}
+
+#[derive(Debug)]
+struct AdmittedWebFolders {
+    manifest: elastos_common::CapsuleManifest,
+    serve_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    viewer_entrypoint: Option<String>,
+    static_documents: bool,
+    root_cid: String,
+    viewer_cid: Option<String>,
+}
+
+async fn admitted_web_folders(
+    runtime: &Runtime,
+    capsule_dir: &std::path::Path,
+    expected_cid: Option<&elastos_bundle_identity::LabCid>,
+) -> anyhow::Result<AdmittedWebFolders> {
+    let root = runtime
+        .admit_folder_with_signer(capsule_dir, expected_cid)
+        .await?;
+    let manifest = elastos_server::bundle_admission::ordinary_manifest(root.manifest())?;
+    manifest.validate().map_err(anyhow::Error::msg)?;
+
+    if manifest.capsule_type == elastos_common::CapsuleType::Data {
+        if let Some(field) = manifest
+            .active_fields()
+            .into_iter()
+            .find(|field| !matches!(*field, "requires" | "viewer"))
+        {
+            return Err(
+                elastos_server::bundle_admission::BundleRefusal::ContentNotPassive(
+                    field.to_owned(),
+                )
+                .into(),
+            );
+        }
+    }
+
+    let mut static_documents = false;
+    let (serve_dir, data_dir, viewer_entrypoint, viewer_cid) = if let Some(viewer_path) =
+        &manifest.viewer
+    {
+        let relative_dir = capsule_dir.join(viewer_path);
+        let inline = relative_dir.exists();
+        let viewer_dir = if inline {
+            relative_dir
+        } else {
+            elastos_server::ipfs::find_viewer_dir(viewer_path)?
+        };
+        let pinned = elastos_common::PinnedManifest::parse(root.manifest())
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let viewer_pin = pinned
+            .pins()
+            .iter()
+            .find(|(name, _)| name == viewer_path)
+            .map(|(_, cid)| cid.parse())
+            .transpose()?;
+        let admission = runtime
+            .admit_folder_with_signer(&viewer_dir, viewer_pin.as_ref())
+            .await;
+        let viewer_admission = if inline {
+            admission?
+        } else {
+            admission.map_err(|error| anyhow::anyhow!(
+                "{error}. Install viewer '{viewer_path}' with `elastos setup --with {viewer_path}` on a signed release, or sign and stage the source viewer with a trusted publisher key."
+            ))?
+        };
+        let viewer =
+            elastos_server::bundle_admission::ordinary_manifest(viewer_admission.manifest())?;
+        viewer.validate().map_err(anyhow::Error::msg)?;
+        // AP5 Documents is a Component. Its web preview uses the same static
+        // page as a shared document, after admission of both signed folders.
+        static_documents = viewer_path == "documents"
+            && viewer.name == "documents"
+            && viewer.is_component_capsule();
+        let entrypoint = if static_documents {
+            "index.html".to_owned()
+        } else {
+            viewer.entrypoint
+        };
+        (
+            viewer_dir,
+            Some(capsule_dir.to_path_buf()),
+            Some(entrypoint),
+            Some(viewer_admission.cid().to_owned()),
+        )
+    } else {
+        (capsule_dir.to_path_buf(), None, None, None)
+    };
+    Ok(AdmittedWebFolders {
+        manifest,
+        serve_dir,
+        data_dir,
+        viewer_entrypoint,
+        static_documents,
+        root_cid: root.cid().to_owned(),
+        viewer_cid,
+    })
+}
+
+impl AdmittedWebFolders {
+    /// Copy only the bytes of a checked walk whose CID matches admission.
+    /// The HTTP router reads this private tree, never the source paths.
+    fn snapshot(&self) -> anyhow::Result<tempfile::TempDir> {
+        let snapshot = tempfile::tempdir()?;
+        use elastos_server::bundle_admission::snapshot_admitted_folder;
+        let viewer = snapshot.path().join("viewer");
+        let component = snapshot.path().join("component");
+        snapshot_admitted_folder(
+            &self.serve_dir,
+            self.viewer_cid.as_deref().unwrap_or(&self.root_cid),
+            if self.static_documents {
+                &component
+            } else {
+                &viewer
+            },
+        )?;
+        if let Some(data_dir) = &self.data_dir {
+            let data = snapshot.path().join("data");
+            snapshot_admitted_folder(data_dir, &self.root_cid, &data)?;
+            if self.static_documents {
+                let entry = &self.manifest.entrypoint;
+                anyhow::ensure!(
+                    !entry
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | "..") || part.contains('\\')),
+                    "Invalid capsule document path"
+                );
+                let body = std::fs::read_to_string(data.join(entry))?;
+                let page = elastos_server::documents::documents_static_page(&body)?;
+                std::fs::create_dir(&viewer)?;
+                std::fs::write(viewer.join("index.html"), page)?;
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+fn web_preview_url(
+    origin: &str,
+    viewer_entrypoint: Option<&str>,
+    data_entrypoint: &str,
+) -> anyhow::Result<String> {
+    let Some(viewer_entrypoint) = viewer_entrypoint else {
+        return Ok(origin.to_owned());
+    };
+    let mut url = url::Url::parse(origin)?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("Invalid preview origin"))?
+        .pop_if_empty()
+        .extend(viewer_entrypoint.split('/'));
+    url.query_pairs_mut()
+        .append_pair("capsule_entry", data_entrypoint);
+    Ok(url.into())
+}
+
+const PREVIEW_INBOX_SUPPORTED: bool = cfg!(unix);
+
+struct StopPreviewInbox {
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for StopPreviewInbox {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn bind_preview_inbox_listener(
+    content: std::net::SocketAddr,
+) -> anyhow::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    let ip = match content.ip() {
+        std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    };
+    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    anyhow::ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "preview inbox did not bind a loopback port"
+    );
+    Ok((tokio::net::TcpListener::from_std(listener)?, addr))
+}
+
+fn preview_inbox_server(
+    content: &api::server::ServerConfig,
+    secret: String,
+    listener: tokio::net::TcpListener,
+    addr: std::net::SocketAddr,
+) -> api::server::ServerConfig {
+    api::server::ServerConfig {
+        runtime: Arc::clone(&content.runtime),
+        session_registry: Arc::clone(&content.session_registry),
+        capability_manager: Arc::clone(&content.capability_manager),
+        capability_store: Arc::clone(&content.capability_store),
+        pending_store: Arc::clone(&content.pending_store),
+        namespace_store: content.namespace_store.clone(),
+        provider_registry: content.provider_registry.clone(),
+        audit_log: content.audit_log.clone(),
+        identity_state: content.identity_state.clone(),
+        docs_dir: None,
+        addr: addr.to_string(),
+        capsule_dir: None,
+        data_dir: content.data_dir.clone(),
+        local_apps_dir: content.local_apps_dir.clone(),
+        tls_config: None,
+        supervisor: content.supervisor.clone(),
+        ready_tx: None,
+        attach_secret: Some(secret),
+        host_helpers: Vec::new(),
+        agents_only: content.agents_only,
+        listener: Some(listener),
+    }
+}
+
+// Inbox is listening before this returns, so the tunnel and the review
+// hint see a live listener. The returned server owns the coordinates until
+// it stops, including when the caller cancels it. Content keeps the
+// caller's listener. Preview Inbox attaches on a second loopback listener,
+// so a LAN or tunneled content socket does not mount /api/auth/attach and
+// does not receive the attach secret.
+async fn serve_web_capsule_with(
+    mut config: api::server::ServerConfig,
+    home: &std::path::Path,
+    private_coords_supported: bool,
+    serve: impl AsyncFnOnce(api::server::ServerConfig) -> anyhow::Result<()>,
+) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    // Windows can serve content, but cannot store private attach coordinates.
+    let inbox = if private_coords_supported {
+        let content_addr: std::net::SocketAddr = config.addr.parse()?;
+        let (listener, inbox_addr) = bind_preview_inbox_listener(content_addr)?;
+        let (secret, guard) = runtime_control::publish_preview(home, inbox_addr)?;
+        let mut inbox_config = preview_inbox_server(&config, secret, listener, inbox_addr);
+        config.attach_secret = None;
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        inbox_config.ready_tx = Some(ready_tx);
+        let task = tokio::spawn(api::server::start_server_with_sessions(inbox_config));
+        if ready_rx.await.is_err() {
+            task.abort();
+            return Err(anyhow::anyhow!("preview inbox stopped before it listened"));
+        }
+        println!("Review access requests with elastos inbox.");
+        Some((guard, StopPreviewInbox { task }))
+    } else {
+        config.attach_secret = None;
+        println!("Preview Inbox is unavailable on this platform.");
+        None
+    };
+    Ok(async move {
+        let result = serve(config).await;
+        drop(inbox);
+        result
+    })
+}
+
 /// Serve a web capsule (or data capsule with viewer) with full runtime infrastructure.
 ///
-/// Sets up sessions, shell, storage providers, and the API server.
 /// Used by both `Commands::Run` (for data capsules) and `Commands::Serve` (for web capsules).
 async fn serve_web_capsule(
     runtime: Runtime,
-    capsule_dir: PathBuf,
+    folders: AdmittedWebFolders,
     addr: &str,
     auto_open_browser: bool,
     public_preview_timeout_secs: Option<u64>,
 ) -> anyhow::Result<()> {
-    // Read manifest if present (may have viewer field)
-    let manifest_path = capsule_dir.join("capsule.json");
-    let manifest: Option<elastos_common::CapsuleManifest> = if manifest_path.exists() {
-        let data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
-        let m: elastos_common::CapsuleManifest = serde_json::from_slice(&data)?;
-        m.validate()
-            .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
-        Some(m)
-    } else {
-        None
-    };
-
+    let snapshot = folders.snapshot()?;
+    let serve_dir = snapshot.path().join("viewer");
+    let data_dir = folders.data_dir.map(|_| snapshot.path().join("data"));
+    let manifest = folders.manifest;
+    let viewer_entrypoint = folders.viewer_entrypoint;
     let infra = setup_server_infrastructure(&runtime).await?;
     let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
@@ -2063,29 +2396,6 @@ async fn serve_web_capsule(
             }
         });
 
-        // Resolve viewer: if manifest has a viewer field, serve viewer as web root
-        // and data capsule files at /capsule-data/
-        let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
-            Some(viewer_path) => {
-                // Try relative path first (e.g. "../gba-emulator"), then search standard locations
-                let relative_dir = capsule_dir.join(viewer_path);
-                let viewer_dir = if relative_dir.exists() {
-                    relative_dir.canonicalize().unwrap_or(relative_dir)
-                } else {
-                    elastos_server::ipfs::find_viewer_dir(viewer_path)?
-                };
-                tracing::info!("Viewer capsule: {}", viewer_dir.display());
-                tracing::info!("Data capsule: {}", capsule_dir.display());
-                (viewer_dir, Some(capsule_dir.clone()))
-            }
-            None => (capsule_dir.clone(), None),
-        };
-
-        // Create sessions
-        let shell_session = infra
-            .session_registry
-            .create_session(session::SessionType::Shell, None)
-            .await;
         let app_session = infra
             .session_registry
             .create_session(session::SessionType::Capsule, None)
@@ -2094,10 +2404,7 @@ async fn serve_web_capsule(
         // Set a stable owner so storage paths persist across server restarts.
         // Without this, session_user_id() hashes the random session ID, creating
         // a new storage directory each time the server starts.
-        let stable_owner = manifest
-            .as_ref()
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| "local".to_string());
+        let stable_owner = manifest.name.clone();
         infra
             .session_registry
             .get_session_mut(&app_session.token, |s| {
@@ -2105,44 +2412,41 @@ async fn serve_web_capsule(
             })
             .await;
 
-        // Spawn shell capsule (decision engine for capability requests)
-        let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
-            let prepared = elastos_server::setup::verify_installed_component_start(
-                &elastos_server::sources::default_data_dir(),
-                "shell",
-                &shell_path,
-            )?;
-            let api_url = format!("http://{}", addr);
-            let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
-                prepared.exec_path(),
-                &api_url,
-                &shell_session.token,
-                std::env::var("ELASTOS_SHELL_MODE").ok(),
-            );
-            prepared.attach_tokio(&mut command, false)?;
-            match command.spawn() {
-                Ok(child) => {
-                    tracing::info!(
-                        "Spawned shell capsule (PID {}, mode={})",
-                        child.id().unwrap_or(0),
-                        shell_mode
-                    );
-                    Some(child)
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to spawn shell capsule: {}", e);
-                    None
-                }
-            }
-        } else {
-            tracing::info!("Shell capsule not found, skipping spawn");
-            None
+        let capsule_name = manifest.name.as_str();
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
+        let registry = infra.session_registry.clone();
+        let config = api::server::ServerConfig {
+            runtime,
+            session_registry: infra.session_registry,
+            capability_manager: infra.capability_manager,
+            capability_store: infra.capability_store,
+            pending_store: infra.pending_store,
+            namespace_store: Some(infra.namespace_store),
+            provider_registry: Some(infra.provider_registry),
+            audit_log: Some(infra.audit_log),
+            identity_state: infra.identity_state,
+            docs_dir,
+            addr: addr.to_string(),
+            capsule_dir: Some(serve_dir),
+            data_dir,
+            local_apps_dir: Some(elastos_server::sources::default_data_dir()),
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: infra.host_helpers,
+            agents_only: false,
+            listener: Some(listener),
         };
+        let server = serve_web_capsule_with(
+            config,
+            &default_data_dir(),
+            PREVIEW_INBOX_SUPPORTED,
+            api::server::start_server_with_sessions,
+        )
+        .await?;
 
-        let capsule_name = manifest
-            .as_ref()
-            .map(|m| m.name.as_str())
-            .unwrap_or("web-capsule");
         let local_url = format!("http://{}", addr);
         let mut public_tunnel = None;
         let public_url = match public_preview_timeout_secs {
@@ -2165,8 +2469,13 @@ async fn serve_web_capsule(
 
         println!();
         println!("Serving: {}", capsule_name);
-        println!("  Local preview: {}", local_url);
-        if let Some(public_url) = public_url.as_ref() {
+        let preview_url = |origin: &str| {
+            web_preview_url(origin, viewer_entrypoint.as_deref(), &manifest.entrypoint)
+        };
+        let local_preview = preview_url(&local_url)?;
+        let public_preview = public_url.as_deref().map(preview_url).transpose()?;
+        println!("  Local preview: {}", local_preview);
+        if let Some(public_url) = public_preview.as_ref() {
             println!("  Public preview: {}", public_url);
         }
         if public_url.is_some()
@@ -2180,33 +2489,22 @@ async fn serve_web_capsule(
         println!();
 
         if auto_open_browser {
-            open_browser(public_url.as_deref().unwrap_or(&local_url));
+            open_browser(public_preview.as_deref().unwrap_or(&local_preview));
         }
 
-        let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
-            runtime,
-            session_registry: infra.session_registry,
-            capability_manager: infra.capability_manager,
-            capability_store: infra.capability_store,
-            pending_store: infra.pending_store,
-            namespace_store: Some(infra.namespace_store),
-            provider_registry: Some(infra.provider_registry),
-            audit_log: Some(infra.audit_log),
-            identity_state: infra.identity_state,
-            docs_dir,
-            addr: addr.to_string(),
-            capsule_dir: Some(serve_dir),
-            data_dir,
-            local_apps_dir: Some(elastos_server::sources::default_data_dir()),
-            tls_config: None,
-            supervisor: None,
-            ready_tx: None,
-            attach_secret: None,
-            host_helpers: infra.host_helpers,
-            agents_only: false,
-            listener: None,
-        })
-        .await;
+        let cleanup = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let removed = registry.cleanup_stale_sessions(600).await;
+                if removed > 0 {
+                    tracing::debug!("Cleaned up {} idle attach sessions", removed);
+                }
+            }
+        });
+
+        let server_result = server.await;
+        cleanup.abort();
 
         if let Some(tunnel) = public_tunnel {
             let _ = tunnel.shutdown().await;
@@ -2508,7 +2806,19 @@ pub(crate) fn open_browser(url: &str) {
 pub(crate) async fn create_runtime(
     storage_path: impl AsRef<std::path::Path>,
 ) -> anyhow::Result<Runtime> {
-    let path = storage_path.as_ref();
+    create_runtime_with_vm(storage_path.as_ref(), true).await
+}
+
+pub(crate) async fn create_folder_runtime(
+    storage_path: impl AsRef<std::path::Path>,
+) -> anyhow::Result<Runtime> {
+    create_runtime_with_vm(storage_path.as_ref(), false).await
+}
+
+async fn create_runtime_with_vm(
+    path: &std::path::Path,
+    _enable_vm: bool,
+) -> anyhow::Result<Runtime> {
     let storage = LocalFSProvider::new(path.to_path_buf())
         .await
         .map_err(|e| anyhow::anyhow!("cannot open storage {}: {e}", path.display()))?;
@@ -2522,7 +2832,7 @@ pub(crate) async fn create_runtime(
     #[cfg(unix)]
     let mut compute_providers = compute_providers;
     #[cfg(unix)]
-    if elastos_crosvm::is_supported() {
+    if _enable_vm && elastos_crosvm::is_supported() {
         match CrosvmProvider::new(CrosvmConfig::default()) {
             Ok(provider) => {
                 if let Err(e) = provider.init().await {
@@ -2620,6 +2930,100 @@ mod tests {
             assert!(parsed(alone).is_ok(), "{alone:?}");
         }
         assert!(parsed(&["elastos", "run"]).is_err());
+    }
+
+    #[test]
+    fn capsule_build_cli_parses_and_preserves_legacy_capsule_launch() {
+        use clap::{error::ErrorKind, CommandFactory, Parser};
+        use std::path::{Path, PathBuf};
+
+        let parsed = |args: &[&str]| super::Cli::try_parse_from(args);
+        let help = parsed(&["elastos", "capsule", "build", "--help"])
+            .err()
+            .unwrap();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        assert!(help.contains("dist/bundle"), "{help}");
+        for field in ["bundle_cid", "bundle_dir", "component_sha256"] {
+            assert!(help.contains(field), "{help}");
+        }
+        let build = [
+            "elastos",
+            "capsule",
+            "build",
+            "capsules/hello",
+            "--out",
+            "out-bundle",
+            "--json",
+        ];
+        assert!(parsed(&build).is_ok());
+
+        // Check both settings before Clap infers subcommand_negates_reqs from
+        // args_conflicts_with_subcommands when it builds the parser.
+        let cli = super::Cli::command();
+        let capsule = cli.find_subcommand("capsule").unwrap();
+        assert!(capsule.is_args_conflicts_with_subcommands_set());
+        assert!(capsule.is_subcommand_negates_reqs_set());
+
+        for (args, dir, out, json) in [
+            (&build[..], "capsules/hello", Some("out-bundle"), true),
+            (&build[..3], ".", None, false),
+        ] {
+            let matches = cli.clone().try_get_matches_from(args).unwrap();
+            let capsule = matches.subcommand_matches("capsule").unwrap();
+            let build = capsule.subcommand_matches("build").unwrap();
+            assert_eq!(build.get_one::<PathBuf>("dir").unwrap(), Path::new(dir));
+            assert_eq!(
+                build.get_one::<PathBuf>("out").map(PathBuf::as_path),
+                out.map(Path::new)
+            );
+            assert_eq!(build.get_flag("json"), json);
+        }
+
+        let launch = ["elastos", "capsule", "chat", "--lifecycle", "interactive"];
+        assert!(matches!(
+            parsed(&launch).unwrap().command,
+            Some(super::Commands::Capsule { lifecycle, .. }) if lifecycle == "interactive"
+        ));
+        let matches = cli.try_get_matches_from(launch).unwrap();
+        let capsule = matches.subcommand_matches("capsule").unwrap();
+        assert!(capsule.subcommand().is_none());
+        assert_eq!(capsule.get_one::<String>("name").unwrap(), "chat");
+        let error = parsed(&["elastos", "capsule", "chat", "--agent-id", "person:local:x"])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        assert!(parsed(&["elastos", "capsule"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn capsule_build_cli_routes_directory_and_options_to_builder() {
+        // All four forms now reach the supplied manifest before starting Cargo.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("capsule.json"),
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"hello",
+                "role":"app","type":"wasm","entrypoint":"hello.component.wasm"}"#,
+        )
+        .unwrap();
+        for flags in [
+            &[][..],
+            &["--out", "bundle"],
+            &["--json"],
+            &["--out", "bundle", "--json"],
+        ] {
+            let args = ["elastos", "capsule", "build", dir.path().to_str().unwrap()];
+            let cli =
+                super::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap();
+            let error = super::run_cli(cli).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "manifest runtime_abi must be elastos.component/v1",
+                "{flags:?}"
+            );
+        }
     }
 
     /// G2 (r2/r3): the `run` and `capsule` parsers take no principal
@@ -3187,33 +3591,886 @@ mod tests {
         }
     }
 
-    const PINNED: &str = r#"{"schema":"elastos.capsule/v1","name":"pinned-fixture","version":"0.1.0","role":"app","type":"wasm","entrypoint":"app.wasm","requires":[{"name":"viewer","kind":"capsule","cid":"bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"}]}"#;
+    #[cfg(unix)]
+    pub(crate) fn sign_folder(
+        store: &std::path::Path,
+        folder: &std::path::Path,
+        key: &ed25519_dalek::SigningKey,
+    ) -> elastos_bundle_identity::LabCid {
+        use ed25519_dalek::Signer;
+        use elastos_server::bundle_admission::*;
+        let cid = elastos_bundle_identity::checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .cid();
+        let digest = elastos_server::crypto::domain_separated_digest(
+            BUNDLE_SIGNATURE_DOMAIN,
+            cid.to_string().as_bytes(),
+        );
+        let file = bundle_signature_path(store, &cid);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            file,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": BUNDLE_SIGNATURE_SCHEMA,
+                "cid": cid.to_string(),
+                "signer_did": elastos_server::crypto::encode_did_key(&key.verifying_key()).unwrap(),
+                "signature": hex::encode(key.sign(&digest).to_bytes())
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        cid
+    }
 
-    /// The web-serve entry, called directly: through `run`, `serve` or
-    /// `share` an earlier parse of the same type would stop first. It
-    /// returns its own parse's error before it sets up any server.
     #[tokio::test]
-    async fn serve_web_capsule_stops_at_its_manifest_parse_for_a_pinned_requirement() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage =
-            elastos_storage::providers::LocalFSProvider::new(directory.path().join("storage"))
+    async fn serve_web_capsule_without_private_coords_serves_content_without_attach() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("viewer")).unwrap();
+        fs::write(dir.path().join("viewer/test.txt"), "preview").unwrap();
+        let config = preview_config(&dir, None).await;
+        // Exercise the Windows path on Unix hosts as well.
+        #[cfg(unix)]
+        let supported = false;
+        #[cfg(not(unix))]
+        let supported = super::PREVIEW_INBOX_SUPPORTED;
+        super::serve_web_capsule_with(config, dir.path(), supported, async |config| {
+            assert!(!dir.path().join("preview-coords.json").exists());
+            assert!(config.attach_secret.is_none());
+            let app = super::api::server::build_router(config)?;
+            let response = app
+                .clone()
+                .oneshot(Request::get("/test.txt").body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 32).await?,
+                "preview"
+            );
+            let response = app
+                .oneshot(Request::post("/api/auth/attach").body(Body::empty())?)
+                .await?;
+            assert!(matches!(response.status().as_u16(), 404 | 405));
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_publishes_coords_for_the_serving_router() {
+        use axum::{body::Body, http::Request};
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+        async fn post_inbox(
+            client: &reqwest::Client,
+            url: &str,
+            token: Option<&str>,
+            body: Value,
+        ) -> anyhow::Result<Value> {
+            let mut request = client.post(url).json(&body);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let response = request.send().await?;
+            assert_eq!(response.status(), 200, "{url}");
+            Ok(response.json().await?)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = preview_config(&dir, None).await;
+        super::serve_web_capsule_with(
+            config,
+            home,
+            super::PREVIEW_INBOX_SUPPORTED,
+            async |config| {
+                assert!(config.attach_secret.is_none());
+                let coords = super::runtime_control::preview_coords(home).unwrap();
+                let inbox: std::net::SocketAddr = coords
+                    .api_url
+                    .trim_start_matches("http://")
+                    .parse()
+                    .expect("inbox url is a socket");
+                assert!(inbox.ip().is_loopback());
+                assert_ne!(inbox.port(), 0);
+                assert_ne!(coords.api_url, format!("http://{}", config.addr));
+                let secret = coords.attach_secret.clone();
+                let session = config
+                    .session_registry
+                    .create_session(super::session::SessionType::Capsule, None)
+                    .await;
+                let app = super::api::server::build_router(config)?;
+                let refused = app
+                    .oneshot(
+                        Request::post("/api/auth/attach")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"secret": secret.clone(), "scope": "shell"}).to_string(),
+                            ))?,
+                    )
+                    .await?;
+                assert!(matches!(refused.status().as_u16(), 404 | 405));
+                let client = reqwest::Client::new();
+                let shell = post_inbox(
+                    &client,
+                    &format!("{}/api/auth/attach", coords.api_url),
+                    None,
+                    json!({"secret": secret.clone(), "scope": "shell"}),
+                )
+                .await?;
+                let token = shell["token"].as_str().unwrap();
+                for decision in ["deny", "grant"] {
+                    let request = post_inbox(
+                        &client,
+                        &format!("{}/api/capability/request", coords.api_url),
+                        Some(&session.token),
+                        json!({"resource":"elastos://peer/*","action":"execute"}),
+                    )
+                    .await?;
+                    assert_eq!(request["status"], "pending");
+                    assert!(request.get("token").is_none());
+                    let answer = post_inbox(
+                        &client,
+                        &format!("{}/api/capability/{decision}", coords.api_url),
+                        Some(token),
+                        json!({"request_id":request["request_id"]}),
+                    )
+                    .await?;
+                    assert_eq!(answer["success"], true);
+                    assert_eq!(answer["token"].is_string(), decision == "grant");
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_reports_private_coordinate_write_errors_before_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("preview-coords.json")).unwrap();
+        let result = super::serve_web_capsule_with(
+            preview_config(&dir, None).await,
+            dir.path(),
+            super::PREVIEW_INBOX_SUPPORTED,
+            super::api::server::start_server_with_sessions,
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_without_shell_requires_inbox_approval() {
+        use super::{api::gateway::preview_inbox, runtime_control};
+        // Private coords must not mint the requesting client for this journey.
+        let this = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+        let start = this
+            .find("async fn serve_web_capsule_without_shell_requires_inbox_approval")
+            .expect("preview approval test");
+        let body = &this[start..];
+        let end = body
+            .find("\n    async fn serve_web_capsule_with_starts_when_bound_to_an_explicit_lan_address")
+            .or_else(|| body.find("\n    async fn preview_config"))
+            .unwrap_or(body.len());
+        let body = &body[..end];
+        let banned = ["attach", "_to_", "runtime"].concat();
+        assert!(
+            !body.contains(&banned),
+            "preview approval must use the Capsule session, not private-coord attach"
+        );
+        assert!(
+            body.contains("SessionType::Capsule") && body.contains("preview_inbox"),
+            "preview approval must keep the Capsule request and Inbox path"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(!home.join("bin/shell").exists());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = preview_config(&dir, None).await;
+        let pending = config.pending_store.clone();
+        let sessions = config.session_registry.clone();
+        // Same Capsule session the preview creates for the served app; do not
+        // mint a synthetic client through private Runtime coordinates.
+        let app_session = sessions
+            .create_session(super::session::SessionType::Capsule, None)
+            .await;
+        sessions
+            .get_session_mut(&app_session.token, |session| {
+                session.owner = Some("preview-app".into());
+            })
+            .await;
+        let capsule_token = app_session.token.clone();
+        config.addr = listener.local_addr().unwrap().to_string();
+        config.listener = Some(listener);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        config.ready_tx = Some(ready_tx);
+        let server = tokio::spawn(
+            super::serve_web_capsule_with(
+                config,
+                home,
+                super::PREVIEW_INBOX_SUPPORTED,
+                super::api::server::start_server_with_sessions,
+            )
+            .await
+            .unwrap(),
+        );
+        ready_rx.await.unwrap();
+        let coords = runtime_control::preview_coords(home).unwrap();
+        let before_inbox = sessions.session_count().await;
+        let client = reqwest::Client::new();
+        use super::chat_cmd::request_attached_capability as ask;
+        let url = &coords.api_url;
+        let request = ask(&client, url, &capsule_token, "elastos://peer/*", "execute");
+        let decide = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            preview_inbox(home, None, None).await.unwrap();
+            assert_eq!(pending.pending_count().await, 1);
+            let id = Some(row.id.to_string());
+            preview_inbox(home, id, None).await.unwrap();
+        };
+        let check = async { tokio::join!(request, decide).0.unwrap() };
+        use tokio::time::{timeout, Duration};
+        let grant = timeout(Duration::from_secs(5), check).await.unwrap();
+        assert!(!grant.is_empty());
+        let denied = ask(&client, url, &capsule_token, "elastos://peer/*", "execute");
+        let refuse = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            preview_inbox(home, None, Some(row.id.to_string()))
                 .await
                 .unwrap();
+        };
+        let denied = timeout(Duration::from_secs(5), async {
+            tokio::join!(denied, refuse).0
+        })
+        .await
+        .unwrap();
+        let message = denied.unwrap_err().to_string();
+        assert!(message.to_ascii_lowercase().contains("denied"), "{message}");
+        assert_eq!(
+            sessions.session_count().await,
+            before_inbox,
+            "preview inbox releases its shell session"
+        );
+        server.abort();
+        let _ = server.await;
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_with_starts_when_bound_to_an_explicit_lan_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = preview_config(&dir, None).await;
+        // Explicit LAN bind must not stop preview startup. Inbox is a real
+        // loopback socket, and the content config does not carry the secret.
+        config.addr = "192.168.200.50:9".into();
+        super::serve_web_capsule_with(
+            config,
+            home,
+            super::PREVIEW_INBOX_SUPPORTED,
+            async |config| {
+                assert!(config.attach_secret.is_none());
+                let coords = super::runtime_control::preview_coords(home).unwrap();
+                let inbox: std::net::SocketAddr = coords
+                    .api_url
+                    .trim_start_matches("http://")
+                    .parse()
+                    .unwrap();
+                assert!(inbox.ip().is_loopback());
+                assert_ne!(inbox.port(), 0);
+                assert_ne!(inbox.port(), 9);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    /// Content may bind a real LAN address. Inbox attaches on a different
+    /// loopback socket this process holds, and the content port on loopback
+    /// must not receive the attach secret.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_lan_preview_inbox_uses_its_own_loopback_listener() {
+        use super::chat_cmd::request_attached_capability as ask;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (content_listener, content_addr) = match bound_explicit_lan_listener() {
+            Ok(bound) => bound,
+            Err(err) if lan_bind_error_skips(&err) => {
+                eprintln!("explicit LAN preview skipped: {err}");
+                return;
+            }
+            Err(err) => {
+                panic!("bind a real non-loopback address for the content listener: {err}")
+            }
+        };
+        assert!(!content_addr.ip().is_loopback());
+        assert!(!content_addr.ip().is_unspecified());
+        assert_ne!(content_addr.port(), 0);
+        let decoy_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            content_addr.port(),
+        );
+        let decoy_listener = tokio::net::TcpListener::bind(decoy_addr)
+            .await
+            .expect("the content port is free on loopback");
+        let decoy_hits = Arc::new(AtomicUsize::new(0));
+        let record_hits = Arc::clone(&decoy_hits);
+        let decoy = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let record_hits = Arc::clone(&record_hits);
+                async move {
+                    record_hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            });
+            axum::serve(decoy_listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = preview_config(&dir, None).await;
+        let pending = config.pending_store.clone();
+        let sessions = config.session_registry.clone();
+        let app_session = sessions
+            .create_session(super::session::SessionType::Capsule, None)
+            .await;
+        let capsule_token = app_session.token.clone();
+        config.addr = content_addr.to_string();
+        config.listener = Some(content_listener);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        config.ready_tx = Some(ready_tx);
+        let server = tokio::spawn(
+            super::serve_web_capsule_with(
+                config,
+                home,
+                super::PREVIEW_INBOX_SUPPORTED,
+                super::api::server::start_server_with_sessions,
+            )
+            .await
+            .unwrap(),
+        );
+        ready_rx
+            .await
+            .expect("content listener did not become ready");
+        let coords = super::runtime_control::preview_coords(home).unwrap();
+        let inbox: std::net::SocketAddr = coords
+            .api_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("inbox url is a socket");
+        assert!(inbox.ip().is_loopback(), "{}", coords.api_url);
+        assert_ne!(inbox.port(), 0);
+        assert_ne!(inbox.port(), content_addr.port());
+        let client = reqwest::Client::new();
+        let content_url = format!("http://{content_addr}");
+        let attach = client
+            .post(format!("{content_url}/api/auth/attach"))
+            .json(&serde_json::json!({
+                "secret": coords.attach_secret,
+                "scope": "shell"
+            }))
+            .send()
+            .await
+            .expect("content listener accepts a connection");
+        let attach_status = attach.status().as_u16();
+        let request = ask(
+            &client,
+            &content_url,
+            &capsule_token,
+            "elastos://peer/*",
+            "execute",
+        );
+        let decide = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            super::api::gateway::preview_inbox(home, None, None)
+                .await
+                .unwrap();
+            assert_eq!(pending.pending_count().await, 1);
+            super::api::gateway::preview_inbox(home, Some(row.id.to_string()), None)
+                .await
+                .unwrap();
+        };
+        let grant = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, decide).0
+        })
+        .await;
+        let hits = decoy_hits.load(Ordering::SeqCst);
+        decoy.abort();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            hits, 0,
+            "preview inbox contacted loopback on the content port"
+        );
+        assert!(
+            matches!(attach_status, 404 | 405),
+            "content listener mounted attach and returned {attach_status}"
+        );
+        let grant = grant.expect("preview inbox timed out").expect("grant");
+        assert!(!grant.is_empty());
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    /// Inbox accepts connections before the helper returns, so a review
+    /// during tunnel startup reaches a live listener.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_inbox_answers_before_content_serve_is_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = preview_config(&dir, None).await;
+        let pending = super::serve_web_capsule_with(config, home, true, async |_config| Ok(()))
+            .await
+            .unwrap();
+        let coords = super::runtime_control::preview_coords(home).unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("{}/api/health", coords.api_url))
+            .send()
+            .await;
+        let answered = response.as_ref().is_ok_and(|res| res.status().is_success());
+        drop(pending);
+        assert!(
+            answered,
+            "inbox must answer before content serve is polled: {response:?}"
+        );
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    fn lan_bind_error_skips(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NetworkUnreachable
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_lan_probe_skips_and_other_bind_errors_do_not() {
+        let unreachable = std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "network unreachable",
+        );
+        let missing = std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no explicit LAN address",
+        );
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        assert!(lan_bind_error_skips(&unreachable));
+        assert!(lan_bind_error_skips(&missing));
+        assert!(!lan_bind_error_skips(&refused));
+    }
+
+    #[cfg(unix)]
+    fn bound_explicit_lan_listener(
+    ) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+        let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        // Selecting a local address does not send a datagram.
+        probe.connect("192.0.2.1:9")?;
+        let ip = probe.local_addr()?.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no explicit LAN address",
+            ));
+        }
+        let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        if addr.ip().is_loopback() || addr.ip().is_unspecified() || addr.port() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "LAN bind was not an explicit address",
+            ));
+        }
+        Ok((tokio::net::TcpListener::from_std(listener)?, addr))
+    }
+
+    async fn preview_config(
+        snapshot: &tempfile::TempDir,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> super::api::server::ServerConfig {
+        use elastos_runtime::{
+            capability::{CapabilityManager, CapabilityStore, PendingRequestStore},
+            primitives::{audit::AuditLog, metrics::MetricsManager},
+            session::SessionRegistry,
+        };
+        use std::sync::Arc;
+
+        let audit = Arc::new(AuditLog::new());
+        let store = Arc::new(CapabilityStore::new());
+        let storage =
+            elastos_storage::providers::LocalFSProvider::new(snapshot.path().join("storage"))
+                .await
+                .unwrap();
+        let runtime =
+            super::Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+        let sessions = Arc::new(SessionRegistry::new(Arc::clone(&audit)));
+        super::api::server::ServerConfig {
+            runtime: Arc::new(runtime),
+            session_registry: sessions,
+            capability_manager: Arc::new(CapabilityManager::new(
+                Arc::clone(&store),
+                Arc::clone(&audit),
+                Arc::new(MetricsManager::new()),
+            )),
+            capability_store: store,
+            pending_store: pending,
+            capsule_dir: Some(snapshot.path().join("viewer")),
+            data_dir,
+            addr: "127.0.0.1:8765".into(),
+            namespace_store: None,
+            provider_registry: None,
+            audit_log: None,
+            identity_state: None,
+            docs_dir: None,
+            local_apps_dir: None,
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: Vec::new(),
+            agents_only: false,
+            listener: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn assert_preview_response(
+        preview: &super::AdmittedWebFolders,
+        path: &str,
+        expected: &str,
+    ) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+        let snapshot = preview.snapshot().unwrap();
+        let data = preview
+            .data_dir
+            .as_ref()
+            .map(|_| snapshot.path().join("data"));
+        let app = super::api::server::build_router(preview_config(&snapshot, data).await).unwrap();
+        let response = app
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            text.contains(expected),
+            "{path} did not serve the expected content"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_content_previews_with_a_signed_name_based_viewer() {
+        use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
+        use elastos_server::{init::init_content_capsule_in, publisher_key, stage_cmd};
+
+        let _guard = HOME_CMD_ENV_LOCK.lock().await;
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let _home = ScopedEnvVar::set("HOME", home.clone());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+        let store = super::default_data_dir();
+        let key = publisher_key::open_publisher_key(&store).unwrap();
+        fs::write(
+            store.join("config.toml"),
+            format!(
+                "trusted_keys = [\"{}\"]\n",
+                hex::encode(key.signing_key().verifying_key().as_bytes())
+            ),
+        )
+        .unwrap();
+
+        init_content_capsule_in(fixture.path(), "my-docs").unwrap();
+        let capsule = fixture.path().join("my-docs");
+        let viewer = store.join("capsules/documents");
+        fs::create_dir_all(&viewer).unwrap();
+        fs::write(
+            viewer.join("capsule.json"),
+            include_bytes!("../../../../capsules/documents/capsule.json"),
+        )
+        .unwrap();
+        fs::write(viewer.join("documents.component.wasm"), b"fixture").unwrap();
+
+        let runtime = super::create_folder_runtime(store.join("storage"))
+            .await
+            .unwrap();
+        let sign_and_stage = |folder: std::path::PathBuf| {
+            let runtime = &runtime;
+            let store = &store;
+            async move {
+                let signed = publisher_key::sign_bundle(store, &folder, None).unwrap();
+                stage_cmd::stage_bundle(runtime, store, &folder, &signed.signature_file)
+                    .await
+                    .unwrap();
+            }
+        };
+        sign_and_stage(capsule.clone()).await;
+        let error = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("bundle_unsigned"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("sign and stage the source viewer"),
+            "{error}"
+        );
+
+        sign_and_stage(viewer.clone()).await;
+        let preview = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_eq!(preview.serve_dir, viewer);
+        assert_eq!(preview.data_dir.as_deref(), Some(capsule.as_path()));
+        assert_eq!(
+            super::web_preview_url(
+                "http://127.0.0.1:8765",
+                preview.viewer_entrypoint.as_deref(),
+                &preview.manifest.entrypoint
+            )
+            .unwrap(),
+            "http://127.0.0.1:8765/index.html?capsule_entry=README.md"
+        );
+        assert_preview_response(
+            &preview,
+            "/index.html?capsule_entry=README.md",
+            "<h1>my-docs</h1>",
+        )
+        .await;
+        assert_preview_response(&preview, "/capsule-data/README.md", "# my-docs").await;
+        assert!(
+            fs::read_to_string(capsule.join(&preview.manifest.entrypoint))
+                .unwrap()
+                .starts_with("# my-docs")
+        );
+        let mut manifest = serde_json::to_value(&preview.manifest).unwrap();
+        manifest["entrypoint"] = "chapter one/README.md".into();
+        fs::create_dir(capsule.join("chapter one")).unwrap();
+        fs::write(capsule.join("chapter one/README.md"), "# My docs\n\nHello.").unwrap();
+        fs::write(capsule.join("capsule.json"), manifest.to_string()).unwrap();
+        sign_and_stage(capsule.clone()).await;
+        let mut nested = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_preview_response(&nested, "/", "<h1>My docs</h1>").await;
+        assert_preview_response(
+            &nested,
+            "/capsule-data/chapter%20one/README.md",
+            "# My docs\n\nHello.",
+        )
+        .await;
+        let snapshot = nested.snapshot().unwrap();
+        assert!(!snapshot
+            .path()
+            .join("viewer/documents.component.wasm")
+            .exists());
+        nested.manifest.entrypoint = "../private.md".into();
+        let refusal = nested.snapshot().unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("Invalid capsule document path"),
+            "{refusal}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_folders_require_signatures_and_close_requirements_before_serving() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path();
+        let storage = elastos_storage::providers::LocalFSProvider::new(store.join("storage"))
+            .await
+            .unwrap();
         let runtime = elastos_server::runtime::Runtime::with_providers_and_component(
             std::sync::Arc::new(storage),
             Vec::new(),
             None,
         );
-        let capsule = directory.path().join("capsule");
-        fs::create_dir_all(&capsule).unwrap();
-        fs::write(capsule.join("capsule.json"), PINNED).unwrap();
-        let error = super::serve_web_capsule(runtime, capsule, "127.0.0.1:0", false, None)
+        let key = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        runtime
+            .configure_capsule_admission(
+                store,
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
             .await
-            .unwrap_err();
-        assert!(
-            error.to_string().starts_with("unknown field `cid`"),
-            "{error}"
+            .unwrap();
+        let capsule = store.join("content");
+        fs::create_dir(&capsule).unwrap();
+        let data = capsule.join("data.txt");
+        let manifest_file = capsule.join("capsule.json");
+        let base = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"fixture", "version":"0.1.0",
+            "role":"content", "type":"data", "projections":["content"], "entrypoint":"data.txt"
+        });
+        let write_manifest = |value: &serde_json::Value| {
+            fs::write(&manifest_file, serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        async fn error(
+            runtime: &super::Runtime,
+            capsule: &std::path::Path,
+            expected: Option<&elastos_bundle_identity::LabCid>,
+        ) -> String {
+            super::admitted_web_folders(runtime, capsule, expected)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_walk_no_manifest"), "{refusal}");
+        fs::write(&data, b"a").unwrap();
+        write_manifest(&base);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_unsigned"), "{refusal}");
+        sign_folder(
+            store,
+            &capsule,
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
         );
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(
+            refusal.contains("bundle_signature_not_accepted"),
+            "{refusal}"
+        );
+        let cid = sign_folder(store, &capsule, &key);
+        fs::write(&data, b"b").unwrap();
+        let refusal = error(&runtime, &capsule, Some(&cid)).await;
+        assert!(refusal.contains("bundle_cid_mismatch"), "{refusal}");
+        fs::write(&data, b"a").unwrap();
+        assert!(super::admitted_web_folders(&runtime, &capsule, Some(&cid))
+            .await
+            .is_ok());
+
+        let mut requires = base.clone();
+        requires["requires"] = serde_json::json!([{"name":"viewer","kind":"capsule"}]);
+        write_manifest(&requires);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_requirement_unpinned"), "{refusal}");
+        requires["requires"][0]["cid"] =
+            serde_json::json!("bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy");
+        write_manifest(&requires);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_missing"), "{refusal}");
+
+        let mut with_viewer = base;
+        with_viewer["viewer"] = serde_json::json!("viewer");
+        let viewer = capsule.join("viewer");
+        fs::create_dir(&viewer).unwrap();
+        let viewer_manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"viewer", "version":"0.1.0",
+            "role":"viewer", "type":"web-projection", "execution":"web-projection",
+            "runtime_abi":"elastos.runtime-projection/v1", "entrypoint":"index.html",
+            "bus_contract":"elastos.runtime-projection/v1", "projections":["web"]
+        });
+        let viewer_file = viewer.join("capsule.json");
+        let viewer_page = viewer.join("index.html");
+        let write_viewer = |manifest: &serde_json::Value| {
+            fs::write(&viewer_file, serde_json::to_vec(manifest).unwrap()).unwrap();
+        };
+        fs::write(&viewer_page, b"viewer").unwrap();
+        write_manifest(&with_viewer);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_walk_no_manifest"), "{refusal}");
+
+        write_viewer(&viewer_manifest);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_unsigned"), "{refusal}");
+
+        sign_folder(
+            store,
+            &viewer,
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        );
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(
+            refusal.contains("bundle_signature_not_accepted"),
+            "{refusal}"
+        );
+
+        sign_folder(store, &viewer, &key);
+        fs::write(&viewer_page, b"vieweR").unwrap();
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_unsigned"), "{refusal}");
+
+        let mut loose_viewer = viewer_manifest.clone();
+        loose_viewer["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+        write_viewer(&loose_viewer);
+        sign_folder(store, &viewer, &key);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_requirement_unpinned"), "{refusal}");
+
+        write_viewer(&viewer_manifest);
+        sign_folder(store, &viewer, &key);
+        sign_folder(store, &capsule, &key);
+        let folders = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_eq!(folders.serve_dir, viewer);
+        assert_eq!(folders.data_dir.as_deref(), Some(capsule.as_path()));
+        let snapshot = folders.snapshot().unwrap();
+        fs::write(&viewer_page, b"changed after admission").unwrap();
+        let error = folders.snapshot().unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+        assert_eq!(
+            fs::read(snapshot.path().join("viewer/index.html")).unwrap(),
+            b"vieweR",
+        );
+
+        fs::write(&viewer_page, b"vieweR").unwrap();
+        fs::write(&data, b"changed data after admission").unwrap();
+        let error = folders.snapshot().unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
     }
 }
 
