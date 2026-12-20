@@ -901,6 +901,7 @@ pub(crate) mod tests {
         manifest.requires.push(elastos_common::CapsuleRequirement {
             name: "pinned-dep".to_string(),
             kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
         });
         let release_key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut value = serde_json::to_value(&manifest).unwrap();
@@ -1018,6 +1019,7 @@ pub(crate) mod tests {
         manifest.requires.push(elastos_common::CapsuleRequirement {
             name: "pinned-dep".to_string(),
             kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
         });
         let existing: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("capsule.json")).unwrap()).unwrap();

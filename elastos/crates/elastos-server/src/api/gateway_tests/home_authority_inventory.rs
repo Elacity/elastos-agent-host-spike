@@ -52,6 +52,9 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_launch_bound_token", (true, "")),
         ("require_home_token", (true, "")),
         ("require_home_token_context", (true, "")),
+        // home_v2_frame, home_v2_press and forward_frame_input admit the
+        // signed-in Home token from the header or the cookie.
+        ("require_frame_launch", (true, "")),
         (
             "require_signed_browser_launch",
             (false, "Browser-only actor list"),
@@ -258,6 +261,14 @@ fn rows() -> Vec<AuthorityRow> {
         authority,
     };
     vec![
+        // Home lock and unlock share the owner_session check.
+        row(
+            "elastos-server/src/api/home_lock_gateway.rs",
+            "owner_session",
+            "require_home_page_or_cli_launch_context",
+            1,
+            "runtime-admin:active human admin with a Home session or a passkey-approved CLI grant",
+        ),
         row(
             "elastos-server/src/api/gateway_home_publisher_trust.rs",
             "approve_request",
@@ -415,21 +426,21 @@ fn rows() -> Vec<AuthorityRow> {
         row(
             HOME_SYSTEM,
             "home_v2_frame",
-            "require_home_token_context",
+            "require_frame_launch",
             1,
             "home-own: /api/apps/home/frame admits the signed-in caller's Home token, including a Guest, and returns that principal's frame; /api/residents/frame admits one attach shell on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,
             "home_v2_press",
-            "require_home_token_context",
+            "require_frame_launch",
             1,
             "home-own: /api/apps/home/press admits the signed-in caller's Home token, including a Guest, before reading the body; /api/residents/press uses the bound attach-shell principal on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,
             "forward_frame_input",
-            "require_home_token_context",
+            "require_frame_launch",
             1,
             "home-own: Home sends the verified principal's frame input through its managed Runtime attach shell",
         ),
@@ -722,12 +733,21 @@ fn rows() -> Vec<AuthorityRow> {
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
         row(VIEWER, "viewer_storage_target", "require_viewer_bound_launch_token_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
+        // The three Library routes below reach object via viewer_object_provider_request.
         row(VIEWER, "viewer_library_object_get", "require_library_object_viewer_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(VIEWER, "viewer_library_object_post", "require_library_object_viewer_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(VIEWER, "viewer_library_roots_get", "require_library_object_viewer_context", 1,
             "app-grant:list not resolved: counted; archive-manager guard; object via viewer_object_provider_request"),
+        // third_party_provider_proxy binds both allowed_refs and operation_refs.
+        row(
+            "elastos-server/src/api/gateway_provider_proxy.rs",
+            "third_party_provider_proxy",
+            "require_home_launch_token_binding",
+            2,
+            "app-grant:list not resolved: counted; active app manifest asks elastos://<scheme>/; Home refused; second call binds the token to the apps declaring this operation",
+        ),
     ]
 }
 

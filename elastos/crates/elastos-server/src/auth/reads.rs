@@ -705,6 +705,16 @@ fn readiness_from_snapshot(
     Ok(preflight.notices.iter().map(ToString::to_string).collect())
 }
 
+#[cfg(unix)]
+pub(super) use super::recovery_archive_custody::load_existing_recovery_archive_key;
+
+#[cfg(not(unix))]
+pub(super) fn load_existing_recovery_archive_key(
+    _: &Path,
+) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
+    Err(unsupported_on_this_platform())
+}
+
 pub(super) fn recovery_kit_archive(
     protection: &PrincipalRootProtectionV1,
 ) -> anyhow::Result<&PrincipalRootRecoveryArchiveV1> {
@@ -839,21 +849,6 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
         }
     }
     Ok(preflight)
-}
-
-/// Open the archive key that already seals a recovery kit. Never creates one.
-pub(crate) fn load_existing_recovery_archive_key(
-    dir: &Path,
-) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
-    #[cfg(unix)]
-    {
-        super::recovery_archive_custody::load_existing_recovery_archive_key(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Err(super::unsupported_on_this_platform())
-    }
 }
 
 #[cfg(test)]
