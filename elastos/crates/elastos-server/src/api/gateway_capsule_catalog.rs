@@ -840,20 +840,37 @@ async fn dispatch_capsule_launch_affordance(
     };
     let mut target_index = find_target(&catalog)?;
     if !catalog.capsules[target_index].launchable {
-        let bound_content = catalog.capsules[target_index].role == CapsuleRole::Content
-            && catalog.capsules[target_index].viewer.is_some();
-        if catalog.capsules[target_index].installed
-            && (catalog.capsules[target_index].role.is_shell_launchable() || bound_content)
-        {
-            let name = catalog.capsules[target_index].name.clone();
-            let viewer = catalog.capsules[target_index].viewer.clone();
-            if bound_content || catalog_capsule_is_bus_v2_component(&catalog.capsules[target_index])
+        let target_capsule = &catalog.capsules[target_index];
+        let mut recovered = false;
+        if target_capsule.installed {
+            if target_capsule.role == CapsuleRole::Content {
+                if let Some(viewer) = target_capsule.viewer.clone() {
+                    let name = target_capsule.name.clone();
+                    admit_bus_v2_viewer(&viewer).await?;
+                    let is_bus_v2_viewer = {
+                        let data = state.data_dir.clone();
+                        let viewer = viewer.clone();
+                        blocking_capsule_inventory(move || {
+                            crate::api::browser_capsules::is_component_content_viewer(
+                                &data, &viewer,
+                            )
+                        })
+                        .await
+                    };
+                    if is_bus_v2_viewer {
+                        admit_package(&name).await?;
+                        recovered = true;
+                    }
+                }
+            } else if target_capsule.role.is_shell_launchable()
+                && catalog_capsule_is_bus_v2_component(target_capsule)
             {
+                let name = target_capsule.name.clone();
                 admit_package(&name).await?;
+                recovered = true;
             }
-            if let Some(viewer) = viewer.as_deref() {
-                admit_bus_v2_viewer(viewer).await?;
-            }
+        }
+        if recovered {
             catalog = capsule_catalog_summary_async(&state.data_dir).await;
             target_index = find_target(&catalog)?;
         }

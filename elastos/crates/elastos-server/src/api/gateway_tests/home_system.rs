@@ -12695,6 +12695,175 @@ async fn installed_legacy_viewer_missing_page_is_not_restored_on_capsule_open() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn installed_legacy_viewer_missing_content_is_not_restored_on_capsule_open() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+    use crate::setup::release_closure_tests::transport;
+
+    let exe = std::env::current_exe().unwrap();
+    let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
+    let data = fixture.data.clone();
+    let data = data.as_path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, "bus-viewer", "viewer", Some(b"\0asm"));
+    write_test_browser_capsule(
+        data,
+        "legacy-viewer",
+        "viewer",
+        "Legacy web viewer",
+        Some("<!doctype html><title>Legacy Viewer</title>"),
+    );
+    let viewer_manifest_path = data.join("capsules/legacy-viewer/capsule.json");
+    let mut viewer_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&viewer_manifest_path).unwrap()).unwrap();
+    viewer_manifest["type"] = json!("web-projection");
+    viewer_manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["execution"] = json!("web-projection");
+    viewer_manifest["projections"] = json!(["web"]);
+    viewer_manifest["entrypoint"] = json!("browser/index.html");
+    std::fs::write(
+        &viewer_manifest_path,
+        serde_json::to_vec_pretty(&viewer_manifest).unwrap(),
+    )
+    .unwrap();
+    write_test_viewer_capsule(
+        data,
+        "legacy-note",
+        "legacy-viewer",
+        "note.md",
+        "Legacy note",
+    );
+    write_test_viewer_capsule(
+        data,
+        "legacy-intact",
+        "legacy-viewer",
+        "intact.md",
+        "Legacy intact note",
+    );
+    write_test_viewer_capsule(data, "bus-note", "bus-viewer", "note.md", "Bus note");
+    install_shell_open_interfaces(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[
+            HOME_GUI_SHELL_ID,
+            HOME_CLI_SHELL_ID,
+            "bus-viewer",
+            "bus-note",
+            "legacy-viewer",
+            "legacy-note",
+            "legacy-intact",
+        ],
+    );
+    fixture.bind_components_with_records(true);
+    let served = signed_capsule_transport_files(data);
+
+    let legacy_content = data.join("capsules/legacy-note/note.md");
+    std::fs::remove_file(&legacy_content).unwrap();
+    let bus_content = data.join("capsules/bus-note/note.md");
+    std::fs::remove_file(&bus_content).unwrap();
+
+    assert!(data
+        .join("capsules/legacy-viewer/browser/index.html")
+        .is_file());
+    assert!(data.join("capsules/legacy-note/capsule.json").is_file());
+    assert!(!legacy_content.exists());
+    assert!(!bus_content.exists());
+    assert!(home_launch_target(data, "legacy-viewer").is_some());
+    assert!(home_launch_target(data, "legacy-note").is_none());
+    assert!(home_launch_target(data, "legacy-intact").is_some());
+    assert!(home_launch_target(data, "bus-note").is_none());
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == "legacy-note")
+        .expect("legacy-note remains installed in the catalog");
+    assert!(row.installed);
+    assert!(!row.launchable);
+    assert_eq!(row.viewer.as_deref(), Some("legacy-viewer"));
+    assert!(crate::setup::capsule_component_has_release_identity(
+        data,
+        "legacy-note"
+    ));
+
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "legacy-content-no-restore").await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+
+    for (shell, iface) in [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ] {
+        let shell_token = shell_capsule_open_token(data, &owner, shell);
+        let before = sigs(data);
+        let (st, opened) = transport::FILES
+            .scope(
+                served.clone(),
+                invoke_shell_open_with_token(&app, &shell_token, shell, iface, "legacy-note"),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {opened}");
+        assert_eq!(opened["code"], "target_not_launchable", "{shell} {opened}");
+        assert_eq!(sigs(data), before, "{shell} signed a token");
+        assert!(
+            !legacy_content.exists(),
+            "{shell} restored note.md for legacy-note"
+        );
+        assert!(home_launch_target(data, "legacy-note").is_none());
+        assert_ne!(
+            opened["output"]["attach_kind"], "iframe",
+            "{shell} {opened}"
+        );
+    }
+    assert!(runtime.launch_requests.lock().await.is_empty());
+
+    // Intact legacy bound content keeps its ordinary iframe launch.
+    let gui_token = shell_capsule_open_token(data, &owner, HOME_GUI_SHELL_ID);
+    let (st, intact) = transport::FILES
+        .scope(
+            served.clone(),
+            invoke_shell_open_with_token(
+                &app,
+                &gui_token,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                "legacy-intact",
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{intact}");
+    assert_eq!(intact["output"]["attach_kind"], "iframe");
+    assert!(intact["output"]["route"]
+        .as_str()
+        .unwrap()
+        .starts_with("/apps/legacy-viewer/?capsule=legacy-intact#home_token="));
+    assert!(runtime.launch_requests.lock().await.is_empty());
+
+    // Missing bound content for a Bus v2 viewer still recovers and launches.
+    let (st, recovered) = transport::FILES
+        .scope(
+            served,
+            invoke_shell_open_with_token(
+                &app,
+                &gui_token,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                "bus-note",
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["output"]["attach_kind"], "component");
+    assert_eq!(recovered["output"]["route"], "");
+    assert!(bus_content.is_file());
+    assert_eq!(runtime.launch_requests.lock().await.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn legacy_documents_manifest_is_refused_by_home_discovery_and_viewer_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();

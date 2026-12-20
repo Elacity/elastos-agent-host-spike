@@ -270,10 +270,6 @@ impl Runtime {
         else {
             return Err(OpenRefusal::NotContent);
         };
-        // The removal list answers first: no other check of the page may.
-        if crate::api::browser_capsules::REMOVED_WEB_PROJECTIONS.contains(&page.name.as_str()) {
-            return Err(OpenRefusal::WebProjectionRemoved(page.name));
-        }
         if !plain_content_path(&page.entrypoint) {
             return Err(OpenRefusal::PageEntrypointNotPlain);
         }
