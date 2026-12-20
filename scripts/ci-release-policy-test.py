@@ -1456,6 +1456,39 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertEqual((fixture / "started").exists(), status == 0)
 
+    def test_musl_fence_reports_the_start_limit_apart_from_the_budget(self):
+        # GNU timeout exits 124 (or 137 after --kill-after) when the 600s start limit fires.
+        # That is not the step budget: the fence names the start limit and exits 122. A start
+        # that outlives the step budget is the budget's 123 and "did not finish within".
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            release = fixture / "probe/release"
+            release.mkdir(parents=True)
+            for name in ("localhost-provider", "object-provider", "chain-provider"):
+                (release / name).touch()
+            for tool, body in {
+                "rustc": "echo 'host: x86_64-unknown-linux-gnu'",
+                "cargo": "exit 0",
+                "timeout": '[ "$START_STATUS" = hang ] && exec sleep 60\nexit "$START_STATUS"',
+            }.items():
+                shim = fixture / tool
+                shim.write_text("#!/bin/sh\n" + body + "\n")
+                shim.chmod(0o755)
+            started = "the start exceeded 600s and was killed"
+            budget = "host test compile and run for probe did not finish within"
+            for start, expected, says, never in (("124", 122, started, budget), ("137", 122, started, budget),
+                                                 ("hang", 123, budget, started)):
+                with self.subTest(start=start):
+                    result = subprocess.run(
+                        ["/bin/bash", "scripts/musl-helper-fence.sh", "probe"], cwd=REPO,
+                        env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
+                             "CARGO_TARGET_DIR": directory, "START_STATUS": start,
+                             "MUSL_FENCE_LIMIT": "4s"}, capture_output=True, text=True, timeout=40)
+                    output = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, expected, output)
+                    self.assertIn(says, output)
+                    self.assertNotIn(never, output)
+
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
         # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
         # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
@@ -3562,7 +3595,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          "cargo test --locked -p elastos-server --lib --no-run || exit $?"),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile and run for $target\" "
-                         "timeout --kill-after=20s 600 "
+                         "bash -c \"$start_under\" 600 "
                          "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
                          "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
 
