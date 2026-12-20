@@ -3995,6 +3995,7 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
     candidate = platform = binary = None
     finite = child = log = receipt = failure = cleanup_failure = None
     budget_text = None
+    browser_known = browser_marker = None
     try:
         if destination.exists() or destination.is_symlink():
             raise RuntimeError("idle memory journey requires a fresh Home")
@@ -4023,11 +4024,11 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         platform = require_idle_installation(installation, candidate, tree, components_sha256)
         _budget_bytes, budget_text = require_candidate_idle_budget(candidate)
         binary = measure["runtime_sha256"](data / "bin/elastos", installation)
+        # Completeness comes from the Home profile, not from what runs at idle.
+        # Capsule trees are searched for native executables (home-cli ships
+        # capsules/home-cli/bin/home-cli); each needs its own release record.
+        installed, executables = home_installation_inventory(data, platform, measure)
         if release_gate:
-            # Completeness comes from the Home profile, not from what runs at idle.
-            # Capsule trees are searched for native executables (home-cli ships
-            # capsules/home-cli/bin/home-cli); each needs its own release record.
-            installed, executables = home_installation_inventory(data, platform, measure)
             required = ["elastos", "shell", *idle_provider_names(platform),
                         *(name for name in installed if measure["_release_binary_name"](name))]
             if platform in IDLE_BROWSER_PLATFORMS:
@@ -4097,23 +4098,30 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
         if log is not None:
             log.close()
-        if owned_fixture and (destination.exists() or destination.is_symlink()):
+        if failure is not None:
+            failure_text = str(failure).strip()
+            marker = "; evidence:"
+            if marker in failure_text:
+                failure_text = failure_text.split(marker, 1)[0].strip()
+            if failure_text in (
+                "the browser process is still running",
+                "the browser process could not be checked",
+            ) and cleanup_failure is None:
+                cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
+        if browser_known is not None:
             try:
-                if destination.is_symlink() or not destination.is_dir():
-                    raise RuntimeError("idle memory journey did not stop cleanly")
-                shutil.rmtree(destination)
+                if _remember_owned_browser_processes(browser_known, marker=browser_marker):
+                    cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
             except Exception:
                 cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
-    if failure is not None:
-        failure_text = str(failure).strip()
-        marker = "; evidence:"
-        if marker in failure_text:
-            failure_text = failure_text.split(marker, 1)[0].strip()
-        if failure_text in (
-            "the browser process is still running",
-            "the browser process could not be checked",
-        ) and cleanup_failure is None:
-            cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
+        if owned_fixture and (destination.exists() or destination.is_symlink()):
+            if cleanup_failure is None:
+                try:
+                    if destination.is_symlink() or not destination.is_dir():
+                        raise RuntimeError("idle memory journey did not stop cleanly")
+                    shutil.rmtree(destination)
+                except Exception:
+                    cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
     cleanup_passed = cleanup_failure is None
     if receipt is None:
         cause = _idle_failure_cause(cleanup_failure if failure is None else failure)

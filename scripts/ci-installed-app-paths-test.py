@@ -980,24 +980,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                 run_receipt.write_text(json.dumps({"pass": True, "stale": True}) + "\n", encoding="utf-8")
 
                 def fake_fresh(_home, _data, dest, include_engine=False):
-                    dest.mkdir(parents=True, mode=0o700)
-                    copied = dest / "data"
-                    (copied / "bin").mkdir(parents=True)
-                    (copied / "receipts").mkdir(parents=True)
-                    runtime = copied / "bin/elastos"
-                    runtime.write_bytes(b"runtime-bytes")
-                    runtime.chmod(0o700)
-                    components = copied / "components.json"
-                    components.write_text("{}\n", encoding="utf-8")
-                    runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
-                    comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
-                    (copied / "receipts/source-home-installation.json").write_text(json.dumps({
-                        "source": {"commit": commit, "tree": tree, "clean": True},
-                        "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
-                        "components_sha256": comp_sha,
-                        "platform": self.journey.host_install_platform(),
-                    }) + "\n", encoding="utf-8")
-                    return copied
+                    return self._idle_home_fixture(dest, commit, tree)
 
                 saw_no_receipt_during_cleanup = []
 
@@ -1154,24 +1137,7 @@ class IdleRamJourneyTest(unittest.TestCase):
         run_receipt = run_ev / "perf-idle-ram.json"
 
         def fake_fresh(_home, _data, dest, include_engine=False):
-            dest.mkdir(parents=True, mode=0o700)
-            copied = dest / "data"
-            (copied / "bin").mkdir(parents=True)
-            (copied / "receipts").mkdir(parents=True)
-            runtime = copied / "bin/elastos"
-            runtime.write_bytes(b"runtime-bytes")
-            runtime.chmod(0o700)
-            components = copied / "components.json"
-            components.write_text("{}\n", encoding="utf-8")
-            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
-            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
-            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
-                "source": {"commit": commit, "tree": tree, "clean": True},
-                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
-                "components_sha256": comp_sha,
-                "platform": self.journey.host_install_platform(),
-            }) + "\n", encoding="utf-8")
-            return copied
+            return self._idle_home_fixture(dest, commit, tree)
 
         fake_pid = os.getpid() + 100000
 
@@ -1377,24 +1343,7 @@ class IdleRamJourneyTest(unittest.TestCase):
         seen = []
 
         def fake_fresh(_home, _data, dest, include_engine=False):
-            dest.mkdir(parents=True, mode=0o700)
-            copied = dest / "data"
-            (copied / "bin").mkdir(parents=True)
-            (copied / "receipts").mkdir(parents=True)
-            runtime = copied / "bin/elastos"
-            runtime.write_bytes(b"runtime-bytes")
-            runtime.chmod(0o700)
-            components = copied / "components.json"
-            components.write_text("{}\n", encoding="utf-8")
-            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
-            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
-            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
-                "source": {"commit": commit, "tree": tree, "clean": True},
-                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
-                "components_sha256": comp_sha,
-                "platform": self.journey.host_install_platform(),
-            }) + "\n", encoding="utf-8")
-            return copied
+            return self._idle_home_fixture(dest, commit, tree)
 
         class FakeFinite:
             def __init__(self, *_args, **_kwargs):
@@ -1666,24 +1615,8 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertIn("cause", published)
 
     def _idle_home_fixture(self, dest, commit, tree):
-        dest.mkdir(parents=True, mode=0o700)
-        copied = dest / "data"
-        (copied / "bin").mkdir(parents=True)
-        (copied / "receipts").mkdir(parents=True)
-        runtime = copied / "bin/elastos"
-        runtime.write_bytes(b"runtime-bytes")
-        runtime.chmod(0o700)
-        components = copied / "components.json"
-        components.write_text("{}\n", encoding="utf-8")
-        runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
-        comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
-        (copied / "receipts/source-home-installation.json").write_text(json.dumps({
-            "source": {"commit": commit, "tree": tree, "clean": True},
-            "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
-            "components_sha256": comp_sha,
-            "platform": self.journey.host_install_platform(),
-        }) + "\n", encoding="utf-8")
-        return copied
+        return self._home_profile_fixture(
+            dest, commit, tree, self.journey.host_install_platform())
 
     def test_idle_ram_browser_survivor_sets_cleanup_failed(self):
         measure = self.journey.perf_module()
@@ -2481,6 +2414,242 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertIsInstance(caught.exception, RuntimeError)
         self.assertEqual(str(caught.exception), "installation receipt is unreadable")
         self.assertNotIn(str(data), published["cause"])
+
+    def test_default_idle_journey_requires_the_whole_home_profile(self):
+        """Default idle-RAM measurement refuses a Home that is missing a profile component."""
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        omitted = ("localhost-provider",)
+        expected = "installed Home component is missing: localhost-provider"
+        run_root = self.root / "default-partial"
+        run_home, run_ev = run_root / "home", run_root / "evidence"
+        run_home.mkdir(parents=True)
+        run_ev.mkdir()
+        started = []
+        signed = []
+        provenance = []
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            copied = self._home_profile_fixture(
+                dest, commit, tree, self.journey.host_install_platform(), omit=omitted)
+            record = copied / "receipts/source-home-build-provenance.json"
+            if record.exists():
+                record.unlink()
+            return copied
+
+        def capture_release(*_args, **_kwargs):
+            provenance.append(True)
+            raise AssertionError("default journey checked build provenance")
+
+        def health(*_args, **_kwargs):
+            started.append(True)
+            raise RuntimeError("installed Home health deadline")
+
+        gate = dict(measure)
+        gate["assert_release_binaries"] = capture_release
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install", side_effect=lambda *a: signed.append(a)),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy", side_effect=health),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid() + 100000)),
+            mock.patch.object(self.journey.sys, "platform", "darwin"),
+            mock.patch.object(self.journey.host_platform, "machine", return_value="arm64"),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, False, gate)
+        self.assertEqual(str(caught.exception), expected)
+        published = json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertEqual(published["cause"], expected)
+        self.assertEqual(started, [])
+        self.assertEqual(signed, [])
+        self.assertEqual(provenance, [])
+
+        whole_root = self.root / "default-whole"
+        whole_home, whole_ev = whole_root / "home", whole_root / "evidence"
+        whole_home.mkdir(parents=True)
+        whole_ev.mkdir()
+        reached = []
+
+        def fake_whole(_home, _data, dest, include_engine=False):
+            copied = self._home_profile_fixture(
+                dest, commit, tree, self.journey.host_install_platform())
+            record = copied / "receipts/source-home-build-provenance.json"
+            if record.exists():
+                record.unlink()
+            return copied
+
+        whole_patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_whole),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install", side_effect=lambda *a: reached.append("sign")),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy",
+                              side_effect=RuntimeError("installed Home health deadline")),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid() + 100000)),
+            mock.patch.object(self.journey.sys, "platform", "darwin"),
+            mock.patch.object(self.journey.host_platform, "machine", return_value="arm64"),
+        )
+        with ExitStack() as stack:
+            for patch in whole_patches:
+                stack.enter_context(patch)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.run_perf_idle_ram(whole_home, whole_home / "data", whole_ev, False, gate)
+        self.assertEqual(str(caught.exception), "installed Home health deadline")
+        self.assertEqual(reached, ["sign"])
+        self.assertEqual(provenance, [])
+
+    def test_idle_ram_keeps_fixture_when_cleanup_is_incomplete(self):
+        """A Home whose Runtime or browser is still alive stays on disk."""
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        fake_pid = os.getpid() + 100000
+
+        def run_case(name, cleanup_status, browser_error=None, leftover_browser=False,
+                     platform="linux"):
+            run_root = self.root / name
+            run_home, run_ev = run_root / "home", run_root / "evidence"
+            run_home.mkdir(parents=True)
+            run_ev.mkdir()
+            created = []
+            stopped = []
+
+            def fake_fresh(_home, _data, dest, include_engine=False):
+                created.append(Path(dest))
+                return self._idle_home_fixture(dest, commit, tree)
+
+            class FakeFinite:
+                def __init__(self, *_args, **_kwargs):
+                    self.pid = fake_pid
+                    self.error = None
+                    self.group = run_home / "cgroup"
+                    self.home_group = self.group / "home"
+                    self.binding = {"MainPID": str(fake_pid + 1)}
+
+                def start(self):
+                    self.home_group.mkdir(parents=True, exist_ok=True)
+                    (self.home_group / "cgroup.procs").write_text(f"{fake_pid}\n", encoding="utf-8")
+                    return self
+
+                def finish(self):
+                    stopped.append(True)
+                    return {"status": cleanup_status}
+
+            def cleanup_runtime_status(*_args, **_kwargs):
+                stopped.append(True)
+                return {"status": cleanup_status}
+
+            def remember_browsers(*_args, **_kwargs):
+                if leftover_browser and stopped:
+                    return {7: {"command": "chromium"}}
+                return {}
+
+            fake_measure = dict(measure)
+            fake_measure["sample_process"] = lambda _pid: {"checked_bytes": 1024, "rss_bytes": 1024}
+            fake_measure["read_cgroup_memory"] = lambda _group: {"current_bytes": 1024, "peak_bytes": 1024}
+            register = (
+                mock.patch.object(
+                    self.journey, "register_configured_home",
+                    side_effect=RuntimeError(browser_error))
+                if browser_error else
+                mock.patch.object(
+                    self.journey, "register_configured_home",
+                    return_value=({7: {"uid": os.geteuid(), "start": "t0"}},
+                                  "--elastos-idle-passkey=" + "0" * 32))
+            )
+            patches = (
+                mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+                mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+                mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+                mock.patch.object(self.journey, "sign_fixture_install"),
+                mock.patch.object(self.journey, "free_port", return_value=12345),
+                mock.patch.object(self.journey, "wait_healthy"),
+                register,
+                mock.patch.object(self.journey, "_remember_owned_browser_processes",
+                                  side_effect=remember_browsers),
+                mock.patch.object(self.journey, "process_rows", return_value={}),
+                mock.patch.object(self.journey, "owned_processes",
+                                  return_value={fake_pid: {"role": "runtime", "command": "elastos"}}),
+                mock.patch.object(self.journey, "require_idle_providers"),
+                mock.patch.object(self.journey.time, "sleep"),
+                mock.patch.object(self.journey, "FiniteRuntime", FakeFinite),
+                mock.patch.object(self.journey, "cleanup_runtime", side_effect=cleanup_runtime_status),
+                mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=fake_pid)),
+                mock.patch.object(self.journey.sys, "platform", platform),
+            )
+            with ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                with self.assertRaises(RuntimeError):
+                    self.journey.run_perf_idle_ram(
+                        run_home, run_home / "data", run_ev, False, fake_measure)
+            self.assertEqual(len(created), 1)
+            return created[0], json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))
+
+        failed_dest, failed_receipt = run_case("cleanup-failed", "failed")
+        self.assertTrue(failed_dest.exists(), "failed Runtime shutdown removed the Home")
+        self.assertFalse(failed_receipt["cleanup_passed"])
+        self.assertEqual(failed_receipt["cause"], "idle memory journey did not stop cleanly")
+
+        darwin_dest, darwin_receipt = run_case(
+            "cleanup-failed-darwin", "failed", platform="darwin")
+        self.assertTrue(darwin_dest.exists(), "failed Darwin Runtime shutdown removed the Home")
+        self.assertFalse(darwin_receipt["cleanup_passed"])
+        self.assertEqual(darwin_receipt["cause"], "idle memory journey did not stop cleanly")
+
+        browser_dest, browser_receipt = run_case(
+            "browser-alive", "passed", browser_error="the browser process is still running")
+        self.assertTrue(browser_dest.exists(), "browser survivor check ran after Home removal")
+        self.assertFalse(browser_receipt["cleanup_passed"])
+        self.assertEqual(browser_receipt["cause"], "the browser process is still running")
+
+        leftover_dest, leftover_receipt = run_case(
+            "browser-leftover", "passed", leftover_browser=True)
+        self.assertTrue(leftover_dest.exists(), "leftover browser process was not confirmed before removal")
+        self.assertFalse(leftover_receipt["cleanup_passed"])
+        self.assertEqual(leftover_receipt["cause"], "idle memory journey did not stop cleanly")
+
+        clean_root = self.root / "cleanup-clean"
+        clean_home, clean_ev = clean_root / "home", clean_root / "evidence"
+        clean_home.mkdir(parents=True)
+        clean_ev.mkdir()
+        created = []
+
+        def fake_clean(_home, _data, dest, include_engine=False):
+            created.append(Path(dest))
+            dest.mkdir(parents=True, mode=0o700)
+            copied = dest / "data"
+            (copied / "bin").mkdir(parents=True)
+            (copied / "receipts").mkdir(parents=True)
+            runtime = copied / "bin/elastos"
+            runtime.write_bytes(b"runtime-bytes")
+            runtime.chmod(0o700)
+            components = copied / "components.json"
+            components.write_text("{}\n", encoding="utf-8")
+            runtime_sha = "sha256:" + hashlib.sha256(b"runtime-bytes").hexdigest()
+            comp_sha = "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest()
+            (copied / "receipts/source-home-installation.json").write_text(json.dumps({
+                "source": {"commit": commit, "tree": tree, "clean": True},
+                "runtime": {"parity": True, "built_sha256": runtime_sha, "installed_sha256": runtime_sha},
+                "components_sha256": comp_sha,
+                "platform": self.journey.host_install_platform(),
+            }) + "\n", encoding="utf-8")
+            raise RuntimeError("installation receipt is unreadable")
+
+        with mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_clean):
+            with self.assertRaises(RuntimeError):
+                self.journey.run_perf_idle_ram(
+                    clean_home, clean_home / "data", clean_ev, False, measure)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0].exists(), "clean early failure left the idle memory fixture")
 
 
 if __name__ == "__main__":
