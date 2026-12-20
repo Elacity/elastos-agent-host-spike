@@ -2947,7 +2947,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
-    timeout-minutes: 75
+    timeout-minutes: 90  # the 65-minute fence step plus 25 minutes of setup
     needs: [installed-app-paths, fork-gate]
     env:
       # musl-tools is the only host package the musl release check needs.
@@ -3011,9 +3011,8 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh x86_64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the
-        # capped lib-test compile.
-        timeout-minutes: 40
+        # 65: the script's own 64-minute clock fires first and names the command.
+        timeout-minutes: 65
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
@@ -3037,7 +3036,7 @@ jobs:
     runs-on: ubuntu-22.04-arm
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
-    timeout-minutes: 75
+    timeout-minutes: 90  # the 65-minute fence step plus 25 minutes of setup
     needs: [installed-app-paths, fork-gate]
     env:
       # musl-tools is the only host package the musl release check needs.
@@ -3101,11 +3100,10 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # 40 is the backstop, five minutes under the old 45-minute hang ceiling.
-        # Passing uncapped runs measured 24 to 41 minutes on 8 Dec. The script
-        # stops at 39 minutes, names the cargo that stalled, and kills its whole
-        # session, so GitHub does not have to kill the step.
-        timeout-minutes: 40
+        # 65 is the backstop. At 39 minutes the script stopped three slow but live
+        # compiles (19 Dec). It now stops at 64 minutes, names the cargo that
+        # stalled, and kills its whole session, so GitHub does not kill the step.
+        timeout-minutes: 65
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl

@@ -81,6 +81,8 @@ mod peer_receive;
 mod peer_route;
 #[path = "carrier_relay.rs"]
 mod relay;
+#[path = "carrier_web_gateway_policy.rs"]
+pub mod web_gateway_policy;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
 #[cfg(test)]
 use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
@@ -2270,6 +2272,8 @@ pub async fn start_carrier_node_with_registry_bound(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
+    // Startup checks local policy only. DNS belongs to the outbound dial.
+    web_gateway_policy::load_from_data_dir(&data_dir)?;
     let selected = relay::ClientSettings::configured()?;
     let network = if selected.relay.is_some() {
         CarrierNodeNetwork::Public
@@ -25097,6 +25101,79 @@ pub(crate) mod tests {
                 .contains("Carrier DID must be one canonical Ed25519 did:key"),
             "unexpected malformed DID error: {err}"
         );
+    }
+
+    async fn start_with_web_gateway_origin(origin: &str) -> Result<CarrierNode> {
+        let dir = tempfile::tempdir().unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[110u8; 32]);
+        let did = crate::crypto::encode_signing_key_did(&signing_key);
+        let gateway_did = crate::crypto::encode_signing_key_did(
+            &ed25519_dalek::SigningKey::from_bytes(&[111u8; 32]),
+        );
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{gateway_did}\"\npeer_dids = []\n"
+            ),
+        )
+        .unwrap();
+        start_carrier_node_with_registry_bound(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            &[],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn web_gateway_offline_start_reaches_local_identity_check() {
+        // An invalid local DID stops this real startup path immediately before bind.
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[112; 32]);
+        let gateway = crate::crypto::encode_signing_key_did(&key);
+        let body = format!(
+            "[[carrier.web_gateway.allowlist]]\norigin = 'https://localhost'\ngateway_did = '{gateway}'\n"
+        );
+        std::fs::write(dir.path().join("config.toml"), &body).unwrap();
+        let error = start_carrier_node(&key, "invalid", dir.path().to_path_buf())
+            .await
+            .err()
+            .expect("local identity check must run before bind");
+        assert_eq!(
+            error.to_string(),
+            "Carrier DID must be one canonical Ed25519 did:key"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_gateway_startup_does_not_require_a_dialable_gateway() {
+        for origin in ["https://localhost", "https://offline.invalid"] {
+            let node = start_with_web_gateway_origin(origin).await.unwrap();
+            shutdown_test_carrier_node(node).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn web_gateway_http_and_loopback_origins_refuse_startup() {
+        for origin in ["http://gateway.example", "https://127.0.0.1:8443"] {
+            match start_with_web_gateway_origin(origin).await {
+                Ok(node) => {
+                    shutdown_test_carrier_node(node).await;
+                    panic!("allow-list origin {origin} must refuse startup with the https:// rule");
+                }
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    assert!(
+                        text.contains("https://"),
+                        "startup error must name the https:// allow-list rule for {origin}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
