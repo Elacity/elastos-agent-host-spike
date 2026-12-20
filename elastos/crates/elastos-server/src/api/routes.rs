@@ -14,7 +14,7 @@ use elastos_runtime::primitives::SecureTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::resource_bridge::BridgePrincipal;
-use crate::runtime::Runtime;
+use crate::runtime::{LaunchError, Runtime};
 
 const SERVER_VERSION: &str = env!("ELASTOS_VERSION");
 
@@ -713,6 +713,7 @@ pub async fn launch_capsule(
                     },
                 )
                 .await
+                .map_err(LaunchError::Other)
         }
         None => {
             runtime
@@ -775,7 +776,7 @@ pub async fn launch_capsule(
                 session_id: handle.id.0,
             }))
         }
-        Err(elastos_common::ElastosError::InvalidManifest(message))
+        Err(LaunchError::Other(elastos_common::ElastosError::InvalidManifest(message)))
             if message == crate::runtime::Runtime::AGENT_STOPPING
                 || message == crate::runtime::Runtime::AGENT_ALREADY_RUNNING
                 || message == crate::resource_bridge::PLAN_WAIT_FULL =>
@@ -791,28 +792,16 @@ pub async fn launch_capsule(
     }
 }
 
-fn launch_access_http_refusal(err: &elastos_common::ElastosError) -> Option<(StatusCode, String)> {
-    use crate::access_gate::AccessDenial;
-    let denied = [
-        AccessDenial::PrincipalRequired.to_string(),
-        AccessDenial::NoVerifiedWallet.to_string(),
-        AccessDenial::OwnershipDenied.to_string(),
-    ];
-    match err {
-        elastos_common::ElastosError::PermissionDenied(text)
-            if denied.iter().any(|d| d == text) =>
-        {
-            Some((StatusCode::FORBIDDEN, text.clone()))
-        }
-        elastos_common::ElastosError::Compute(text)
-            if text == &AccessDenial::NotConfigured.to_string()
-                || text.starts_with("the rights check is unavailable:")
-                || text.starts_with("this Home has no rights check for chain ") =>
-        {
-            Some((StatusCode::SERVICE_UNAVAILABLE, text.clone()))
-        }
-        _ => None,
-    }
+fn launch_access_http_refusal(err: &LaunchError) -> Option<(StatusCode, String)> {
+    let LaunchError::Access(denial) = err else {
+        return None;
+    };
+    let status = if crate::runtime::access_check_unavailable(denial) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    Some((status, denial.to_string()))
 }
 
 fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
@@ -837,30 +826,63 @@ fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (Stat
 mod access_http_refusal_tests {
     use super::*;
     use crate::access_gate::AccessDenial;
-    use crate::bundle_admission::BundleRefusal;
+    use crate::runtime::{bundle_access_refusal, elastos_access_error};
     use elastos_common::ElastosError;
 
     #[test]
     fn launch_and_resident_map_paid_refusals_to_403_and_503() {
-        let owned = AccessDenial::OwnershipDenied.to_string();
-        let closed = AccessDenial::NotConfigured.to_string();
-        assert_eq!(
-            launch_access_http_refusal(&ElastosError::PermissionDenied(owned.clone())),
-            Some((StatusCode::FORBIDDEN, owned.clone()))
-        );
-        assert_eq!(
-            launch_access_http_refusal(&ElastosError::Compute(closed.clone())),
-            Some((StatusCode::SERVICE_UNAVAILABLE, closed.clone()))
-        );
-        assert!(launch_access_http_refusal(&ElastosError::Compute("busy".into())).is_none());
-        assert_eq!(
-            resident_launch_refusal(BundleRefusal::AccessDenied(owned)).0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            resident_launch_refusal(BundleRefusal::AccessUnavailable(closed)).0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        use AccessDenial::*;
+        use StatusCode as Http;
+        for (denial, status) in [
+            (PrincipalRequired, Http::FORBIDDEN),
+            (NoVerifiedWallet, Http::FORBIDDEN),
+            (OwnershipDenied, Http::FORBIDDEN),
+            (NotConfigured, Http::SERVICE_UNAVAILABLE),
+            (
+                UnsupportedChain("base-mainnet".into()),
+                Http::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Unavailable("node A: busy 🔄".into()),
+                Http::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let text = denial.to_string();
+            let code = if status == Http::FORBIDDEN {
+                "access_denied"
+            } else {
+                "access_unavailable"
+            };
+            let err = LaunchError::Access(denial.clone());
+            assert_eq!(
+                launch_access_http_refusal(&err),
+                Some((status, text.clone()))
+            );
+            let common = elastos_access_error(denial.clone());
+            assert_eq!(err.to_string(), common.to_string());
+            assert!(match common {
+                ElastosError::PermissionDenied(msg) => status == Http::FORBIDDEN && msg == text,
+                ElastosError::Compute(msg) => status == Http::SERVICE_UNAVAILABLE && msg == text,
+                _ => false,
+            });
+            let refusal = bundle_access_refusal(denial);
+            assert_eq!(refusal.code(), code);
+            assert_eq!(
+                resident_launch_refusal(refusal),
+                (status, format!("{code}: {text}"))
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_compute_error_is_not_a_paid_refusal() {
+        for error in [
+            ElastosError::Compute("busy".into()),
+            ElastosError::Compute(AccessDenial::Unavailable("other task".into()).to_string()),
+            ElastosError::PermissionDenied(AccessDenial::OwnershipDenied.to_string()),
+        ] {
+            assert_eq!(launch_access_http_refusal(&LaunchError::Other(error)), None);
+        }
     }
 }
 

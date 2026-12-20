@@ -88,13 +88,46 @@ pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
 pub(crate) const PAID_AGENT_REFUSAL: &str = "a paid app does not start as an agent";
 
-fn access_check_unavailable(denial: &AccessDenial) -> bool {
-    matches!(
-        denial,
+/// Keep the gate's decision typed until the caller chooses HTTP or CLI errors.
+#[derive(Debug)]
+pub(crate) enum LaunchError {
+    Access(AccessDenial),
+    Other(ElastosError),
+}
+
+impl From<ElastosError> for LaunchError {
+    fn from(error: ElastosError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<LaunchError> for ElastosError {
+    fn from(error: LaunchError) -> Self {
+        match error {
+            LaunchError::Access(denial) => elastos_access_error(denial),
+            LaunchError::Other(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Access(denial) => elastos_access_error(denial.clone()).fmt(f),
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+
+pub(crate) fn access_check_unavailable(denial: &AccessDenial) -> bool {
+    match denial {
         AccessDenial::NotConfigured
-            | AccessDenial::Unavailable(_)
-            | AccessDenial::UnsupportedChain(_)
-    )
+        | AccessDenial::Unavailable(_)
+        | AccessDenial::UnsupportedChain(_) => true,
+        AccessDenial::OwnershipDenied
+        | AccessDenial::NoVerifiedWallet
+        | AccessDenial::PrincipalRequired => false,
+    }
 }
 
 pub(crate) fn elastos_access_error(denial: AccessDenial) -> ElastosError {
@@ -2431,7 +2464,8 @@ mod verified_bundle {
     impl VerifiedBundle {
         /// Builds the bundle the start keeps. The walked CID equals `asked`,
         /// the signature verifies under `trust`, the manifest is admitted,
-        /// and a program's imports pass.
+        /// and free programs pass import checks. Paid programs defer the check
+        /// to pin admission or, for the program to start, to the rights gate.
         pub(crate) fn check(
             bundle: &CheckedBundle,
             asked: &LabCid,
@@ -2460,6 +2494,17 @@ mod verified_bundle {
                 },
                 accepted,
             ))
+        }
+
+        pub(super) fn check_paid_dependency(&self) -> Result<(), BundleRefusal> {
+            if self.kind() == BundleKind::Program && self.manifest().access.is_some() {
+                crate::component::validate_component_imports_for_manifest(
+                    &self.admitted.component,
+                    self.manifest(),
+                )
+                .map_err(BundleRefusal::NotAComponent)?;
+            }
+            Ok(())
         }
 
         pub(crate) fn cid(&self) -> &LabCid {
@@ -3289,6 +3334,7 @@ impl Runtime {
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
         .map(|(handle, _)| handle)
     }
 
@@ -3312,6 +3358,7 @@ impl Runtime {
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
         .map(|(handle, _)| handle)
     }
 
@@ -3381,6 +3428,7 @@ impl Runtime {
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
     }
 
     /// [`Self::run_local_with_signer`] with the moments around the folder
@@ -3405,6 +3453,7 @@ impl Runtime {
             (before_folder_walk, after_folder_walk),
         )
         .await
+        .map_err(ElastosError::from)
     }
 
     /// Start a capsule and return after admission, while its component worker
@@ -3418,7 +3467,7 @@ impl Runtime {
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
         grant_name: Option<&str>,
         document_uri: Option<String>,
-    ) -> Result<(CapsuleHandle, Signer)> {
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
         self.run_signer(
             path,
             args,
@@ -4659,6 +4708,11 @@ impl Runtime {
             ceiling,
             key: AgentKey::from_admission(&admission),
         };
+        let cid = admission.bundle_cid().to_string();
+        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
+        if manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
+        }
         if ceiling > 0 {
             let budget = self.model_budget.clone();
             let key = model_admission.key.clone();
@@ -4672,11 +4726,6 @@ impl Runtime {
                         "model budget admission refused: {refusal:?}"
                     ))
                 })?;
-        }
-        let cid = admission.bundle_cid().to_string();
-        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
-        if manifest.access.is_some() {
-            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
         }
         self.run_signer(
             path,
@@ -4694,6 +4743,7 @@ impl Runtime {
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
     }
 
     /// Load one local start. `admitted` is the walked manifest and entrypoint
@@ -4716,7 +4766,7 @@ impl Runtime {
             impl FnOnce(&Path) + Send,
             impl FnOnce(&CheckedBundle) + Send,
         ),
-    ) -> Result<(CapsuleHandle, Signer)> {
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
         let (principal_id, grant_name, document_uri, folder_policy) = launch;
         let force_signed = matches!(folder_policy, FolderLaunchPolicy::RequireSigned { .. });
         let expected_cid = match folder_policy {
@@ -4806,7 +4856,8 @@ impl Runtime {
                 {
                     return Err(ElastosError::InvalidManifest(
                         "pinned requirements need signed bundle admission".into(),
-                    ));
+                    )
+                    .into());
                 }
                 manifest_bytes = manifest_data;
                 manifest
@@ -4820,12 +4871,14 @@ impl Runtime {
         if force_signed && manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 "Component folders must use the staged Component start".into(),
-            ));
+            )
+            .into());
         }
         if serve_wasm.is_some() && !manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 "WASM capsule must use runtime_abi=\"elastos.component/v1\"".into(),
-            ));
+            )
+            .into());
         }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(
@@ -4844,7 +4897,8 @@ impl Runtime {
             }) {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_cid_mismatch: WASM folder changed after admission".into(),
-                ));
+                )
+                .into());
             }
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
@@ -4856,27 +4910,27 @@ impl Runtime {
         {
             return Err(ElastosError::InvalidManifest(
                 "document launch requires the Documents Bus v2 capsule".into(),
-            ));
+            )
+            .into());
         }
         if document_uri.is_none()
             && manifest.name == "documents"
             && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
-            return Err(ElastosError::InvalidManifest(
-                DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into(),
-            ));
+            return Err(
+                ElastosError::InvalidManifest(DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into()).into(),
+            );
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
-            return Err(ElastosError::InvalidManifest(
-                "launch grant mismatch".into(),
-            ));
+            return Err(ElastosError::InvalidManifest("launch grant mismatch".into()).into());
         }
 
         if let Some(model_admission) = &admitted_model {
             if manifest.resources.model_token_ceiling() != model_admission.ceiling {
                 return Err(ElastosError::InvalidManifest(
                     "the model-token ceiling is the one admission recorded".into(),
-                ));
+                )
+                .into());
             }
         }
 
@@ -4886,7 +4940,8 @@ impl Runtime {
         {
             return Err(ElastosError::InvalidManifest(
                 "Entrypoint must be a relative path within the capsule directory".into(),
-            ));
+            )
+            .into());
         }
         let archive_verified = folder_start
             .as_ref()
@@ -4907,7 +4962,8 @@ impl Runtime {
             if admission.manifest != manifest_bytes {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_cid_mismatch: folder manifest changed before admission".into(),
-                ));
+                )
+                .into());
             }
             Some(admission.signer)
         } else {
@@ -4960,7 +5016,8 @@ impl Runtime {
             if walked.is_some() {
                 return Err(ElastosError::InvalidManifest(
                     crate::agent_admission::NOT_A_COMPONENT.to_string(),
-                ));
+                )
+                .into());
             }
             (None, false)
         };
@@ -5016,7 +5073,8 @@ impl Runtime {
                     return Err(ElastosError::InvalidManifest(format!(
                         "installed folder differs from the signed capsule record bundle CID for {}",
                         manifest.name
-                    )));
+                    ))
+                    .into());
                 }
                 bundle_admission::judge_release_closure(
                     &cid.cid_text(),
@@ -5043,7 +5101,7 @@ impl Runtime {
             admitted_launch || closed_release || serve_wasm.is_some(),
             &manifest,
         ) {
-            return Err(ElastosError::InvalidManifest(text));
+            return Err(ElastosError::InvalidManifest(text).into());
         }
         if let Some(bytes) = &admitted_bytes {
             if manifest.access.is_none() {
@@ -5066,7 +5124,8 @@ impl Runtime {
             Some(FolderIdentity::Archive(_)) if !closed_release => {
                 return Err(ElastosError::InvalidManifest(
                     "archive_launch_not_release_member".into(),
-                ));
+                )
+                .into());
             }
             _ => {}
         }
@@ -5078,15 +5137,16 @@ impl Runtime {
         if !admitted_launch && manifest.agent.is_some() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NO_LAUNCHER.to_string(),
-            ));
+            )
+            .into());
         }
 
         if admitted_launch && manifest.access.is_some() {
-            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
+            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()).into());
         }
         self.enforce_capsule_access_gate(&manifest, principal_id.as_ref())
             .await
-            .map_err(elastos_access_error)?;
+            .map_err(LaunchError::Access)?;
         if manifest.access.is_some() {
             if let Some(bytes) = &admitted_bytes {
                 crate::component::validate_component_imports_for_manifest(bytes, &manifest)
@@ -5138,7 +5198,8 @@ impl Runtime {
             (Some(_), None) => {
                 return Err(ElastosError::Compute(
                     "No component compute provider is configured".to_string(),
-                ))
+                )
+                .into())
             }
             (None, _) => provider.load(path, manifest).await?,
         };
@@ -5535,6 +5596,9 @@ impl Runtime {
             let next = (BundleKind::Program, page);
             if core {
                 starts = Some(member);
+            } else {
+                // Only the program that starts reaches the launch gate.
+                member.check_paid_dependency()?;
             }
             Ok(pins
                 .into_iter()
@@ -9257,6 +9321,7 @@ pub(crate) mod tests {
                         runtime
                             .start_local_with_signer(&dest, Vec::new(), None, None, None)
                             .await
+                            .map_err(ElastosError::from)
                             .map(|_| ())
                     } else {
                         runtime.run_local(&dest, Vec::new()).await.map(|_| ())
@@ -11733,10 +11798,23 @@ pub(crate) mod tests {
         wat::parse_str(source).expect("v2 home guest")
     }
 
-    /// P8-c: a paid folder start needs a signed-in holder and a rights check.
+    pub(crate) fn paid_import_error() -> String {
+        let reason = crate::component::validate_component_imports_for_contract(
+            &component_with_extra_import(),
+            ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap_err();
+        assert!(
+            reason.starts_with(r#"component import "wasi:filesystem/types@0.2.0" is not allowed;"#)
+        );
+        reason
+    }
+
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+    async fn paid_folder(
+        name: &str,
+        bytes: &[u8],
+    ) -> (Runtime, tempfile::TempDir, std::path::PathBuf) {
         let (runtime, temp) = component_runtime().await;
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[73; 32]);
         runtime
@@ -11747,14 +11825,10 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let bytes = wat::parse_str(include_str!(
-            "../../../tests/fixtures/components/v2-context.wat"
-        ))
-        .unwrap();
-        let folder = temp.path().join("paid");
+        let folder = temp.path().join(name);
         std::fs::create_dir_all(&folder).unwrap();
         let mut manifest: CapsuleManifest =
-            serde_json::from_str(&component_manifest_json("paid")).unwrap();
+            serde_json::from_str(&component_manifest_json(name)).unwrap();
         manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
         manifest.access = Some(elastos_common::AccessPolicy {
@@ -11762,17 +11836,131 @@ pub(crate) mod tests {
             contract: format!("0x{}", "ab".repeat(20)),
             item_id: "7".to_string(),
         });
+        if name == "agent-host" {
+            manifest.agent = Some(elastos_common::AgentDeclaration {
+                kind: elastos_common::AgentKind::Agent,
+            });
+            manifest.resources.model_tokens = Some(100);
+        }
         manifest.validate().expect("a valid signed access policy");
-        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(bytes))
             .unwrap();
         std::fs::write(
             folder.join("capsule.json"),
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
-        std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+        std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
         crate::setup::record_install_cid(temp.path(), &folder, &folder);
 
+        (runtime, temp, folder)
+    }
+
+    #[cfg(unix)]
+    async fn open_paid_folder(
+        runtime: &Runtime,
+        folder: &Path,
+        allow: bool,
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
+        runtime
+            .set_access_gate(Arc::new(crate::bundle_start_tests::PaidGate(allow)))
+            .await;
+        let person = BridgePrincipal::for_test("person:local:paid");
+        runtime
+            .start_local_with_signer(folder, vec![], Some(person), None, None)
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn allowed_paid_folder_starts_and_stops() {
+        let (runtime, _temp, folder) = paid_folder("paid", &v2_home_bytes("stay")).await;
+        let (handle, _) = open_paid_folder(&runtime, &folder, true).await.unwrap();
+        let id = handle.id.as_str();
+        let running = wait_v2_status(&runtime, id, true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        let stopped = wait_v2_status(&runtime, id, false).await;
+        assert_eq!(stopped.status, CAPSULE_STOPPED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn allowed_paid_folder_still_checks_imports() {
+        let (runtime, _temp, folder) = paid_folder("paid", &component_with_extra_import()).await;
+        let err = open_paid_folder(&runtime, &folder, true).await.unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Other(ElastosError::InvalidManifest(text)) if text == &paid_import_error()),
+            "{err}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn denied_paid_folder_precedes_invalid_bytes() {
+        let (runtime, _temp, folder) = paid_folder("paid", b"not-valid-wasm").await;
+        let err = open_paid_folder(&runtime, &folder, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Access(AccessDenial::OwnershipDenied)),
+            "{err}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(all(unix, feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn paid_agent_refused_before_opening_model_budget() {
+        let (runtime, _temp, folder) = paid_folder("agent-host", b"not-valid-wasm").await;
+        let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        let (home, agents) = crate::agents::tests::home_with_agents(1, &cid);
+        runtime.model_budget.mark_bind_failed();
+        for mode in [LaunchMode::Bounded, LaunchMode::Detached] {
+            let admission = crate::agent_admission::admit_launch(
+                home.path(),
+                home.path(),
+                Some(crate::agents::tests::OWNER_ID),
+                Some(&agents[0]),
+                crate::agent_admission::walk_launch(&folder).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(admission.model_token_ceiling(), 100);
+            let facts = AgentStartFacts {
+                agent_id: &agents[0],
+                owner: crate::agents::tests::OWNER_ID,
+                host_cid: &cid,
+                launch_id: "paid-agent",
+                expires_at: u64::MAX,
+                data_dir: home.path(),
+            };
+            let err = match mode {
+                LaunchMode::Bounded => runtime.run_local_admitted(&folder, vec![], admission).await,
+                LaunchMode::Detached => runtime.start_agent_once(&folder, admission, facts).await,
+            }
+            .unwrap_err();
+            assert!(!runtime.agent_live_run_held(&agents[0]));
+            assert!(!runtime.admitted_load_in_flight());
+            assert!(
+                matches!(&err, ElastosError::InvalidManifest(text) if text == "a paid app does not start as an agent"),
+                "{err}"
+            );
+            assert!(runtime.model_token_ceilings_held().is_empty());
+            assert!(runtime.list_capsules().await.is_empty());
+        }
+    }
+
+    /// P8-c: a paid folder start needs a signed-in holder and a rights check.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let (runtime, _temp, folder) = paid_folder("paid", &bytes).await;
         let error = runtime
             .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await

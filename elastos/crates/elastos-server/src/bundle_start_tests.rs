@@ -11864,7 +11864,7 @@ async fn two_process_managed_home_reads_folder_signatures_and_pins_from_the_pare
     );
 }
 
-struct PaidGate(bool);
+pub(crate) struct PaidGate(pub(crate) bool);
 
 #[async_trait::async_trait]
 impl crate::access_gate::AccessGate for PaidGate {
@@ -12015,4 +12015,67 @@ async fn a_bounded_paid_v2_start_keeps_the_resident_refusal() {
             crate::runtime::BOUNDED_V2_REFUSAL
         )
     );
+}
+
+#[tokio::test]
+async fn allowed_paid_resident_still_checks_imports() {
+    let publisher = key(205);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    home.runtime.set_access_gate(Arc::new(PaidGate(true))).await;
+    let cid = home
+        .staged(
+            "paid-import",
+            &paid_v2_json("paid-import"),
+            &component_with_extra_import(),
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        start_paid_resident(&home, &cid).await.unwrap_err(),
+        BundleRefusal::NotAComponent(crate::runtime::tests::paid_import_error())
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[tokio::test]
+async fn paid_program_pin_checks_imports_without_starting_the_dependency() {
+    let publisher = key(206);
+    let home = Home::trusting(&[&publisher]).await;
+    let needed = paid_v2_json("needed");
+    let bad = component_with_extra_import();
+    let pin = home.staged("bad-pin", &needed, &bad, &publisher).await;
+    let root = manifest_pinning("root", &[("needed", &pin)]);
+    let root = home
+        .staged("root", &root, &quiet_component(), &publisher)
+        .await;
+    let reason = crate::runtime::tests::paid_import_error();
+    assert_eq!(
+        home.run(&root, None).await.unwrap_err(),
+        under("needed", BundleRefusal::NotAComponent(reason))
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+
+    let pin = home
+        .staged("good-pin", &needed, &v2_resident_bytes(), &publisher)
+        .await;
+    let root = manifest_pinning("valid", &[("needed", &pin)]);
+    let root = home
+        .staged("valid", &root, &quiet_component(), &publisher)
+        .await;
+    assert_eq!(home.run(&root, None).await.unwrap().0, "valid");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paid_viewer_core_keeps_the_bounded_refusal_before_imports() {
+    let publisher = key(207);
+    let bridge = RealBridge::trusting(&[&publisher]).await;
+    let json = paid_v2_json("core");
+    let content = stage_content(&bridge, &publisher, "paid", &json, b"not-valid-wasm").await;
+    assert_eq!(
+        bridge.run(&content).await.unwrap_err(),
+        BundleRefusal::StartFailed(crate::runtime::BOUNDED_V2_REFUSAL.into())
+    );
+    assert!(bridge.runtime.list_capsules().await.is_empty());
 }

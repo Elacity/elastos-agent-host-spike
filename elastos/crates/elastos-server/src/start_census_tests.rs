@@ -1223,55 +1223,95 @@ fn census_source_cannot_supply_its_own_spawn_site() {
     assert!(sites("start_census_tests.rs", own).is_empty());
 }
 
-fn paid_gate_order_holds(body: &str, gate: &str, load: &str) -> bool {
-    matches!((body.find(gate), body.find(load)), (Some(g), Some(l)) if g < l)
+// The source mask removes test code, comments and literals. Count calls in the
+// entire module as well as in the one body that owns each gate. This catches
+// extra callers, including a qualified Runtime::load_dev_unsigned_component.
+fn paid_loads_checked(code: &str) -> bool {
+    let code: String = code.split_whitespace().collect();
+    let body = |name: &str| {
+        let start = code.find(&format!("fn{name}("))?;
+        let open = start + code[start..].find('{')?;
+        Some(&code[open..skip_braced(code.as_bytes(), open)])
+    };
+    let gate = ".enforce_capsule_access_gate(";
+    let agent = "PAID_AGENT_REFUSAL";
+    let access = "manifest.access.is_some()";
+    let dev = "load_dev_unsigned_component(";
+    let load = "load_admitted(";
+    let sealed = "load_admitted_sealed(";
+    let bounded = "BOUNDED_V2_REFUSAL";
+    let ordered = |name, before: &str, after: &str| {
+        body(name).is_some_and(|text| {
+            matches!((text.find(before), text.find(after)), (Some(a), Some(b)) if a < b)
+                && text.matches(after).count() == 1
+        })
+    };
+    let signer = "run_signer";
+    let resident = "start_resident_by_bundle_observed";
+    let admitted = "run_local_admitted_mode";
+    let bounded_start = "start_by_bundle";
+    code.matches(dev).count() == 2 // definition and one call
+        && code.matches(load).count() == 4
+        && code.matches(sealed).count() == 1
+        && ordered(admitted, access, agent)
+        && ordered(admitted, agent, ".run_signer(")
+        && ordered(signer, "admitted_launch&&manifest.access.is_some()", agent)
+        && ordered(signer, agent, gate)
+        && ordered(signer, gate, dev)
+        && ordered(signer, gate, load)
+        && ordered("load_dev_unsigned_component", "UnsignedCapsules::Allowed", load)
+        && ordered(resident, gate, access)
+        && ordered(resident, access, load)
+        && ordered(bounded_start, bounded, sealed)
+        && ordered(bounded_start, bounded, load)
 }
 
 #[test]
 fn census_paid_loads_run_the_access_gate_before_load_admitted() {
     let sources = production_sources();
     let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
-    let gate = ["enforce_capsule_", "access_gate"].concat();
-    let load = [".load_", "admitted("].concat();
-    let bounded = ["BOUNDED_V2_", "REFUSAL"].concat();
-    let agent = ["PAID_AGENT_", "REFUSAL"].concat();
-    let access = ["access.", "is_some()"].concat();
-    for needle in [&gate, &load, &bounded, &agent, &access] {
-        assert!(runtime.contains(needle.as_str()), "missing {needle}");
-    }
-    let mut seen = 0usize;
-    for (at, _) in runtime.match_indices(&load) {
-        seen += 1;
-        let function = enclosing_fn(&runtime, at);
-        let start = runtime[..at]
-            .rfind(&format!("fn {function}("))
-            .expect("load sits in a named function");
-        let body = &runtime[start..];
-        match function.as_str() {
-            "run_signer" | "start_resident_by_bundle_observed" => {
-                assert!(paid_gate_order_holds(body, &gate, &load), "{function}");
-            }
-            "start_by_bundle" => {
-                assert!(paid_gate_order_holds(body, &bounded, &load), "{function}");
-            }
-            "load_dev_unsigned_component" => {
-                let signer = &runtime[runtime.find("async fn run_signer(").unwrap()..];
-                assert!(
-                    paid_gate_order_holds(signer, &gate, "load_dev_unsigned_component("),
-                    "run_signer"
-                );
-            }
-            other => panic!("unlisted load_admitted caller {other}"),
-        }
-    }
-    assert!(seen >= 4, "expected the production load_admitted sites");
-    let admitted = &runtime[runtime.find("async fn run_local_admitted_mode(").unwrap()..];
-    assert!(paid_gate_order_holds(admitted, &agent, "run_signer("));
+    assert!(paid_loads_checked(&runtime));
+}
 
-    let planted = format!("fn run_signer() {{ component{load}; self.{gate}(); }}");
-    assert!(planted.contains(&load) && planted.contains(&gate));
-    assert!(!paid_gate_order_holds(&planted, &gate, &load));
-    for word in [&gate, &load, &bounded, &agent, &access] {
-        assert!(format!("fn sample() {{ let _ = {word}; }}").contains(word.as_str()));
+#[test]
+fn paid_census_rejects_an_extra_unsigned_caller() {
+    let sources = production_sources();
+    let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
+    assert!(paid_loads_checked(&runtime));
+    for extra in [
+        "load_dev_unsigned_component",
+        "load_admitted_sealed",
+        "load_admitted",
+    ] {
+        let planted = format!("{runtime}\nfn other() {{ self.{extra}(); }}");
+        assert!(!paid_loads_checked(&planted), "{extra}");
+    }
+    for (name, word) in [
+        ("run_local_admitted_mode", "manifest.access.is_some()"),
+        ("run_local_admitted_mode", "PAID_AGENT_REFUSAL"),
+        ("run_local_admitted_mode", ".run_signer("),
+        ("run_signer", "admitted_launch && manifest.access.is_some()"),
+        ("run_signer", "PAID_AGENT_REFUSAL"),
+        ("run_signer", ".enforce_capsule_access_gate("),
+        ("run_signer", "load_dev_unsigned_component("),
+        ("load_dev_unsigned_component", "UnsignedCapsules::Allowed"),
+        (
+            "start_resident_by_bundle_observed",
+            ".enforce_capsule_access_gate(",
+        ),
+        (
+            "start_resident_by_bundle_observed",
+            "manifest.access.is_some()",
+        ),
+        ("start_by_bundle", "BOUNDED_V2_REFUSAL"),
+        ("start_by_bundle", "load_admitted_sealed("),
+        ("start_by_bundle", "load_admitted("),
+    ] {
+        let start = runtime.find(&format!("fn {name}(")).unwrap();
+        let at = start + runtime[start..].find(word).unwrap();
+        let mut moved = runtime.clone();
+        moved.replace_range(at..at + word.len(), "");
+        moved.push_str(&format!("\nfn elsewhere() {{ {word} }}"));
+        assert!(!paid_loads_checked(&moved), "{name}: {word}");
     }
 }
