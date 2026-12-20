@@ -103,11 +103,18 @@ impl LoopbackHttpBaseUrl {
 /// Loopback HTTP client whose origin is fixed at construction.
 ///
 /// Callers name a relative path. The inner `reqwest::Client` never leaves
-/// this type, redirects are refused, and every request URL is produced by
-/// `LoopbackHttpBaseUrl::join`.
+/// this type, redirects and proxies are refused, and every request URL is
+/// produced by `LoopbackHttpBaseUrl::join`. Request construction and
+/// submission stay on [`LoopbackHttpRequest`].
 pub struct LoopbackHttpClient {
     base: LoopbackHttpBaseUrl,
     client: reqwest::Client,
+}
+
+/// A request that can add headers or a JSON body and then send. The inner
+/// client stays inside this type.
+pub struct LoopbackHttpRequest {
+    inner: reqwest::RequestBuilder,
 }
 
 impl LoopbackHttpClient {
@@ -116,18 +123,42 @@ impl LoopbackHttpClient {
         // Redirects stay off so a 3xx from the loopback origin cannot send
         // the next hop to another host. Deleting `Policy::none` fails
         // `loopback_http_client_does_not_follow_redirects`.
+        // Proxies stay off so an environment proxy cannot divert the
+        // loopback hop. Deleting `no_proxy` fails
+        // `loopback_http_client_ignores_environment_proxy`.
         let client = crate::tls_provider::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()?;
         Ok(Self { base, client })
     }
 
-    pub fn get(&self, relative: &str) -> Result<reqwest::RequestBuilder> {
-        Ok(self.client.get(self.base.join(relative)?))
+    pub fn get(&self, relative: &str) -> Result<LoopbackHttpRequest> {
+        Ok(LoopbackHttpRequest {
+            inner: self.client.get(self.base.join(relative)?),
+        })
     }
 
-    pub fn post(&self, relative: &str) -> Result<reqwest::RequestBuilder> {
-        Ok(self.client.post(self.base.join(relative)?))
+    pub fn post(&self, relative: &str) -> Result<LoopbackHttpRequest> {
+        Ok(LoopbackHttpRequest {
+            inner: self.client.post(self.base.join(relative)?),
+        })
+    }
+}
+
+impl LoopbackHttpRequest {
+    pub fn header(mut self, key: &str, value: impl AsRef<str>) -> Self {
+        self.inner = self.inner.header(key, value.as_ref());
+        self
+    }
+
+    pub fn json<T: serde::Serialize + ?Sized>(mut self, body: &T) -> Self {
+        self.inner = self.inner.json(body);
+        self
+    }
+
+    pub async fn send(self) -> reqwest::Result<reqwest::Response> {
+        self.inner.send().await
     }
 }
 
@@ -288,5 +319,151 @@ mod tests {
         );
         origin_task.abort();
         target_task.abort();
+    }
+
+    /// Failing-first: `loopback_http_client_ignores_environment_proxy`.
+    /// The inner deadline is the 2 second request timeout. This test holds
+    /// `PROXY_ENV` for the whole run so another test cannot observe the
+    /// planted proxy variables.
+    #[tokio::test]
+    async fn loopback_http_client_ignores_environment_proxy() {
+        static PROXY_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        // One lock covers the planted proxy environment for the whole
+        // request. The inner deadline is the 2 second request timeout.
+        let _guard = PROXY_ENV.lock().await;
+        let saved = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ]
+        .map(|key| (key, std::env::var(key).ok()));
+        struct RestoreEnv([(&'static str, Option<String>); 8]);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(saved);
+
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy.local_addr().expect("proxy addr");
+        let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = proxy_hits.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let origin_count = origin_hits.clone();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = origin.accept().await else {
+                    break;
+                };
+                origin_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            std::env::set_var(key, &proxy_url);
+        }
+        std::env::remove_var("NO_PROXY");
+        std::env::remove_var("no_proxy");
+
+        let client = LoopbackHttpClient::new(&format!("http://{origin_addr}")).expect("client");
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.get("/health").expect("relative get").send(),
+        )
+        .await
+        .expect("proxied request hung")
+        .expect("send");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            origin_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "loopback origin must receive the request"
+        );
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "environment proxy must receive zero hits"
+        );
+
+        origin_task.abort();
+        proxy_task.abort();
+    }
+
+    /// Failing-first: `loopback_http_request_sends_without_exposing_the_client`.
+    #[tokio::test]
+    async fn loopback_http_request_sends_without_exposing_the_client() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = origin.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+        let client = LoopbackHttpClient::new(&format!("http://{origin_addr}")).expect("client");
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client
+                .get("/health")
+                .expect("relative get")
+                .header("X-Test", "1")
+                .send(),
+        )
+        .await
+        .expect("request hung")
+        .expect("send");
+        assert_eq!(response.status().as_u16(), 200);
+        origin_task.abort();
     }
 }

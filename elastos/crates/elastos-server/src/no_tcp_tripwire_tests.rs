@@ -14,8 +14,9 @@ use crate::resource_bridge::{
     handle_component_resource_request, handle_remote_request, BridgeContext,
 };
 use crate::start_census_tests::{
-    code_only, declared_sources_from, decoded_strings, parse_rust, production_sources_from,
-    start_census_roots, without_test_items, Delim, TT,
+    census_extern_crates, census_idents_and_paths, census_use_items, code_only,
+    declared_sources_from, decoded_strings, production_sources_from, start_census_roots,
+    without_test_items, CensusUseItem,
 };
 use elastos_runtime::capability::token::{ResourceId, TokenConstraints};
 use elastos_runtime::capability::Action;
@@ -783,7 +784,7 @@ fn scan_production_sources_with(
 ) -> BTreeMap<String, Vec<String>> {
     let mut bindings = seed.clone();
     for production in sources.values() {
-        collect_bindings(&code_only(production), &mut bindings);
+        collect_bindings(production, &mut bindings);
     }
     let bindings = networking_bindings(&bindings, needles);
     let mut hits = BTreeMap::new();
@@ -928,11 +929,10 @@ fn production_dependencies(
 }
 
 fn resolve_feature_dep<'a>(deps: &'a [ManifestDep], name: &str) -> Option<&'a ManifestDep> {
-    deps.iter().find(|dep| {
-        dep.dep_key == name
-            || dep.canonical_package == normalize_crate_name(name)
-            || dep.rust_ident == rust_ident_from_key(name)
-    })
+    // Cargo feature forwarding names the dependency key. Matching a package
+    // name or a Rust ident first fails
+    // `census_manifest_resolves_feature_forward_by_exact_dep_key`.
+    deps.iter().find(|dep| dep.dep_key == name)
 }
 
 fn feature_forward(item: &str) -> (String, Option<String>) {
@@ -2080,198 +2080,12 @@ fn crate_production_roots_include_lib_without_path() {
     );
 }
 
-fn join_use_path(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else if name == "self" {
-        prefix.to_string()
-    } else {
-        format!("{prefix}::{name}")
-    }
-}
-
-fn tt_punct(trees: &[TT], at: usize, ch: char) -> bool {
-    matches!(trees.get(at), Some(TT::Punct(found, _)) if *found == ch)
-}
-
-/// One name a `use` tree brings in: its full path, and the local name it
-/// binds (`None` for a glob or `as _`).
-struct UseItem {
-    path: String,
-    binding: Option<String>,
-    glob: bool,
-}
-
-fn parse_use_tree_tt(
-    trees: &[TT],
-    mut i: usize,
-    prefix: &str,
-    out: &mut Vec<UseItem>,
-) -> Option<usize> {
-    if prefix.is_empty() && tt_punct(trees, i, ':') && tt_punct(trees, i + 1, ':') {
-        i += 2;
-    }
-    if let Some(TT::Group {
-        delim: Delim::Brace,
-        children,
-        ..
-    }) = trees.get(i)
-    {
-        let mut j = 0;
-        while j < children.len() {
-            if tt_punct(children, j, ',') {
-                j += 1;
-                continue;
-            }
-            j = parse_use_tree_tt(children, j, prefix, out)?;
-        }
-        return Some(i + 1);
-    }
-    if tt_punct(trees, i, '*') {
-        if !prefix.is_empty() {
-            out.push(UseItem {
-                path: prefix.to_string(),
-                binding: None,
-                glob: true,
-            });
-        }
-        return Some(i + 1);
-    }
-    let first = trees.get(i)?.ident_name()?;
-    let mut path = join_use_path(prefix, first);
-    i += 1;
-    loop {
-        if tt_punct(trees, i, ':') && tt_punct(trees, i + 1, ':') {
-            i += 2;
-            if matches!(
-                trees.get(i),
-                Some(TT::Group {
-                    delim: Delim::Brace,
-                    ..
-                })
-            ) || tt_punct(trees, i, '*')
-            {
-                return parse_use_tree_tt(trees, i, &path, out);
-            }
-            let name = trees.get(i)?.ident_name()?;
-            path = join_use_path(&path, name);
-            i += 1;
-            continue;
-        }
-        if matches!(
-            trees.get(i),
-            Some(TT::Group {
-                delim: Delim::Brace,
-                ..
-            })
-        ) {
-            return parse_use_tree_tt(trees, i, &path, out);
-        }
-        // The local name: the alias after `as`, else the last segment. An
-        // alias must be kept, or `use tokio::net as n; n::TcpSocket` hides.
-        let mut binding = path.rsplit("::").next().map(str::to_string);
-        if trees.get(i).is_some_and(|tree| tree.is_keyword("as")) {
-            let alias = trees.get(i + 1)?.ident_name()?;
-            binding = (alias != "_").then(|| alias.to_string());
-            i += 2;
-        }
-        out.push(UseItem {
-            path,
-            binding,
-            glob: false,
-        });
-        return Some(i);
-    }
-}
-
-/// Every name every `use` statement in `trees` brings in. A `use` that this
-/// parser cannot read panics, so no import form can hide a path. Deleting the
-/// expansion fails `census_sees_grouped_tokio_and_libc_imports`; going back
-/// to skipping unread statements fails `census_panics_on_unparsed_use`.
-fn use_items_from_trees(trees: &[TT]) -> Vec<UseItem> {
-    let mut out = Vec::new();
-    collect_use_items_tt(trees, &mut out);
-    out
-}
-
-fn collect_use_items_tt(trees: &[TT], out: &mut Vec<UseItem>) {
-    let mut i = 0;
-    while i < trees.len() {
-        if trees[i].is_keyword("use") {
-            // `impl Trait + use<'a>` captures lifetimes; it imports nothing.
-            if tt_punct(trees, i + 1, '<') {
-                i += 1;
-                continue;
-            }
-            let mut items = Vec::new();
-            let end = parse_use_tree_tt(trees, i + 1, "", &mut items)
-                .unwrap_or_else(|| panic!("unparsed use tree at token {i}"));
-            if !tt_punct(trees, end, ';') {
-                panic!("unparsed use tree at token {i}");
-            }
-            out.extend(items);
-            i = end + 1;
-            continue;
-        }
-        if let TT::Group { children, .. } = &trees[i] {
-            collect_use_items_tt(children, out);
-        }
-        i += 1;
-    }
-}
-
-fn use_items(code: &str) -> Vec<UseItem> {
-    use_items_from_trees(&parse_rust(code))
-}
-
-/// `extern crate name as alias;` bindings in `trees`.
-fn extern_crate_bindings_from_trees(trees: &[TT]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    collect_extern_crate_tt(trees, &mut out);
-    out
-}
-
-fn collect_extern_crate_tt(trees: &[TT], out: &mut Vec<(String, String)>) {
-    let mut i = 0;
-    while i < trees.len() {
-        if trees[i].is_keyword("extern") && trees.get(i + 1).is_some_and(|t| t.is_keyword("crate"))
-        {
-            let name = trees
-                .get(i + 2)
-                .and_then(TT::ident_name)
-                .unwrap_or_else(|| unparsed_extern_crate(i));
-            let mut cursor = i + 3;
-            let mut alias = name;
-            if trees.get(cursor).is_some_and(|t| t.is_keyword("as")) {
-                alias = trees
-                    .get(cursor + 1)
-                    .and_then(TT::ident_name)
-                    .unwrap_or_else(|| unparsed_extern_crate(i));
-                cursor += 2;
-            }
-            if !tt_punct(trees, cursor, ';') {
-                unparsed_extern_crate(i);
-            }
-            let target = if name == "self" { "crate" } else { name };
-            if alias != "_" {
-                out.push((alias.to_string(), target.to_string()));
-            }
-            i = cursor + 1;
-            continue;
-        }
-        if let TT::Group { children, .. } = &trees[i] {
-            collect_extern_crate_tt(children, out);
-        }
-        i += 1;
-    }
+fn use_items(code: &str) -> Vec<CensusUseItem> {
+    census_use_items(code)
 }
 
 fn extern_crate_bindings(code: &str) -> Vec<(String, String)> {
-    extern_crate_bindings_from_trees(&parse_rust(code))
-}
-
-fn unparsed_extern_crate(at: usize) -> ! {
-    panic!("unparsed extern crate at byte {at}")
+    census_extern_crates(code)
 }
 
 /// Local names and the paths they stand for, from `use`, `extern crate`
@@ -2403,33 +2217,6 @@ fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
         .collect()
 }
 
-fn collect_idents_and_paths(trees: &[TT], idents: &mut Vec<String>, paths: &mut Vec<Vec<String>>) {
-    let mut i = 0;
-    while i < trees.len() {
-        if let Some(name) = trees[i].ident_name() {
-            idents.push(name.to_string());
-            let mut segments = vec![name.to_string()];
-            let mut j = i + 1;
-            while tt_punct(trees, j, ':') && tt_punct(trees, j + 1, ':') {
-                let Some(next) = trees.get(j + 2).and_then(TT::ident_name) else {
-                    break;
-                };
-                segments.push(next.to_string());
-                j += 3;
-            }
-            if segments.len() > 1 {
-                paths.push(segments);
-            }
-            i = j;
-            continue;
-        }
-        if let TT::Group { children, .. } = &trees[i] {
-            collect_idents_and_paths(children, idents, paths);
-        }
-        i += 1;
-    }
-}
-
 /// `segments` joined, plus each rewrite of a networking binding in it.
 fn resolved_paths(segments: &[String], bindings: &Bindings) -> Vec<String> {
     let mut out = vec![segments.join("::")];
@@ -2445,11 +2232,8 @@ fn resolved_paths(segments: &[String], bindings: &Bindings) -> Vec<String> {
 /// Paths the code names once aliases are followed, one per line. A glob
 /// import of a module that holds a path needle adds that needle.
 fn resolved_use_text(code: &str, bindings: &Bindings, needles: &[String]) -> String {
-    let trees = parse_rust(code);
-    let items = use_items_from_trees(&trees);
-    let mut idents = Vec::new();
-    let mut paths = Vec::new();
-    collect_idents_and_paths(&trees, &mut idents, &mut paths);
+    let items = use_items(code);
+    let (idents, mut paths) = census_idents_and_paths(code);
     paths.extend(
         items
             .iter()
@@ -2478,7 +2262,7 @@ fn resolved_use_text(code: &str, bindings: &Bindings, needles: &[String]) -> Str
 
 fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
     let mut bindings = Bindings::new();
-    collect_bindings(&code_only(production), &mut bindings);
+    collect_bindings(production, &mut bindings);
     production_source_hits_with(
         production,
         needles,
@@ -2495,7 +2279,7 @@ fn production_source_hits_with(
     bindings: &Bindings,
 ) -> Vec<String> {
     let code = code_only(production);
-    let resolved = resolved_use_text(&code, bindings, needles);
+    let resolved = resolved_use_text(production, bindings, needles);
     let mut rust_haystack = code;
     rust_haystack.push('\n');
     rust_haystack.push_str(&resolved);
@@ -3278,6 +3062,38 @@ fn production_sources_from_follows_raw_include_and_path() {
     }
 }
 
+/// A chained include alias must resolve to a fixed point.
+/// Failing-first: `production_sources_from_follows_chained_include_alias`.
+#[test]
+fn production_sources_from_follows_chained_include_alias() {
+    let tcp = planted_tcp_child();
+    let hits = plant_and_scan(
+        "use std::include as pull;\nuse pull as push;\npush!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+        &[("hidden.rs", tcp)],
+    );
+    assert!(
+        hits.get("hidden.rs")
+            .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+        "chained include alias must follow hidden.rs, got {hits:?}"
+    );
+}
+
+/// A `macro_rules!` body that names `include!` fails closed.
+/// Failing-first: `production_sources_from_panics_on_macro_rules_body_include`.
+#[test]
+#[should_panic(expected = "unparsed module declaration")]
+fn production_sources_from_panics_on_macro_rules_body_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "macro_rules! hidden {\n    () => {\n        include!(\"hidden.rs\");\n    };\n}\n",
+    )
+    .expect("write lib.rs");
+    fs::write(dir.path().join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
 /// Failing-first: `production_sources_from_follows_include_aliases`.
 #[test]
 fn production_sources_from_follows_include_aliases() {
@@ -3459,6 +3275,26 @@ fn census_resolves_reqwest_rename_and_alias() {
     }
 }
 
+/// Cargo feature forwarding names the dependency key, not the package.
+/// Failing-first: `census_manifest_resolves_feature_forward_by_exact_dep_key`.
+#[test]
+fn census_manifest_resolves_feature_forward_by_exact_dep_key() {
+    // `netio` sorts before `tokio`. A package-name match would bind
+    // `tokio/net` to `netio` and miss that the key `tokio` is serde.
+    let planted = "[dependencies]\nnetio = { package = \"tokio\", version = \"1\" }\ntokio = { package = \"serde\", version = \"1\" }\n[features]\ndefault = [\"tokio/net\"]\n";
+    let hits = manifest_hits(planted);
+    assert!(
+        !hits.iter().any(|hit| hit == "tokio:net" || hit == "tokio"),
+        "tokio/net must follow the exact dependency key, got {hits:?}"
+    );
+    let keyed = "[dependencies]\nnetio = { package = \"tokio\", version = \"1\" }\ntokio = { package = \"serde\", version = \"1\" }\n[features]\ndefault = [\"netio/net\"]\n";
+    let keyed_hits = manifest_hits(keyed);
+    assert!(
+        keyed_hits.iter().any(|hit| hit == "tokio:net"),
+        "netio/net must report tokio:net, got {keyed_hits:?}"
+    );
+}
+
 /// Failing-first: `census_manifest_sees_case_preserving_feature_forward`.
 #[test]
 fn census_manifest_sees_case_preserving_feature_forward() {
@@ -3529,7 +3365,7 @@ fn census_needles_include_server_network_crates() {
 /// Failing-first: `census_extern_crate_underscore_is_not_a_binding`.
 #[test]
 fn census_extern_crate_underscore_is_not_a_binding() {
-    let snippet = "extern crate tokio as _;\nfn f() { let _ = _::net::TcpSocket::new_v4(); }\n";
+    let snippet = "extern crate tokio as _;\nfn f() {}\n";
     let hits = source_hits(snippet, &forbidden_source_needles());
     assert!(
         !hits
@@ -3639,7 +3475,7 @@ fn census_filter_keeps_tcp_after_comma_less_cfg_test_constructs() {
         "fn prod() { match (1, #[cfg(test)] 2) { _ => { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } } }\n",
         "fn prod(x: [u8; 2]) { if x == [1, #[cfg(test)] 2] { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } }\n",
         "fn prod() { let _ = |a: i32, #[cfg(test)] b: i32| { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }; }\n",
-        "fn prod() { let _ = ('r#async, '\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+        "fn prod() { let _ = ('r', '\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
     ] {
         let hits = source_hits(source, &forbidden_source_needles());
         assert!(

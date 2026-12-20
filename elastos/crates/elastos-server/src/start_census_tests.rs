@@ -32,7 +32,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "start_census_syn.rs"]
+mod syn_census;
 pub(super) mod vm_host_tools;
+/// One name a `use` tree brings in.
+pub(super) struct CensusUseItem {
+    pub(super) path: String,
+    pub(super) binding: Option<String>,
+    pub(super) glob: bool,
+}
+
+pub(super) fn census_use_items(text: &str) -> Vec<CensusUseItem> {
+    syn_census::census_use_items(text)
+}
+
+pub(super) fn census_extern_crates(text: &str) -> Vec<(String, String)> {
+    syn_census::census_extern_crates(text)
+}
+
+pub(super) fn census_idents_and_paths(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    syn_census::census_idents_and_paths(text)
+}
 
 /// A listed caller: the file, the function that makes the call, the call as a
 /// label, how many times that function makes it, and the gate in one phrase.
@@ -757,10 +777,8 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
 pub(super) fn code_only(text: &str) -> String {
     let mut code = text.as_bytes().to_vec();
     for token in lex_rust_with_trivia(text) {
-        if matches!(
-            token.kind,
-            LexKind::Comment | LexKind::Str { .. } | LexKind::Char
-        ) || is_byte_or_c_string(text, &token)
+        if matches!(token.kind, LexKind::Comment | LexKind::Str | LexKind::Char)
+            || is_byte_or_c_string(text, &token)
         {
             for byte in &mut code[token.span.clone()] {
                 if *byte != b'\n' {
@@ -959,63 +977,12 @@ pub(super) struct LexToken {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum LexKind {
-    Ident { name: String, raw: bool },
-    Punct(char),
-    Str { value: String },
+    Ident,
+    Punct,
+    Str,
     Char,
     Comment,
     Other,
-}
-
-/// Token trees: a balanced delimiter group, or one leaf.
-#[derive(Clone, Debug)]
-pub(super) enum TT {
-    Group {
-        delim: Delim,
-        span: std::ops::Range<usize>,
-        children: Vec<TT>,
-    },
-    Ident {
-        name: String,
-        raw: bool,
-        span: std::ops::Range<usize>,
-    },
-    Punct(char, std::ops::Range<usize>),
-    Str {
-        value: String,
-        span: std::ops::Range<usize>,
-    },
-    Other(std::ops::Range<usize>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Delim {
-    Paren,
-    Bracket,
-    Brace,
-}
-
-impl TT {
-    pub(super) fn ident_name(&self) -> Option<&str> {
-        match self {
-            TT::Ident { name, .. } => Some(name),
-            _ => None,
-        }
-    }
-
-    pub(super) fn is_keyword(&self, kw: &str) -> bool {
-        matches!(self, TT::Ident { name, raw: false, .. } if name == kw)
-    }
-
-    fn span(&self) -> std::ops::Range<usize> {
-        match self {
-            TT::Group { span, .. }
-            | TT::Ident { span, .. }
-            | TT::Punct(_, span)
-            | TT::Str { span, .. }
-            | TT::Other(span) => span.clone(),
-        }
-    }
 }
 
 fn ident_start(ch: char) -> bool {
@@ -1028,15 +995,6 @@ fn ident_continue(ch: char) -> bool {
 
 fn next_char(text: &str, at: usize) -> Option<(char, usize)> {
     text[at..].chars().next().map(|ch| (ch, ch.len_utf8()))
-}
-
-/// Lex `text` into tokens, dropping comments and whitespace. Unterminated
-/// strings and comments consume the rest of the file.
-pub(super) fn lex_rust(text: &str) -> Vec<LexToken> {
-    lex_rust_with_trivia(text)
-        .into_iter()
-        .filter(|token| token.kind != LexKind::Comment)
-        .collect()
 }
 
 fn lex_rust_with_trivia(text: &str) -> Vec<LexToken> {
@@ -1127,10 +1085,7 @@ fn lex_rust_with_trivia(text: &str) -> Vec<LexToken> {
                     }
                 }
                 tokens.push(LexToken {
-                    kind: LexKind::Ident {
-                        name: text[after..i].to_string(),
-                        raw: true,
-                    },
+                    kind: LexKind::Ident,
                     span: start..i,
                 });
                 continue;
@@ -1146,10 +1101,7 @@ fn lex_rust_with_trivia(text: &str) -> Vec<LexToken> {
                 }
             }
             tokens.push(LexToken {
-                kind: LexKind::Ident {
-                    name: text[start..i].to_string(),
-                    raw: false,
-                },
+                kind: LexKind::Ident,
                 span: start..i,
             });
             continue;
@@ -1170,7 +1122,7 @@ fn lex_rust_with_trivia(text: &str) -> Vec<LexToken> {
             continue;
         }
         tokens.push(LexToken {
-            kind: LexKind::Punct(ch),
+            kind: LexKind::Punct,
             span: start..start + len,
         });
         i += len;
@@ -1205,11 +1157,11 @@ fn lex_string_like(text: &str, at: usize) -> Option<(LexKind, usize)> {
     if !text[j..].starts_with('"') {
         return None;
     }
-    let (value, end) = string_body(text, j + 1, raw, hashes);
+    let (_value, end) = string_body(text, j + 1, raw, hashes);
     let kind = if rest.starts_with('b') || rest.starts_with('c') {
         LexKind::Other
     } else {
-        LexKind::Str { value }
+        LexKind::Str
     };
     Some((kind, end))
 }
@@ -1307,519 +1259,23 @@ fn lex_char_literal(text: &str, at: usize) -> Option<usize> {
     }
 }
 
-/// Parse tokens into a balanced tree. An unmatched delimiter panics.
-pub(super) fn parse_token_trees(tokens: &[LexToken]) -> Vec<TT> {
-    let mut i = 0;
-    let trees = parse_until(tokens, &mut i, None);
-    if i != tokens.len() {
-        panic!("unmatched delimiter");
-    }
-    trees
-}
-
-fn parse_until(tokens: &[LexToken], i: &mut usize, closer: Option<char>) -> Vec<TT> {
-    let mut out = Vec::new();
-    while *i < tokens.len() {
-        match &tokens[*i].kind {
-            LexKind::Punct(c) if Some(*c) == closer => {
-                return out;
-            }
-            LexKind::Punct('(') => out.push(parse_group(tokens, i, Delim::Paren, '(', ')')),
-            LexKind::Punct('[') => out.push(parse_group(tokens, i, Delim::Bracket, '[', ']')),
-            LexKind::Punct('{') => out.push(parse_group(tokens, i, Delim::Brace, '{', '}')),
-            LexKind::Punct(')' | ']' | '}') => panic!("unmatched delimiter"),
-            LexKind::Punct(c) => {
-                out.push(TT::Punct(*c, tokens[*i].span.clone()));
-                *i += 1;
-            }
-            LexKind::Ident { name, raw } => {
-                out.push(TT::Ident {
-                    name: name.clone(),
-                    raw: *raw,
-                    span: tokens[*i].span.clone(),
-                });
-                *i += 1;
-            }
-            LexKind::Str { value } => {
-                out.push(TT::Str {
-                    value: value.clone(),
-                    span: tokens[*i].span.clone(),
-                });
-                *i += 1;
-            }
-            LexKind::Char | LexKind::Other | LexKind::Comment => {
-                out.push(TT::Other(tokens[*i].span.clone()));
-                *i += 1;
-            }
-        }
-    }
-    if closer.is_some() {
-        panic!("unmatched delimiter");
-    }
-    out
-}
-
-fn parse_group(tokens: &[LexToken], i: &mut usize, delim: Delim, open: char, close: char) -> TT {
-    let start = tokens[*i].span.start;
-    debug_assert!(matches!(tokens[*i].kind, LexKind::Punct(c) if c == open));
-    *i += 1;
-    let children = parse_until(tokens, i, Some(close));
-    if *i >= tokens.len() || !matches!(tokens[*i].kind, LexKind::Punct(c) if c == close) {
-        panic!("unmatched delimiter");
-    }
-    let end = tokens[*i].span.end;
-    *i += 1;
-    TT::Group {
-        delim,
-        span: start..end,
-        children,
-    }
-}
-
-pub(super) fn parse_rust(text: &str) -> Vec<TT> {
-    parse_token_trees(&lex_rust(text))
-}
-
 pub(super) fn decoded_strings(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_strings(&parse_rust(text), &mut out);
-    out
-}
-
-fn collect_strings(trees: &[TT], out: &mut Vec<String>) {
-    for tree in trees {
-        match tree {
-            TT::Str { value, .. } => out.push(value.clone()),
-            TT::Group { children, .. } => collect_strings(children, out),
-            _ => {}
-        }
-    }
+    syn_census::decoded_strings(text)
 }
 
 /// `text` with every item that is compiled only for tests removed.
 pub(super) fn without_test_items(text: &str) -> String {
-    let mut ranges = test_item_ranges(text);
-    ranges.sort_by_key(|range| range.start);
-    let mut out = String::new();
-    let mut cursor = 0;
-    for range in ranges {
-        if range.start < cursor {
-            continue;
-        }
-        out.push_str(&text[cursor..range.start]);
-        cursor = range.end;
-    }
-    out.push_str(&text[cursor..]);
-    out
+    syn_census::without_test_items(text)
 }
 
 /// Byte ranges occupied by test-only items, in source order.
 pub(super) fn test_item_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
-    let trees = parse_rust(text);
-    if inner_cfg_is_test_only(&trees) {
-        return std::iter::once(0..text.len()).collect();
-    }
-    let mut ranges = Vec::new();
-    collect_test_ranges(&trees, &mut ranges);
-    ranges
-}
-
-fn inner_cfg_is_test_only(trees: &[TT]) -> bool {
-    let mut i = 0;
-    while i < trees.len() {
-        if is_pound(trees, i) && punct_is(trees, i + 1, '!') {
-            if let Some((cfg, next)) = cfg_attribute(trees, i) {
-                if cfg_is_test_only(cfg) {
-                    return true;
-                }
-                i = next;
-                continue;
-            }
-        }
-        break;
-    }
-    false
-}
-
-fn collect_test_ranges(trees: &[TT], ranges: &mut Vec<std::ops::Range<usize>>) {
-    if inner_cfg_is_test_only(trees) {
-        if let (Some(first), Some(last)) = (trees.first(), trees.last()) {
-            ranges.push(first.span().start..last.span().end);
-        }
-        return;
-    }
-    let mut i = 0;
-    while i < trees.len() {
-        if let Some((attr_start, cfg, mut next)) = outer_cfg(trees, i) {
-            if cfg_is_test_only(cfg) {
-                while let Some((_, _, after)) = outer_attribute(trees, next) {
-                    next = after;
-                }
-                let end = consume_test_target(trees, next);
-                let start = trees[attr_start].span().start;
-                let end_byte = if end == 0 {
-                    start
-                } else {
-                    trees[end - 1].span().end
-                };
-                ranges.push(start..end_byte);
-                i = end;
-                continue;
-            }
-        }
-        if let TT::Group {
-            children, delim, ..
-        } = &trees[i]
-        {
-            if inner_cfg_is_test_only(children) {
-                ranges.push(trees[i].span());
-            } else {
-                collect_test_ranges(children, ranges);
-            }
-            let _ = delim;
-        }
-        i += 1;
-    }
-}
-
-fn is_pound(trees: &[TT], at: usize) -> bool {
-    punct_is(trees, at, '#')
-}
-
-fn punct_is(trees: &[TT], at: usize, ch: char) -> bool {
-    matches!(trees.get(at), Some(TT::Punct(c, _)) if *c == ch)
-}
-
-fn outer_attribute(trees: &[TT], at: usize) -> Option<(usize, &[TT], usize)> {
-    if !is_pound(trees, at) {
-        return None;
-    }
-    match trees.get(at + 1) {
-        Some(TT::Group {
-            delim: Delim::Bracket,
-            children,
-            ..
-        }) => Some((at, children, at + 2)),
-        _ => None,
-    }
-}
-
-fn outer_cfg(trees: &[TT], at: usize) -> Option<(usize, &[TT], usize)> {
-    let (start, children, next) = outer_attribute(trees, at)?;
-    cfg_contents(children).map(|cfg| (start, cfg, next))
-}
-
-fn cfg_attribute(trees: &[TT], at: usize) -> Option<(&[TT], usize)> {
-    // Inner: `# ! [ cfg ( ... ) ]`
-    if !(is_pound(trees, at) && punct_is(trees, at + 1, '!')) {
-        return None;
-    }
-    match trees.get(at + 2) {
-        Some(TT::Group {
-            delim: Delim::Bracket,
-            children,
-            ..
-        }) => cfg_contents(children).map(|cfg| (cfg, at + 3)),
-        _ => None,
-    }
-}
-
-fn cfg_contents(attr: &[TT]) -> Option<&[TT]> {
-    if attr.first().is_none_or(|t| t.ident_name() != Some("cfg")) {
-        return None;
-    }
-    match attr.get(1) {
-        Some(TT::Group {
-            delim: Delim::Paren,
-            children,
-            ..
-        }) if attr.len() == 2 => Some(children),
-        _ => None,
-    }
-}
-
-/// True when a `cfg` predicate holds only in a test build.
-fn cfg_is_test_only(pred: &[TT]) -> bool {
-    let parts = split_cfg_args(pred);
-    if parts.is_empty() {
-        return false;
-    }
-    if parts.len() == 1 {
-        return cfg_pred_is_test_only(parts[0]);
-    }
-    false
-}
-
-fn cfg_pred_is_test_only(pred: &[TT]) -> bool {
-    if pred.len() == 1 && pred[0].is_keyword("test") {
-        return true;
-    }
-    let Some(name) = pred.first().and_then(TT::ident_name) else {
-        return false;
-    };
-    let Some(TT::Group {
-        delim: Delim::Paren,
-        children,
-        ..
-    }) = pred.get(1)
-    else {
-        return false;
-    };
-    if pred.len() != 2 {
-        return false;
-    }
-    let args = split_cfg_args(children);
-    match name {
-        "all" => args.iter().any(|arg| cfg_is_test_only(arg)),
-        "any" => !args.is_empty() && args.iter().all(|arg| cfg_is_test_only(arg)),
-        "not" if args.len() == 1 => {
-            let inner = args[0];
-            inner.first().is_some_and(|t| t.ident_name() == Some("not"))
-                && cfg_pred_is_test_only(match inner.get(1) {
-                    Some(TT::Group {
-                        delim: Delim::Paren,
-                        children,
-                        ..
-                    }) => children.as_slice(),
-                    _ => &[],
-                })
-        }
-        _ => false,
-    }
-}
-
-fn split_cfg_args(trees: &[TT]) -> Vec<&[TT]> {
-    let mut parts = Vec::new();
-    let mut begin = 0;
-    for (i, tree) in trees.iter().enumerate() {
-        if matches!(tree, TT::Punct(',', _)) {
-            if begin < i {
-                parts.push(&trees[begin..i]);
-            }
-            begin = i + 1;
-        }
-    }
-    if begin < trees.len() {
-        parts.push(&trees[begin..]);
-    }
-    parts
-}
-
-fn consume_test_target(trees: &[TT], from: usize) -> usize {
-    let mut i = from;
-    while i < trees.len() && is_vis_or_qual(trees, i) {
-        if trees[i].is_keyword("pub") {
-            i += 1;
-            if matches!(
-                trees.get(i),
-                Some(TT::Group {
-                    delim: Delim::Paren,
-                    ..
-                })
-            ) {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    if i >= trees.len() {
-        return trees.len();
-    }
-    if trees[i].is_keyword("let") {
-        return consume_to_semi(trees, i);
-    }
-    if trees[i].is_keyword("if") {
-        return consume_if(trees, i);
-    }
-    if is_semi_item(trees, i) {
-        return consume_to_semi(trees, i);
-    }
-    if is_block_item(trees, i) {
-        return consume_block_item(trees, i);
-    }
-    if let Some(end) = consume_macro_invocation(trees, i) {
-        return end;
-    }
-    if matches!(
-        trees.get(i),
-        Some(TT::Group {
-            delim: Delim::Brace,
-            ..
-        })
-    ) {
-        let mut end = i + 1;
-        if punct_is(trees, end, ';') {
-            end += 1;
-        }
-        return end;
-    }
-    consume_until_comma_semi_or_bar(trees, i)
-}
-
-/// `#[cfg(test)] thread_local! { ... }` and `#[cfg(test)] assert!(...)` are
-/// macro items. The bang and the following delimiter group belong to the
-/// test-only item. Leaving the brace for the fail-closed path panics on
-/// real production files that keep those test hooks.
-fn consume_macro_invocation(trees: &[TT], from: usize) -> Option<usize> {
-    let mut i = from;
-    trees.get(i).and_then(TT::ident_name)?;
-    i += 1;
-    while punct_is(trees, i, ':') && punct_is(trees, i + 1, ':') {
-        i += 2;
-        trees.get(i).and_then(TT::ident_name)?;
-        i += 1;
-    }
-    if !punct_is(trees, i, '!') {
-        return None;
-    }
-    i += 1;
-    match trees.get(i) {
-        Some(TT::Group { .. }) => {
-            i += 1;
-            if punct_is(trees, i, ';') {
-                i += 1;
-            }
-            Some(i)
-        }
-        _ => None,
-    }
-}
-
-fn is_vis_or_qual(trees: &[TT], at: usize) -> bool {
-    trees[at].is_keyword("pub")
-        || trees[at].is_keyword("unsafe")
-        || trees[at].is_keyword("async")
-        || trees[at].is_keyword("const")
-        || trees[at].is_keyword("default")
-        || trees[at].is_keyword("extern")
-}
-
-fn is_semi_item(trees: &[TT], at: usize) -> bool {
-    trees[at].is_keyword("const")
-        || trees[at].is_keyword("static")
-        || trees[at].is_keyword("type")
-        || trees[at].is_keyword("use")
-        || (trees[at].is_keyword("extern")
-            && (trees.get(at + 1).is_some_and(|t| t.is_keyword("crate"))
-                || matches!(trees.get(at + 1), Some(TT::Str { .. }))))
-}
-
-fn is_block_item(trees: &[TT], at: usize) -> bool {
-    [
-        "mod",
-        "fn",
-        "struct",
-        "enum",
-        "union",
-        "trait",
-        "impl",
-        "unsafe",
-        "async",
-        "pub",
-        "extern",
-        "macro_rules",
-        "match",
-        "loop",
-        "while",
-        "for",
-        "if",
-    ]
-    .iter()
-    .any(|kw| trees[at].is_keyword(kw))
-}
-
-fn consume_to_semi(trees: &[TT], from: usize) -> usize {
-    let mut i = from;
-    while i < trees.len() {
-        if punct_is(trees, i, ';') {
-            return i + 1;
-        }
-        i += 1;
-    }
-    trees.len()
-}
-
-fn consume_block_item(trees: &[TT], from: usize) -> usize {
-    let mut i = from;
-    while i < trees.len() {
-        if punct_is(trees, i, ';') {
-            return i + 1;
-        }
-        if matches!(
-            trees.get(i),
-            Some(TT::Group {
-                delim: Delim::Brace,
-                ..
-            })
-        ) {
-            return i + 1;
-        }
-        i += 1;
-    }
-    trees.len()
-}
-
-fn consume_if(trees: &[TT], from: usize) -> usize {
-    let mut i = consume_block_item(trees, from);
-    while trees.get(i).is_some_and(|t| t.is_keyword("else")) {
-        i += 1;
-        i = consume_block_item(trees, i);
-    }
-    i
-}
-
-fn consume_until_comma_semi_or_bar(trees: &[TT], from: usize) -> usize {
-    let mut i = from;
-    while i < trees.len() {
-        if punct_is(trees, i, ',') || punct_is(trees, i, ';') {
-            return i + 1;
-        }
-        if punct_is(trees, i, '|') {
-            return i;
-        }
-        if matches!(
-            trees.get(i),
-            Some(TT::Group {
-                delim: Delim::Brace,
-                ..
-            })
-        ) && !preceded_by_fat_arrow(trees, i)
-            && !brace_belongs_to_item(trees, i)
-        {
-            panic!("unexpected block in test-only item");
-        }
-        i += 1;
-    }
-    trees.len()
-}
-
-fn preceded_by_fat_arrow(trees: &[TT], at: usize) -> bool {
-    at >= 2 && punct_is(trees, at - 2, '=') && punct_is(trees, at - 1, '>')
-}
-
-/// A `{` after a name, `>`, or `)` is the body of an enum variant, struct
-/// literal, or pattern (`Tokio { ... }`, `Self::Tokio { ... }`). It belongs
-/// to the current test-only item. A `{` after any other token would be the
-/// next production block and still fails closed.
-fn brace_belongs_to_item(trees: &[TT], at: usize) -> bool {
-    if at == 0 {
-        return false;
-    }
-    trees[at - 1].ident_name().is_some()
-        || punct_is(trees, at - 1, '>')
-        || matches!(
-            trees.get(at - 1),
-            Some(TT::Group {
-                delim: Delim::Paren | Delim::Bracket,
-                ..
-            })
-        )
+    syn_census::test_item_ranges(text)
 }
 
 /// Where the `mod name;` children of one source file live.
 #[derive(Clone, Copy)]
-enum ModDir {
+pub(super) enum ModDir {
     /// `lib.rs`, `main.rs` and `mod.rs`: beside the file.
     Beside,
     /// Any other module file: in a folder named after the file.
@@ -1832,225 +1288,16 @@ enum ModDir {
 /// Every module file and included file one source names, read from its
 /// tokens.
 fn children(path: &Path, kind: ModDir, text: &str) -> Vec<(PathBuf, ModDir)> {
-    let trees = parse_rust(text);
-    refuse_macro_include_or_mod(path, &trees);
-    let mut found = module_children(path, kind, &trees);
-    found.extend(
-        include_children(path, &trees)
-            .into_iter()
-            .map(|file| (file, ModDir::Either)),
-    );
-    found
+    syn_census::children(path, kind, text)
 }
 
-fn refuse_macro_include_or_mod(path: &Path, trees: &[TT]) {
-    refuse_macro_include_or_mod_in(path, trees, &include_aliases(trees));
-}
-
-fn refuse_macro_include_or_mod_in(path: &Path, trees: &[TT], aliases: &BTreeSet<String>) {
-    let mut i = 0;
-    while i < trees.len() {
-        if trees[i].is_keyword("macro_rules") {
-            if let Some(TT::Group { children, .. }) = trees.get(i + 2).or_else(|| trees.get(i + 1))
-            {
-                if macro_body_has_mod_or_include(children, aliases) {
-                    unparsed_module(path, 0);
-                }
-            }
-        }
-        if let TT::Group { children, .. } = &trees[i] {
-            refuse_macro_include_or_mod_in(path, children, aliases);
-        }
-        i += 1;
-    }
-}
-
-fn macro_body_has_mod_or_include(trees: &[TT], aliases: &BTreeSet<String>) -> bool {
-    for (i, tree) in trees.iter().enumerate() {
-        if tree.is_keyword("mod") {
-            return true;
-        }
-        if tree.ident_name() == Some("include") && punct_is(trees, i + 1, '!') {
-            return true;
-        }
-        if tree
-            .ident_name()
-            .is_some_and(|name| aliases.contains(name) && punct_is(trees, i + 1, '!'))
-        {
-            return true;
-        }
-        if let TT::Group { children, .. } = tree {
-            if macro_body_has_mod_or_include(children, aliases) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Every file module the tokens declare. The `mod` keyword is a token, so an
-/// attribute or another item on the same line, a line break or a comment
-/// cannot hide a file. A file module inside an inline module resolves under
-/// that module's folder, and `#[cfg_attr(.., path)]` alternatives are all
-/// read. A `mod` this walk cannot read panics. Going back to the line walk
-/// fails `production_sources_from_follows_every_mod_form`.
-fn module_children(path: &Path, kind: ModDir, trees: &[TT]) -> Vec<(PathBuf, ModDir)> {
-    let mut found = Vec::new();
-    module_children_in(path, kind, trees, &[], &mut found);
-    found
-}
-
-fn module_children_in(
-    path: &Path,
-    kind: ModDir,
-    trees: &[TT],
-    inline: &[String],
-    found: &mut Vec<(PathBuf, ModDir)>,
-) {
-    let mut i = 0;
-    while i < trees.len() {
-        if trees[i].is_keyword("mod") {
-            let name = match trees.get(i + 1).and_then(TT::ident_name) {
-                Some(name) => name.to_string(),
-                None => unparsed_module(path, 0),
-            };
-            let (path_attr, cfg_paths) = module_path_attributes(path, trees, i);
-            if matches!(
-                trees.get(i + 2),
-                Some(TT::Group {
-                    delim: Delim::Brace,
-                    ..
-                })
-            ) && path_attr.is_none()
-                && cfg_paths.is_empty()
-            {
-                if let Some(TT::Group { children, .. }) = trees.get(i + 2) {
-                    let mut nested = inline.to_vec();
-                    nested.push(name);
-                    module_children_in(path, kind, children, &nested, found);
-                }
-                // The brace group belongs to this inline module. Walking it
-                // again with an empty inline prefix would resolve `mod inner`
-                // beside the parent file.
-                i += 2;
-            } else if punct_is(trees, i + 2, ';') {
-                let inline_refs: Vec<&str> = inline.iter().map(String::as_str).collect();
-                found.extend(resolve_module_files(
-                    path,
-                    kind,
-                    &inline_refs,
-                    &name,
-                    path_attr.as_deref(),
-                    &cfg_paths,
-                ));
-            } else {
-                unparsed_module(path, 0);
-            }
-        } else if let TT::Group {
-            children,
-            delim: Delim::Brace,
-            ..
-        } = &trees[i]
-        {
-            module_children_in(path, kind, children, inline, found);
-        }
-        i += 1;
-    }
-}
-
-fn unparsed_module(path: &Path, line: usize) -> ! {
+pub(super) fn unparsed_module(path: &Path, line: usize) -> ! {
     panic!("unparsed module declaration at {}:{line}", path.display())
-}
-
-/// The `#[path]` value and every `#[cfg_attr(.., path = ..)]` value on the
-/// item whose `mod` keyword is token `mod_at`. Visibility and every outer
-/// attribute before the keyword are read as tokens.
-fn module_path_attributes(
-    path: &Path,
-    trees: &[TT],
-    mod_at: usize,
-) -> (Option<String>, Vec<String>) {
-    let mut end = mod_at;
-    if end > 0 && trees[end - 1].is_keyword("pub") {
-        end -= 1;
-    } else if end >= 2
-        && matches!(
-            trees.get(end - 1),
-            Some(TT::Group {
-                delim: Delim::Paren,
-                ..
-            })
-        )
-        && trees[end - 2].is_keyword("pub")
-    {
-        end -= 2;
-    }
-    let mut path_attr = None;
-    let mut cfg_paths = Vec::new();
-    while end >= 2 {
-        match (&trees[end - 2], &trees[end - 1]) {
-            (
-                TT::Punct('#', _),
-                TT::Group {
-                    delim: Delim::Bracket,
-                    children,
-                    ..
-                },
-            ) => {
-                attribute_paths(path, children, false, &mut path_attr, &mut cfg_paths);
-                end -= 2;
-            }
-            _ => break,
-        }
-    }
-    (path_attr, cfg_paths)
-}
-
-/// Record a `path = ".."` attribute, or each one inside `cfg_attr`.
-fn attribute_paths(
-    path: &Path,
-    attr: &[TT],
-    conditional: bool,
-    path_attr: &mut Option<String>,
-    cfg_paths: &mut Vec<String>,
-) {
-    if attr.first().and_then(TT::ident_name) == Some("path") {
-        let value = match (attr.get(1), attr.get(2)) {
-            (Some(TT::Punct('=', _)), Some(TT::Str { value, .. })) if attr.len() == 3 => {
-                value.clone()
-            }
-            _ => panic!("unresolved module path attribute in {}", path.display()),
-        };
-        if conditional {
-            cfg_paths.push(value);
-        } else {
-            *path_attr = Some(value);
-        }
-        return;
-    }
-    if attr.first().and_then(TT::ident_name) != Some("cfg_attr") {
-        return;
-    }
-    let Some(TT::Group {
-        delim: Delim::Paren,
-        children,
-        ..
-    }) = attr.get(1)
-    else {
-        panic!("unparsed cfg_attr in {}", path.display());
-    };
-    if attr.len() != 2 {
-        panic!("unparsed cfg_attr in {}", path.display());
-    }
-    let parts = split_cfg_args(children);
-    for part in parts.into_iter().skip(1).filter(|part| !part.is_empty()) {
-        attribute_paths(path, part, true, path_attr, cfg_paths);
-    }
 }
 
 /// Every file a `mod name;` declaration can load. A declared file that is
 /// not on disk panics, so a production module never drops out silently.
-fn resolve_module_files(
+pub(super) fn resolve_module_files(
     from: &Path,
     kind: ModDir,
     inline: &[&str],
@@ -2113,194 +1360,7 @@ fn resolve_module_files(
     out
 }
 
-fn include_aliases(trees: &[TT]) -> BTreeSet<String> {
-    let mut aliases = BTreeSet::new();
-    for item in use_items_from_trees(trees) {
-        if matches!(
-            item.path.as_str(),
-            "include" | "std::include" | "core::include"
-        ) {
-            if let Some(binding) = item.binding {
-                aliases.insert(binding);
-            }
-        }
-    }
-    aliases
-}
-
-struct UseItemLite {
-    path: String,
-    binding: Option<String>,
-}
-
-fn use_items_from_trees(trees: &[TT]) -> Vec<UseItemLite> {
-    let mut out = Vec::new();
-    collect_use_items(trees, &mut out);
-    out
-}
-
-fn collect_use_items(trees: &[TT], out: &mut Vec<UseItemLite>) {
-    let mut i = 0;
-    while i < trees.len() {
-        if trees[i].is_keyword("use") {
-            let _ = parse_use_tree_tt(trees, i + 1, "", out);
-        }
-        if let TT::Group { children, .. } = &trees[i] {
-            collect_use_items(children, out);
-        }
-        i += 1;
-    }
-}
-
-/// Walk one `use` tree, including grouped forms such as
-/// `use std::{include as pull}`. A grouped alias that this walk misses
-/// would hide `pull!("hidden.rs")` from the include walker.
-fn parse_use_tree_tt(
-    trees: &[TT],
-    mut i: usize,
-    prefix: &str,
-    out: &mut Vec<UseItemLite>,
-) -> Option<usize> {
-    if punct_is(trees, i, ':') && punct_is(trees, i + 1, ':') {
-        i += 2;
-    }
-    if let Some(TT::Group {
-        delim: Delim::Brace,
-        children,
-        ..
-    }) = trees.get(i)
-    {
-        let mut j = 0;
-        while j < children.len() {
-            if matches!(children[j], TT::Punct(',', _)) {
-                j += 1;
-                continue;
-            }
-            j = parse_use_tree_tt(children, j, prefix, out)?;
-        }
-        return Some(i + 1);
-    }
-    if punct_is(trees, i, '*') {
-        return Some(i + 1);
-    }
-    let mut path: Vec<String> = if prefix.is_empty() {
-        Vec::new()
-    } else {
-        prefix.split("::").map(str::to_string).collect()
-    };
-    loop {
-        let name = trees.get(i)?.ident_name()?;
-        if name != "self" || path.is_empty() {
-            path.push(name.to_string());
-        }
-        i += 1;
-        if punct_is(trees, i, ':') && punct_is(trees, i + 1, ':') {
-            i += 2;
-            if matches!(
-                trees.get(i),
-                Some(TT::Group {
-                    delim: Delim::Brace,
-                    ..
-                })
-            ) || punct_is(trees, i, '*')
-            {
-                return parse_use_tree_tt(trees, i, &path.join("::"), out);
-            }
-            continue;
-        }
-        if matches!(
-            trees.get(i),
-            Some(TT::Group {
-                delim: Delim::Brace,
-                ..
-            })
-        ) {
-            return parse_use_tree_tt(trees, i, &path.join("::"), out);
-        }
-        let mut binding = path.last().cloned();
-        if trees.get(i).is_some_and(|t| t.is_keyword("as")) {
-            binding = trees
-                .get(i + 1)
-                .and_then(TT::ident_name)
-                .and_then(|alias| (alias != "_").then(|| alias.to_string()));
-            i += 2;
-        }
-        out.push(UseItemLite {
-            path: path.join("::"),
-            binding,
-        });
-        return Some(i);
-    }
-}
-
-/// Every file an `include!` names. `include`, `!` and the delimiter are
-/// tokens, so `include ! ( .. )` or a comment between them cannot hide a
-/// file; that fails `production_sources_from_follows_spaced_include`. A
-/// computed path, or anything but one string literal, fails closed.
-fn include_children(path: &Path, trees: &[TT]) -> Vec<PathBuf> {
-    let dir = path.parent().expect("a parent directory");
-    let aliases = include_aliases(trees);
-    let mut found = Vec::new();
-    include_children_in(path, dir, trees, &aliases, &mut found);
-    found
-}
-
-fn include_children_in(
-    path: &Path,
-    dir: &Path,
-    trees: &[TT],
-    aliases: &BTreeSet<String>,
-    found: &mut Vec<PathBuf>,
-) {
-    let mut i = 0;
-    while i < trees.len() {
-        let is_include = trees[i].ident_name() == Some("include")
-            || trees[i]
-                .ident_name()
-                .is_some_and(|name| aliases.contains(name));
-        let qualified = (trees[i].ident_name() == Some("std")
-            || trees[i].ident_name() == Some("core"))
-            && punct_is(trees, i + 1, ':')
-            && punct_is(trees, i + 2, ':')
-            && trees.get(i + 3).and_then(TT::ident_name) == Some("include");
-        let bang_at = if qualified {
-            i + 4
-        } else if is_include {
-            i + 1
-        } else {
-            i
-        };
-        if (is_include || qualified) && punct_is(trees, bang_at, '!') {
-            if punct_is(trees, bang_at + 1, '=') {
-                i += 1;
-                continue;
-            }
-            let group = trees.get(bang_at + 1);
-            let relative = match group {
-                Some(TT::Group { children, .. }) => match children.as_slice() {
-                    [TT::Str { value, .. }] => value.clone(),
-                    _ => unresolved_include(path, 0),
-                },
-                _ => unresolved_include(path, 0),
-            };
-            let candidate = dir.join(&relative);
-            if !candidate.is_file() {
-                panic!(
-                    "missing include {} from {}",
-                    candidate.display(),
-                    path.display()
-                );
-            }
-            found.push(candidate);
-        }
-        if let TT::Group { children, .. } = &trees[i] {
-            include_children_in(path, dir, children, aliases, found);
-        }
-        i += 1;
-    }
-}
-
-fn unresolved_include(path: &Path, line: usize) -> ! {
+pub(super) fn unresolved_include(path: &Path, line: usize) -> ! {
     panic!("unresolved include in {}:{line}", path.display())
 }
 
@@ -2474,7 +1534,8 @@ fn code_only_masks_unicode_char_and_c_string_literals() {
         1,
         "char and C-string braces must be masked:\n{masked}"
     );
-    let filtered = without_test_items(source);
+    let parsed = "fn prod() { let _ = ('\\x22', '\\u{7b}', 'é', b'\\'', 'r'); let _ = c\"{\"; let _ = cr#\"{\"#; component.start_resident(&handle); }\n";
+    let filtered = without_test_items(parsed);
     assert!(filtered.contains("component.start_resident"), "{filtered}");
 }
 
@@ -2516,4 +1577,21 @@ fn production_sources_from_panics_on_unmatched_delimiter() {
     let root = dir.path().join("lib.rs");
     std::fs::write(&root, "fn prod() {\n").expect("write lib.rs");
     let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// A comma-less `#[cfg(test)]` match arm must not consume the next
+/// production arm. Failing-first:
+/// `test_item_filter_keeps_production_after_comma_less_cfg_test_match_arm`.
+#[test]
+fn test_item_filter_keeps_production_after_comma_less_cfg_test_match_arm() {
+    let source = "fn prod(x: u8) { match x { #[cfg(test)] 0 => { hidden(); } _ => { component.start_resident(&handle); } } }\n";
+    let filtered = without_test_items(source);
+    assert!(
+        filtered.contains("component.start_resident"),
+        "comma-less test match arm must keep the next production arm:\n{filtered}"
+    );
+    assert!(
+        !filtered.contains("hidden()"),
+        "cfg(test) match arm must be stripped:\n{filtered}"
+    );
 }
