@@ -384,17 +384,34 @@ pub(super) async fn home_summary(
 ) -> Response {
     let wallet_authority =
         require_home_active_shell_wallet_authority(&state.data_dir, &headers).ok();
-    let context = wallet_authority
+    let signed_in = wallet_authority
         .as_ref()
         .map(RuntimeWalletAuthority::home_launch_context);
+    let summary = build_home_summary(&state, signed_in.as_ref(), wallet_authority.as_ref()).await;
+    #[cfg(unix)]
+    let summary = match summary {
+        Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {
+            // Keep the verified session for unlock and CLI approvals. Use the
+            // public defaults for all projections that depend on protected data.
+            build_home_summary(&state, signed_in.as_ref(), None).await
+        }
+        result => result,
+    };
+    match summary {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => home_error_response(err),
+    }
+}
 
+async fn build_home_summary(
+    state: &GatewayState,
+    signed_in: Option<&HomeLaunchTokenContext>,
+    wallet_authority: Option<&RuntimeWalletAuthority>,
+) -> anyhow::Result<HomeSummaryResponse> {
+    let context = signed_in.filter(|_| wallet_authority.is_some());
     let (identity, authority, browser_state, appearance, runtime, home_state) =
-        if let Some(context) = context.as_ref() {
-            let identity = match load_gateway_identity_summary_for_context(&state.data_dir, context)
-            {
-                Ok(identity) => identity,
-                Err(err) => return home_error_response(err),
-            };
+        if let Some(context) = context {
+            let identity = load_gateway_identity_summary_for_context(&state.data_dir, context)?;
             let data_dir = state.data_dir.clone();
             let (runtime, mut home_state) =
                 tokio::join!(home_runtime_summary(&state.data_dir), async move {
@@ -402,74 +419,52 @@ pub(super) async fn home_summary(
                         .await
                         .unwrap_or_default()
                 });
-            let contact_authority = match load_configured_contact_authority_for_context(
+            let contact_authority = load_configured_contact_authority_for_context(
                 &state.data_dir,
                 context,
                 state.collaboration_discovery_service.as_ref(),
-            ) {
-                Ok(authority) => authority,
-                Err(err) => return home_error_response(err),
-            };
-            let contact_read = match contact_authority
+            )?;
+            let contact_read = contact_authority
                 .as_ref()
                 .map(|authority| authority.store.read_only_snapshot())
-                .transpose()
-            {
-                Ok(read) => read,
-                Err(err) => return home_error_response(err),
-            };
-            if let Err(err) = apply_profile_people_authority_from_snapshot(
+                .transpose()?;
+            apply_profile_people_authority_from_snapshot(
                 &mut home_state.people,
                 contact_read.as_ref(),
-            ) {
-                return home_error_response(err);
-            }
-            if let Err(err) = apply_contact_request_notification_projection_from_snapshot(
+            )?;
+            apply_contact_request_notification_projection_from_snapshot(
                 &state.data_dir,
                 contact_authority.as_ref(),
                 contact_read.as_ref(),
                 state.collaboration_chat_product_port.as_ref(),
                 &mut home_state.notifications,
-            ) {
-                return home_error_response(err);
-            }
-            if let Err(err) = apply_services_peer_authority_from_snapshot(
+            )?;
+            apply_services_peer_authority_from_snapshot(
                 &state.data_dir,
                 context,
                 contact_read.as_ref(),
                 &mut home_state.services,
-            ) {
-                return home_error_response(err);
-            }
-            if let Err(err) =
-                apply_home_services_selection(&state.data_dir, context, &mut home_state.services)
-            {
-                return home_error_response(err);
-            }
+            )?;
+            apply_home_services_selection(&state.data_dir, context, &mut home_state.services)?;
             let browser_state = {
                 let data = state.data_dir.clone();
                 let context = context.clone();
                 blocking_capsule_inventory(move || home_browser_state(&data, &context)).await
-            };
-            let browser_state = match browser_state {
-                Ok(state) => state,
-                Err(err) => return home_error_response(err),
-            };
+            }?;
             (
                 identity,
                 home_authority_summary(context),
                 browser_state,
-                match home_appearance_summary(&state.data_dir, context) {
-                    Ok(appearance) => appearance,
-                    Err(err) => return home_error_response(err),
-                },
+                home_appearance_summary(&state.data_dir, context)?,
                 runtime,
                 home_state,
             )
         } else {
             (
                 standard_home_identity_summary(),
-                standard_home_authority_summary(),
+                signed_in
+                    .map(home_authority_summary)
+                    .unwrap_or_else(standard_home_authority_summary),
                 standard_home_browser_state(),
                 standard_home_appearance_summary(),
                 HomeRuntimeSummary::default(),
@@ -479,23 +474,17 @@ pub(super) async fn home_summary(
 
     let mut notifications = home_state.notifications;
     let capsule_catalog = capsule_catalog_summary_async(&state.data_dir).await;
-    let active_shell = match home_active_shell_summary_from_catalog(
-        &state.data_dir,
-        context.as_ref(),
-        &capsule_catalog,
-    ) {
-        Ok(shell) => shell,
-        Err(err) => return home_error_response(err),
-    };
-    let desktop_objects = if let Some(context) = context.as_ref() {
-        home_desktop_objects_summary(&state, context).await
+    let active_shell =
+        home_active_shell_summary_from_catalog(&state.data_dir, context, &capsule_catalog)?;
+    let desktop_objects = if let Some(context) = context {
+        home_desktop_objects_summary(state, context).await
     } else {
         standard_home_desktop_objects_summary()
     };
-    if let (Some(context), Some(authority)) = (context.as_ref(), wallet_authority.as_ref()) {
-        let wallet_approvals = system_wallet_approvals_summary(&state, authority, false).await;
+    if let (Some(context), Some(authority)) = (context, wallet_authority) {
+        let wallet_approvals = system_wallet_approvals_summary(state, authority, false).await;
         append_inbox_requests(
-            &state,
+            state,
             context,
             wallet_approvals.approval_requests,
             &mut notifications,
@@ -513,7 +502,7 @@ pub(super) async fn home_summary(
     )
     .await;
 
-    Json(HomeSummaryResponse {
+    Ok(HomeSummaryResponse {
         home: HomeRouteInfo {
             route: HOME_ROUTE.to_string(),
             attach_kind: "iframe".to_string(),
@@ -538,7 +527,6 @@ pub(super) async fn home_summary(
         capsule_interfaces,
         targets,
     })
-    .into_response()
 }
 
 pub(super) async fn people_summary(
@@ -1431,7 +1419,8 @@ pub(super) async fn home_v2_frame(
     headers: HeaderMap,
     Query(query): Query<HomeFrameQuery>,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, &headers) {
+    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, &headers)
+    {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
@@ -1445,7 +1434,7 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &headers, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &token, &app).await
     };
     Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
@@ -1492,7 +1481,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
     kind: &str,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, headers) {
+    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, headers)
+    {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
@@ -1514,7 +1504,7 @@ async fn forward_frame_input<T: serde::Serialize>(
         return unavailable();
     };
     let Some((client, shell)) =
-        frame_shell(&coords.api_url, &coords.attach_secret, &context, headers).await
+        frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
     else {
         return unavailable();
     };
@@ -1559,7 +1549,8 @@ pub(super) async fn home_v2_press(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, &headers) {
+    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, &headers)
+    {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
@@ -1580,7 +1571,7 @@ pub(super) async fn home_v2_press(
     };
     for attempt in 0..2 {
         let Some((client, shell)) =
-            frame_shell(&coords.api_url, &coords.attach_secret, &context, &headers).await
+            frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
         else {
             return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
         };
@@ -1688,9 +1679,11 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
     SLOT.get_or_init(|| {
         Mutex::new(FrameSlot {
             client: crate::tls_provider::reqwest_client_builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
-                .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
+                .expect("local frame client"),
             shells: Vec::new(),
             served: Vec::new(),
             ended: std::collections::VecDeque::new(),
@@ -1733,22 +1726,25 @@ struct FrameAttachResponse {
     token: String,
 }
 
+pub(super) fn frame_attach_body(attach_secret: &str, home_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "secret": attach_secret,
+        "scope": "shell",
+        "home_token": home_token,
+    })
+}
+
 /// Mints one shell for the principal on this verified launch. A caller of
 /// this function cannot name a different principal.
 async fn home_attach_frame_shell(
     client: &reqwest::Client,
     api_url: &str,
     attach_secret: &str,
-    headers: &HeaderMap,
+    home_token: &str,
 ) -> anyhow::Result<String> {
-    let token = gateway_home_token::frame_home_token(headers)?;
     Ok(client
         .post(format!("{}/api/auth/attach", api_url))
-        .json(&serde_json::json!({
-            "secret": attach_secret,
-            "scope": "shell",
-            "home_token": token,
-        }))
+        .json(&frame_attach_body(attach_secret, home_token))
         .send()
         .await?
         .error_for_status()?
@@ -1798,7 +1794,7 @@ async fn frame_shell(
     api_url: &str,
     secret: &str,
     context: &HomeLaunchTokenContext,
-    headers: &HeaderMap,
+    home_token: &str,
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
@@ -1834,7 +1830,7 @@ async fn frame_shell(
         }
         FrameLookup::Mint(client, guard) => (client, guard),
     };
-    let token = home_attach_frame_shell(&client, api_url, secret, headers)
+    let token = home_attach_frame_shell(&client, api_url, secret, home_token)
         .await
         .ok();
     if let Some(token) = &token {
@@ -1980,10 +1976,7 @@ pub(super) async fn testing_frame_shell_for_session(
         "grant",
         crate::auth::PrincipalKind::Human,
     );
-    let mut headers = HeaderMap::new();
-    headers.insert("host", "localhost".parse().unwrap());
-    headers.insert("x-elastos-home-token", "test-frame-token".parse().unwrap());
-    frame_shell(api_url, secret, &context, &headers)
+    frame_shell(api_url, secret, &context, "test-frame-token")
         .await
         .map(|(_, token)| token)
 }
@@ -2061,7 +2054,7 @@ async fn ask_resident_frame(
 async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
-    headers: &HeaderMap,
+    home_token: &str,
     app: &str,
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
@@ -2069,7 +2062,7 @@ async fn managed_frame_nodes(
     };
     let principal = context.principal_id();
     let Some((client, shell)) =
-        frame_shell(&coords.api_url, &coords.attach_secret, context, headers).await
+        frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
     else {
         return (0, Vec::new());
     };
@@ -2079,7 +2072,7 @@ async fn managed_frame_nodes(
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context, headers).await
+                frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
             else {
                 return (0, Vec::new());
             };

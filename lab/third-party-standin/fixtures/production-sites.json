@@ -269,6 +269,12 @@
       "label": ".provides"
     },
     {
+      "count": 1,
+      "file": "elastos/crates/elastos-common/src/manifest.rs",
+      "function": "validate_execution_metadata",
+      "label": ".provides"
+    },
+    {
       "count": 2,
       "file": "elastos/crates/elastos-server/src/api/gateway_capsule_catalog/contract_audit.rs",
       "function": "audit_manifest",
@@ -569,6 +575,12 @@
       "file": "elastos/crates/elastos-server/src/provider_claims.rs",
       "function": "replace_builtin",
       "label": "register"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/provider_claims.rs",
+      "function": "transfer_capsule",
+      "label": "transfer"
     },
     {
       "count": 1,

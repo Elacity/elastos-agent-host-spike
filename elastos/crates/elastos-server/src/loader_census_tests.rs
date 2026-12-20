@@ -487,15 +487,6 @@ fn rows() -> Vec<Row> {
             2,
         ),
         row(
-            "elastos-server/src/main.rs",
-            "serve_web_capsule",
-            "spawn()",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
-        row(
             "elastos-server/src/page_launch.rs",
             "start_and_fill",
             "bundle start",
@@ -781,7 +772,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime_control.rs",
-            "ensure_managed_runtime",
+            "managed_runtime_command",
             "command",
             "host process",
             managed_runtime_checks(),
@@ -817,15 +808,6 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/serve_cmd.rs",
-            "run_serve",
-            "spawn()",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/serve_cmd.rs",
             "load_serve_microvm",
             "provider.load",
             "MicroVM folder",
@@ -839,15 +821,6 @@ fn rows() -> Vec<Row> {
             "vm_provider.start",
             "MicroVM folder",
             "CID+DID+closure",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/serve_cmd.rs",
-            "shell_capsule_command",
-            "command",
-            "host process",
-            "none",
             "P2-8",
             1,
         ),
@@ -2565,4 +2538,65 @@ fn vm_host_tools_refuse_debugfs_validator_fixed_path_plant() {
         &format!("{original} let path = Path::new(\"/sbin/debugfs\");"),
     );
     assert!(std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err());
+}
+
+/// Path of one crate file, relative to the `elastos/crates` directory.
+fn mit_core_path(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(file)
+}
+
+/// Production text of one crate file, with test items, comments and strings
+/// removed. A missing file is empty so the token check can run first. The
+/// parent has no access gate file and fails on the gateway imports. The test
+/// asserts every listed path exists only after that token check.
+fn mit_core_production(file: &str) -> String {
+    let path = mit_core_path(file);
+    if !path.is_file() {
+        return String::new();
+    }
+    let raw = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {file}: {err}"));
+    source::code_only(&source::without_test_items(&raw))
+}
+
+/// MIT core files name no product rights adapter. The capsule prefix is built
+/// from parts so this census file does not carry the brand it forbids.
+#[test]
+fn mit_core_names_no_product_rights_adapter() {
+    let capsule_prefix = ["ELA", "CITY_"].concat();
+    let forbidden = [
+        capsule_prefix.as_str(),
+        "AuthorityGateway",
+        "elastos_protected_content",
+    ];
+    let files = [
+        "elastos-server/src/runtime.rs",
+        "elastos-server/src/bundle_admission.rs",
+        "elastos-server/src/component.rs",
+        "elastos-server/src/access_gate.rs",
+        "elastos-server/src/api/gateway_provider_proxy.rs",
+        "elastos-compute/src/providers/component/mod.rs",
+        "elastos-common/src/manifest.rs",
+        "elastos-common/src/access_proof.rs",
+    ];
+    let mut hits = Vec::new();
+    for file in files {
+        let text = mit_core_production(file);
+        for token in forbidden {
+            if text.contains(token) {
+                hits.push(format!("{file} contains {token}"));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "MIT core production code names a product rights adapter: {hits:?}"
+    );
+    for file in files {
+        assert!(
+            mit_core_path(file).is_file(),
+            "{file} is part of the MIT core list"
+        );
+    }
 }
