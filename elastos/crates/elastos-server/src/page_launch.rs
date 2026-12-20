@@ -105,6 +105,8 @@ pub enum OpenRefusal {
     OpenFailed,
     /// No person to keep it for.
     NoPrincipal,
+    /// The page is a web projection on the removal list: it is never kept.
+    WebProjectionRemoved(String),
 }
 
 /// What of a kept launch is read.
@@ -258,6 +260,9 @@ impl Runtime {
         };
         if !plain_content_path(&page.entrypoint) {
             return Err(OpenRefusal::PageEntrypointNotPlain);
+        }
+        if crate::api::browser_capsules::REMOVED_WEB_PROJECTIONS.contains(&page.name.as_str()) {
+            return Err(OpenRefusal::WebProjectionRemoved(page.name));
         }
         let mut kept = kept_ones(&self.page_launches);
         // The place this open took is filled and its time starts now. It is

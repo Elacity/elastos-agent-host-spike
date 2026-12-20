@@ -4978,6 +4978,33 @@ async fn a_page_whose_entrypoint_is_not_plain_is_refused_by_name_and_nothing_kep
     }
 }
 
+/// APP-4 unit 4. A page named in the web-projection removal list is refused
+/// at open, before anything is kept, so `/launch/:id/page/*path` never serves
+/// it: the same rule the `/apps/` routes apply.
+#[tokio::test]
+async fn a_removed_web_projection_page_is_refused_before_it_is_kept() {
+    let publisher = key(105);
+    let home = Home::trusting(&[&publisher]).await;
+    let core = home
+        .staged("core", &manifest("core"), &quiet_component(), &publisher)
+        .await;
+    let page = page_manifest("documents", &[("core", &core)]).to_string();
+    let page = home.staged("documents", &page, b"a page", &publisher).await;
+    let content = content_manifest("pictures", &[("documents", &page)]).to_string();
+    let cid = home
+        .staged("pictures", &content, b"a picture", &publisher)
+        .await;
+    let refused = home.runtime.open_for_page(&home.data(), &cid, PERSON).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(crate::page_launch::OpenRefusal::WebProjectionRemoved(page)) if page == "documents"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(home.runtime.kept_launch_count(), 0);
+}
+
 /// D2a-page. A content open keeps the page its content pins, as the walk read
 /// it: the open names the page's entrypoint, and each of the page's files is
 /// read back by exact plain path through the shell's route, the page's own

@@ -4780,7 +4780,9 @@ impl Runtime {
                     }
                     UnsignedCapsules::Refused(dir) => dir.clone(),
                 }
-                .or_else(|| path.parent().and_then(Path::parent).map(Path::to_path_buf));
+                .or_else(|| path.parent().and_then(Path::parent).map(Path::to_path_buf))
+                // A managed child Runtime reads the parent Home's installed capsules.
+                .map(|dir| shared_home_bundle_and_trust_dir(&dir));
                 let admitted = data_dir.as_deref().is_some_and(|data_dir| {
                     crate::api::browser_capsules::is_component_content_viewer(
                         data_dir,

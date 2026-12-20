@@ -16,7 +16,7 @@ use super::gateway::{
     GatewayState, HOME_CAPSULE_ID, HOME_ROUTE,
 };
 
-const REMOVED_WEB_PROJECTIONS: &[&str] = &["documents"];
+pub(crate) const REMOVED_WEB_PROJECTIONS: &[&str] = &["documents"];
 const BROWSER_CAPSULE_CACHE_CONTROL: &str = "no-store";
 const BROWSER_VERSIONED_ASSET_CACHE_CONTROL: &str = "private, max-age=60, must-revalidate";
 const BROWSER_CAPSULE_COOP: &str = "same-origin";

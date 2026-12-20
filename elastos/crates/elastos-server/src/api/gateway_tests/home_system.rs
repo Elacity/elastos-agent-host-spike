@@ -11900,6 +11900,59 @@ async fn invoke_shell_open(
     invoke_shell_open_with_token(app, &token, shell, iface, target).await
 }
 
+#[cfg(unix)]
+async fn real_bus_runtime(dir: &std::path::Path) -> Arc<crate::runtime::Runtime> {
+    let store = elastos_storage::providers::LocalFSProvider::new(dir.join("storage")).await;
+    let rt = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(store.unwrap()),
+        Vec::new(),
+        Some(Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    ));
+    rt.configure_capsule_admission(dir, &[], true)
+        .await
+        .unwrap();
+    rt
+}
+
+#[cfg(unix)]
+async fn real_runtime_launch(
+    rt: &Arc<crate::runtime::Runtime>,
+    dir: &std::path::Path,
+    req: Value,
+) -> Result<Value, (StatusCode, String)> {
+    let req: crate::api::routes::LaunchRequest = serde_json::from_value(req).unwrap();
+    let started = crate::api::routes::launch_capsule(
+        axum::Extension(rt.clone()),
+        axum::Extension(Arc::new(elastos_runtime::primitives::audit::AuditLog::new())),
+        axum::Extension(Some(dir.to_path_buf())),
+        None,
+        AxumJson(req),
+    )
+    .await?;
+    Ok(serde_json::to_value(started.0).unwrap())
+}
+
+/// The data dir a managed child Runtime gets: a copy of the Home identity only.
+#[cfg(unix)]
+fn managed_runtime_child_dir(home: &std::path::Path) -> tempfile::TempDir {
+    use std::os::unix::fs::DirBuilderExt;
+    let child = tempfile::tempdir().unwrap();
+    let identity = child.path().join("identity");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&identity)
+        .unwrap();
+    for entry in std::fs::read_dir(home.join("identity")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), identity.join(entry.file_name())).unwrap();
+        }
+    }
+    child
+}
+
 #[tokio::test]
 async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
     let dir = tempfile::tempdir().unwrap();
@@ -11963,45 +12016,42 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
         let grant = verify_grant(data, grant_raw, &["bus-viewer"]).unwrap();
         assert_eq!(grant.launch_context.selected_resource, "sample-note");
         assert_eq!(grant.launch_context.executable_actor, "bus-viewer");
-        let store = elastos_storage::providers::LocalFSProvider::new(data.join("storage")).await;
-        let comp = Arc::new(elastos_compute::providers::ComponentProvider::new());
-        let rt = Arc::new(crate::runtime::Runtime::with_providers_and_component(
-            Arc::new(store.unwrap()),
-            Vec::new(),
-            Some(comp.clone()),
-        ));
-        rt.configure_capsule_admission(data, &[], true)
-            .await
-            .unwrap();
-        let req: crate::api::routes::LaunchRequest =
-            serde_json::from_value(launched[0].clone()).unwrap();
-        let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
-        let started = crate::api::routes::launch_capsule(
-            axum::Extension(rt.clone()),
-            axum::Extension(audit),
-            axum::Extension(Some(data.to_path_buf())),
-            None,
-            AxumJson(req),
-        )
-        .await
-        .expect("real Runtime starts the bound Bus v2 viewer")
-        .0;
-        let started = serde_json::to_value(started).unwrap();
-        assert_eq!(started["name"], "bus-viewer");
-        assert_eq!(started["status"], "starting");
-        let id = started["id"].as_str().unwrap();
-        let guests = rt.component_guests().expect("component provider");
-        assert_eq!(
-            guests
-                .launch_document(&elastos_common::CapsuleId(id.to_string()))
-                .await
-                .as_deref(),
-            Some("sample-note"),
-            "Runtime must deliver the selected bound content to the viewer"
-        );
-        rt.stop_capsule_with_reason(id, "user").await.unwrap();
+        // A managed child Runtime has a data dir of its own holding only the
+        // Home identity; the installed capsules stay in the parent Home's.
+        let child = managed_runtime_child_dir(data);
+        let _parent = crate::api::gateway::set_test_home_launch_auth_data_dir(data);
         let launch_context = grant.context.clone();
         let viewer_dir = data.join("capsules/bus-viewer");
+        let single = issue_home_projection_launch_token_with_context(
+            data,
+            "sample-note",
+            "bus-viewer",
+            &launch_context,
+        )
+        .unwrap();
+        let single = json!({"path": viewer_dir, "launch_grant": single});
+        let rt = real_bus_runtime(child.path()).await;
+        for (runtime, dir, req) in [
+            (rt.clone(), child.path(), launched[0].clone()),
+            (real_bus_runtime(data).await, data, single),
+        ] {
+            let started = real_runtime_launch(&runtime, dir, req)
+                .await
+                .expect("real Runtime starts the bound Bus v2 viewer");
+            assert_eq!(started["name"], "bus-viewer");
+            assert_eq!(started["status"], "starting");
+            let id = started["id"].as_str().unwrap();
+            let guests = runtime.component_guests().expect("component provider");
+            assert_eq!(
+                guests
+                    .launch_document(&elastos_common::CapsuleId(id.to_string()))
+                    .await
+                    .as_deref(),
+                Some("sample-note"),
+                "Runtime must deliver the selected bound content to the viewer ({dir:?})"
+            );
+            runtime.stop_capsule_with_reason(id, "user").await.unwrap();
+        }
         for bad in [
             "Sample-Note",
             "sampleNote",
@@ -12033,19 +12083,8 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
                     continue;
                 }
             };
-            let bad_req: crate::api::routes::LaunchRequest = serde_json::from_value(json!({
-                "path": viewer_dir,
-                "launch_grant": bad_grant,
-            }))
-            .unwrap();
-            let refused = crate::api::routes::launch_capsule(
-                axum::Extension(rt.clone()),
-                axum::Extension(Arc::new(elastos_runtime::primitives::audit::AuditLog::new())),
-                axum::Extension(Some(data.to_path_buf())),
-                None,
-                AxumJson(bad_req),
-            )
-            .await;
+            let bad_req = json!({"path": viewer_dir, "launch_grant": bad_grant});
+            let refused = real_runtime_launch(&rt, child.path(), bad_req).await;
             let Err(refused) = refused else {
                 panic!("{bad} launched");
             };
@@ -12297,8 +12336,12 @@ fn signed_capsule_transport_files(
 async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_open() {
     use crate::setup::release_closure_tests::transport;
 
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
+    // The signed release binds this test binary, so the Home admits its
+    // Runtime and a launch that does not reach the Runtime fails the test.
+    let exe = std::env::current_exe().unwrap();
+    let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
+    let data = fixture.data.clone();
+    let data = data.as_path();
     let state = test_state_without_source_mode(data);
     install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
     install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", None);
@@ -12314,9 +12357,23 @@ async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_op
             "sample-note",
         ],
     );
+    fixture.bind_components_with_records(true);
     let served = signed_capsule_transport_files(data);
     std::fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
     assert!(home_launch_target(data, "sample-note").is_none());
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "bus-v2-recovery").await;
+    let launched_grant = || async {
+        let requests = runtime.launch_requests.lock().await;
+        let raw = requests.last().unwrap()["launch_grant"].as_str().unwrap();
+        let grant = super::super::gateway_home_token::require_carried_home_launch_token(
+            data,
+            raw,
+            &["bus-viewer"],
+        )
+        .unwrap();
+        (requests.len(), grant.launch_context.selected_resource)
+    };
     let app = gateway_router(state);
     let owner = passkey_authority(data);
     let token = granted_home_app_token(data);
@@ -12339,6 +12396,8 @@ async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_op
     assert_eq!(body["viewer"], "bus-viewer");
     assert_eq!(body["attach_kind"], "component");
     assert_eq!(body["route"], "");
+    assert_eq!(body["launch_status"], "launched", "{body}");
+    assert_eq!(launched_grant().await, (1, "sample-note".to_string()));
     assert!(data.join("capsules/bus-viewer/capsule.json").is_file());
     assert!(home_launch_target(data, "sample-note").is_some());
     std::fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
@@ -12360,10 +12419,10 @@ async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_op
     assert_ne!(st, StatusCode::FORBIDDEN, "{opened}");
     assert_ne!(opened["code"], "target_not_found", "{opened}");
     assert_ne!(opened["code"], "target_not_launchable", "{opened}");
-    if st == StatusCode::OK {
-        assert_eq!(opened["output"]["attach_kind"], "component");
-        assert_eq!(opened["output"]["route"], "");
-    }
+    assert_eq!(st, StatusCode::OK, "{opened}");
+    assert_eq!(opened["output"]["attach_kind"], "component");
+    assert_eq!(opened["output"]["route"], "");
+    assert_eq!(launched_grant().await, (2, "sample-note".to_string()));
     assert!(data.join("capsules/bus-viewer/capsule.json").is_file());
     assert!(home_launch_target(data, "sample-note").is_some());
 }

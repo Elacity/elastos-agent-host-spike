@@ -1505,6 +1505,10 @@ pub async fn open_launch(
             format!("{}: {refusal}", refusal.code()),
         )),
         Err(OpenRefusal::NotContent) => Err((StatusCode::BAD_REQUEST, "not_content".into())),
+        Err(OpenRefusal::WebProjectionRemoved(page)) => Err((
+            StatusCode::NOT_FOUND,
+            format!("web_projection_removed: {page}"),
+        )),
         Err(OpenRefusal::PageEntrypointNotPlain) => {
             Err((StatusCode::BAD_REQUEST, "page_entrypoint_not_plain".into()))
         }
