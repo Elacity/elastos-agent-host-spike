@@ -31,3 +31,6 @@ test-hooks = []
 
 [dev-dependencies]
 tempfile = "3.10"
+# Same wit-parser release wit-component 0.247.0 already locks. Tests resolve
+# the modular packages; product builds do not link this crate.
+wit-parser = "=0.247.0"

@@ -756,6 +756,108 @@ int main(int argc, char **argv) {
         assert!(!base.join("provider-copies").exists());
     }
 
+    /// Runtime proof that Linux model-provider children chdir("/") and set
+    /// RLIMIT_CORE to 0/0. Fails if `| RuntimeProviderId::Model` leaves
+    /// `assemble`'s harden_process match.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_child_runs_with_root_cwd_and_zero_core_limit() {
+        const ISOLATED: &str = "ELASTOS_MODEL_CORE_LIMIT_ISOLATED";
+        if std::env::var_os(ISOLATED).is_none() {
+            let test = concat!(
+                "provider::child::tests::",
+                "model_child_runs_with_root_cwd_and_zero_core_limit"
+            );
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                .env(ISOLATED, "1")
+                .env("RUST_BACKTRACE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "isolated model core-limit plant: {}\n--- plant stdout ---\n{}\n--- plant stderr ---\n{}",
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(work.path()).unwrap();
+        let mut previous_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut previous_core) },
+            0
+        );
+        // Hosts with ulimit -Hc 0 only falsify cwd.
+        if previous_core.rlim_max > 0 {
+            let raised = libc::rlimit {
+                rlim_cur: (1 << 20).min(previous_core.rlim_max),
+                rlim_max: previous_core.rlim_max,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+        }
+        let mut fixture = Fixture::new();
+        let base = std::fs::canonicalize(fixture.dir.path()).unwrap();
+        std::fs::create_dir(base.join("bin")).unwrap();
+        let installed = base.join("bin/model-provider");
+        std::fs::rename(&fixture.executable, &installed).unwrap();
+        fixture.executable = installed;
+        let config = super::super::bridge::ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
+        let mut spec = fixture.spec();
+        spec.provider = RuntimeProviderId::Model;
+        spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
+        spec.root = inputs.root();
+        spec.model = Some(&inputs);
+        spec.args.push(CString::new("stay").unwrap());
+        let mut child = start(spec).unwrap();
+        wait_ready(&child.from_child);
+        let pid = child.process.pid().get();
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+        assert_eq!(
+            cwd,
+            PathBuf::from("/"),
+            "model-provider cwd must be / (got {cwd:?})"
+        );
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+        let core = limits
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .expect("Max core file size row");
+        let columns: Vec<_> = core.split_whitespace().collect();
+        assert!(
+            columns.len() >= 6,
+            "unexpected Max core file size row: {core}"
+        );
+        assert_eq!(columns[4], "0", "soft RLIMIT_CORE must be 0: {core}");
+        assert_eq!(columns[5], "0", "hard RLIMIT_CORE must be 0: {core}");
+        child.request_stop();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.process.status_mut(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        child.process.mark_reaped();
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &previous_core) },
+            0
+        );
+        std::env::set_current_dir(previous).unwrap();
+    }
+
     #[tokio::test]
     async fn changed_digest_and_stale_directory_refuse_before_pid() {
         let fixture = Fixture::new();

@@ -89,6 +89,18 @@ impl CapabilityStore {
         // Persist FIRST — crash-safe ordering
         if let Some(path) = &self.storage_path {
             if let Err(e) = persist_epoch_file(path, new_epoch) {
+                // Rename may already have published the new epoch. Keep memory
+                // with disk so a later persist cannot write the old epoch back.
+                if read_published_epoch(path).ok().flatten() == Some(new_epoch) {
+                    tracing::error!(
+                        "CRITICAL: Epoch {} published to {} but directory sync failed: {}.",
+                        new_epoch,
+                        path.join("epoch").display(),
+                        e
+                    );
+                    self.epoch.store(new_epoch, Ordering::SeqCst);
+                    return new_epoch;
+                }
                 tracing::error!(
                     "CRITICAL: Failed to persist epoch to {}: {}. Epoch advance aborted.",
                     path.join("epoch").display(),
@@ -244,6 +256,8 @@ impl CapabilityStore {
         if let Some(path) = &self.storage_path {
             let revoked_path = path.join("revoked_tokens");
             let tmp_path = path.join("revoked_tokens.tmp");
+            refuse_symlink_state_path(&revoked_path)?;
+            refuse_symlink_state_path(&tmp_path)?;
             let mut options = fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -267,7 +281,9 @@ impl CapabilityStore {
 fn persist_epoch_file(dir: &Path, epoch: u64) -> std::io::Result<()> {
     let epoch_path = dir.join("epoch");
     refuse_non_regular_state_path(&epoch_path)?;
+    refuse_epoch_regression(dir, epoch)?;
     let tmp_path = dir.join("epoch.tmp");
+    refuse_non_regular_state_path(&tmp_path)?;
     // Open the directory before the rename. An open error must not leave the
     // new epoch on disk while the caller keeps the old epoch in memory.
     #[cfg(unix)]
@@ -277,8 +293,59 @@ fn persist_epoch_file(dir: &Path, epoch: u64) -> std::io::Result<()> {
     file.sync_all()?;
     fs::rename(&tmp_path, &epoch_path)?;
     #[cfg(unix)]
-    directory.sync_all()?;
+    sync_epoch_directory(&directory)?;
     Ok(())
+}
+
+/// Read the published epoch, or `None` when the file is absent.
+fn read_published_epoch(dir: &Path) -> std::io::Result<Option<u64>> {
+    let Some(mut file) = open_state_file(&dir.join("epoch"))? else {
+        return Ok(None);
+    };
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(Some(content.trim().parse::<u64>().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capability epoch is malformed",
+        )
+    })?))
+}
+
+/// Refuse writing an epoch lower than the one already on disk.
+fn refuse_epoch_regression(dir: &Path, epoch: u64) -> std::io::Result<()> {
+    if let Some(current) = read_published_epoch(dir)? {
+        if current > epoch {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "capability epoch must not go backwards",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Sync the store directory after the epoch rename.
+#[cfg(all(unix, not(test)))]
+fn sync_epoch_directory(directory: &fs::File) -> std::io::Result<()> {
+    directory.sync_all()
+}
+
+/// Test build: a planted flag can fail the directory sync after rename.
+#[cfg(all(unix, test))]
+fn sync_epoch_directory(directory: &fs::File) -> std::io::Result<()> {
+    if FAIL_EPOCH_DIR_SYNC.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::other(
+            "capability epoch directory sync failed",
+        ));
+    }
+    directory.sync_all()
+}
+
+// When set, the next Unix directory sync after an epoch rename fails.
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_EPOCH_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Open `dir` with `O_DIRECTORY` so the directory sync uses that handle.
@@ -330,8 +397,31 @@ fn tighten_epoch_temp(file: &fs::File) -> std::io::Result<()> {
 }
 
 /// Open a persisted state file with `O_NOFOLLOW` and `O_NONBLOCK` on Unix.
-/// Missing is clean. A fifo returns instead of blocking.
+/// Missing is clean. A fifo returns instead of blocking. A symlink is refused
+/// on every platform, including those without `O_NOFOLLOW`.
 fn open_state_file(path: &Path) -> std::io::Result<Option<fs::File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "capability state path is a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "capability state path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("capability state unreadable: {e}"),
+            ));
+        }
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -356,6 +446,24 @@ fn open_state_file(path: &Path) -> std::io::Result<Option<fs::File>> {
             std::io::ErrorKind::InvalidData,
             "capability state path is a symlink",
         )),
+        Err(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("capability state unreadable: {e}"),
+        )),
+    }
+}
+
+/// Refuse an existing state path that is a symlink. Missing is clean.
+/// A FIFO is left for the caller: `revoked_tokens.tmp` may be a FIFO that
+/// holds a save until a reader opens it.
+fn refuse_symlink_state_path(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capability state path is a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("capability state unreadable: {e}"),
@@ -614,6 +722,22 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside).unwrap(), body);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn with_persistence_refuses_epoch_symlink_on_non_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside_epoch");
+        fs::write(&outside, "7").unwrap();
+        std::os::windows::fs::symlink_file(&outside, dir.path().join("epoch"))
+            .expect("create epoch symlink");
+        let Err(err) = CapabilityStore::with_persistence(dir.path()).await else {
+            panic!("an epoch symlink must fail closed");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "7");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn with_persistence_refuses_non_regular_epoch() {
@@ -781,6 +905,56 @@ mod tests {
             !dir.path().join("epoch").exists(),
             "persist must not publish epoch when the directory cannot be opened"
         );
+    }
+
+    /// After rename the new epoch is on disk. A directory-sync error must not
+    /// leave memory behind, or a later persist writes the old epoch back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_epoch_keeps_published_epoch_when_directory_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        FAIL_EPOCH_DIR_SYNC.with(|flag| flag.set(true));
+        let returned = store.advance_epoch();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("epoch")).unwrap(),
+            "1",
+            "rename must publish the new epoch before directory sync"
+        );
+        assert_eq!(
+            store.current_epoch(),
+            1,
+            "memory must keep the published epoch when directory sync fails"
+        );
+        assert_eq!(
+            returned, 1,
+            "advance_epoch must return the published epoch when directory sync fails"
+        );
+        store.persist().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("epoch")).unwrap(),
+            "1",
+            "persist must not overwrite a published epoch with a stale in-memory value"
+        );
+        let loaded = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(loaded.current_epoch(), 1);
+    }
+
+    #[tokio::test]
+    async fn persist_refuses_to_lower_a_published_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(store.advance_epoch(), 1);
+        store.set_epoch(0);
+        let err = store
+            .persist()
+            .await
+            .expect_err("persist must refuse to write a lower epoch");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("must not go backwards"), "{err}");
+        assert_eq!(fs::read_to_string(dir.path().join("epoch")).unwrap(), "1");
+        let loaded = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(loaded.current_epoch(), 1);
     }
 
     #[cfg(unix)]

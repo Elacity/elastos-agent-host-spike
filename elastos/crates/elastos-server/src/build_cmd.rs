@@ -1021,7 +1021,12 @@ mod tests {
 
     #[test]
     fn build_capsule_refuses_a_failing_cargo_build() {
-        refuses(|_| {}, &["cargo build failed", "Cargo.lock"]);
+        refuses(
+            |project| {
+                std::fs::remove_file(project.join("Cargo.lock")).unwrap();
+            },
+            &["cargo build failed", "Cargo.lock"],
+        );
     }
 
     #[cfg(unix)]

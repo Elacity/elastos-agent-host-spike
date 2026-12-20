@@ -43,14 +43,15 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) identity_state: Option<api::handlers::identity::IdentityState>,
     pub(crate) tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     pub(crate) provider_cid: String,
-    pub(crate) shell_cid: Option<String>,
     pub(crate) host_helpers: Vec<api::server::HostHelperProcess>,
     pub(crate) carrier_service: Option<elastos_server::carrier::CarrierRuntimeService>,
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
-    /// The Runtime Home created so approved providers can be shut down.
-    /// `elastos serve` keeps its own Runtime and leaves this empty.
+    /// Runtime that starts approved providers and shuts them down with Home.
+    /// Always built on the gateway Home path (even with no grant file yet) so
+    /// the first Inbox approval can start while Home is running. `elastos
+    /// serve` keeps its own Runtime and leaves this empty.
     pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 
@@ -2626,17 +2627,6 @@ async fn setup_server_infrastructure_impl(
         }
     };
 
-    let shell_cid = crate::find_installed_provider_binary("shell").and_then(|path| {
-        std::fs::read(&path).ok().map(|bytes| {
-            let cid = format!(
-                "sha256:{}",
-                hex::encode(elastos_runtime::signature::hash_content(&bytes))
-            );
-            tracing::info!("shell capsule {} from {}", cid, path.display());
-            cid
-        })
-    });
-
     let approved_provider_runtime = if let Some(runtime) = runtime {
         elastos_server::provider_install::start_all_approved_providers(
             runtime,
@@ -2645,7 +2635,9 @@ async fn setup_server_infrastructure_impl(
         )
         .await;
         None
-    } else if elastos_server::provider_install::approved_providers_present(&data_dir) {
+    } else {
+        // Build this even when the grant file is empty. The watcher is what
+        // starts the first approval; it cannot run without a runtime.
         match crate::create_runtime(data_dir.join("storage")).await {
             Ok(runtime) => {
                 let runtime = Arc::new(runtime);
@@ -2662,8 +2654,6 @@ async fn setup_server_infrastructure_impl(
                 None
             }
         }
-    } else {
-        None
     };
     Ok(ServerInfrastructure {
         audit_log,
@@ -2676,7 +2666,6 @@ async fn setup_server_infrastructure_impl(
         identity_state,
         tls_config,
         provider_cid,
-        shell_cid,
         host_helpers: managed_host_processes,
         carrier_service,
         collaboration_context,
@@ -3632,6 +3621,142 @@ mod tests {
         }
         drop(infrastructure);
         println!("{}", serde_json::json!({"started": true, "exit": exit}));
+    }
+
+    /// A Home with no provider grant file still returns a provider runtime.
+    /// The first approval starts only when that runtime exists. `create_runtime`
+    /// reads this process's data directory, so the check runs in a fenced process.
+    #[test]
+    fn a_grant_free_home_builds_the_approved_provider_runtime() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
+        let (scratch, home, xdg, data) = fence_grant_free_home();
+        let grants = provider_grant_file(&data);
+        assert!(
+            !grants.exists(),
+            "the fresh Home already stored a provider grant"
+        );
+        let (stdout, log) = run_grant_free_runtime_probe(&scratch, &home, &xdg, &data);
+        let facts = probe_facts(&stdout, &log);
+        assert_eq!(facts["grant_file_before"], false, "{facts}");
+        assert_eq!(facts["grant_file_after"], false, "{facts}");
+        assert_eq!(
+            facts["approved_provider_runtime"], true,
+            "a grant-free Home started without the provider runtime: {facts}\n{log}"
+        );
+        assert!(
+            !log.contains("Approved provider Runtime setup refused"),
+            "{log}"
+        );
+    }
+
+    fn provider_grant_file(data: &Path) -> PathBuf {
+        data.join("ElastOS/System/Auth/provider-install-grants.json")
+    }
+
+    fn fence_grant_free_home() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = TempDir::new().unwrap();
+        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let home = scratch.path().join("home");
+        let xdg = scratch.path().join("xdg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg).unwrap();
+        for directory in [&home, &xdg] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let data = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/elastos")
+        } else {
+            xdg.join("elastos")
+        };
+        fs::create_dir_all(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        if cfg!(target_os = "macos") {
+            for part in ["Library", "Library/Application Support"] {
+                fs::set_permissions(home.join(part), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        (scratch, home, xdg, data)
+    }
+
+    fn run_grant_free_runtime_probe(
+        scratch: &TempDir,
+        home: &Path,
+        xdg: &Path,
+        data: &Path,
+    ) -> (String, String) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "server_infra::tests::grant_free_home_approved_provider_runtime_probe",
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("XDG_STATE_HOME", scratch.path().join("state"))
+            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+            .env("TMPDIR", scratch.path())
+            .env("RUST_LOG", "elastos=warn")
+            .env("ELASTOS_FENCE_HOME_ROOT", data)
+            .env("ELASTOS_GRANT_FREE_RUNTIME_PROBE", "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .env_remove("ELASTOS_UPDATE_RESTART")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let log = format!("{stderr}\n{stdout}");
+        assert!(
+            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
+            "home probe failed ({}): {log}",
+            output.status
+        );
+        (stdout, log)
+    }
+
+    #[tokio::test]
+    async fn grant_free_home_approved_provider_runtime_probe() {
+        if std::env::var_os("ELASTOS_GRANT_FREE_RUNTIME_PROBE").is_none() {
+            return;
+        }
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init()
+            .expect("tracing subscriber");
+        let expected = PathBuf::from(
+            std::env::var_os("ELASTOS_FENCE_HOME_ROOT").expect("ELASTOS_FENCE_HOME_ROOT"),
+        );
+        let data_dir = crate::sources::default_data_dir();
+        assert_eq!(
+            data_dir,
+            expected,
+            "Home data dir {} is not the prepared root {}",
+            data_dir.display(),
+            expected.display()
+        );
+        let grants = provider_grant_file(&data_dir);
+        let grant_file_before = grants.exists();
+        let mut infrastructure = setup_control_plane_infrastructure()
+            .await
+            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let approved = infrastructure.approved_provider_runtime.is_some();
+        let grant_file_after = grants.exists();
+        if let Some(carrier) = infrastructure.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        drop(infrastructure);
+        println!(
+            "{}",
+            serde_json::json!({
+                "grant_file_before": grant_file_before,
+                "grant_file_after": grant_file_after,
+                "approved_provider_runtime": approved,
+            })
+        );
     }
 
     /// A fresh data directory: no Auth folder before Home starts. Home starts

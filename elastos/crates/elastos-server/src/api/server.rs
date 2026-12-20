@@ -329,6 +329,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let attach_shells = handlers::attach::AttachShells::default();
     let attach_routes = if let Some(secret) = attach_secret {
         let attach_state = handlers::attach::AttachState {
+            data_dir: data_dir.clone(),
             session_registry: session_registry.clone(),
             secret,
             shells: attach_shells.clone(),
@@ -767,11 +768,7 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The socket passed in is the socket that answers. `addr` is a port this
-    /// test does not bind, so a drop-and-bind would miss the request.
-    #[tokio::test]
-    async fn a_bound_listener_is_the_socket_that_serves() {
-        let dir = tempfile::tempdir().unwrap();
+    pub(crate) async fn server_config(dir: &tempfile::TempDir) -> ServerConfig {
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
                 .await
@@ -791,10 +788,7 @@ pub(crate) mod tests {
             Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
         ));
         let pending = Arc::new(PendingRequestStore::new(audit));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(start_server_with_sessions(ServerConfig {
+        ServerConfig {
             runtime,
             session_registry: sessions,
             capability_manager: manager,
@@ -811,12 +805,26 @@ pub(crate) mod tests {
             local_apps_dir: None,
             tls_config: None,
             supervisor: None,
-            ready_tx: Some(ready_tx),
+            ready_tx: None,
             attach_secret: None,
             host_helpers: Vec::new(),
             agents_only: false,
-            listener: Some(listener),
-        }));
+            listener: None,
+        }
+    }
+
+    /// The socket passed in is the socket that answers. `addr` is a port this
+    /// test does not bind, so a drop-and-bind would miss the request.
+    #[tokio::test]
+    async fn a_bound_listener_is_the_socket_that_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let mut config = server_config(&dir).await;
+        config.ready_tx = Some(ready_tx);
+        config.listener = Some(listener);
+        let task = tokio::spawn(start_server_with_sessions(config));
         let _stop = AbortOnDrop(task.abort_handle());
         let ready = tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await;
         assert!(
