@@ -2602,8 +2602,13 @@ async fn serve_guest_frames(
     let mut seen = None;
     loop {
         let read = read_guest_frame(&mut reader, &mut frame, frame_timeout, seen).await;
-        // Bytes still buffered belong to the next frame: its clock starts now.
-        seen = (!reader.buffer().is_empty()).then(tokio::time::Instant::now);
+        // Bytes still buffered belong to the next frame. Keep the instant they
+        // were first observed; stamp now only when this read is the first sight.
+        seen = if reader.buffer().is_empty() {
+            None
+        } else {
+            seen.or_else(|| Some(tokio::time::Instant::now()))
+        };
         let response = match read {
             GuestFrame::Line => {
                 let Ok(line) = std::str::from_utf8(&frame) else {
@@ -2915,6 +2920,57 @@ mod guest_frame_tests {
     #[tokio::test]
     async fn guest_frame_deadline_counts_from_bytes_sent_during_previous_reply() {
         next_frame_deadline(Some(Duration::from_millis(100))).await;
+    }
+
+    /// One write carries two complete requests and a stalled third frame.
+    /// The third frame's clock starts when those bytes arrived, not after
+    /// the second reply.
+    #[tokio::test]
+    async fn guest_frame_deadline_keeps_first_observation_across_buffered_frames() {
+        use tokio::io::AsyncWriteExt;
+        // First reply is slower than an instant handle, but shorter than FRAME,
+        // so the complete second request is still inside the original deadline.
+        const PAUSE: Duration = Duration::from_millis(400);
+        const FRAME: Duration = Duration::from_millis(600);
+        const REQUEST2: &[u8] =
+            b"{\"id\":8,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n";
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        let feed = tokio::spawn(async move {
+            tx.write_all(&[REQUEST, REQUEST2, b"{\"id\":9"].concat())
+                .await
+                .unwrap();
+            tx
+        });
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        let start = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut writer, &None, FRAME),
+        )
+        .await
+        .expect("bridge must close a stalled frame");
+        let elapsed = start.elapsed();
+        drop(feed.await.unwrap());
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["id"], 8);
+        assert_eq!(replies[2]["response"]["code"], "request_timeout");
+        assert!(elapsed >= PAUSE, "first reply was not slow: {elapsed:?}");
+        assert!(
+            elapsed < PAUSE + FRAME - Duration::from_millis(100),
+            "later buffered frame got a fresh deadline: {elapsed:?}"
+        );
     }
 
     #[tokio::test]

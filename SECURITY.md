@@ -328,7 +328,9 @@ read buffer but no frame buffer. An incomplete host-process
 service reply times out after 15 seconds, and Runtime then kills and reaps
 that child; that service runs only on macOS and Linux. The runtime-control
 I/O bridge (`CapsuleIoBridge`) is built only in tests today; its sync and
-async readers time out an incomplete frame after 15 seconds.
+async readers time out an incomplete frame after 15 seconds. A follow-on
+frame already buffered with the previous request keeps that first
+observation time.
 
 ### Carrier and operator peer reads
 

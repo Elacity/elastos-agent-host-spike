@@ -265,6 +265,16 @@ fn step_bounded_line(buf: &mut Vec<u8>, pending_cr: &mut bool, available: &[u8])
     LineStep::More(available.len())
 }
 
+/// Deadline for the next frame. A leftover already seen keeps that instant.
+fn frame_deadline(seen: Option<Instant>) -> Instant {
+    seen.unwrap_or_else(Instant::now) + FRAME_READ_TIMEOUT
+}
+
+/// Record leftover bytes of the next frame without resetting an earlier sighting.
+fn remember_leftover(seen: &mut Option<Instant>, leftover: bool) {
+    *seen = leftover.then(|| seen.unwrap_or_else(Instant::now));
+}
+
 fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant) -> BoundedLine {
     let mut buf = Vec::new();
     let mut pending_cr = false;
@@ -309,23 +319,26 @@ fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant
 async fn read_bounded_line_async(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     deadline: tokio::time::Instant,
-) -> BoundedLine {
+) -> (BoundedLine, bool) {
     use tokio::io::AsyncBufReadExt;
     let mut buf = Vec::new();
     let mut pending_cr = false;
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return BoundedLine::Timeout;
+            return (BoundedLine::Timeout, false);
         }
         let available = match reader.fill_buf().await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return BoundedLine::Timeout,
-            Err(_) => return BoundedLine::Io,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return (BoundedLine::Timeout, false);
+            }
+            Err(_) => return (BoundedLine::Io, false),
         };
         if tokio::time::Instant::now() >= deadline {
-            return BoundedLine::Timeout;
+            return (BoundedLine::Timeout, false);
         }
+        let available_len = available.len();
         let step = step_bounded_line(&mut buf, &mut pending_cr, available);
         match step {
             LineStep::More(consume) => reader.consume(consume),
@@ -333,7 +346,7 @@ async fn read_bounded_line_async(
                 if consume > 0 {
                     reader.consume(consume);
                 }
-                return frame;
+                return (frame, available_len > consume);
             }
         }
     }
@@ -441,21 +454,24 @@ impl CapsuleIoBridge {
         mut reader: impl tokio::io::AsyncBufRead + Unpin,
         mut writer: impl tokio::io::AsyncWrite + Unpin,
     ) {
+        let mut seen = None;
         loop {
             // One tokio::time::Instant deadline (FRAME_READ_TIMEOUT, 15s) drives
             // both the inner check (for a reader that stays Ready without
             // yielding) and the outer timeout_at (for a pending fill_buf).
-            // fill_buf is not started while holding a lock.
-            let deadline = tokio::time::Instant::now() + FRAME_READ_TIMEOUT;
-            let frame = match tokio::time::timeout_at(
+            // fill_buf is not started while holding a lock. A leftover already
+            // buffered from the previous read keeps that observation time.
+            let deadline = seen.unwrap_or_else(tokio::time::Instant::now) + FRAME_READ_TIMEOUT;
+            let (frame, leftover) = match tokio::time::timeout_at(
                 deadline,
                 read_bounded_line_async(&mut reader, deadline),
             )
             .await
             {
-                Ok(frame) => frame,
-                Err(_) => BoundedLine::Timeout,
+                Ok(pair) => pair,
+                Err(_) => (BoundedLine::Timeout, false),
             };
+            seen = leftover.then(|| seen.unwrap_or_else(tokio::time::Instant::now));
             if !self.write_frame_reply_async(frame, &mut writer).await {
                 break;
             }
@@ -471,11 +487,13 @@ impl CapsuleIoBridge {
         W: Write,
     {
         let mut reader = Some(reader);
+        let mut seen = None;
         loop {
             // One FRAME_READ_TIMEOUT (15s) covers the whole sync frame. The
             // reader wait returns at the deadline so spawn_blocking is joined
-            // and the reader is dropped.
-            let deadline = Instant::now() + FRAME_READ_TIMEOUT;
+            // and the reader is dropped. A leftover already buffered from the
+            // previous read keeps that observation time.
+            let deadline = frame_deadline(seen);
             let mut current = reader.take().expect("reader present");
             let read = tokio::task::spawn_blocking(move || {
                 let frame = read_bounded_line(&mut current, deadline);
@@ -483,6 +501,7 @@ impl CapsuleIoBridge {
             });
             let frame = match read.await {
                 Ok((next, frame)) => {
+                    remember_leftover(&mut seen, next.buffered_len() > 0);
                     reader = Some(next);
                     frame
                 }
@@ -580,6 +599,7 @@ mod tests {
     use crate::primitives::metrics::MetricsManager;
     use elastos_common::{CapsuleManifest, CapsuleStatus, CapsuleType};
     use elastos_compute::{CapsuleHandle, CapsuleInfo as ComputeCapsuleInfo, ComputeProvider};
+    use std::future::Future;
     use std::io::{BufReader, Cursor};
     use std::path::Path;
 
@@ -1360,5 +1380,167 @@ mod tests {
             "nested reader timed out with data still buffered: {:?}",
             reply.response
         );
+    }
+
+    struct SlowFirstWrite {
+        out: Vec<u8>,
+        pause: std::time::Duration,
+        waited: bool,
+    }
+
+    impl std::io::Write for SlowFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.waited {
+                std::thread::sleep(self.pause);
+                self.waited = true;
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_limit_sync_buffered_next_frame_keeps_deadline() {
+        use std::io::Write;
+        let (bridge, _) = create_test_bridge().await;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write
+            .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{")
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(21));
+            drop(write);
+        });
+        let mut output = SlowFirstWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(10),
+            waited: false,
+        };
+        let start = std::time::Instant::now();
+        bridge
+            .process_lines(BufReader::new(read), &mut output)
+            .await;
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        watchdog.join().unwrap();
+        assert!(
+            elapsed >= FRAME_READ_TIMEOUT,
+            "sync buffered frame returned too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "buffered next frame got a fresh deadline: {elapsed:?}"
+        );
+        let replies: Vec<ResponseEnvelope> = output
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0].id, 3);
+        assert!(matches!(replies[0].response, RuntimeResponse::Pong));
+        match &replies[1].response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
+    }
+
+    struct SlowFirstAsyncWrite {
+        out: Vec<u8>,
+        pause: std::time::Duration,
+        sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        waited: bool,
+    }
+
+    impl tokio::io::AsyncWrite for SlowFirstAsyncWrite {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.waited {
+                let pause = self.pause;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(pause)));
+                std::task::ready!(sleep.as_mut().poll(cx));
+                self.waited = true;
+            }
+            self.out.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_limit_async_buffered_next_frame_keeps_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (bridge, _) = create_test_bridge().await;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        tx.write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{")
+            .await
+            .unwrap();
+        let hold = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(tx);
+        });
+        let mut output = SlowFirstAsyncWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(10),
+            sleep: None,
+            waited: false,
+        };
+        let start = tokio::time::Instant::now();
+        bridge
+            .process_lines_async(tokio::io::BufReader::new(rx), &mut output)
+            .await;
+        let elapsed = start.elapsed();
+        hold.abort();
+        assert!(
+            elapsed >= FRAME_READ_TIMEOUT,
+            "async buffered frame returned too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "buffered next frame got a fresh deadline: {elapsed:?}"
+        );
+        let replies: Vec<ResponseEnvelope> = output
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0].id, 3);
+        assert!(matches!(replies[0].response, RuntimeResponse::Pong));
+        match &replies[1].response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
     }
 }
