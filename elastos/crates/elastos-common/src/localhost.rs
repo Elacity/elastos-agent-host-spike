@@ -1,5 +1,6 @@
 //! Canonical localhost:// roots for the WCI-aligned local Home model.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub const MY_WEBSITE_URI: &str = "localhost://MyWebSite";
@@ -29,29 +30,153 @@ pub const ALL_ROOTS: &[&str] = &[
     "WebSpaces",
 ];
 
+/// Blockchain and peer namespaces that stay on `elastos://`.
+pub const ELASTOS_NETWORK_NAMES: &[&str] = &[
+    "availability",
+    "carrier",
+    "chain",
+    "collaboration-custody",
+    "collaboration-direct",
+    "collaboration-profile",
+    "content",
+    "peer",
+];
+
+/// First-party local services whose canonical scheme is `localhost://`.
+pub const LOCAL_SERVICE_NAMES: &[&str] = &[
+    "block-graph",
+    "browser",
+    "browser-engine",
+    "capsules",
+    "did",
+    "documents",
+    "exit",
+    "home",
+    "inbox",
+    "inspect",
+    "ipfs",
+    "launch",
+    "library",
+    "model",
+    "namespace",
+    "net",
+    "object",
+    "operator-drive-adapter",
+    "people",
+    "storage",
+    "tunnel",
+    "wallet",
+];
+
 pub fn is_supported_resource_scheme(uri: &str) -> bool {
     uri.starts_with("elastos://") || uri.starts_with("localhost://")
 }
 
-pub fn is_system_only_backend_resource(uri: &str) -> bool {
+pub fn is_numbered_exit_scheme(scheme: &str) -> bool {
+    scheme
+        .split_once(':')
+        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("exit"))
+}
+
+pub fn is_localhost_root_name(name: &str) -> bool {
+    ALL_ROOTS.iter().any(|root| root.eq_ignore_ascii_case(name))
+}
+
+pub fn is_elastos_network_name(name: &str) -> bool {
+    is_numbered_exit_scheme(name)
+        || ELASTOS_NETWORK_NAMES
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+fn is_local_service_name_token(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn resource_authority(uri: &str) -> Option<&str> {
+    let rest = uri
+        .strip_prefix("localhost://")
+        .or_else(|| uri.strip_prefix("elastos://"))?;
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    path.split('/')
+        .find(|segment| !segment.is_empty() && *segment != ".")
+}
+
+/// A `baf` name at least this long is a base32 CIDv1, the same cutoff as `ContentUri::detect_type`.
+const BASE32_CIDV1_MIN_LEN: usize = 50;
+
+fn is_content_address_name(name: &str) -> bool {
+    name.starts_with("sha256:") || (name.starts_with("baf") && name.len() >= BASE32_CIDV1_MIN_LEN)
+}
+
+/// `localhost://<service>[/<rest>]` for a lowercase name that is not a root, network name, or content address.
+pub fn parse_local_service_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("localhost://")?;
+    let (service, remainder) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, ""),
+    };
+    if !is_local_service_name_token(service)
+        || is_localhost_root_name(service)
+        || is_elastos_network_name(service)
+        || is_content_address_name(service)
+    {
+        return None;
+    }
+    Some((service, remainder))
+}
+
+/// Rewrites v2 `elastos://<service>` local services to `localhost://`. The name ends at `/`, `?`, or `#`.
+pub fn canonicalize_resource_uri(uri: &str) -> Cow<'_, str> {
     let Some(rest) = uri.strip_prefix("elastos://") else {
+        return Cow::Borrowed(uri);
+    };
+    let (service, remainder) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if service.is_empty()
+        || service == "*"
+        || is_localhost_root_name(service)
+        || is_elastos_network_name(service)
+        || is_content_address_name(service)
+        || !is_local_service_name_token(service)
+    {
+        return Cow::Borrowed(uri);
+    }
+    Cow::Owned(format!("localhost://{service}{remainder}"))
+}
+
+/// `elastos` for a blockchain or Carrier name, `localhost` for a local service.
+pub fn canonical_provider_resource_prefix(scheme: &str) -> &'static str {
+    if is_elastos_network_name(scheme) {
+        "elastos"
+    } else {
+        "localhost"
+    }
+}
+
+pub fn is_system_only_backend_resource(uri: &str) -> bool {
+    let Some(name) = resource_authority(uri) else {
         return false;
     };
 
-    matches!(
-        rest.split(['/', '?', '#']).next(),
-        Some(
-            "elacity"
-                | "elacity-sdk"
-                | "exit"
-                | "net"
-                | "gateway"
-                | "ipfs"
-                | "ipfs-cluster"
-                | "ipfs-provider"
-                | "kubo"
-        )
-    )
+    if name.eq_ignore_ascii_case("exit") || is_numbered_exit_scheme(name) {
+        return true;
+    }
+    name.eq_ignore_ascii_case("elacity")
+        || name.eq_ignore_ascii_case("elacity-sdk")
+        || name.eq_ignore_ascii_case("net")
+        || name.eq_ignore_ascii_case("gateway")
+        || name.eq_ignore_ascii_case("ipfs")
+        || name.eq_ignore_ascii_case("ipfs-cluster")
+        || name.eq_ignore_ascii_case("ipfs-provider")
+        || name.eq_ignore_ascii_case("kubo")
 }
 
 pub fn is_runtime_system_service_resource(uri: &str) -> bool {
@@ -358,6 +483,206 @@ mod tests {
             Some(("MyWebSite", ""))
         );
         assert_eq!(parse_localhost_uri("localhost://UnknownRoot/test"), None);
+    }
+
+    #[test]
+    fn system_only_backends_cover_localhost_scheme() {
+        assert!(is_system_only_backend_resource("localhost://ipfs/add"));
+        assert!(is_system_only_backend_resource("localhost://net/stream"));
+        assert!(is_system_only_backend_resource(
+            "localhost://exit/open_stream"
+        ));
+        assert!(is_system_only_backend_resource("elastos://ipfs/add"));
+        assert!(is_system_only_backend_resource(
+            "localhost://exit:1/open_stream"
+        ));
+        assert!(!is_system_only_backend_resource("localhost://model/offers"));
+        assert!(
+            rooted_localhost_fs_path(Path::new("/tmp/home"), "localhost://model/offers").is_none()
+        );
+    }
+
+    #[test]
+    fn system_only_backends_close_disguised_localhost_paths() {
+        for uri in [
+            "localhost:///ipfs/*",
+            "localhost://./net/*",
+            "localhost://./exit/*",
+            "localhost://IPFS/add",
+            "localhost://NET/stream",
+            "elastos://IPFS/add",
+        ] {
+            assert!(is_system_only_backend_resource(uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn local_service_uri_rejects_roots_and_network_names() {
+        assert_eq!(
+            parse_local_service_uri("localhost://model/offers"),
+            Some(("model", "offers"))
+        );
+        assert_eq!(
+            parse_local_service_uri("localhost://demo-service"),
+            Some(("demo-service", ""))
+        );
+        for uri in [
+            "localhost://Users/self/note.md",
+            "localhost://users/self/note.md",
+            "localhost://chain/esc/get_balance",
+            "localhost://*",
+            "elastos://model/offers",
+            "localhost://Model/offers",
+        ] {
+            assert_eq!(parse_local_service_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn canonicalize_aliases_local_services_only() {
+        let cases = [
+            ("elastos://model/offers", "localhost://model/offers"),
+            ("elastos://object/list", "localhost://object/list"),
+            ("elastos://demo-bundle/ping", "localhost://demo-bundle/ping"),
+            ("localhost://model/offers", "localhost://model/offers"),
+            ("elastos://*", "elastos://*"),
+            (
+                "elastos://chain/esc/get_balance",
+                "elastos://chain/esc/get_balance",
+            ),
+            ("elastos://peer/model", "elastos://peer/model"),
+            ("elastos://carrier/dial", "elastos://carrier/dial"),
+            (
+                "elastos://exit:1/open_stream",
+                "elastos://exit:1/open_stream",
+            ),
+            (
+                "elastos://Users/self/note.md",
+                "elastos://Users/self/note.md",
+            ),
+            (
+                "elastos://users/self/note.md",
+                "elastos://users/self/note.md",
+            ),
+            (
+                "elastos://elastos/SystemServices",
+                "elastos://elastos/SystemServices",
+            ),
+            ("elastos://webspaces/demo", "elastos://webspaces/demo"),
+            ("elastos://exit/open_stream", "localhost://exit/open_stream"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                canonicalize_resource_uri(input).as_ref(),
+                expected,
+                "{input}"
+            );
+        }
+        let digest = format!("elastos://sha256:{}", "0".repeat(64));
+        assert_eq!(canonicalize_resource_uri(&digest).as_ref(), digest);
+    }
+
+    #[test]
+    fn canonicalize_resource_uri_splits_query_and_fragment() {
+        assert_eq!(
+            canonicalize_resource_uri("elastos://wallet?x").as_ref(),
+            "localhost://wallet?x"
+        );
+        assert_eq!(
+            canonicalize_resource_uri("elastos://wallet#x").as_ref(),
+            "localhost://wallet#x"
+        );
+        for uri in ["elastos://*?x", "elastos://chain?x"] {
+            assert_eq!(canonicalize_resource_uri(uri).as_ref(), uri);
+        }
+        assert_eq!(parse_local_service_uri("localhost://wallet?x"), None);
+        assert_eq!(parse_local_service_uri("localhost://wallet#x"), None);
+    }
+
+    #[test]
+    fn raw_and_dag_cbor_cidv1_names_are_not_local_services() {
+        const RAW_CID: &str = "bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa";
+        const DAG_CBOR_CID: &str = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        const DAG_PB_CID: &str = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+
+        for cid in [RAW_CID, DAG_CBOR_CID, DAG_PB_CID] {
+            let elastos = format!("elastos://{cid}");
+            assert_eq!(canonicalize_resource_uri(&elastos).as_ref(), elastos);
+            assert_eq!(parse_local_service_uri(&format!("localhost://{cid}")), None);
+            assert_eq!(
+                parse_local_service_uri(&format!("localhost://{cid}/blob")),
+                None
+            );
+        }
+
+        let under = format!("baf{}", "a".repeat(46));
+        assert_eq!(under.len(), 49);
+        let under_uri = format!("elastos://{under}/ping");
+        assert_eq!(
+            canonicalize_resource_uri(&under_uri).as_ref(),
+            format!("localhost://{under}/ping")
+        );
+        assert_eq!(
+            parse_local_service_uri(&format!("localhost://{under}/ping"))
+                .map(|(service, _)| service),
+            Some(under.as_str())
+        );
+        let cutoff = format!("baf{}", "a".repeat(47));
+        assert_eq!(cutoff.len(), 50);
+        let cutoff_uri = format!("elastos://{cutoff}");
+        assert_eq!(canonicalize_resource_uri(&cutoff_uri).as_ref(), cutoff_uri);
+        assert_eq!(
+            parse_local_service_uri(&format!("localhost://{cutoff}")),
+            None
+        );
+        let ordinary = "m".repeat(50);
+        let ordinary_uri = format!("elastos://{ordinary}/ping");
+        assert_eq!(
+            canonicalize_resource_uri(&ordinary_uri).as_ref(),
+            format!("localhost://{ordinary}/ping")
+        );
+    }
+
+    #[test]
+    fn provider_prefix_follows_taxonomy_tables() {
+        assert_eq!(canonical_provider_resource_prefix("model"), "localhost");
+        assert_eq!(canonical_provider_resource_prefix("wallet"), "localhost");
+        assert_eq!(canonical_provider_resource_prefix("chain"), "elastos");
+        assert_eq!(canonical_provider_resource_prefix("peer"), "elastos");
+        assert_eq!(canonical_provider_resource_prefix("content"), "elastos");
+        assert_eq!(canonical_provider_resource_prefix("exit:2"), "elastos");
+        assert!(is_localhost_root_name("WebSpaces"));
+        assert!(is_localhost_root_name("users"));
+        assert!(!is_localhost_root_name("model"));
+        assert!(is_elastos_network_name("CHAIN"));
+        assert!(!is_elastos_network_name("model"));
+        assert!(LOCAL_SERVICE_NAMES.contains(&"did"));
+        assert!(ELASTOS_NETWORK_NAMES.contains(&"availability"));
+        for name in [
+            "collaboration-custody",
+            "collaboration-direct",
+            "collaboration-profile",
+        ] {
+            assert!(ELASTOS_NETWORK_NAMES.contains(&name), "{name}");
+        }
+        for name in ELASTOS_NETWORK_NAMES {
+            assert_eq!(
+                canonical_provider_resource_prefix(name),
+                "elastos",
+                "{name}"
+            );
+            let spelled = format!("elastos://{name}/probe");
+            assert_eq!(
+                canonicalize_resource_uri(&spelled).as_ref(),
+                spelled,
+                "{name}"
+            );
+            assert_eq!(
+                parse_local_service_uri(&format!("localhost://{name}/probe")),
+                None,
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -889,11 +889,27 @@ pub(crate) mod tests {
         assert!(development_names.contains("gba-ucity"));
     }
 
-    /// A pinned manifest in the capsules folder is absent to Home's reader,
-    /// and its name is absent from the catalog's list. The same capsule
-    /// without the pin is read and listed (the control).
     #[test]
-    fn a_pinned_manifest_is_absent_from_the_inventory_and_the_catalog_list() {
+    fn inventory_reads_a_content_viewer_pin_and_refuses_a_malformed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capsule.json");
+        let cid = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+        let mut content = serde_json::json!({
+            "schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "gba-ucity", "role": "content", "type": "data",
+            "entrypoint": "ucity.gba", "viewer": "gba-emulator",
+            "requires": [{"name": "gba-emulator", "kind": "capsule", "cid": cid}]
+        });
+        std::fs::write(&path, content.to_string()).unwrap();
+        let manifest = load_capsule_manifest(dir.path(), "gba-ucity").unwrap();
+        assert_eq!(manifest.requires[0].cid.as_deref(), Some(cid));
+        content["requires"][0]["cid"] = serde_json::json!("bafybei");
+        std::fs::write(&path, content.to_string()).unwrap();
+        assert!(load_capsule_manifest(dir.path(), "gba-ucity").is_none());
+    }
+
+    #[test]
+    fn inventory_keeps_package_pins_and_lists_the_capsule() {
         use crate::runtime::tests::{unpinned_manifest, write_fixture_capsule, PINNED_MANIFEST};
         let data_dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -915,15 +931,24 @@ pub(crate) mod tests {
                 .map(|manifest| manifest.name)
                 .collect();
             (
-                load_capsule_manifest(&dir, "pinned-fixture").is_some(),
+                load_capsule_manifest(&dir, "pinned-fixture")
+                    .unwrap()
+                    .requires[0]
+                    .cid
+                    .clone(),
                 names,
             )
         };
         assert_eq!(
             listed(&unpinned_manifest()),
-            (true, vec!["pinned-fixture".to_string()])
+            (None, vec!["pinned-fixture".to_string()])
         );
-        assert_eq!(listed(PINNED_MANIFEST), (false, Vec::new()));
+        let (pin, names) = listed(PINNED_MANIFEST);
+        assert_eq!(
+            pin.as_deref(),
+            Some("bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy")
+        );
+        assert_eq!(names, ["pinned-fixture"]);
     }
 
     #[test]

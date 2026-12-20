@@ -594,6 +594,87 @@ fn closed_inventory_has_zero_open_rows() {
     assert!(closed_list_row_error(&table_columns(row), row).is_some());
 }
 
+fn messaging_wit() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit");
+    fs::read_to_string(path).unwrap()
+}
+
+fn messaging_interfaces(wit: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    // Start with the encoder's WIT resolver and an empty component. This
+    // dependency package has no world of its own.
+    let component = wit_component::decode(&wasm_encoder::Component::HEADER).unwrap();
+    let mut resolve = component.resolve().clone();
+    let package = resolve
+        .push_str("package.wit", wit)
+        .map_err(|e| e.to_string())?;
+    if !resolve.packages[package].worlds.is_empty() {
+        return Err("unexpected world in messaging package".to_owned());
+    }
+    let mut interfaces = BTreeMap::new();
+    for (name, id) in &resolve.packages[package].interfaces {
+        let interface = &resolve.interfaces[*id];
+        for (item, ty) in &interface.types {
+            if resolve.types[*ty].kind.as_str() == "resource" {
+                return Err(format!("unexpected messaging resource {name}.{item}"));
+            }
+        }
+        if name == "types" && !interface.functions.is_empty() {
+            return Err("messaging types contains a function".to_owned());
+        }
+        interfaces.insert(
+            resolve.id_of(*id).unwrap(),
+            interface.functions.keys().cloned().collect(),
+        );
+    }
+    Ok(interfaces)
+}
+
+#[test]
+fn messaging_rejects_an_added_world() {
+    let wit = messaging_wit();
+    messaging_interfaces(&wit).unwrap();
+    let changed = format!("{wit}\nworld extra {{ import inbox; }}");
+    assert_eq!(
+        messaging_interfaces(&changed).unwrap_err(),
+        "unexpected world in messaging package"
+    );
+}
+
+#[test]
+fn messaging_rejects_unlisted_items() {
+    let wit = messaging_wit();
+    let inbox = "elastos:messaging/inbox@0.1.0";
+    let expected = closed_list("wit");
+    assert_eq!(messaging_interfaces(&wit).unwrap()[inbox], expected[inbox]);
+    let extra = wit.replace("interface inbox {", "interface inbox { extra: func();");
+    assert_ne!(
+        messaging_interfaces(&extra).unwrap()[inbox],
+        expected[inbox]
+    );
+    for (interface, item, error) in [
+        (
+            "types",
+            "extra: async func();",
+            "messaging types contains a function",
+        ),
+        (
+            "types",
+            "resource handle;",
+            "unexpected messaging resource types.handle",
+        ),
+        (
+            "inbox",
+            "resource handle { open: static func(); }",
+            "unexpected messaging resource inbox.handle",
+        ),
+    ] {
+        let start = format!("interface {interface} {{");
+        let changed = wit.replace(&start, &format!("{start} {item}"));
+        assert_eq!(messaging_interfaces(&changed).unwrap_err(), error);
+    }
+}
+
 #[test]
 fn layer_1_interfaces_and_operations_closed() {
     let wit = bus_v2_wit();
@@ -604,8 +685,17 @@ fn layer_1_interfaces_and_operations_closed() {
     assert!(!tokens(&wit)
         .iter()
         .any(|token| token.value == "credentials"));
-    assert_eq!(imports, expected.keys().cloned().collect());
-    let actual = wit_operations(&wit).expect("wit operations");
+    let mut messaging = messaging_interfaces(&messaging_wit()).expect("messaging WIT");
+    let messaging_imports: BTreeSet<_> = messaging.keys().cloned().collect();
+    assert_eq!(
+        messaging.remove("elastos:messaging/types@0.1.0"),
+        Some(BTreeSet::new())
+    );
+    let mut callable = imports.clone();
+    callable.extend(messaging.keys().cloned());
+    assert_eq!(callable, expected.keys().cloned().collect());
+    let mut actual = wit_operations(&wit).expect("wit operations");
+    actual.extend(messaging);
     assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");
     let source = source_tokens("component.rs");
     let start = source
@@ -624,6 +714,7 @@ fn layer_1_interfaces_and_operations_closed() {
         .map(|name| format!("elastos:bus/{name}@2.0.0"))
         .collect();
     admitted.insert("elastos:bus/types@2.0.0".to_owned());
+    admitted.extend(messaging_imports);
     assert_eq!(quoted(enclosed(&source, open, "[", "]")), admitted);
 }
 
@@ -841,7 +932,9 @@ fn declared_versus_mapped_open() {
     // connect, get_ticket, and remember_peer are crate-private and unmapped.
     // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
     // with their schemes; `object/download_owned_copy` is new and mapped-only.
-    assert_eq!(mapped_only.len(), 45);
+    // archive_entries, archive_preview_entry, and archive_extract_entries are
+    // mapped and absent from the object-provider manifest, so this count is 48.
+    assert_eq!(mapped_only.len(), 48);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -874,8 +967,9 @@ fn file_operations_first() {
     );
     // v2.0.2: `object/download_owned_copy` joins the file operations;
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
-    // operations.
-    assert_eq!(file.len(), 62);
+    // operations. The three archive object operations are file operations,
+    // so this count is 65. The non-file count stays 94.
+    assert_eq!(file.len(), 65);
     assert_eq!(all.len() - file.len(), 94);
 }
 
@@ -1143,7 +1237,9 @@ fn not_dispatchable(
 /// scheme, and provider_resource.rs pins the bare-scheme refusal in its own
 /// tests. `connect`, `get_ticket`, and `remember_peer` are not in this gap:
 /// the action map does not classify them, and the Message grant list does
-/// not name them. `list_peers` stays on that list.
+/// not name them. `list_peers` stays on that list. The three archive object
+/// operations are dispatchable, so they stay outside this gap. The mapped
+/// pair count is 159.
 #[test]
 fn mapped_but_not_dispatchable_today() {
     let table = mapped_pairs();
@@ -1194,7 +1290,10 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 156);
+    // The three archive object operations are in the action map and in
+    // object_resource, so the pair count is 159. They are dispatchable, so
+    // the gap stays 16.
+    assert_eq!(pairs(&table).len(), 159);
     assert_eq!(total, 16);
     assert_eq!(gap, expected);
 }
