@@ -1778,6 +1778,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "viewer",
         "model_content",
         "signature",
+        "wit_interfaces",
     ];
     let source = include_str!("../../elastos-common/src/manifest.rs").replace("\r\n", "\n");
     let start = source.find("pub struct CapsuleManifest {").unwrap();
@@ -5797,11 +5798,14 @@ fn provider_manifest() -> serde_json::Value {
 }
 
 /// The same authority shape as [`provider_manifest`], on the unreserved
-/// Carrier claim. `reason`, `capabilities` and `audit_events` are all set:
+/// connection claim, as an `elastos.carrier-library/v1` library. Stdio
+/// providers that claim the same provides are refused at admission.
+/// `reason`, `capabilities` and `audit_events` are all set:
 /// `authority.validate()` refuses the key alone.
 fn carrier_manifest() -> serde_json::Value {
     let mut manifest = provider_manifest();
     manifest["name"] = serde_json::json!("carrier");
+    manifest["runtime_abi"] = serde_json::json!("elastos.carrier-library/v1");
     manifest["provides"] = serde_json::json!("elastos://carrier");
     manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
     manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
@@ -6001,14 +6005,26 @@ async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
 }
 
 fn carrier_library_manifest() -> serde_json::Value {
-    let mut manifest = carrier_manifest();
-    manifest["runtime_abi"] = "elastos.carrier-library/v1".into();
-    manifest
+    carrier_manifest()
 }
 
 #[cfg(unix)]
+fn stdio_carrier_claim_refusal() -> &'static str {
+    "bundle_not_a_component: elastos://carrier requires runtime_abi \
+     elastos.carrier-library/v1, not elastos.provider-stdio/v1"
+}
+
+/// A signed `elastos.carrier-library/v1` bundle stages into the store and a
+/// pending install. A stdio provider that claims the same provides is refused
+/// before any write, including on a Home directory that does not exist yet.
+/// A stale signature on that squat is `bundle_signature_names_another_cid`
+/// before admission can name the claim.
+/// Falsifier: drop the CarrierLibraryV1 admit branch, drop the stdio
+/// `provides_is_carrier` guard, restore the false "not native-provider" cause,
+/// or run `admit_staged_provider` before `check_bundle_signature`.
+#[cfg(unix)]
 #[tokio::test]
-async fn carrier_library_has_cid_but_cannot_stage() {
+async fn carrier_library_stages_and_stdio_claim_is_refused() {
     let publisher = key(215);
     let home = Home::trusting(&[&publisher]).await;
     let shipped = b"carrier-binary-b";
@@ -6018,34 +6034,417 @@ async fn carrier_library_has_cid_but_cannot_stage() {
         &sha256_hex(shipped),
     );
     let sig = home.dir.path().join("library.sig.json");
-    let data = home.data();
-    for claim in ["elastos://carrier", "elastos://carrier/*"] {
+    for (index, claim) in ["elastos://carrier", "elastos://carrier/*"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut stdio = provider_manifest();
+        stdio["provides"] = claim.into();
+        stdio["authority"]["capabilities"][0]["resource"] = claim.into();
+        let squat = write_bundle(&home, "stdio-squat", &stdio, b"stdio", None);
+        let squat_cid = bundle_cid(&squat).unwrap();
+        let squat_sig = home.dir.path().join("stdio.sig.json");
+        fs::write(&squat_sig, signed(&squat_cid, &publisher)).unwrap();
+        let stale_sig = home
+            .dir
+            .path()
+            .join(format!("stale-squat-{index}.sig.json"));
+        fs::write(&stale_sig, signed("not-the-squat-bundle", &publisher)).unwrap();
+        let data = home.dir.path().join(format!("uncreated-home-{index}"));
+        assert!(!data.exists(), "{claim}");
+        let stale = stage_bundle(&home.runtime, &data, &squat, &stale_sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale.code(),
+            "bundle_signature_names_another_cid",
+            "{claim}: {stale}"
+        );
+        assert!(
+            !data.exists(),
+            "{claim}: a mismatched signature created a Home"
+        );
+        let refusal = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            stdio_carrier_claim_refusal(),
+            "{claim}"
+        );
+        assert!(
+            !data.exists(),
+            "{claim}: stdio squat created a Home before the library was staged"
+        );
+
         let mut manifest = carrier_library_manifest();
         manifest["provides"] = claim.into();
         let folder = write_bundle(&home, "library", &manifest, shipped, Some(&record));
         let cid = bundle_cid(&folder).unwrap_or_else(|e| panic!("{e}"));
         fs::write(&sig, signed(&cid, &publisher)).unwrap();
 
-        let refusal = stage_bundle(&home.runtime, &data, &folder, &sig)
+        let staged = stage_bundle(&home.runtime, &data, &folder, &sig)
             .await
-            .unwrap_err();
-        assert_eq!(refusal.code(), "bundle_not_a_component", "{claim}");
+            .unwrap_or_else(|e| panic!("{claim}: {e}"));
+        assert!(staged.files_written);
+        assert_eq!(staged.cid, cid);
         let id = cid.parse().unwrap();
-        assert!(!bundle_slot(&data, &id).exists());
-        assert!(!bundle_signature_path(&data, &id).exists());
-        assert!(!data.join(".provider-bundle.lock").exists());
-        assert!(!data.exists());
-        assert!(crate::provider_install::pending(&data).unwrap().is_empty());
+        assert!(bundle_slot(&data, &id).exists());
+        assert!(bundle_signature_path(&data, &id).exists());
+        let pending = crate::provider_install::pending(&data).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].bundle_cid, cid);
+        assert_eq!(pending[0].scheme, "carrier");
 
-        // Keep the original record and signature. The signature check comes first.
-        fs::write(folder.join(ENTRYPOINT), b"carrier-binary-c").unwrap();
-        assert_ne!(bundle_cid(&folder).unwrap(), cid);
-        let refusal = stage_bundle(&home.runtime, &data, &folder, &sig)
+        let populated = stage_bundle(&home.runtime, &data, &squat, &squat_sig)
             .await
             .unwrap_err();
-        assert_eq!(refusal.code(), "bundle_signature_names_another_cid");
-        assert!(!data.exists());
+        assert_eq!(
+            populated.to_string(),
+            stdio_carrier_claim_refusal(),
+            "{claim}"
+        );
+        assert!(!bundle_slot(&data, &squat_cid.parse().unwrap()).exists());
+        assert_eq!(
+            crate::provider_install::pending(&data).unwrap().len(),
+            1,
+            "{claim}"
+        );
+
+        crate::provider_install::uninstall_provider_bundle(&data, &cid)
+            .await
+            .unwrap();
     }
+}
+
+/// `BundleKind::CarrierLibrary` is not a provider. Stdio start refuses it
+/// before a child exists, and a capsule start refuses it as a root and as a
+/// pin. Falsifier: return `BundleKind::Provider` from the carrier-library arm,
+/// or delete either start refusal. This test then fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_kind_is_distinct_and_refused_by_stdio_start_and_capsule_start() {
+    use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+
+    let publisher = key(220);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-kind";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "library-kind",
+        &carrier_library_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, BundleKind::CarrierLibrary);
+    assert!(admitted.component.is_empty());
+    assert!(admitted.files.is_empty());
+
+    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a library provider is not started by its own CID"
+    );
+    let root = manifest_pinning("root", &[("carrier", cid.as_str())]);
+    let root_cid = home
+        .staged("root", &root, &quiet_component(), &publisher)
+        .await;
+    assert_eq!(
+        home.run(&root_cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a library provider is pinned where a program must be (requirement carrier)"
+    );
+
+    let hex_key = hex::encode(publisher.verifying_key().to_bytes());
+    fs::write(
+        home.data().join("config.toml"),
+        format!("trusted_keys = [{hex_key:?}]\n"),
+    )
+    .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    let error = crate::provider_install::start_approved_provider_bundle(
+        &home.runtime,
+        &registry,
+        &home.data(),
+        &cid,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("provider_bundle_kind_mismatch"),
+        "{error:#}"
+    );
+    assert!(registry.schemes().await.is_empty());
+    assert!(home
+        .runtime
+        .running_bundle_providers
+        .lock()
+        .await
+        .is_empty());
+    assert!(!home.data().join(format!("provider-{cid}")).exists());
+    assert!(home.runtime.list_capsules().await.is_empty());
+    assert!(home.calls().is_empty());
+}
+
+/// Stage one signed library. The record names these bytes, so admission
+/// accepts the folder.
+#[cfg(unix)]
+async fn stage_signed_library(
+    home: &Home,
+    publisher: &SigningKey,
+    label: &str,
+    bytes: &[u8],
+) -> String {
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(bytes),
+    );
+    let folder = write_bundle(
+        home,
+        label,
+        &carrier_library_manifest(),
+        bytes,
+        Some(&record),
+    );
+    let cid = bundle_cid(&folder).unwrap_or_else(|error| panic!("{label}: {error}"));
+    let signature = home.dir.path().join(format!("{label}.sig.json"));
+    fs::write(&signature, signed(&cid, publisher)).unwrap();
+    let staged = stage_bundle(&home.runtime, &home.data(), &folder, &signature)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    assert_eq!(staged.cid, cid);
+    cid
+}
+
+/// An approved library stays in `grants` when Home reconciles providers.
+/// A later library is a new install, not a stdio replacement, so the start
+/// refusal must not roll that grant back.
+///
+/// Falsifier: delete the library skip in `reconcile_providers`. This test
+/// then sees the new grant gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_reconcile_keeps_the_approved_update_grant() {
+    use crate::provider_install as install;
+
+    let publisher = key(221);
+    let home = Home::trusting(&[&publisher]).await;
+    let first = stage_signed_library(&home, &publisher, "library-v1", b"carrier-v1").await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &first).await;
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+    let second = stage_signed_library(&home, &publisher, "library-v2", b"carrier-v2").await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.pending.contains_key(&second),
+            "a later library is a new install, not an auto-approved replacement"
+        );
+        assert!(
+            store.replacements.is_empty(),
+            "staging a later library recorded a replacement: {:?}",
+            store.replacements
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &second).await;
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+    // A leftover replacement from the stdio cutover path must not make
+    // reconcile treat the library as a failed successor and drop its grant.
+    install::with_store(&home.data(), false, |store| {
+        store.replacements.insert(second.clone(), first.clone());
+        Ok(((), true))
+    })
+    .unwrap();
+
+    let _host =
+        crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "library-update")
+            .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.grants.contains_key(&second),
+            "reconcile removed the approved library update: {:?}",
+            store.grants.keys().collect::<Vec<_>>()
+        );
+        assert!(store.grants.contains_key(&first));
+        assert!(
+            store.replacements.is_empty(),
+            "reconcile left a library replacement: {:?}",
+            store.replacements
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(registry.schemes().await.is_empty());
+    assert!(home
+        .runtime
+        .running_bundle_providers
+        .lock()
+        .await
+        .is_empty());
+    assert!(home.calls().is_empty());
+}
+
+/// A stdio provider with the same publisher and manifest name is a new
+/// install, not an update of an approved library.
+///
+/// Falsifier: match a prior grant by name alone in `stage_provider`. This
+/// test then sees a replacement.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_prior_match_requires_the_same_bundle_kind() {
+    use crate::provider_install as install;
+
+    let publisher = key(222);
+    let home = Home::trusting(&[&publisher]).await;
+    let library = stage_signed_library(&home, &publisher, "library-prior", b"carrier-prior").await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &library).await;
+
+    let mut stdio = provider_manifest();
+    stdio["name"] = "carrier".into();
+    let source = home.bundle(
+        "stdio-same-name",
+        &stdio.to_string(),
+        b"stdio-not-a-library",
+    );
+    let stdio_cid = home.stage(&source, &publisher).await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.replacements.is_empty(),
+            "a different kind was recorded as a library update: {:?}",
+            store.replacements
+        );
+        assert!(store.grants.contains_key(&library));
+        assert!(!store.grants.contains_key(&stdio_cid));
+        assert!(store.pending.contains_key(&stdio_cid));
+        Ok(((), false))
+    })
+    .unwrap();
+}
+
+/// After an approved library update, a third same-name library still stages.
+/// A leftover `replacements` entry must not block v3, and Home must not keep
+/// that successor on the 250 ms update poll.
+///
+/// Falsifier: record `replacements` for `BundleKind::CarrierLibrary` in
+/// `stage_provider`. This test then sees leftover replacements after
+/// reconcile, or a replacement recorded when v3 stages.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_stages_a_third_version_after_an_approved_update() {
+    use crate::provider_install as install;
+
+    let publisher = key(223);
+    let home = Home::trusting(&[&publisher]).await;
+    let first = stage_signed_library(&home, &publisher, "library-seq-v1", b"carrier-seq-v1").await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &first).await;
+    let second = stage_signed_library(&home, &publisher, "library-seq-v2", b"carrier-seq-v2").await;
+    if install::pending(&home.data())
+        .unwrap()
+        .iter()
+        .any(|request| request.bundle_cid == second)
+    {
+        crate::api::gateway::approve_bundle_for_start_test(&home.data(), &second).await;
+    }
+
+    let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "library-seq")
+        .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.replacements.is_empty(),
+            "a library update left an unsettled replacement: {:?}",
+            store.replacements
+        );
+        assert!(store.grants.contains_key(&first));
+        assert!(store.grants.contains_key(&second));
+        Ok(((), false))
+    })
+    .unwrap();
+
+    let third = stage_signed_library(&home, &publisher, "library-seq-v3", b"carrier-seq-v3").await;
+    install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.pending.contains_key(&third) || store.grants.contains_key(&third),
+            "v3 was not staged: pending={:?} grants={:?}",
+            store.pending.keys().collect::<Vec<_>>(),
+            store.grants.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            store.replacements.is_empty(),
+            "staging v3 recorded a library replacement: {:?}",
+            store.replacements
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(registry.schemes().await.is_empty());
+    assert!(home.calls().is_empty());
+}
+
+/// A library whose `capsule.json` is larger than 64 KiB is still a library.
+/// Admission accepts that size, so the reconcile skip must read it too.
+///
+/// Falsifier: cap the library sniff at 64 KiB. This test then sees the
+/// helper return false for a staged library.
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_library_manifest_over_64_kib_is_still_a_library() {
+    let publisher = key(224);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-large-manifest";
+    let mut manifest = carrier_library_manifest();
+    manifest["authority"]["reason"] = "R".repeat(70_000).into();
+    assert!(
+        manifest.to_string().len() > 64 * 1024,
+        "the fixture must exceed the old 64 KiB sniff"
+    );
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "library-large-manifest",
+        &manifest,
+        shipped,
+        Some(&record),
+    );
+    let cid = home.stage(&folder, &publisher).await;
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &cid).await;
+    assert!(
+        crate::provider_install::stored_bundle_is_carrier_library(&home.data(), &cid),
+        "a library manifest over 64 KiB was not recognised"
+    );
+
+    let _host = crate::host_lock::acquire_host_process_lock(
+        &home.data(),
+        "gateway",
+        "library-large-manifest",
+    )
+    .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    crate::provider_install::start_all_approved_providers(&home.runtime, &registry, &home.data())
+        .await;
+    crate::provider_install::with_store(&home.data(), false, |store| {
+        assert!(
+            store.grants.contains_key(&cid),
+            "reconcile dropped the large-manifest library grant"
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(registry.schemes().await.is_empty());
 }
 
 #[tokio::test]
@@ -7201,6 +7600,7 @@ int main(void) {
                 &did(&publisher.verifying_key()),
                 &admitted.surface,
                 Some(&admitted.manifest.name),
+                admitted.kind,
                 || Ok(()),
             )
             .unwrap();
@@ -8238,6 +8638,52 @@ int main(void) {
     }
 
     #[tokio::test]
+    async fn provider_install_update_refuses_tampered_grant_principal() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        install::with_store(&home.data(), false, |store| {
+            store.grants.get_mut(&old).unwrap().granted_by_principal_id =
+                "principal:tampered".into();
+            Ok(((), true))
+        })
+        .unwrap();
+        let record = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&record).unwrap();
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        let source = home.bundle(
+            "tampered-principal",
+            &manifest.to_string(),
+            &fs::read(slot.join(ENTRYPOINT)).unwrap(),
+        );
+        let new = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("tampered-principal.sig.json");
+        fs::write(&signature, signed(&new, &key(144))).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("provider_install_approval_invalid"),
+            "{error}"
+        );
+        assert!(
+            !bundle_slot(&home.data(), &new.parse().unwrap()).exists(),
+            "a refused update wrote the successor bundle"
+        );
+        assert_eq!(
+            fs::read(&record).unwrap(),
+            before,
+            "a refused update re-signed or stored a successor grant"
+        );
+    }
+
+    #[tokio::test]
     async fn provider_start_checks_walk_identity_and_trusted_signature() {
         let (home, cid) = fixture(false).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -8790,6 +9236,268 @@ int main(void) {
         ))
         .await
         .is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn gateway_provider_route_reaches_started_bundle_and_stops_after_uninstall() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = fixture(true).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
+        let pid = probe(&registry).await;
+        let (app, owner_token, device_token) = example_app_gateway(&home, &registry);
+
+        async fn post(
+            app: &axum::Router,
+            op: &str,
+            token: &str,
+        ) -> (StatusCode, serde_json::Value) {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/provider/example/{op}"))
+                .header("host", "localhost")
+                .header("origin", "null")
+                .header("x-elastos-home-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"key":"hello"}"#))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| panic!("expected JSON, got {:?}", bytes));
+            (status, json)
+        }
+
+        let (ok_status, ok_body) = post(&app, "get", &owner_token).await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+        assert_eq!(ok_body["status"], "ok");
+        let content: Vec<u8> = ok_body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(content.len(), 6);
+        assert_eq!(&content[..2], &[0, 0]);
+        let child_pid: libc::pid_t = u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap();
+        assert_eq!(child_pid, pid);
+
+        let (undeclared_status, undeclared_body) = post(&app, "undeclared", &owner_token).await;
+        assert_eq!(
+            undeclared_status,
+            StatusCode::FORBIDDEN,
+            "{undeclared_body}"
+        );
+        assert_eq!(undeclared_body["code"], "provider_operation_not_declared");
+
+        let (mismatch_status, mismatch_body) = post(&app, "get", &device_token).await;
+        assert_eq!(mismatch_status, StatusCode::FORBIDDEN, "{mismatch_body}");
+        assert_eq!(mismatch_body["code"], "provider_grant_principal_mismatch");
+
+        remove(&home, &cid).await;
+        let (revoked_status, revoked_body) = post(&app, "get", &owner_token).await;
+        assert_eq!(revoked_status, StatusCode::FORBIDDEN, "{revoked_body}");
+        assert_eq!(revoked_body["code"], "provider_not_granted");
+        assert!(unsafe { libc::kill(pid, 0) } != 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn example_app_gateway(
+        home: &Home,
+        registry: &Arc<ProviderRegistry>,
+    ) -> (axum::Router, String, String) {
+        let app_name = "example-app";
+        let components_path = home.data().join("components.json");
+        let mut components = fs::read(&components_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "external": {},
+                    "capsules": {},
+                    "profiles": {}
+                })
+            });
+        components["external"][app_name] = serde_json::json!({
+            "install_path": format!("capsules/{app_name}"),
+            "platforms": {}
+        });
+        fs::write(
+            &components_path,
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+        let app_dir = home.data().join("capsules").join(app_name);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": app_name,
+                "version": "0.1.0",
+                "description": "Integration app for approved provider route",
+                "author": "lab",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": format!("{app_name}.wasm"),
+                "asks": [
+                    {
+                        "resource": "elastos://example/get",
+                        "actions": ["read"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
+        let owner = &crate::auth::load_auth_state(&home.data())
+            .unwrap()
+            .principals[0];
+        let now = crate::auth::now_ts();
+        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:0123456789abcdef0123456789abcdef".to_string(),
+            session_id: "auth:0123456789abcdef0123456789abcdef".to_string(),
+            principal_id: owner.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![app_name.to_string()],
+        };
+        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
+        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let device_token =
+            crate::api::gateway::issue_home_launch_token(&home.data(), app_name).unwrap();
+        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+            provider_registry: Some(Arc::clone(registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data().join("cache"),
+            data_dir: home.data(),
+        });
+        (app, owner_token, device_token)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn post_example_provider(
+        app: &axum::Router,
+        op: &str,
+        token: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/provider/example/{op}"))
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"key":"hello"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("expected JSON, got {:?}", bytes));
+        (status, json)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn provider_child_pid(body: &serde_json::Value) -> libc::pid_t {
+        let content: Vec<u8> = body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(content.len(), 6);
+        u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn gateway_provider_route_reaches_updated_running_provider() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "route-update")
+                .unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
+        let old_pid = probe(&registry).await;
+        let (app, owner_token, _) = example_app_gateway(&home, &registry);
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(provider_child_pid(&body), old_pid);
+
+        let new = update(&home, &old, "example", false).await;
+        match install::grant_for_scheme(&home.data(), "example").unwrap() {
+            install::SchemeGrantLookup::Unique(grant) => {
+                assert_eq!(grant.request.bundle_cid, new);
+            }
+            other => panic!("updated provider must have one grant, got {other:?}"),
+        }
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "provider_bundle_mismatch");
+        assert_eq!(probe(&registry).await, old_pid);
+
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        wait_replacement_settled(&home, &new).await;
+        let (owner, _) = registry.get_with_owner("example").await.unwrap();
+        assert!(owner.starts_with(&format!("capsule:{new}:")), "{owner}");
+        let new_pid = probe(&registry).await;
+        assert_ne!(new_pid, old_pid);
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(provider_child_pid(&body), new_pid);
+        assert!(
+            unsafe { libc::kill(old_pid, 0) } != 0,
+            "predecessor still answers after the update"
+        );
     }
 
     #[tokio::test]
