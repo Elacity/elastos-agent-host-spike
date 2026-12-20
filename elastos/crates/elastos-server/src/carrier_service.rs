@@ -7,6 +7,7 @@
 //! contract exposed by VM-backed providers. Callers still see provider/resource
 //! semantics, not host process or transport details.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
@@ -146,11 +147,16 @@ impl Drop for ChildGuard {
 }
 
 struct CarrierServiceBridge {
+    #[cfg(unix)]
     init_config: serde_json::Value,
     io: Mutex<Option<ChildSessionSlot>>,
+    #[cfg(unix)]
     binary_path: PathBuf,
+    #[cfg(unix)]
     data_dir: PathBuf,
+    #[cfg(unix)]
     component: String,
+    #[cfg(unix)]
     env_vars: Vec<(String, String)>,
 }
 
@@ -161,10 +167,12 @@ type ChildSessionSlot = ChildSession;
 struct ChildSessionSlot;
 
 impl CarrierServiceBridge {
+    #[cfg(unix)]
     fn refused(error: anyhow::Error) -> ProviderError {
         ProviderError::Provider(format!("carrier service executable refused: {error:#}"))
     }
 
+    #[cfg(unix)]
     fn new(
         binary_path: PathBuf,
         data_dir: PathBuf,
@@ -182,78 +190,72 @@ impl CarrierServiceBridge {
         }
     }
 
+    #[cfg(unix)]
     fn spawn(&self) -> Result<ChildSessionSlot, ProviderError> {
-        #[cfg(not(unix))]
-        {
-            return Err(ProviderError::Provider(
-                "carrier service is unsupported on this platform".into(),
-            ));
+        let capsule_dir = self.data_dir.join("capsules").join(&self.component);
+        crate::setup::verify_installed_release_capsule(
+            &self.data_dir,
+            &self.component,
+            &capsule_dir,
+        )
+        .map_err(Self::refused)?;
+        if self.binary_path != capsule_dir.join(&self.component) {
+            return Err(Self::refused(anyhow::anyhow!(
+                "carrier executable is outside its signed capsule destination"
+            )));
         }
-        #[cfg(unix)]
+        let prepared = crate::setup::verify_installed_component_start(
+            &self.data_dir,
+            &self.component,
+            &self.binary_path,
+        )
+        .map_err(Self::refused)?;
+        // A source Home's dev_mode start is held but has no signed digest.
+        prepared.signed_checksum().map_err(Self::refused)?;
+        let mut cmd = Command::new(prepared.exec_path());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
         {
-            let capsule_dir = self.data_dir.join("capsules").join(&self.component);
-            crate::setup::verify_installed_release_capsule(
-                &self.data_dir,
-                &self.component,
-                &capsule_dir,
-            )
-            .map_err(Self::refused)?;
-            if self.binary_path != capsule_dir.join(&self.component) {
-                return Err(Self::refused(anyhow::anyhow!(
-                    "carrier executable is outside its signed capsule destination"
-                )));
-            }
-            let prepared = crate::setup::verify_installed_component_start(
-                &self.data_dir,
-                &self.component,
-                &self.binary_path,
-            )
-            .map_err(Self::refused)?;
-            // A source Home's dev_mode start is held but has no signed digest.
-            prepared.signed_checksum().map_err(Self::refused)?;
-            let mut cmd = Command::new(prepared.exec_path());
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-            for (k, v) in &self.env_vars {
-                cmd.env(k, v);
-            }
-            prepared
-                .attach_std(&mut cmd, false)
-                .map_err(Self::refused)?;
-            let child = cmd.spawn().map_err(|e| {
-                ProviderError::Provider(format!(
-                    "failed to spawn carrier service '{}': {}",
-                    self.binary_path.display(),
-                    e
-                ))
-            })?;
-            let mut guard = ChildGuard(Some(child));
-            let child = guard.0.as_mut().expect("spawned child");
-            let stdin = child.stdin.take().ok_or_else(|| {
-                ProviderError::Provider("carrier service stdin unavailable".into())
-            })?;
-            let stdout = child.stdout.take().ok_or_else(|| {
-                ProviderError::Provider("carrier service stdout unavailable".into())
-            })?;
-            let writer = NonBlockingFd::new(stdin).map_err(|e| {
-                ProviderError::Provider(format!("carrier service stdin nonblocking: {e}"))
-            })?;
-            let stdout = NonBlockingFd::new(stdout).map_err(|e| {
-                ProviderError::Provider(format!("carrier service stdout nonblocking: {e}"))
-            })?;
-            let child = guard.0.take().expect("spawned child");
-            Ok(ChildSession {
-                reader: Some(SyncFrameReader::new(stdout)),
-                writer: Some(writer),
-                child,
-                _prepared: prepared,
-            })
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
+        for (k, v) in &self.env_vars {
+            cmd.env(k, v);
+        }
+        prepared
+            .attach_std(&mut cmd, false)
+            .map_err(Self::refused)?;
+        let child = cmd.spawn().map_err(|e| {
+            ProviderError::Provider(format!(
+                "failed to spawn carrier service '{}': {}",
+                self.binary_path.display(),
+                e
+            ))
+        })?;
+        let mut guard = ChildGuard(Some(child));
+        let child = guard.0.as_mut().expect("spawned child");
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ProviderError::Provider("carrier service stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ProviderError::Provider("carrier service stdout unavailable".into()))?;
+        let writer = NonBlockingFd::new(stdin).map_err(|e| {
+            ProviderError::Provider(format!("carrier service stdin nonblocking: {e}"))
+        })?;
+        let stdout = NonBlockingFd::new(stdout).map_err(|e| {
+            ProviderError::Provider(format!("carrier service stdout nonblocking: {e}"))
+        })?;
+        let child = guard.0.take().expect("spawned child");
+        Ok(ChildSession {
+            reader: Some(SyncFrameReader::new(stdout)),
+            writer: Some(writer),
+            child,
+            _prepared: prepared,
+        })
     }
 
     fn send_raw_blocking(
@@ -379,6 +381,7 @@ pub struct CarrierServiceProvider {
 }
 
 impl CarrierServiceProvider {
+    #[cfg(unix)]
     pub(crate) fn new(
         scheme: impl Into<String>,
         binary_path: PathBuf,

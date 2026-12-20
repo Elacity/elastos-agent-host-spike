@@ -19,6 +19,18 @@ pub const READ_BUF_BYTES: usize = 8192;
 /// Consecutive `Interrupted` results tolerated before the engine yields.
 const INTERRUPT_YIELD_AFTER: u32 = 1;
 
+/// Consecutive `Interrupted` results tolerated while idle (no deadline).
+const MAX_IDLE_INTERRUPTS: u32 = 32;
+
+fn count_idle_interrupt(interrupts: &mut u32, idle: bool) -> io::Result<()> {
+    *interrupts = interrupts.saturating_add(1);
+    if idle && *interrupts > MAX_IDLE_INTERRUPTS {
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapMode {
     /// Count payload bytes; a trailing `\r` before `\n` is not payload.
@@ -262,6 +274,7 @@ fn set_nonblocking(fd: i32) -> io::Result<()> {
 /// One `poll(2)` helper: `POLLNVAL`/`POLLERR` fail closed; only `EINTR` retries.
 #[cfg(unix)]
 pub fn poll_fd(fd: i32, events: i16, deadline: Option<std::time::Instant>) -> io::Result<()> {
+    let mut interrupts = 0u32;
     loop {
         let timeout_ms = match deadline {
             Some(at) => {
@@ -282,10 +295,12 @@ pub fn poll_fd(fd: i32, events: i16, deadline: Option<std::time::Instant>) -> io
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
+                count_idle_interrupt(&mut interrupts, deadline.is_none())?;
                 continue;
             }
             return Err(error);
         }
+        interrupts = 0;
         if poll_fd.revents & libc::POLLNVAL != 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -805,7 +820,6 @@ fn next_frame_sync<R: FrameRead>(
         return drain_complete_sync(reader, policy, &mut accum);
     }
     let mut deadline = frame_deadline(started_at, policy, exchange_deadline);
-    let mut interrupts = 0u32;
     loop {
         if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
             return FrameOutcome::Timeout;
@@ -819,7 +833,6 @@ fn next_frame_sync<R: FrameRead>(
             }
             match refill_sync(reader, deadline) {
                 Ok(()) => {
-                    interrupts = 0;
                     if started_at.is_none() && reader.buf.buffered_len() > 0 {
                         started_at = reader.buf.chunk_at();
                         deadline = frame_deadline(started_at, policy, exchange_deadline);
@@ -827,13 +840,6 @@ fn next_frame_sync<R: FrameRead>(
                 }
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                     return FrameOutcome::Timeout;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    interrupts = interrupts.saturating_add(1);
-                    if interrupts >= INTERRUPT_YIELD_AFTER {
-                        std::thread::yield_now();
-                    }
-                    continue;
                 }
                 Err(error) => return FrameOutcome::Io(error.kind()),
             }
@@ -884,6 +890,7 @@ fn refill_sync<R: FrameRead>(
     reader: &mut SyncFrameReader<R>,
     deadline: Option<std::time::Instant>,
 ) -> io::Result<()> {
+    let mut interrupts = 0u32;
     loop {
         if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
@@ -903,11 +910,21 @@ fn refill_sync<R: FrameRead>(
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if let Err(capped) = count_idle_interrupt(&mut interrupts, deadline.is_none()) {
+                    reader.buf.latch_io(capped.kind());
+                    return Err(capped);
+                }
                 std::thread::yield_now();
                 continue;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                reader.inner.wait_readable(deadline)?;
+                interrupts = 0;
+                if let Err(wait_error) = reader.inner.wait_readable(deadline) {
+                    if wait_error.kind() == io::ErrorKind::Interrupted {
+                        reader.buf.latch_io(wait_error.kind());
+                    }
+                    return Err(wait_error);
+                }
             }
             Err(error) => {
                 reader.buf.latch_io(error.kind());
@@ -937,7 +954,6 @@ where
         return drain_complete_async(reader, policy, &mut accum);
     }
     let mut deadline = frame_deadline(started_at, policy, exchange_deadline);
-    let mut interrupts = 0u32;
     loop {
         if deadline.is_some_and(|at| I::now() >= at) {
             return FrameOutcome::Timeout;
@@ -951,7 +967,6 @@ where
             }
             match refill_async::<R, I, A>(reader, deadline).await {
                 Ok(()) => {
-                    interrupts = 0;
                     A::yield_now().await;
                     if started_at.is_none() && reader.buf.buffered_len() > 0 {
                         started_at = reader.buf.chunk_at();
@@ -960,11 +975,6 @@ where
                 }
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                     return FrameOutcome::Timeout;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    interrupts = interrupts.saturating_add(1);
-                    A::yield_now().await;
-                    continue;
                 }
                 Err(error) => return FrameOutcome::Io(error.kind()),
             }
@@ -983,11 +993,7 @@ where
             reader.buf.consume(take);
         }
         match step {
-            TakeStep::NeedMore => {
-                if interrupts > 0 {
-                    A::yield_now().await;
-                }
-            }
+            TakeStep::NeedMore => {}
             TakeStep::Done(outcome) => return outcome,
         }
     }
@@ -1024,6 +1030,7 @@ where
     I: FrameInstant,
     A: AsyncRuntime<Instant = I>,
 {
+    let mut interrupts = 0u32;
     loop {
         if deadline.is_some_and(|at| I::now() >= at) {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
@@ -1056,6 +1063,10 @@ where
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if let Err(capped) = count_idle_interrupt(&mut interrupts, deadline.is_none()) {
+                    reader.buf.latch_io(capped.kind());
+                    return Err(capped);
+                }
                 A::yield_now().await;
                 continue;
             }
@@ -1129,10 +1140,12 @@ where
                 return work.await;
             }
             WatchEvent::Read(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
-                interrupts = interrupts.saturating_add(1);
-                A::yield_now().await;
+                if let Err(capped) = count_idle_interrupt(&mut interrupts, true) {
+                    reader.buf.latch_io(capped.kind());
+                    return work.await;
+                }
                 if interrupts >= INTERRUPT_YIELD_AFTER {
-                    continue;
+                    A::yield_now().await;
                 }
             }
             WatchEvent::Read(Err(error)) => {
@@ -1207,6 +1220,8 @@ mod tests {
     use std::io::{Cursor, Read};
 
     const MAX: usize = 32;
+    /// Idle interrupt cap used by the failing-first tests. Matches the engine.
+    const IDLE_INTERRUPT_CAP: u32 = 32;
 
     fn block_on<F: Future>(fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
@@ -1977,5 +1992,243 @@ mod tests {
                 other => panic!("async cursor leftover: {other:?}"),
             }
         });
+    }
+
+    struct IdleInterruptThenFrame {
+        left: u32,
+        frame: &'static [u8],
+        offset: usize,
+    }
+
+    impl Read for IdleInterruptThenFrame {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left > 0 {
+                self.left -= 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.offset >= self.frame.len() {
+                return Ok(0);
+            }
+            let n = (self.frame.len() - self.offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.frame[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    impl FrameRead for IdleInterruptThenFrame {
+        fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsyncRead for IdleInterruptThenFrame {
+        fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(self.read(buf))
+        }
+    }
+
+    #[test]
+    fn bounded_line_idle_interrupt_storm_is_capped() {
+        let policy = FramePolicy {
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            ..wire_policy()
+        };
+        let mut sync = SyncFrameReader::new(IdleInterruptThenFrame {
+            left: IDLE_INTERRUPT_CAP + 1,
+            frame: b"{}\n",
+            offset: 0,
+        });
+        assert_eq!(
+            sync.next_frame(&policy),
+            FrameOutcome::Io(io::ErrorKind::Interrupted)
+        );
+        block_on(async {
+            let mut async_reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(IdleInterruptThenFrame {
+                    left: IDLE_INTERRUPT_CAP + 1,
+                    frame: b"{}\n",
+                    offset: 0,
+                });
+            assert_eq!(
+                async_reader.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Io(io::ErrorKind::Interrupted)
+            );
+        });
+    }
+
+    #[test]
+    fn bounded_line_idle_interrupts_below_cap_still_read() {
+        let policy = FramePolicy {
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            ..wire_policy()
+        };
+        let mut sync = SyncFrameReader::new(IdleInterruptThenFrame {
+            left: IDLE_INTERRUPT_CAP,
+            frame: b"{}\n",
+            offset: 0,
+        });
+        match sync.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{}\n"),
+            other => panic!("sync idle interrupts below cap: {other:?}"),
+        }
+        block_on(async {
+            let mut async_reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(IdleInterruptThenFrame {
+                    left: IDLE_INTERRUPT_CAP,
+                    frame: b"{}\n",
+                    offset: 0,
+                });
+            match async_reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{}\n"),
+                other => panic!("async idle interrupts below cap: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn bounded_line_watch_idle_interrupt_storm_is_capped() {
+        block_on(async {
+            struct WatchThenFrame {
+                interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl AsyncRead for WatchThenFrame {
+                fn poll_read(
+                    &mut self,
+                    _cx: &mut Context<'_>,
+                    buf: &mut [u8],
+                ) -> Poll<io::Result<usize>> {
+                    if self.interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)))
+                    } else {
+                        buf[..3].copy_from_slice(b"{}\n");
+                        Poll::Ready(Ok(3))
+                    }
+                }
+            }
+            let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(WatchThenFrame {
+                interrupt: interrupt.clone(),
+            });
+            let started = std::time::Instant::now();
+            let finished = reader
+                .watch_while::<StdAsyncRt, _>(std::future::poll_fn(move |cx| {
+                    if started.elapsed() >= Duration::from_millis(20) {
+                        Poll::Ready(7)
+                    } else {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }))
+                .await;
+            assert_eq!(finished, 7);
+            interrupt.store(false, std::sync::atomic::Ordering::SeqCst);
+            let policy = FramePolicy {
+                idle_policy: IdlePolicy::WaitWithoutDeadline,
+                ..wire_policy()
+            };
+            assert_eq!(
+                reader.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Io(io::ErrorKind::Interrupted)
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_line_poll_fd_idle_interrupt_storm_is_capped() {
+        extern "C" fn nop(_: libc::c_int) {}
+        struct RestoreSig(libc::sigaction);
+        impl Drop for RestoreSig {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut());
+                }
+            }
+        }
+        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = nop as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, &mut old),
+                0,
+                "install SIGUSR1 handler"
+            );
+        }
+        let _restore = RestoreSig(old);
+        let (read, write) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&read);
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let poll_thread = std::thread::spawn(move || {
+            tid_tx
+                .send(unsafe { libc::pthread_self() })
+                .expect("poll thread id");
+            let _ = out_tx.send(poll_fd(fd, libc::POLLIN, None));
+        });
+        let tid = tid_rx.recv().expect("poll thread started");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let killer = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                unsafe {
+                    libc::pthread_kill(tid, libc::SIGUSR1);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let outcome = out_rx.recv_timeout(Duration::from_secs(2));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(write);
+        killer.join().expect("signal thread");
+        poll_thread.join().expect("poll thread");
+        match outcome {
+            Ok(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::Interrupted),
+            Ok(Ok(())) => panic!("idle poll returned ready with an empty pipe"),
+            Err(_) => panic!("poll_fd idle interrupt storm was not capped"),
+        }
+    }
+
+    #[test]
+    fn bounded_line_idle_wait_interrupt_is_latched() {
+        struct WaitInterrupt {
+            waits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        }
+        impl Read for WaitInterrupt {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+        impl FrameRead for WaitInterrupt {
+            fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+                self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+        }
+        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let waits_thread = waits.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = SyncFrameReader::new(WaitInterrupt {
+                waits: waits_thread,
+            });
+            let policy = FramePolicy {
+                idle_policy: IdlePolicy::WaitWithoutDeadline,
+                ..wire_policy()
+            };
+            let first = reader.next_frame(&policy);
+            let second = reader.next_frame(&policy);
+            let _ = tx.send((first, second));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok((first, second)) => {
+                assert_eq!(first, FrameOutcome::Io(io::ErrorKind::Interrupted));
+                assert_eq!(second, FrameOutcome::Io(io::ErrorKind::Interrupted));
+                assert_eq!(waits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+            Err(_) => panic!("idle wait Interrupted was not latched"),
+        }
     }
 }
