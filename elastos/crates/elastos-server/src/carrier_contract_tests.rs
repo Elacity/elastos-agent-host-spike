@@ -462,6 +462,10 @@ impl CarrierUnderTest for CurrentCarrier {
             json!({"op":"fetch","cid":cid,"serve_nonce":nonce}),
         ))
         .await?;
+        let peak = answer["_test_peak_write"]
+            .as_u64()
+            .expect("observed staging writes");
+        assert!((1..=65536).contains(&peak), "peak write was {peak}");
         let mut bytes = Vec::new();
         let mut file = file.expect("content_stream staging file");
         file.read_to_end(&mut bytes).await.unwrap();
