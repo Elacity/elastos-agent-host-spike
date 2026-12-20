@@ -30,7 +30,7 @@ use crate::carrier::{
 };
 
 #[cfg(unix)]
-const FILE_BYTES: &[u8] = b"carrier contract file bytes";
+const FILE_BYTES: &[u8] = &[0xA5; 128 * 1024 + 1];
 
 #[derive(Debug)]
 #[cfg(unix)]
@@ -114,7 +114,9 @@ impl Provider for ContractPlane {
             .as_str()
             .unwrap_or_default();
         let body = if request["op"] == "fetch" {
-            FILE_BYTES.to_vec()
+            return Ok(
+                json!({"status":"ok","data":{"data":base64::engine::general_purpose::STANDARD.encode(FILE_BYTES)}}),
+            );
         } else {
             base64::engine::general_purpose::STANDARD
                 .decode(request["body"].as_str().unwrap_or_default())
@@ -451,22 +453,32 @@ impl CarrierUnderTest for CurrentCarrier {
         cid: &str,
         from_peer_did: &str,
     ) -> Result<FileObservation, ProviderError> {
-        let answer = self
-            .invoke(
-                from_peer_did,
-                "content",
-                "fetch",
-                json!({"op":"fetch","cid":cid}),
-            )
-            .await?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(answer["data"]["body"].as_str().unwrap_or_default())
-            .map_err(|_| ProviderError::Provider("invalid file body".into()))?;
+        use tokio::io::AsyncReadExt;
+        let nonce = "1234567890abcdef1234567890abcdef";
+        let (answer, file) = crate::carrier::fetch_peer_content(self.invoke(
+            from_peer_did,
+            "content",
+            "fetch",
+            json!({"op":"fetch","cid":cid,"serve_nonce":nonce}),
+        ))
+        .await?;
+        let mut bytes = Vec::new();
+        let mut file = file.expect("content_stream staging file");
+        file.read_to_end(&mut bytes).await.unwrap();
+        let calls = self.remote_requests.lock().unwrap();
+        let request = calls.last().unwrap();
+        let meta = &request["_runtime_invocation"];
+        assert_eq!(meta["source"], "content-stream");
+        assert_eq!(request["local_only"], true);
+        use crate::content::verify_holder_serve_receipt as verify;
+        let signed = serde_json::from_value(answer["_runtime_serve_receipt"].clone()).unwrap();
+        let size = bytes.len() as u64;
+        verify(&signed, from_peer_did, cid, &self.sender_did, size, nonce)?;
         let received_cid = content_cid(&bytes);
         assert_eq!(received_cid, cid);
         Ok(FileObservation {
             bytes,
-            sender_did: answer["data"]["sender_did"]
+            sender_did: meta["carrier"]["source_endpoint_did"]
                 .as_str()
                 .unwrap_or_default()
                 .into(),
@@ -1121,15 +1133,15 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
     let wire = production_source(&crates.join("elastos-server/src/carrier_peer_wire.rs"));
     for required in [
         "let (whole_content, reply_bound) = provider_reply_bound(invocation, &request);",
-        "let _content_slots = if whole_content {",
-        "Some(acquire_content_reply_slots(B::client_key(client)).await?)",
+        "return stream_content::<B>(client, &request).await;",
+        "super::acquire_staging_slots(B::client_key(client)).await?",
         "B::open(client).await.context(CarrierTransportFailure)?",
         "send.write_all(&bytes).await.context(CarrierTransportFailure)?",
         "B::finish(&mut send).await.context(CarrierTransportFailure)?",
         "read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?",
     ] {
         assert!(
-            compact(&wire).contains(&compact(required)),
+            compact(&wire).matches(&compact(required)).count() == 1,
             "wire exchange lost {required}"
         );
     }

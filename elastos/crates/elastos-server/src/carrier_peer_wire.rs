@@ -3,12 +3,11 @@
 //! backend supplies stream primitives; this module owns the complete exchange.
 
 use super::{
-    acquire_content_reply_slots, carrier_answer_read_error, carrier_provider_invoke_line,
-    carrier_provider_invoke_result, carrier_provider_response_timeout, peer_route,
-    read_budgeted_reply, read_peer_line, whole_content_reply_bound, CarrierProviderResponseTimeout,
-    CarrierTransportFailure, ProviderInvocation, ProviderTransfer,
+    carrier_answer_read_error, carrier_provider_invoke_line, carrier_provider_invoke_result,
+    carrier_provider_response_timeout, peer_route, read_budgeted_reply, read_peer_line,
+    CarrierProviderResponseTimeout, CarrierTransportFailure, ProviderInvocation, ProviderTransfer,
     CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES, CARRIER_PROVIDER_REPLY_MAX_BYTES,
-    CARRIER_PROVIDER_REPLY_WAIT, CARRIER_REPLY_BUDGET, CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES,
+    CARRIER_PROVIDER_REPLY_WAIT, CARRIER_REPLY_BUDGET,
 };
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -22,11 +21,9 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     request: serde_json::Value,
 ) -> Result<serde_json::Value> {
     let (whole_content, reply_bound) = provider_reply_bound(invocation, &request);
-    let _content_slots = if whole_content {
-        Some(acquire_content_reply_slots(B::client_key(client)).await?)
-    } else {
-        None
-    };
+    if whole_content && STAGED.try_with(|_| ()).is_ok() {
+        return stream_content::<B>(client, &request).await;
+    }
     // The request line is checked against the peer request limit before
     // any stream opens.
     let bytes = carrier_provider_invoke_line(invocation, request)?;
@@ -75,23 +72,103 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     Ok(result)
 }
 
-/// Whether one invocation is a whole-object content reply, which must hold the
-/// shared content reply slots, and the bound its reply is read under.
+// Only this invocation owns the anonymous file. No path or handle crosses
+// the provider JSON boundary. Cancellation drops the file with the future.
+tokio::task_local! {
+    static STAGED: std::cell::RefCell<Option<tokio::fs::File>>;
+}
+
+pub(crate) async fn fetch_peer_content(
+    fetch: impl std::future::Future<Output = Result<serde_json::Value, super::ProviderError>>,
+) -> Result<(serde_json::Value, Option<tokio::fs::File>), super::ProviderError> {
+    STAGED
+        .scope(Default::default(), async {
+            let reply = fetch.await?;
+            Ok((reply, STAGED.with(|file| file.take())))
+        })
+        .await
+}
+
+async fn stream_content<B: peer_route::CarrierPeerRoute>(
+    client: &B::Client,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    use super::file_transfer::IDLE_TIMEOUT;
+    let cid = request["cid"].as_str().context("Missing content ID.")?;
+    let limit = elastos_common::MAX_WHOLE_CONTENT_BYTES as u64;
+    let max = match request.get("whole_max_bytes") {
+        None => limit,
+        Some(n) => n
+            .as_u64()
+            .filter(|n| (1..=limit).contains(n))
+            .context("Invalid file size limit.")?,
+    };
+    let _capacity = super::acquire_staging_slots(B::client_key(client)).await?;
+    let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, B::open(client))
+        .await
+        .context(CarrierTransportFailure)?
+        .context(CarrierTransportFailure)?;
+    let mut file =
+        tokio::fs::File::from_std(tokio::task::spawn_blocking(tempfile::tempfile).await??);
+    let mut answer = serde_json::json!({"status":"ok","data":{"cid":cid}});
+    let (size, hash) = if let Some(nonce) = request.get("serve_nonce") {
+        let (result, receipt) =
+            signed_stream(&mut send, &mut recv, &mut file, cid, max, nonce).await?;
+        answer["_runtime_serve_receipt"] = receipt;
+        result
+    } else {
+        super::request_content_stream(&mut send, &mut recv, &mut file, cid, max).await?
+    };
+    let Some(file) = crate::content::verified_peer_file(cid, file, hash).await? else {
+        return Ok(serde_json::json!({"status":"error","code":"cid_mismatch","bytes":size}));
+    };
+    STAGED.with(|slot| slot.replace(Some(file)));
+    Ok(answer)
+}
+
+// A receipt request adds one signed JSON line after the raw body. Isolate
+// exactly the declared body so the normal receiver still checks every byte.
+async fn signed_stream(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    file: &mut (impl tokio::io::AsyncWrite + Unpin),
+    cid: &str,
+    max: u64,
+    nonce: &serde_json::Value,
+) -> Result<((u64, [u8; 32]), serde_json::Value)> {
+    use super::file_transfer::IDLE_TIMEOUT;
+    use tokio::{io::AsyncReadExt, time::timeout};
+    super::validate_content_cid(cid).map_err(anyhow::Error::msg)?;
+    let msg =
+        serde_json::json!({"op":"content_stream","cid":cid,"max_bytes":max,"serve_nonce":nonce});
+    timeout(IDLE_TIMEOUT, super::write_json_line(send, &msg)).await??;
+    timeout(IDLE_TIMEOUT, send.shutdown()).await??;
+    let len = timeout(Duration::from_secs(65), recv.read_u64()).await??;
+    let prefix = len.to_be_bytes();
+    let mut body = prefix.as_slice().chain((&mut *recv).take(len));
+    let result = super::receive_content_stream(&mut body, file, max).await?;
+    let mut receipt = Vec::new();
+    timeout(IDLE_TIMEOUT, recv.take(4097).read_to_end(&mut receipt)).await??;
+    anyhow::ensure!(
+        receipt.len() <= 4096 && receipt.ends_with(b"\n"),
+        "Invalid file receipt."
+    );
+    Ok((result, serde_json::from_slice(&receipt)?))
+}
+
+/// File transfers use the binary stream. Legacy JSON, paths and ranges all
+/// use the small line limit, independent of the requested file size.
 fn provider_reply_bound(
     invocation: &ProviderInvocation,
     request: &serde_json::Value,
 ) -> (bool, Option<u64>) {
     let bounded = request.get("bounded_read") == Some(&serde_json::Value::Bool(true));
-    // A whole-object content reply arrives as one line, bounded by the
-    // shared whole-content limit; only two run at once and one per peer.
-    let whole_content = !bounded && invocation.target == "content" && invocation.op == "fetch";
-    // A caller that asked for less than the shared limit reads at most that.
-    let whole_reply_bound = request
-        .get("whole_max_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .map_or(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES, |max_bytes| {
-            whole_content_reply_bound(max_bytes).min(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES)
-        });
+    let fetch = invocation.target == "content" && invocation.op == "fetch";
+    let whole_content = fetch
+        && !bounded
+        && invocation.range.is_none()
+        && request.get("range").is_none()
+        && request.get("path").is_none_or(|path| path == "");
     let reply_bound = if invocation.target == crate::collaboration_history::HISTORY_PROVIDER
         && invocation.op == "read"
         && invocation.transfer == ProviderTransfer::Json
@@ -102,14 +179,26 @@ fn provider_reply_bound(
         && invocation.transfer == ProviderTransfer::Json
     {
         Some(crate::collaboration_transport::MAX_SHARED_CARRIER_REPLY_BYTES as u64)
-    } else if bounded {
+    } else if bounded || fetch {
         Some(CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES)
-    } else if whole_content {
-        Some(whole_reply_bound)
     } else {
         None
     };
     (whole_content, reply_bound)
+}
+
+// Serialize directly into a capped slice, reserving one byte for LF.
+pub(super) fn legacy_content_line(value: &serde_json::Value) -> Vec<u8> {
+    let cap = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES as usize;
+    let mut line = vec![0; cap];
+    let mut writer = std::io::Cursor::new(&mut line[..cap - 1]);
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return b"{\"ok\":false,\"code\":\"content_too_large\",\"error\":\"Update Home to get this file.\"}\n".to_vec();
+    }
+    let len = writer.position() as usize;
+    line[len] = b'\n';
+    line.truncate(len + 1);
+    line
 }
 
 async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
@@ -159,6 +248,43 @@ async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_content_fetch_caps_legacy_reply() {
+        let invocation = ProviderInvocation {
+            source: "carrier-availability".into(),
+            target: "content".into(),
+            op: "fetch".into(),
+            request: serde_json::json!({"op":"fetch"}),
+            transfer: ProviderTransfer::Stream,
+            range: None,
+            progress: None,
+            transport: super::super::ProviderInvocationTransport::Local,
+        };
+        let (_, bound) = provider_reply_bound(&invocation, &invocation.request);
+        assert_eq!(bound, Some(CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES));
+    }
+
+    #[tokio::test]
+    async fn legacy_reply_limit_plus_one() {
+        let limit = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES;
+        let encode = |n| legacy_content_line(&serde_json::Value::String("x".repeat(n)));
+        assert_eq!(encode(limit as usize - 3).len() as u64, limit);
+        let refused: serde_json::Value =
+            serde_json::from_slice(&encode(limit as usize - 2)).unwrap();
+        assert_eq!(refused["code"], "content_too_large");
+        let line = vec![b'x'; limit as usize + 1];
+        let err = read_provider_reply(&line[..], Some(limit), Duration::from_secs(1), |e| e)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "The reply exceeds 131072 bytes.");
+        let mut frame = vec![0; 8 + 4097];
+        frame[8..].fill(b'\n');
+        let (mut tx, mut rx, mut file) = (Vec::new(), frame.as_slice(), Vec::new());
+        let nonce = serde_json::json!("1234567890abcdef1234567890abcdef");
+        let read = signed_stream(&mut tx, &mut rx, &mut file, "testfile", 1, &nonce).await;
+        assert_eq!(read.unwrap_err().to_string(), "Invalid file receipt.");
+    }
 
     #[tokio::test]
     async fn incomplete_provider_reply_is_a_transport_failure() {

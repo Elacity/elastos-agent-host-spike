@@ -3326,8 +3326,8 @@ pub(crate) async fn get_shared_content_from_peer(
     let reply_wait_ms = u64::try_from(reply_wait.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
-    let fetched = registry
-        .invoke_provider(ProviderInvocation {
+    let fetched =
+        crate::carrier::fetch_peer_content(registry.invoke_provider(ProviderInvocation {
             source: HOME_SHARED_CONTENT_SOURCE.to_string(),
             target: "content".to_string(),
             op: "fetch".to_string(),
@@ -3335,10 +3335,10 @@ pub(crate) async fn get_shared_content_from_peer(
                 "op": "fetch",
                 "cid": cid,
                 "local_only": true,
-                "transfer": "stream",
+                "transfer": "bytes",
                 "whole_max_bytes": HOME_SHARED_CONTENT_MAX_BYTES,
             }),
-            transfer: ProviderTransfer::Stream,
+            transfer: ProviderTransfer::Bytes,
             range: None,
             progress: None,
             transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
@@ -3346,9 +3346,9 @@ pub(crate) async fn get_shared_content_from_peer(
                 timeout_ms: Some(HOME_SHARED_CONTENT_CONNECT_MS),
                 reply_wait_ms: Some(reply_wait_ms),
             }),
-        })
+        }))
         .await;
-    let mut response = match fetched {
+    let (mut response, staged) = match fetched {
         Ok(response) => response,
         Err(ProviderError::Unavailable(_)) => return Ok(SharedContentGet::SenderOffline),
         Err(ProviderError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
@@ -3367,11 +3367,29 @@ pub(crate) async fn get_shared_content_from_peer(
             );
         }
     };
+    if response["code"] == "cid_mismatch" {
+        return Ok(SharedContentGet::Mismatch);
+    }
     if response.get("status").and_then(Value::as_str) != Some("ok") {
         return Ok(SharedContentGet::NotShared);
     }
     // Move the payload out so only one copy of the bytes is held at a time.
     let mut import = json!({ "op": "import_exact", "cid": cid, "filename": filename });
+    if let Some(file) = staged {
+        // Only the local import API needs base64. Encode the verified file
+        // directly into its input instead of retaining a second raw copy.
+        response["data"]["data"] = tokio::task::spawn_blocking({
+            let mut file = file.into_std().await;
+            move || -> anyhow::Result<Value> {
+                let mut encoded = base64::write::EncoderStringWriter::new(
+                    &base64::engine::general_purpose::STANDARD,
+                );
+                std::io::copy(&mut file, &mut encoded)?;
+                Ok(Value::String(encoded.into_inner()))
+            }
+        })
+        .await??;
+    }
     match response.get_mut("data") {
         Some(data) if data.get("stream").is_some() => import["stream"] = data["stream"].take(),
         Some(data) if data.get("data").is_some_and(Value::is_string) => {
@@ -10028,6 +10046,33 @@ fn verify_carrier_content_cid_base64(cid: &str, data: &str) -> Result<bool, Prov
         &base64::engine::general_purpose::STANDARD,
     );
     verify_carrier_content_cid_reader(cid, reader)
+}
+
+// The stream digest identifies raw blocks directly, including single blocks
+// larger than a UnixFS leaf. Check DAG-PB roots with the existing file reducer.
+pub(crate) async fn verified_peer_file(
+    cid: &str,
+    mut file: tokio::fs::File,
+    digest: [u8; 32],
+) -> anyhow::Result<Option<tokio::fs::File>> {
+    use tokio::io::AsyncSeekExt;
+    file.rewind().await?;
+    let requested = cid::Cid::try_from(cid)?;
+    if requested.codec() == 0x55 {
+        return Ok((requested.to_string() == cid
+            && requested.hash().code() == 0x12
+            && requested.hash().digest() == digest)
+            .then_some(file));
+    }
+    let mut file = file.into_std().await;
+    let cid = cid.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Seek;
+        let matches = verify_carrier_content_cid_reader(&cid, &mut file)?;
+        file.rewind()?;
+        Ok(matches.then(|| tokio::fs::File::from_std(file)))
+    })
+    .await?
 }
 
 fn verify_carrier_content_cid_reader(

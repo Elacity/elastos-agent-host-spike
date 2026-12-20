@@ -91,6 +91,7 @@ use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
 use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
 #[path = "carrier_peer_wire.rs"]
 mod peer_wire;
+pub(crate) use peer_wire::fetch_peer_content;
 #[path = "carrier_topic.rs"]
 mod topic_store;
 pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
@@ -185,19 +186,6 @@ const CARRIER_PEER_SMALL_REPLY_MAX_BYTES: u64 = 1024 * 1024;
 const CARRIER_PROVIDER_REPLY_MAX_BYTES: u64 =
     (64 * 1024 * 1024_u64).div_ceil(3) * 4 + CARRIER_PEER_ENVELOPE_BYTES;
 const _: () = assert!(CARRIER_PROVIDER_REPLY_MAX_BYTES >= GOSSIP_PEEK_MAX_BATCH_BYTES as u64);
-/// Largest whole-content answer: one file of the shared whole-content limit as
-/// base64 stream chunks, plus room for the chunk fields (under 100 bytes per
-/// 64 KiB chunk) and the reply envelope.
-const CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES: u64 =
-    whole_content_reply_bound(elastos_common::MAX_WHOLE_CONTENT_BYTES as u64);
-
-/// The answer bound for one whole file of at most `max_bytes`, as above.
-const fn whole_content_reply_bound(max_bytes: u64) -> u64 {
-    max_bytes
-        .div_ceil(3)
-        .saturating_mul(4)
-        .saturating_add(1024 * 1024)
-}
 /// How long a peer may take to send one complete request line.
 const CARRIER_PEER_LINE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long Runtime waits for an open-ended provider answer. Long model runs
@@ -295,10 +283,10 @@ where
 /// would go past it is refused rather than queued.
 static CARRIER_REPLY_BUDGET: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(256 * 1024 * 1024);
-/// Whole-object content replies running at once, across all peers.
-static CARRIER_CONTENT_REPLY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-/// One whole-object content reply per peer at a time.
-static CARRIER_CONTENT_REPLY_PEERS: std::sync::LazyLock<
+/// Bound simultaneous staging writes to two files, one per peer.
+/// Acquire the peer permit before global capacity, without holding the map lock.
+static STAGING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static STAGING_PEERS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<[u8; 32], Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -306,7 +294,7 @@ async fn acquire_content_reply_peer_slot(
     peer: [u8; 32],
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
     let peer_slot = {
-        let mut peers = CARRIER_CONTENT_REPLY_PEERS
+        let mut peers = STAGING_PEERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         peers.retain(|_, slot| Arc::strong_count(slot) > 1);
@@ -318,14 +306,14 @@ async fn acquire_content_reply_peer_slot(
     Ok(peer_slot.acquire_owned().await?)
 }
 
-async fn acquire_content_reply_slots(
+async fn acquire_staging_slots(
     peer: [u8; 32],
 ) -> Result<(
     tokio::sync::OwnedSemaphorePermit,
     tokio::sync::SemaphorePermit<'static>,
 )> {
     let peer_permit = acquire_content_reply_peer_slot(peer).await?;
-    let global = CARRIER_CONTENT_REPLY_SLOTS.acquire().await?;
+    let global = STAGING_SLOTS.acquire().await?;
     Ok((peer_permit, global))
 }
 
@@ -406,7 +394,11 @@ where
     if read as u64 > max {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("Carrier peer line exceeds {max} bytes"),
+            if max == CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES {
+                format!("The reply exceeds {max} bytes.")
+            } else {
+                format!("Carrier peer line exceeds {max} bytes")
+            },
         ));
     }
     Ok(line)
@@ -2639,6 +2631,12 @@ async fn handle_file_connection(
     Ok(())
 }
 
+// One authenticated read owns its nonce and optional countersignature.
+// The completion hook appends it only after the last successful body write.
+tokio::task_local! {
+    static SERVE_RECEIPT: (String, std::cell::RefCell<Option<SignedHolderServeReceipt>>);
+}
+
 async fn handle_file_stream<K, S, R, H>(
     send: &mut S,
     recv: R,
@@ -2723,7 +2721,15 @@ where
         }
         "content_stream" => {
             anyhow::ensure!(line.ends_with('\n'), "Incomplete request");
-            content_stream::serve::<K, S, R, H>(send, source_endpoint_id, &context, &msg).await?;
+            let serve =
+                content_stream::serve::<K, S, R, H>(send, source_endpoint_id, &context, &msg);
+            if let Some(nonce) = msg.data["serve_nonce"].as_str() {
+                SERVE_RECEIPT
+                    .scope((nonce.to_owned(), Default::default()), serve)
+                    .await?;
+            } else {
+                serve.await?;
+            }
         }
         "content_fetch" => {
             // Only nodes that serve publisher content answer this unscoped read.
@@ -2806,6 +2812,11 @@ where
                 .hooks
                 .invoke(registry, data_dir, source_endpoint_id, &msg.data, transport)
                 .await?;
+            if msg.data["target"] == "content" && msg.data["operation"] == "fetch" {
+                let response = peer_wire::legacy_content_line(&response);
+                send.write_all(&response).await?;
+                return context.hooks.finish(send, false).await;
+            }
             peer_receive::reply::<K, S, R, H>(send, &response, context.hooks).await?;
         }
         "browser_engine_media" | "browser_exit_stream" => {
@@ -2860,6 +2871,12 @@ impl
     > for IrohPeerRequestHooks
 {
     async fn finish(&self, send: &mut iroh::endpoint::SendStream, file_ack: bool) -> Result<()> {
+        let receipt = SERVE_RECEIPT.try_with(|(_, signed)| signed.take());
+        if let (true, Ok(Some(receipt))) = (file_ack, receipt) {
+            let line = serde_json::to_value(receipt)?;
+            tokio::time::timeout(file_transfer::IDLE_TIMEOUT, write_json_line(send, &line))
+                .await??;
+        }
         <CarrierProviderInvoker as peer_route::CarrierPeerRoute>::finish(send).await?;
         if file_ack {
             tokio::time::timeout(file_transfer::IDLE_TIMEOUT, send.stopped())
@@ -4454,6 +4471,14 @@ pub(crate) async fn carrier_provider_invoke_registry(
             if let (Some(signing_key), "content", "fetch", CarrierProviderCaller::Peer { .. }) =
                 (signing_key, target, operation, caller)
             {
+                let _ = SERVE_RECEIPT.try_with(|(nonce, signed)| {
+                    use crate::content::sign_holder_serve_receipt as sign;
+                    let cid = request["cid"].as_str()?;
+                    let data = result["data"]["data"].as_str()?;
+                    let len = (data.trim_end_matches('=').len() * 6 / 8) as u64;
+                    let peer = source_endpoint_did;
+                    signed.replace(sign(signing_key, cid, peer, len, nonce, now_secs()).ok())
+                });
                 let serve_nonce = request.get("serve_nonce").and_then(|value| value.as_str());
                 let whole_cid = request
                     .get("path")
@@ -7123,7 +7148,6 @@ async fn fetch_content_via_carrier_provider_invocation(
         "op": "fetch",
         "cid": cid,
         "local_only": true,
-        "transfer": "stream",
     });
     if !path.is_empty() {
         request["path"] = serde_json::Value::String(path.to_string());
@@ -7143,13 +7167,20 @@ async fn fetch_content_via_carrier_provider_invocation(
             .remember_carrier_peer_ticket(holder_did, ticket)
             .await?;
     }
-    let response = registry
-        .invoke_provider(ProviderInvocation {
+    let whole = path.is_empty() && bound.is_none();
+    let transfer = if whole {
+        ProviderTransfer::Bytes
+    } else {
+        ProviderTransfer::Stream
+    };
+    request["transfer"] = transfer.as_str().into();
+    let (response, staged) = fetch_peer_content({
+        registry.invoke_provider(ProviderInvocation {
             source: "carrier-availability".to_string(),
             target: "content".to_string(),
             op: "fetch".to_string(),
             request,
-            transfer: ProviderTransfer::Stream,
+            transfer,
             range: None,
             progress: None,
             transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
@@ -7158,13 +7189,19 @@ async fn fetch_content_via_carrier_provider_invocation(
                 reply_wait_ms: None,
             }),
         })
-        .await
-        // Keep the typed cause so availability can tell transit from refusal.
-        .map_err(|err| {
-            let message = format!("Carrier provider invocation failed: {err}");
-            anyhow::Error::new(err).context(message)
-        })?;
+    })
+    .await
+    // Keep the typed cause so availability can tell transit from refusal.
+    .map_err(|err| {
+        let message = format!("Carrier provider invocation failed: {err}");
+        anyhow::Error::new(err).context(message)
+    })?;
 
+    if response["code"] == "cid_mismatch" {
+        return Err(anyhow::Error::new(CarrierHolderCorruptBytes {
+            bytes_received: response["bytes"].as_u64().unwrap_or_default(),
+        }));
+    }
     if response.get("status").and_then(|status| status.as_str()) == Some("error") {
         let message = response
             .get("message")
@@ -7173,7 +7210,14 @@ async fn fetch_content_via_carrier_provider_invocation(
         anyhow::bail!("remote content provider fetch failed: {message}");
     }
     let remote_transfer = response.get("_runtime_transfer").cloned();
-    let bytes = remote_content_provider_response_bytes(&response)?;
+    let check_inline = whole && staged.is_none();
+    let bytes = if let Some(mut file) = staged {
+        let mut bytes = Vec::with_capacity(file.metadata().await?.len() as usize);
+        file.read_to_end(&mut bytes).await?;
+        bytes
+    } else {
+        remote_content_provider_response_bytes(&response)?
+    };
     if let Some(bound) = bound {
         anyhow::ensure!(
             bound.accepts(bytes.len() as u64),
@@ -7181,10 +7225,7 @@ async fn fetch_content_via_carrier_provider_invocation(
             bytes.len()
         );
     }
-    if path.is_empty()
-        && bound.is_none()
-        && !crate::content::verify_carrier_content_cid(cid, &bytes)?
-    {
+    if check_inline && !crate::content::verify_carrier_content_cid(cid, &bytes)? {
         return Err(anyhow::Error::new(CarrierHolderCorruptBytes {
             bytes_received: bytes.len() as u64,
         })
@@ -11285,7 +11326,7 @@ pub(crate) mod tests {
     async fn whole_content_reply_past_the_shared_limit_is_refused_while_reading() {
         #[cfg(unix)]
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let limit = CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES;
+        let limit = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES;
         let server = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![CARRIER_ALPN.to_vec()])
             .bind()
@@ -11297,7 +11338,7 @@ pub(crate) mod tests {
             .unwrap();
         let address = wait_for_direct_endpoint_addr(&server).await;
         let server_endpoint = server.clone();
-        // The peer offers one unterminated line of three times the limit and
+        // The peer offers one unterminated line of 64 times the limit and
         // stops when Runtime stops reading.
         let serving = tokio::spawn(async move {
             let connection = server_endpoint.accept().await.unwrap().await.unwrap();
@@ -11306,7 +11347,7 @@ pub(crate) mod tests {
             BufReader::new(recv).read_line(&mut request).await.unwrap();
             let piece = vec![b'a'; 1024 * 1024];
             let mut sent = 0u64;
-            while sent < 3 * limit {
+            while sent < 64 * limit {
                 if send.write_all(&piece).await.is_err() {
                     break;
                 }
@@ -11349,7 +11390,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            sent < 2 * limit,
+            sent < 64 * limit,
             "Runtime stopped reading near the limit, not at the offered size ({sent} bytes sent)"
         );
         server.close().await;
@@ -12075,7 +12116,7 @@ pub(crate) mod tests {
                 "op": invocation.op.as_str(),
                 "request": request,
             }));
-            if invocation.transfer == ProviderTransfer::Stream {
+            if invocation.op == "fetch" {
                 if let Some((_, delay)) = self
                     .delay_tickets
                     .iter()
@@ -17783,7 +17824,7 @@ pub(crate) mod tests {
         assert_eq!(&reply[8..], bytes);
         let (client, server) = tokio::io::duplex(256);
         let (mut recv, mut send) = tokio::io::split(client);
-        let mut sink = Vec::new();
+        let mut sink = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
         let (_, (length, digest)) = tokio::try_join!(
             serve_duplex(server, home.path(), &registry, 42, StreamHooks::Registry),
             request_content_stream(&mut send, &mut recv, &mut sink, &cid, bytes.len() as u64)
@@ -17791,7 +17832,14 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(length, bytes.len() as u64);
         assert_eq!(digest.as_slice(), Sha256::digest(bytes).as_slice());
+        use crate::content::verified_peer_file;
+        let verified = verified_peer_file(&cid, sink, digest).await.unwrap();
+        let mut file = verified.unwrap();
+        let mut sink = Vec::new();
+        file.read_to_end(&mut sink).await.unwrap();
         assert_eq!(sink, bytes);
+        let wrong = verified_peer_file(&cid, file, [0; 32]).await.unwrap();
+        assert!(wrong.is_none());
         let mut limited = request;
         limited["max_bytes"] = 3.into();
         assert_stream_refusal(&content_stream_reply(home.path(), &registry, limited).await);
@@ -18179,7 +18227,7 @@ pub(crate) mod tests {
         let served = served.lock().unwrap().clone();
         assert_eq!(served.len(), 1, "one whole read: {served:?}");
         assert_eq!(served[0]["op"], "cat");
-        assert_eq!(served[0]["_runtime_invocation"]["transfer"], "stream");
+        assert_eq!(served[0]["_runtime_invocation"]["transfer"], "bytes");
         assert_eq!(
             served[0]["whole_max_bytes"],
             crate::content::HOME_SHARED_CONTENT_MAX_BYTES
@@ -19651,11 +19699,8 @@ pub(crate) mod tests {
         assert_eq!(remote_transfer["source"], "carrier-availability");
         assert_eq!(remote_transfer["target"], "content");
         assert_eq!(remote_transfer["op"], "fetch");
-        assert_eq!(remote_transfer["transfer"], "stream");
-        assert_eq!(
-            remote_transfer["stream"]["schema"],
-            "elastos.provider.stream/v1"
-        );
+        assert_eq!(remote_transfer["transfer"], "bytes");
+        assert!(remote_transfer.get("stream").is_none());
         assert!(!remote_transfer
             .to_string()
             .contains("ticket:internal-secret"));
@@ -19665,7 +19710,7 @@ pub(crate) mod tests {
         assert_eq!(requests[0]["ticket"], "ticket:internal-secret");
         assert_eq!(requests[0]["target"], "content");
         assert_eq!(requests[0]["request"]["local_only"], true);
-        assert_eq!(requests[0]["request"]["transfer"], "stream");
+        assert_eq!(requests[0]["request"]["transfer"], "bytes");
         assert!(requests[0]["request"].get("path").is_none());
         assert!(requests[0]["request"].get("serve_nonce").is_none());
         assert_eq!(
@@ -19674,7 +19719,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             requests[0]["request"]["_runtime_invocation"]["transfer"],
-            "stream"
+            "bytes"
         );
     }
 
