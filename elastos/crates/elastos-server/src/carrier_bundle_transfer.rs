@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
-use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
+use elastos_bundle_identity::{Budget, CheckedBundle, LabCid};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use super::file_transfer::IDLE_TIMEOUT;
 use crate::bundle_admission::{BUNDLE_WALK_BUDGET, MAX_SIGNATURE_FILE_BYTES};
+use crate::stage_cmd::staged_bundle;
 
 const STORE_SCHEMA: &str = "elastos.marketplace.published-capsules/v1";
 const STORE: &str = "marketplace-published-capsules.json";
@@ -172,8 +173,7 @@ fn snapshot(data_dir: &Path, cid: &LabCid) -> Result<(CheckedBundle, Vec<u8>)> {
     let sig = open_local(&root.join(format!("{cid}.sig.json")), LocalOpen::Pinned)
         .context("published signature is not usable")?;
     let signature = read_limited(sig, MAX_SIGNATURE_FILE_BYTES, "published signature")?;
-    let bundle = checked_bundle_within(&root.join(cid.to_string()), STAGING_BUDGET)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let bundle = staged_bundle(&root.join(cid.to_string()))?;
     ensure!(
         bundle.cid() == *cid,
         "published slot does not match its CID"
@@ -428,8 +428,7 @@ async fn receive_published_bundle<R: AsyncRead + Unpin>(
     }
     let asked = *asked;
     tokio::task::spawn_blocking(move || {
-        let walked = checked_bundle_within(&bundle_dir, STAGING_BUDGET)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let walked = staged_bundle(&bundle_dir)?;
         if walked.cid() != asked {
             bail!("fetched bundle CID mismatch");
         }
@@ -1217,7 +1216,7 @@ mod tests {
         let folder = root.join("marketplace-published");
         let slot = folder.join(cid.to_string());
         fs::write(slot.join("CoN.txt"), b"x").unwrap();
-        let changed = checked_bundle_within(&slot, STAGING_BUDGET).unwrap().cid();
+        let changed = staged_bundle(&slot).unwrap().cid();
         assert_eq!(
             PublishedCapsuleStore::record(root, &cid)
                 .unwrap_err()
