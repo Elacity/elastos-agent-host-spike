@@ -1,4 +1,7 @@
-//! Single-use custody of admitted bytes. This worker does not start a guest.
+//! Single-use custody of admitted bytes. Only a matching Run can consume them.
+
+#[path = "resident.rs"]
+mod resident;
 
 use std::io::{self, Read, StdinLock, Write};
 use std::time::{Duration, Instant};
@@ -40,14 +43,22 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
     custody.loaded.write(&mut output).map_err(wire_error)?;
     output.flush()?;
 
-    // Loaded is the final reply. Keep the exact bytes until EOF or refusal.
-    input.deadline = None;
-    let end = input.read(&mut [0]);
-    drop(custody);
-    match end? {
-        0 => Ok(()),
-        _ => Err(io::ErrorKind::InvalidData.into()),
+    input.deadline = Some(Instant::now() + FRAME_TIME);
+    let mut first = [0];
+    if input.read(&mut first)? == 0 {
+        return Ok(()); // LoadOnly
     }
+    if first[0] != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let body = worker_load::read_frame(&mut first.as_slice().chain(input))
+        .map_err(wire_error)?
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    let run = custody.loaded.run_bus(&body, custody.next_index);
+    if run.map_err(wire_error)? != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    resident::run(custody.bytes, custody.loaded, output)
 }
 
 fn read_load(input: &mut impl Read) -> io::Result<Option<Load>> {
