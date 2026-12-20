@@ -1,7 +1,7 @@
 //! Signed provider messages over a single, explicitly mapped HTTPS origin.
 use super::*;
 use crate::crypto::{self, encode_signing_key_did};
-use base64::engine::general_purpose::STANDARD;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::SigningKey;
 use peer_wire::reply_wait;
 use reqwest::StatusCode;
@@ -70,7 +70,7 @@ impl std::io::Write for LimitedBody<'_> {
 impl Payload {
     fn open(bytes: &[u8], sender: &str, target: &str) -> Result<(Self, CarrierMessage)> {
         let p = Payload::verify(bytes, REQUEST, sender, target)?;
-        let body = STANDARD.decode(&p.body)?;
+        let body = Engine::decode(&STANDARD, &p.body)?;
         anyhow::ensure!(
             body.len() as u64 <= CARRIER_PEER_REQUEST_MAX_BYTES,
             "Request too large"
@@ -298,36 +298,51 @@ impl Recent {
         anyhow::Error::new(error).context(cause)
     }
 
-    // Hold only the history lock, on a blocking worker. A stable lock file
-    // serializes the read and atomic replacement even across receiver restarts.
-    fn persist(dir: &Path, p: &Payload) -> Result<()> {
+    fn file_options() -> std::fs::OpenOptions {
         let mut options = std::fs::File::options();
+        options.truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            // A pipe must not stall the worker before the descriptor type check.
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let lock = options
+        options
+    }
+
+    // Hold only the history lock, on a blocking worker. A stable lock file
+    // serializes the read and atomic replacement even across receiver restarts.
+    fn persist(dir: &Path, p: &Payload) -> Result<()> {
+        let lock = Self::file_options()
             .write(true)
             .create(true)
-            .truncate(false)
             .open(dir.join(".gateway-history.lock"))
             .context("Cannot open message history lock")?;
+        anyhow::ensure!(
+            lock.metadata()?.is_file(),
+            "Message history lock requires a regular file"
+        );
         // The state guard is released first. Wait up to 2 s for the last
         // writer, then recheck expiry under the lock before saving the nonce.
         let _lock = crate::host_lock::FileLock::exclusive_within(lock, Duration::from_secs(2))
             .map_err(Self::lock_error)?;
         let path = dir.join("gateway-history.json");
-        let mut recent = match std::fs::File::open(&path) {
+        let mut recent = match Self::file_options().read(true).open(&path) {
             Ok(file) => {
                 use std::io::Read as _;
+                anyhow::ensure!(
+                    file.metadata()?.is_file(),
+                    "Message history requires a regular file"
+                );
                 let mut data = Vec::new();
                 file.take(1_048_577).read_to_end(&mut data)?;
                 anyhow::ensure!(data.len() <= 1_048_576, "Message history too large");
                 serde_json::from_slice::<Self>(&data).context("Invalid message history")?
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err).context("Cannot open message history"),
         };
         recent.claim(p)?;
         crate::auth::atomic_write(&path, &serde_json::to_vec(&recent)?)
@@ -351,7 +366,6 @@ impl Receiver {
 
     /// Check the expected sender against this Home's routes before opening the message.
     pub async fn receive(&self, sender: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-        use peer_receive::CarrierPeerRequestHooks as _;
         let h = &self.handler;
         Self::check_sender(self.gateway.as_deref(), sender)?;
         let (key, inbox) = {
@@ -375,8 +389,14 @@ impl Receiver {
             Ok::<_, anyhow::Error>(p)
         })
         .await??;
-        let hooks = IrohPeerRequestHooks(h.gossip_state.clone());
-        let call = hooks.invoke(registry, &h.data_dir, source, &msg.data, &transport);
+        let call = GossipState::invoke_peer_provider(
+            &h.gossip_state,
+            registry,
+            &h.data_dir,
+            source,
+            &msg.data,
+            &transport,
+        );
         let answer = tokio::time::timeout(reply_wait(&p.service), call).await??;
         p.reply(&key, &msg.data, &answer)
     }
@@ -507,6 +527,34 @@ where
                 .map_err(|_| Status::FORBIDDEN)
         }),
     )
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn web_gateway_contract_rejects_modified_replies() -> Result<()> {
+    use crate::carrier_contract_tests::ReplyFault;
+    let (peer, did) = elastos_identity::derive_did(&[40; 32]);
+    let p = delivery("sender", &did);
+    let reply = p
+        .clone()
+        .reply(&peer, &json!({}), &json!({"ok":true,"result":1}))?;
+    let bound = (false, 1024);
+    let http = |bytes: Vec<u8>| reqwest::Response::from(axum::http::Response::new(bytes));
+    assert_eq!(p.answer(http(reply.clone()), bound).await?, 1);
+    let changed = ReplyFault::TamperedBody.change(reply.clone());
+    let err = p.answer(http(changed), bound).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Signed envelope signature verification failed"
+    );
+    let wrong = ReplyFault::WrongSigner.change(reply);
+    let (_, signer) = crypto::verify_self_signed_json_envelope(&wrong, RESPONSE)?;
+    let err = p.answer(http(wrong), bound).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("Signer DID mismatch: trusted set = [{did:?}], got {signer}")
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1058,6 +1106,63 @@ async fn web_gateway_concurrent_history() -> Result<()> {
         serde_json::from_slice(&std::fs::read(dir.path().join("gateway-history.json"))?)?;
     assert_eq!(history.0.len(), 2);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn web_gateway_history_refuses_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("gateway-history.json");
+    let target = dir.path().join("Home: 🔑");
+    std::fs::write(&target, b"{}")?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    let p = delivery("sender", "target");
+    let err = Recent::persist(dir.path(), &p).unwrap_err();
+    assert_eq!(err.to_string(), "Cannot open message history");
+    assert!(path.is_symlink());
+    assert_eq!(std::fs::read(&target)?, b"{}");
+    std::fs::remove_file(&path)?;
+    std::fs::rename(target, &path)?;
+    Recent::persist(dir.path(), &p)?;
+    assert_eq!(
+        Recent::persist(dir.path(), &p).unwrap_err().to_string(),
+        "Repeated message"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn web_gateway_history_requires_regular_files() -> Result<()> {
+    use nix::fcntl::{fcntl, FcntlArg};
+    let dir = tempfile::tempdir()?;
+    let lock = dir.path().join(".gateway-history.lock");
+    let path = dir.path().join("gateway-history.json");
+    let p = delivery("sender", "target");
+    let regular = Recent::file_options()
+        .write(true)
+        .create_new(true)
+        .open(&lock)?;
+    assert_ne!(fcntl(&regular, FcntlArg::F_GETFL)? & libc::O_NONBLOCK, 0);
+    drop(regular);
+    std::fs::remove_file(&lock)?;
+    nix::unistd::mkfifo(
+        &lock,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )?;
+    // Keep a reader present so a write-only open succeeds and exercises the type check.
+    let _reader = Recent::file_options().read(true).open(&lock)?;
+    let err = Recent::persist(dir.path(), &p).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Message history lock requires a regular file"
+    );
+    assert!(!path.exists());
+    std::fs::rename(lock, &path)?;
+    let err = Recent::persist(dir.path(), &p).unwrap_err();
+    assert_eq!(err.to_string(), "Message history requires a regular file");
+    std::fs::remove_file(&path)?;
+    Recent::persist(dir.path(), &p)
 }
 
 #[cfg(all(test, unix))]

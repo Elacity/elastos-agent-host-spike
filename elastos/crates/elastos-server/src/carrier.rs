@@ -2870,34 +2870,16 @@ where
 
 struct IrohPeerRequestHooks(Arc<Mutex<GossipState>>);
 
-#[async_trait::async_trait]
-impl
-    peer_receive::CarrierPeerRequestHooks<
-        iroh::PublicKey,
-        iroh::endpoint::SendStream,
-        iroh::endpoint::RecvStream,
-    > for IrohPeerRequestHooks
-{
-    async fn finish(&self, send: &mut iroh::endpoint::SendStream, file_ack: bool) -> Result<()> {
-        <CarrierProviderInvoker as peer_route::CarrierPeerRoute>::finish(send).await?;
-        if file_ack {
-            tokio::time::timeout(file_transfer::IDLE_TIMEOUT, send.stopped())
-                .await
-                .context("Carrier file receiver acknowledgement deadline")??;
-        } else {
-            send.stopped().await.ok();
-        }
-        Ok(())
-    }
-    async fn invoke(
-        &self,
+impl GossipState {
+    // Both peer transports supply a verified sender. Only the stream adapter owns I/O.
+    async fn invoke_peer_provider(
+        gossip_state: &Mutex<Self>,
         registry: Arc<ProviderRegistry>,
         data_dir: &std::path::Path,
         source_endpoint_id: iroh::PublicKey,
         data: &serde_json::Value,
         transport: &CarrierTransportObservation,
     ) -> Result<serde_json::Value> {
-        let gossip_state = &self.0;
         let response = if data["target"] == "model" {
             let network = gossip_state.lock().await.browser_exit_network.clone();
             crate::api::gateway::invoke_remote_model(
@@ -2950,6 +2932,45 @@ impl
             .await?
         };
         Ok(response)
+    }
+}
+
+#[async_trait::async_trait]
+impl
+    peer_receive::CarrierPeerRequestHooks<
+        iroh::PublicKey,
+        iroh::endpoint::SendStream,
+        iroh::endpoint::RecvStream,
+    > for IrohPeerRequestHooks
+{
+    async fn finish(&self, send: &mut iroh::endpoint::SendStream, file_ack: bool) -> Result<()> {
+        <CarrierProviderInvoker as peer_route::CarrierPeerRoute>::finish(send).await?;
+        if file_ack {
+            tokio::time::timeout(file_transfer::IDLE_TIMEOUT, send.stopped())
+                .await
+                .context("Carrier file receiver acknowledgement deadline")??;
+        } else {
+            send.stopped().await.ok();
+        }
+        Ok(())
+    }
+    async fn invoke(
+        &self,
+        registry: Arc<ProviderRegistry>,
+        data_dir: &std::path::Path,
+        source_endpoint_id: iroh::PublicKey,
+        data: &serde_json::Value,
+        transport: &CarrierTransportObservation,
+    ) -> Result<serde_json::Value> {
+        GossipState::invoke_peer_provider(
+            &self.0,
+            registry,
+            data_dir,
+            source_endpoint_id,
+            data,
+            transport,
+        )
+        .await
     }
     async fn serve(
         &self,

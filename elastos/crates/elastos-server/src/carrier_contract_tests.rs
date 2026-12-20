@@ -110,6 +110,10 @@ impl Provider for ContractPlane {
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
         self.requests.lock().unwrap().push(request.clone());
+        if request["topic"].is_string() {
+            // This fixture has one mapped subscriber. Acknowledge delivery without echoing bytes.
+            return Ok(json!({"status":"ok","data":{"remote_peer_count":1}}));
+        }
         let sender = request["_runtime_invocation"]["carrier"]["source_endpoint_did"]
             .as_str()
             .unwrap_or_default();
@@ -402,6 +406,20 @@ impl<const WEB: bool> CarrierUnderTest for ContractCarrier<WEB> {
         bytes: &[u8],
         sender_id: Option<&str>,
     ) -> Result<Value, ProviderError> {
+        if WEB {
+            return self
+                .invoke(
+                    self.peer_did(),
+                    "collaboration-direct",
+                    "deliver",
+                    json!({
+                        "op":"deliver", "topic":topic,
+                        "body":base64::engine::general_purpose::STANDARD.encode(bytes),
+                        "sender_id":sender_id
+                    }),
+                )
+                .await;
+        }
         Self::gossip(
             &self.sender_registry,
             json!({"op":"gossip_send", "topic":topic,
@@ -412,6 +430,9 @@ impl<const WEB: bool> CarrierUnderTest for ContractCarrier<WEB> {
     }
 
     async fn receive(&self, topic: &str) -> Result<Option<Observation>, ProviderError> {
+        if WEB {
+            return take_topic(&self.remote_requests, topic);
+        }
         let answer = Self::gossip(
             &self.receiver_registry,
             json!({"op":"gossip_recv","topic":topic,"consumer_id":"carrier-contract","limit":20}),
@@ -1300,11 +1321,101 @@ async fn web_gateway_ambiguous_peer_is_refused_before_bind() {
     assert_eq!(error.to_string(), "A peer has more than one gateway.");
 }
 
+// Observe only requests delivered to the remote provider. The registry supplies the sender.
+#[cfg(unix)]
+fn take_topic(
+    requests: &Mutex<Vec<Value>>,
+    topic: &str,
+) -> Result<Option<Observation>, ProviderError> {
+    let mut requests = requests.lock().unwrap();
+    let Some(index) = requests.iter().position(|r| r["topic"] == topic) else {
+        return Ok(None);
+    };
+    let message = &requests[index];
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(message["body"].as_str().unwrap())
+        .map_err(|_| ProviderError::Provider("invalid message body".into()))?;
+    let sender_did = message["_runtime_invocation"]["carrier"]["source_endpoint_did"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    Ok(Some(Observation {
+        bytes,
+        sender_did,
+        answer: requests.remove(index),
+    }))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplyFault {
+    TamperedBody,
+    WrongSigner,
+    Redirect,
+}
+
+#[cfg(unix)]
+impl ReplyFault {
+    pub(crate) fn change(self, reply: Vec<u8>) -> Vec<u8> {
+        let mut envelope: Value = serde_json::from_slice(&reply).unwrap();
+        match self {
+            Self::TamperedBody => {
+                // A valid provider answer would reach the caller if signature verification vanished.
+                let body = br#"{"ok":true,"result":{"data":{"body":"Y2hhbmdlZA=="}}}"#;
+                envelope["payload"]["body"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(body));
+            }
+            Self::WrongSigner => {
+                let (key, _) = elastos_identity::derive_did(&[41; 32]);
+                let (signature, did) = crate::crypto::domain_separated_sign(
+                    &key,
+                    "elastos.carrier.web-gateway.response/v1",
+                    &serde_json::to_vec(&envelope["payload"]).unwrap(),
+                );
+                envelope["signature"] = json!(signature);
+                envelope["signer_did"] = json!(did);
+            }
+            Self::Redirect => unreachable!("redirect preserves the signed reply"),
+        }
+        serde_json::to_vec(&envelope).unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_gateway_contract_topic_ack() {
+    let plane = ContractPlane {
+        requests: Default::default(),
+    };
+    for topic in [MESSAGE_TOPIC, NOTICE_TOPIC] {
+        let request = json!({
+            "op":"deliver", "topic":topic, "body":"b2s=", "sender_id":"claimed",
+            "_runtime_invocation":{"carrier":{"source_endpoint_did":"verified"}}
+        });
+        let answer = plane.send_raw(&request).await.unwrap();
+        assert_eq!(
+            answer,
+            json!({"status":"ok","data":{"remote_peer_count":1}})
+        );
+    }
+    for topic in [NOTICE_TOPIC, MESSAGE_TOPIC] {
+        let received = take_topic(&plane.requests, topic).unwrap().unwrap();
+        assert_eq!(received.answer["topic"], topic);
+        assert_eq!(received.bytes, b"ok");
+        assert_eq!(received.sender_did, "verified");
+        assert!(take_topic(&plane.requests, topic).unwrap().is_none());
+    }
+    let invalid = json!({"topic":MESSAGE_TOPIC,"body":"!"});
+    plane.send_raw(&invalid).await.unwrap();
+    let err = take_topic(&plane.requests, MESSAGE_TOPIC).unwrap_err();
+    assert!(matches!(err, ProviderError::Provider(s) if s == "invalid message body"));
+    assert_eq!(plane.requests.lock().unwrap().as_slice(), &[invalid]);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
     use axum::{body::Bytes, http::StatusCode, response::IntoResponse, routing, Router};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -1316,8 +1427,8 @@ async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
     let carrier = WebGatewayCarrier::configured(Some((port, ca))).await;
     let receiver = carrier.receiver_node.web_receiver.clone();
     let sender = carrier.sender_did().to_owned();
-    let redirect = Arc::new(AtomicBool::new(false));
-    let mode = redirect.clone();
+    let fault = Arc::new(Mutex::new(None));
+    let mode = fault.clone();
     let saved = Arc::new(Mutex::new(Vec::new()));
     let next = saved.clone();
     let handler = move |bytes: Bytes| async move {
@@ -1328,12 +1439,15 @@ async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
         let reply = receiver.receive(&sender, &bytes).await.unwrap();
         let replay = receiver.receive(&sender, &bytes).await.unwrap_err();
         assert_eq!(replay.to_string(), "Repeated message");
-        if mode.load(Ordering::SeqCst) {
-            *saved.lock().unwrap() = reply;
-            let other = format!("https://127.0.0.1:{port}/next");
-            (StatusCode::FOUND, [("location", other)]).into_response()
-        } else {
-            reply.into_response()
+        let case = mode.lock().unwrap().take();
+        match case {
+            None => reply.into_response(),
+            Some(ReplyFault::Redirect) => {
+                *saved.lock().unwrap() = reply;
+                let other = format!("https://127.0.0.1:{port}/next");
+                (StatusCode::FOUND, [("location", other)]).into_response()
+            }
+            Some(other) => other.change(reply).into_response(),
         }
     };
     let app = Router::new().route("/", routing::post(handler)).route(
@@ -1347,16 +1461,35 @@ async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
         let reply = result.unwrap();
         assert_eq!(reply.bytes, b"privacy");
         assert_no_topology(&reply.answer, &carrier);
-        // The first signed reply above precedes any exchange of gossip tickets.
-        carrier.join_topic(MESSAGE_TOPIC).await;
-        carrier.join_topic(NOTICE_TOPIC).await;
+        // The mapped peer is the sole subscriber. Neither Home exchanges gossip tickets.
         run_contract(&carrier, None).await;
-        redirect.store(true, Ordering::SeqCst);
-        let refused = carrier.request_reply(carrier.peer_did(), b"redirect").await;
-        let err = refused.unwrap_err();
-        assert_no_topology(&json!(err.to_string()), &carrier);
-        let code = crate::carrier::SERVICE_PROVIDER_UNREACHABLE;
-        assert!(matches!(err, ProviderError::Unavailable(s) if s == code));
+        // Each negative row must consume the fault at the HTTPS listener. An
+        // unrelated dial failure or a successful gossip fallback cannot pass.
+        for (case, topic) in [
+            (ReplyFault::TamperedBody, None),
+            (ReplyFault::WrongSigner, None),
+            (ReplyFault::Redirect, None),
+            (ReplyFault::TamperedBody, Some(MESSAGE_TOPIC)),
+            (ReplyFault::WrongSigner, Some(NOTICE_TOPIC)),
+        ] {
+            *fault.lock().unwrap() = Some(case);
+            let err = match topic {
+                Some(topic) => send_gossip(&carrier, topic, b"topic", topic == NOTICE_TOPIC, None)
+                    .await
+                    .unwrap_err(),
+                None => carrier
+                    .request_reply(carrier.peer_did(), b"redirect")
+                    .await
+                    .unwrap_err(),
+            };
+            assert!(fault.lock().unwrap().is_none(), "gateway missed {case:?}");
+            assert_no_topology(&json!(err.to_string()), &carrier);
+            let code = crate::carrier::SERVICE_PROVIDER_UNREACHABLE;
+            assert!(
+                matches!(err, ProviderError::Unavailable(s) if s == code),
+                "{case:?}"
+            );
+        }
     };
     tokio::select! {
         () = exercise => (),
