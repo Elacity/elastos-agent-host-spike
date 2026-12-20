@@ -970,12 +970,12 @@ fn explicit_paths_are_native_before_the_file_lookup() {
         source_path(&dir, relative).unwrap().as_os_str(),
         signer.as_os_str()
     );
-    let literal = "Helpers/myHelper/UPPER.rs";
+    let helper = dir.join("Helpers").join("myHelper").join("UPPER.rs");
     assert_eq!(
-        source_path(&dir, &format!("./{literal}"))
+        source_path(&dir, "./Helpers//myHelper/./UPPER.rs")
             .unwrap()
             .as_os_str(),
-        dir.join(literal).as_os_str()
+        helper.as_os_str()
     );
     assert_eq!(source_path(&dir, "build_cmd.rs/../main.rs"), None);
 }
