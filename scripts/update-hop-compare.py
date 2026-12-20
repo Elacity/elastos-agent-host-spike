@@ -3603,6 +3603,30 @@ def cli_rollback_release_snapshot(home_path):
     return snapshot
 
 
+def cli_home_identity_detail(pid, status, controller, host, sample_ns, executable_matches, release):
+    """Keep the rejected samples. The later census is context only, before cleanup signals the controller."""
+    start = status.get("controller_start")
+    # Only kernel birth fields belong in the public failure, never arbitrary status text or command lines.
+    if not isinstance(start, str) or not re.fullmatch(r"macos:[0-9]{1,20}:[0-9]{1,6}|linux:[0-9a-f-]{36}:[0-9]{1,20}", start):
+        start = "invalid"
+    expected = {"controller_pid": status["controller_pid"] if type(status.get("controller_pid")) is int else "invalid",
+                "controller_start": start, "controller_group": pid, "host_pid": status["host_pid"],
+                "host_parent": pid, "host_group": status["host_pid"]}
+    detail = {"release": release, "phase": status.get("phase") if status.get("phase") in ("ready", "restored") else "other",
+              "expected": expected, "controller": controller, "host": host, "executable_matches": executable_matches,
+              "sample_ns": {**sample_ns, "tree": time.time_ns()}}
+    try:
+        rows = cli_census()
+        roots = {pid, status["host_pid"]}
+        related = roots | cli_descendant_pids(rows, roots)
+        tree = [row for row in rows if row["pid"] in related]
+        detail["tree"] = [{key: row[key] for key in ("pid", "parent", "group")} for row in tree[:32]]
+        detail["omitted"] = len(tree) - len(detail["tree"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        detail["tree"] = "unavailable"
+    return json.dumps(detail, separators=(",", ":"))
+
+
 def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False):
     directory = home_path / CLI_DATA
     expected = manifest["files"][manifest["publications"][release]["binary"]]["sha256"]
@@ -3625,15 +3649,20 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
          and base64.b64decode(launch["cwd"], validate=True) == os.fsencode(home_path)
          and hashlib.sha256(json.dumps({key: launch[key] for key in ("args", "environment", "cwd")}, separators=(",", ":")).encode()).hexdigest() == receipt["launch_sha256"],
          "controller launch receipt differs")
+    sample_ns = {"controller": time.time_ns()}
     controller_identity = cli_process_identity(process.pid)
+    sample_ns["host"] = time.time_ns()
     host_identity = cli_process_identity(status["host_pid"])
-    need(controller_identity is not None and controller_identity["group"] == process.pid
-         and status["controller_pid"] == process.pid and status["controller_start"] == controller_identity["start"]
-         and host_identity is not None and host_identity["parent"] == process.pid
-         and host_identity["group"] == host_identity["pid"]
-         and cli_process_executable(process.pid) == str(controller)
-         and cli_process_executable(host_identity["pid"]) == str(home_path / ".local/bin/elastos"),
-         "controller or owned Home child identity differs")
+    controller_matches = host_matches = None  # An earlier mismatch leaves the executable check untested.
+    if not (controller_identity is not None and controller_identity["group"] == process.pid
+            and status["controller_pid"] == process.pid and status["controller_start"] == controller_identity["start"]
+            and host_identity is not None and host_identity["parent"] == process.pid
+            and host_identity["group"] == host_identity["pid"]
+            and (controller_matches := cli_process_executable(process.pid) == str(controller))
+            and (host_matches := cli_process_executable(host_identity["pid"]) == str(home_path / ".local/bin/elastos"))):
+        detail = cli_home_identity_detail(process.pid, status, controller_identity, host_identity, sample_ns,
+                                          {"controller": controller_matches, "host": host_matches}, release)
+        raise ValueError("controller or owned Home child identity differs: " + detail)
     generation = status["generation"]
     need(re.fullmatch(r"[0-9a-f]{32}", generation) and status["phase"] == ("restored" if recovery_id else "ready")
          and status["current_version"] == manifest[release]["version"] and status["id"] == recovery_id

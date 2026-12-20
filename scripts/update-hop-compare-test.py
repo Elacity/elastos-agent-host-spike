@@ -2175,6 +2175,96 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
                 path.write_bytes(original)
 
+    def test_initial_home_reports_wrong_parent_before_stop(self):
+        home, directory, process, _, identities, _, _ = self.initial_home_fixture()
+        identities[45002]["parent"] = 999
+        rows = [*identities.values(), {"pid": 45003, "parent": 45002, "group": 45003, "command": "private args"},
+                {"pid": 45004, "parent": 1, "group": 45004, "command": "unrelated"}]
+        process.wait = unittest.mock.Mock(return_value=0)
+        manager = SimpleNamespace(roots={}, spawn=lambda *args: process, signal_process=unittest.mock.Mock())
+
+        def census():
+            manager.signal_process.assert_not_called()
+            return rows
+
+        with patch.object(observer, "cli_process_identity", side_effect=identities.get) as sample, \
+             patch.object(observer, "cli_port_released"), patch.object(observer, "cli_census", side_effect=census), \
+             patch.object(observer.time, "time_ns", side_effect=[101, 102, 103]), \
+             self.assertRaises(ValueError) as refused:
+            observer.cli_initial_home(manager, self.manifest, home)
+        self.assertEqual(sample.call_args_list, [unittest.mock.call(45001), unittest.mock.call(45002)])
+        self.assertNotIn(str(directory / "update-controller/runtime"), manager.roots)
+        manager.signal_process.assert_called_once_with(45001, observer.signal.SIGTERM, group=True)
+        process.wait.assert_called_once_with(timeout=35)
+        prefix = "controller or owned Home child identity differs: "
+        self.assertTrue(str(refused.exception).startswith(prefix), str(refused.exception))
+        message, cleanup = str(refused.exception).rsplit("; ", 1)
+        self.assertEqual(cleanup, "controller exit 0")
+        detail = json.loads(message[len(prefix):])
+        self.assertEqual(detail["expected"], {"controller_pid": 45001, "controller_start": "macos:100:12",
+                                              "controller_group": 45001, "host_pid": 45002,
+                                              "host_parent": 45001, "host_group": 45002})
+        self.assertEqual(detail["controller"], identities[45001])
+        self.assertEqual(detail["host"], identities[45002])
+        self.assertEqual(detail["executable_matches"], {"controller": None, "host": None})
+        self.assertEqual((detail["release"], detail["phase"]), ("old", "ready"))
+        self.assertEqual(detail["sample_ns"], {"controller": 101, "host": 102, "tree": 103})
+        self.assertEqual(detail["tree"], [{k: row[k] for k in ("pid", "parent", "group")} for row in rows[:3]])
+        self.assertNotIn("private args", str(refused.exception))
+        self.assertEqual(detail["omitted"], 0)
+
+    def test_initial_home_identity_refusal_survives_census_failure(self):
+        home, _, process, status, identities, executables, _ = self.initial_home_fixture()
+        for fault in ("controller absent", "host absent", "controller group", "host group", "controller pid",
+                      "controller start", "controller executable", "host executable", "private status", "private pid"):
+            with self.subTest(fault=fault):
+                live, paths, reported = copy.deepcopy(identities), dict(executables), dict(status, phase="restored")
+                if fault.endswith("absent"):
+                    del live[45001 if fault.startswith("controller") else 45002]
+                elif fault.endswith("group"):
+                    live[45001 if fault.startswith("controller") else 45002]["group"] = 999
+                elif fault.endswith("executable"):
+                    paths[45001 if fault.startswith("controller") else 45002] = "/private/foreign"
+                elif fault == "controller pid":
+                    reported["controller_pid"] = 999
+                elif fault == "private pid":
+                    reported["controller_pid"] = "private text"
+                    reported["phase"] = "private phase"
+                else:
+                    reported["controller_start"] = "macos:2:3" if fault == "controller start" else "private text"
+                with patch.object(observer, "cli_process_identity", side_effect=live.get), \
+                     patch.object(observer, "cli_process_executable", side_effect=paths.get), \
+                     patch.object(observer, "cli_census", side_effect=subprocess.TimeoutExpired("private args", 5)), \
+                     self.assertRaisesRegex(ValueError, "^controller or owned Home child identity differs: ") as refused:
+                    observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest, home, process, reported,
+                                                      recovery_id="approved")
+                self.assertNotIn("private", str(refused.exception))
+                detail = json.loads(str(refused.exception).split(": ", 1)[1])
+                self.assertEqual(detail["tree"], "unavailable")
+                self.assertEqual(detail["phase"], "other" if fault == "private pid" else "restored")
+                self.assertEqual(detail["controller"], live.get(45001))
+                self.assertEqual(detail["host"], live.get(45002))
+                self.assertEqual(detail["expected"]["controller_start"],
+                                 "invalid" if fault == "private status" else reported["controller_start"])
+                self.assertEqual(detail["expected"]["controller_pid"],
+                                 "invalid" if fault == "private pid" else reported["controller_pid"])
+                if fault.endswith("executable"):
+                    self.assertEqual(detail["executable_matches"], {"controller": False, "host": None}
+                                     if fault == "controller executable" else {"controller": True, "host": False})
+
+    def test_initial_home_bounds_identity_failure_tree(self):
+        home, _, process, status, identities, _, _ = self.initial_home_fixture()
+        status["controller_start"] = "linux:01234567-89ab-cdef-0123-456789abcdef:123"
+        rows = [*identities.values(), *({"pid": n, "parent": n - 1, "group": 45002} for n in range(45003, 45034))]
+        with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_census", return_value=rows), \
+             self.assertRaisesRegex(ValueError, "^controller or owned Home child identity differs: ") as refused:
+            observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest, home, process, status)
+        detail = json.loads(str(refused.exception).split(": ", 1)[1])
+        self.assertEqual(detail["expected"]["controller_start"], status["controller_start"])
+        self.assertEqual([row["pid"] for row in detail["tree"]], list(range(45001, 45033)))
+        self.assertEqual(detail["omitted"], 1)
+
     def test_initial_home_refuses_substituted_signed_receipt_or_child_generation(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture()
         receipt_path = directory / "update-controller/receipt.json"
